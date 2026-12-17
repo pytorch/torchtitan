@@ -514,6 +514,18 @@ impl SeedGenerator for MoeOverlapDualSeed {
             }
             if num_mbs > 1 {
                 if let Some(p) = build_moe_plan(
+                    format!("moe_ep{ep}_fsdp_nosync"),
+                    graph,
+                    &full_stage,
+                    &full_map,
+                    ep,
+                    true,
+                    true,
+                    num_mbs,
+                ) {
+                    out.push(p);
+                }
+                if let Some(p) = build_moe_plan(
                     format!("moe_ep{ep}_zero2_nosync"),
                     graph,
                     &full_stage,

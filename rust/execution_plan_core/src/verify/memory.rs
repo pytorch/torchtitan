@@ -688,10 +688,12 @@ pub fn verify_and_pack_unified_memory(
             prod_u.kind,
             crate::ir::ExecUnitKind::Forward | crate::ir::ExecUnitKind::Glue
         ) && prod_u.outputs.first().copied() == Some(*vid);
-        // Under EP > 1 with `Keep` (no remat), differentiable AllToAll dispatch/combine and
-        // autograd-saved routed activations retain `~3 * top_k * hidden_bytes` beyond what
-        // single-GPU (`ep = 1`) local grouped-GEMM oracle probing retains.
-        let ep_routed_keep_extra = if binding.parallel.ep > 1
+        // Analytical fallback estimate for unprobed MoE layers when no empirical BlockExec
+        // probe exists yet. When an empirical probe IS present, `LocalGrouped3dExpertsShard`
+        // uses the exact same `ep_ops` saved-slot tensors as `ShardedGrouped3dExperts`, so
+        // `r.steady_mem_delta_bytes` already captures routed saved activations without adding
+        // a redundant analytical penalty.
+        let ep_routed_fallback_extra = if binding.parallel.ep > 1
             && prod_arch.is_moe
             && prod_arch.top_k > 0
         {
@@ -721,12 +723,8 @@ pub fn verify_and_pack_unified_memory(
                     binding.compile_mode,
                     &prod_u.precision,
                 )
-                .map(|r| {
-                    align_up(r.steady_mem_delta_bytes)
-                        .saturating_add(ep_routed_keep_extra)
-                        .max(per_dev_bytes)
-                })
-                .unwrap_or_else(|| per_dev_bytes.saturating_add(ep_routed_keep_extra)),
+                .map(|r| align_up(r.steady_mem_delta_bytes).max(per_dev_bytes))
+                .unwrap_or_else(|| per_dev_bytes.saturating_add(ep_routed_fallback_extra)),
                 ValueLifecycle::Recompute
                 | ValueLifecycle::HostOffload { .. }
                 | ValueLifecycle::PeerOffload { .. } => 0,
