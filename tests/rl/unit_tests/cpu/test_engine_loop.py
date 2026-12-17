@@ -165,7 +165,9 @@ async def _put(
     `GenerationMessage` as `generate` does."""
     for message in messages:
         if isinstance(message, CloseMessage):
-            engine_loop._queue.close(message, error=RuntimeError("generator is closed"))
+            engine_loop._queue.close(
+                message, error_factory=lambda: RuntimeError("generator is closed")
+            )
             continue
         if isinstance(message, EngineRequest):
             message = _message(message)
@@ -239,20 +241,47 @@ def test_queue_close_lands_behind_earlier_puts_and_rejects_later_ones(runner) ->
     message, close_message = _message(_request()), CloseMessage()
     queue.put(message)
     assert not queue.closed
-    error = RuntimeError("closed for the test")
-    queue.close(close_message, error=error)
+    queue.close(
+        close_message, error_factory=lambda: RuntimeError("closed for the test")
+    )
     assert queue.closed
-    queue.close(CloseMessage(), error=RuntimeError("closed again"))  # a no-op
-    with pytest.raises(RuntimeError, match="closed for the test") as raised:
+    queue.close(
+        CloseMessage(), error_factory=lambda: RuntimeError("closed again")
+    )  # a no-op
+    with pytest.raises(RuntimeError, match="closed for the test"):
         queue.put(_message(_request("r1")))
-    # A new error each time: every raise of one instance would add to its traceback.
-    assert raised.value is not error
 
     async def take_two() -> list[EngineLoopMessage]:
         return [await queue.get(), await queue.get()]
 
     assert runner.run(take_two()) == [message, close_message]
     assert queue.empty()
+
+
+class _TwoArgumentError(RuntimeError):
+    """An error whose constructor does not take its own `args` back."""
+
+    def __init__(self, generator: str, reason: str) -> None:
+        super().__init__(f"{generator}: {reason}")
+
+
+def test_queue_raises_a_new_error_of_the_callers_type_on_each_later_put(
+    runner,
+) -> None:
+    queue = EngineLoopQueue(runner.get_loop())
+    queue.close(
+        CloseMessage(),
+        error_factory=lambda: _TwoArgumentError("generator_0", "engine loop crashed"),
+    )
+    errors = []
+    for request_id in ("r0", "r1"):
+        with pytest.raises(
+            _TwoArgumentError, match="generator_0: engine loop crashed"
+        ) as raised:
+            queue.put(_message(_request(request_id)))
+        errors.append(raised.value)
+    # Raising one instance again would add to its traceback.
+    assert errors[0] is not errors[1]
 
 
 def test_queue_close_lands_behind_a_put_from_another_thread_in_progress(runner) -> None:
@@ -273,7 +302,7 @@ def test_queue_close_lands_behind_a_put_from_another_thread_in_progress(runner) 
     closing = threading.Thread(
         target=queue.close,
         args=(close_message,),
-        kwargs={"error": RuntimeError("closed for the test")},
+        kwargs={"error_factory": lambda: RuntimeError("closed for the test")},
     )
     closing.start()
     # Time for `close` to overtake the paused put, were it not ordered behind it.

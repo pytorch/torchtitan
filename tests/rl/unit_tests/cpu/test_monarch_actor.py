@@ -334,18 +334,18 @@ class _StandInGenerator(Actor):
 
 
 @pytest.mark.parametrize(
-    "rank0_host, absorbed",
+    "rank0_host, logged",
     [
         (
             "rank-0-host",
-            "Generator failure absorbed by its owner (rank 0 on rank-0-host): proc died",
+            "Generator failed (rank 0 on rank-0-host): proc died",
         ),
-        (None, "Generator failure absorbed by its owner: proc died"),
+        (None, "Generator failed: proc died"),
     ],
     ids=["after_setup", "before_setup"],
 )
-def test_the_owner_names_rank_0s_host_in_each_failure_it_absorbs(
-    rank0_host, absorbed, caplog
+def test_the_owner_names_rank_0s_host_in_each_failure_it_logs(
+    rank0_host, logged, caplog
 ) -> None:
     """A report comes after the procs it names died, so the owner names the host it kept from torch elastic setup."""
     owner = object.__new__(GeneratorOwnerActor)
@@ -354,10 +354,10 @@ def test_the_owner_names_rank_0s_host_in_each_failure_it_absorbs(
     with caplog.at_level(logging.WARNING):
         assert owner.__supervise__(SimpleNamespace(report=lambda: "proc died"))
 
-    assert caplog.messages == [absorbed]
+    assert caplog.messages == [logged]
 
 
-def test_a_generator_owner_absorbs_the_report_of_its_dead_proc_then_respawns_it(
+def test_a_generator_owner_logs_the_report_of_its_dead_proc_then_respawns_it(
     caplog, monkeypatch, tmp_path
 ) -> None:
     """The root client's fault hook never fires for a SIGKILLed generator proc, and a restart respawns it."""
@@ -367,8 +367,8 @@ def test_a_generator_owner_absorbs_the_report_of_its_dead_proc_then_respawns_it(
     monkeypatch.setattr(monarch_generator, "GeneratorActor", _StandInGenerator)
     pid_file = tmp_path / "pid"
 
-    def absorbed() -> bool:
-        return any("absorbed by its owner" in r.getMessage() for r in caplog.records)
+    def logged() -> bool:
+        return any("Generator failed" in r.getMessage() for r in caplog.records)
 
     async def run() -> None:
         owner = this_proc().spawn(
@@ -386,9 +386,7 @@ def test_a_generator_owner_absorbs_the_report_of_its_dead_proc_then_respawns_it(
             )
             killed_pid = int(pid_file.read_text())
             os.kill(killed_pid, signal.SIGKILL)
-            await asyncio.wait_for(
-                _wait_until(lambda: absorbed() or faults), timeout=30
-            )
+            await asyncio.wait_for(_wait_until(lambda: logged() or faults), timeout=30)
             # A restart: a repeat stop returns at once, and the next spawn runs on a new proc.
             await asyncio.wait_for(owner.stop_procs.call_one(), timeout=30)
             await asyncio.wait_for(owner.stop_procs.call_one(), timeout=5)
