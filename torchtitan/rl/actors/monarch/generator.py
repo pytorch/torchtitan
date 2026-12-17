@@ -204,10 +204,8 @@ class GeneratorOwnerActor(Actor):
         await self._stop
 
     def __supervise__(self, failure: MeshFailure) -> bool:
-        """Monarch calls this with any report that the generator's procs or an actor on them failed. It logs and absorbs
-        the report, and the router records the failures its calls or a turn observe."""
+        """Monarch calls this with any report that the generator's procs or an actor on them failed. It logs the failure and
+        returns True so the report stops at the owner, while the router records the failures its calls or a turn observe."""
         host = "" if self._rank0_host is None else f" (rank 0 on {self._rank0_host})"
-        logger.warning(
-            "Generator failure absorbed by its owner%s: %s", host, failure.report()
-        )
+        logger.warning("Generator failed%s: %s", host, failure.report())
         return True
