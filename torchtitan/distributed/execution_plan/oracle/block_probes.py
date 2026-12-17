@@ -44,7 +44,11 @@ from typing import Any
 
 import torch
 
-from torchtitan.distributed.execution_plan.compiler.aot_blocks import SplitBlockRunner
+from torchtitan.distributed.execution_plan.compiler.aot_blocks import (
+    SplitBlockRunner,
+    _configure_inductor_runtime,
+    _make_ep_overlap_inductor_backend,
+)
 from torchtitan.distributed.execution_plan.ir import (
     BlockParallelSpec,
     EmpiricalDistribution,
@@ -239,19 +243,12 @@ class BlockExecProbeExecutor(ProbeExecutor):
         )
         run_mod: Any = mod
         if use_compile and not split_bw:
-            if hasattr(torch, "_dynamo") and hasattr(torch._dynamo, "config"):
-                torch._dynamo.config.cache_size_limit = max(
-                    int(torch._dynamo.config.cache_size_limit), 256
-                )
-            if hasattr(torch, "_functorch") and hasattr(torch._functorch, "config"):
-                torch._functorch.config.donated_buffer = False
-            inductor_mode = (
-                "max-autotune-no-cudagraphs"
-                if compile_mode == "FusedKernelVariant"
-                else "default"
-            )
+            _configure_inductor_runtime()
             try:
-                run_mod = torch.compile(mod, backend="inductor", mode=inductor_mode)
+                run_mod = torch.compile(
+                    mod,
+                    backend=_make_ep_overlap_inductor_backend(compile_mode),
+                )
             except Exception:
                 for parent, child_name, orig_child in saved_ep_children:
                     setattr(parent, child_name, orig_child)
