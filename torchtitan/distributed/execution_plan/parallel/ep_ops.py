@@ -60,7 +60,8 @@ import torch.nn.functional as F
 
 from torchtitan.distributed.execution_plan.compiler.fused_moe_ops import (
     fused_combine_bwd_prep,
-    fused_gated_act_bwd,
+    fused_dispatch_gather_and_inv_order,
+    fused_gated_act_bwd_with_act,
     fused_gated_act_fwd,
     fused_gather_sum_bwd,
     fused_gather_weighted_combine_fwd,
@@ -68,7 +69,6 @@ from torchtitan.distributed.execution_plan.compiler.fused_moe_ops import (
 from torchtitan.distributed.execution_plan.parallel.ep_nccl import (
     _enqueue_a2a_on_comm_stream,
     _get_ep_comm_stream,
-    _get_flat_token_ids,
     _get_local_id_grid,
     _get_pinned_split_buf,
 )
@@ -437,20 +437,14 @@ def _ep_dispatch_start(
         recv_counts_per_rank.record_stream(comm_stream)
         both_splits_gpu.record_stream(comm_stream)
 
-        # Overlap radix sort, inverse-order scatter, and token/weight gather on compute
-        # stream with the in-flight metadata AllToAll + pinned D2H split transfer.
-        flat_token_ids = _get_flat_token_ids(num_tokens, top_k, hidden_states.device)
+        # Overlap radix sort and single-kernel fused gather + inv_order on compute stream
+        # with the in-flight metadata AllToAll + pinned D2H split transfer.
         send_order = torch.argsort(flat_experts.to(dtype=torch.int32), stable=False)
-        inv_order = torch.empty_like(send_order)
-        inv_order.scatter_(
-            0,
-            send_order,
-            torch.arange(send_order.numel(), device=send_order.device, dtype=send_order.dtype),
+        inv_order_2d, sorted_token_ids, sorted_weights, send_payload = (
+            fused_dispatch_gather_and_inv_order(
+                hidden_states, topk_weights, send_order, top_k
+            )
         )
-        inv_order_2d = inv_order.view(num_tokens, top_k)
-        sorted_token_ids = flat_token_ids.index_select(0, send_order)
-        sorted_weights = topk_weights.reshape(-1).index_select(0, send_order)
-        send_payload = hidden_states.detach().index_select(0, sorted_token_ids)
 
         splits_done_ev.synchronize()
         both_splits = splits_cpu_buf.tolist()
@@ -467,18 +461,12 @@ def _ep_dispatch_start(
             comm_stream,
         )
     else:
-        flat_token_ids = _get_flat_token_ids(num_tokens, top_k, hidden_states.device)
         send_order = torch.argsort(flat_experts.to(dtype=torch.int32), stable=False)
-        inv_order = torch.empty_like(send_order)
-        inv_order.scatter_(
-            0,
-            send_order,
-            torch.arange(send_order.numel(), device=send_order.device, dtype=send_order.dtype),
+        inv_order_2d, sorted_token_ids, sorted_weights, send_payload = (
+            fused_dispatch_gather_and_inv_order(
+                hidden_states, topk_weights, send_order, top_k
+            )
         )
-        inv_order_2d = inv_order.view(num_tokens, top_k)
-        sorted_token_ids = flat_token_ids.index_select(0, send_order)
-        sorted_weights = topk_weights.reshape(-1).index_select(0, send_order)
-        send_payload = hidden_states.detach().index_select(0, sorted_token_ids).contiguous()
         if ep_size > 1:
             dist.all_to_all_single(
                 recv_counts_per_rank, send_counts_per_rank, group=ctx.ep_meta_group
@@ -584,20 +572,32 @@ def _ep_experts_and_combine(
     act = fused_gated_act_fwd(gate_up, ctx.act_fn)
     expert_out = _grouped_linear_op(act, down_proj, tokens_per_local, offs=offs)
 
-    unsorted = _unsort_tokens(expert_out, local_sort_order).contiguous()
+    unsorted = _unsort_tokens(expert_out, local_sort_order)
     if fwd.ep_size > 1:
-        returned = torch.empty(
-            (sum(fwd.in_splits), unsorted.shape[-1]),
-            dtype=unsorted.dtype,
-            device=unsorted.device,
-        )
-        dist.all_to_all_single(
-            returned,
-            unsorted,
-            output_split_sizes=fwd.in_splits,
-            input_split_sizes=fwd.out_splits,
-            group=ctx.ep_group,
-        )
+        if unsorted.is_cuda:
+            comm_stream = _get_ep_comm_stream(unsorted.device)
+            returned, comb_done_ev = _enqueue_a2a_on_comm_stream(
+                unsorted,
+                fwd.in_splits,
+                fwd.out_splits,
+                ctx.ep_group,
+                comm_stream,
+            )
+            torch.cuda.current_stream(unsorted.device).wait_event(comb_done_ev)
+        else:
+            unsorted_c = unsorted.contiguous()
+            returned = torch.empty(
+                (sum(fwd.in_splits), unsorted_c.shape[-1]),
+                dtype=unsorted_c.dtype,
+                device=unsorted_c.device,
+            )
+            dist.all_to_all_single(
+                returned,
+                unsorted_c,
+                output_split_sizes=fwd.in_splits,
+                input_split_sizes=fwd.out_splits,
+                group=ctx.ep_group,
+            )
     else:
         returned = unsorted
 
@@ -756,7 +756,7 @@ def _ep_experts_bwd_finish(
             saved.tokens_per_local,
             offs=saved.offs,
         )
-        grad_gate_up = fused_gated_act_bwd(
+        grad_gate_up, act = fused_gated_act_bwd_with_act(
             saved.gate_up,
             grad_act,
             ctx.act_fn,
@@ -770,6 +770,7 @@ def _ep_experts_bwd_finish(
         )
     else:
         grad_gate_up = None
+        act = None
         grad_routed = torch.zeros_like(saved.routed_tokens)
 
     grad_recv = _unsort_tokens(grad_routed, saved.local_sort_order)
@@ -807,7 +808,7 @@ def _ep_experts_bwd_finish(
         grad_send_payload = grad_recv
 
     if has_tokens:
-        assert grad_gate_up is not None
+        assert grad_gate_up is not None and act is not None
         grad_gu = _grouped_linear_bwd_weight(
             grad_gate_up,
             saved.routed_tokens,
@@ -816,7 +817,6 @@ def _ep_experts_bwd_finish(
             offs=saved.offs,
         )
         del grad_gate_up
-        act = fused_gated_act_fwd(saved.gate_up, ctx.act_fn)
         grad_dn = _grouped_linear_bwd_weight(
             grad_expert_out,
             act,

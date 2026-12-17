@@ -106,12 +106,15 @@ if _HAS_TRITON:
         gate_up_ptr,
         grad_act_ptr,
         grad_gate_up_ptr,
+        act_ptr,
         M,
         H,
         stride_gu_m,
         stride_ga_m,
         stride_ggu_m,
+        stride_act_m,
         ACT_KIND: tl.constexpr,
+        SAVE_ACT: tl.constexpr,
         BLOCK_H: tl.constexpr,
     ):
         row = tl.program_id(0).to(tl.int64)
@@ -152,6 +155,39 @@ if _HAS_TRITON:
         row_out = grad_gate_up_ptr + row * stride_ggu_m
         tl.store(row_out + offs, dg, mask=mask)
         tl.store(row_out + H + offs, du, mask=mask)
+        if SAVE_ACT:
+            tl.store(act_ptr + row * stride_act_m + offs, a * u, mask=mask)
+
+    @triton.jit
+    def _dispatch_gather_and_inv_order_kernel(
+        hidden_ptr,
+        weights_ptr,
+        send_order_ptr,
+        inv_order_ptr,
+        sorted_tok_ptr,
+        sorted_w_ptr,
+        payload_ptr,
+        D,
+        TOP_K: tl.constexpr,
+        stride_x_n,
+        stride_pay_m,
+        BLOCK_D: tl.constexpr,
+    ):
+        row = tl.program_id(0).to(tl.int64)
+        col_blk = tl.program_id(1)
+        orig_pos = tl.load(send_order_ptr + row).to(tl.int64)
+        tok_id = orig_pos // TOP_K
+
+        if col_blk == 0:
+            tl.store(inv_order_ptr + orig_pos, row)
+            tl.store(sorted_tok_ptr + row, tok_id)
+            w_val = tl.load(weights_ptr + orig_pos)
+            tl.store(sorted_w_ptr + row, w_val)
+
+        offs = col_blk * BLOCK_D + tl.arange(0, BLOCK_D)
+        mask = offs < D
+        x_val = tl.load(hidden_ptr + tok_id * stride_x_n + offs, mask=mask)
+        tl.store(payload_ptr + row * stride_pay_m + offs, x_val, mask=mask)
 
     @triton.jit
     def _combine_bwd_prep_kernel(
@@ -357,36 +393,42 @@ def fused_gated_act_fwd(
     return act_fn(gate) * up
 
 
-def fused_gated_act_bwd(
+def _fused_gated_act_bwd_impl(
     gate_up: torch.Tensor,
     grad_act: torch.Tensor,
     act_fn: Callable[[torch.Tensor], torch.Tensor],
-) -> torch.Tensor:
-    """Compute contiguous ``[grad_gate, grad_up]`` in a single fused Triton kernel on CUDA."""
+    *,
+    return_act: bool,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
     M = int(gate_up.shape[0])
     H = int(gate_up.shape[-1]) // 2
     if M == 0:
-        return torch.empty_like(gate_up)
+        empty_act = gate_up.new_empty((0, H)) if return_act else None
+        return torch.empty_like(gate_up), empty_act
     kind = _classify_act_fn(act_fn)
     if _HAS_TRITON and gate_up.is_cuda and kind is not None:
         gu_c = gate_up.contiguous()
         ga_c = grad_act.contiguous()
         grad_gu = torch.empty((M, 2 * H), dtype=gu_c.dtype, device=gu_c.device)
+        act_out = torch.empty((M, H), dtype=gu_c.dtype, device=gu_c.device) if return_act else ga_c
         block_h = 512 if H <= 512 else 1024
         grid = (M, triton.cdiv(H, block_h))
         _gated_act_bwd_kernel[grid](
             gu_c,
             ga_c,
             grad_gu,
+            act_out,
             M,
             H,
             gu_c.stride(0),
             ga_c.stride(0),
             grad_gu.stride(0),
+            act_out.stride(0),
             ACT_KIND=kind,
+            SAVE_ACT=return_act,
             BLOCK_H=block_h,
         )
-        return grad_gu
+        return grad_gu, (act_out if return_act else None)
 
     gate, up = gate_up.chunk(2, dim=-1)
     if kind == _ACT_SILU:
@@ -417,7 +459,87 @@ def fused_gated_act_bwd(
 
     grad_gate = grad_act * up * da_dg
     grad_up = grad_act * a_g
-    return torch.cat((grad_gate, grad_up), dim=-1)
+    act_val = (a_g * up) if return_act else None
+    return torch.cat((grad_gate, grad_up), dim=-1), act_val
+
+
+def fused_gated_act_bwd(
+    gate_up: torch.Tensor,
+    grad_act: torch.Tensor,
+    act_fn: Callable[[torch.Tensor], torch.Tensor],
+) -> torch.Tensor:
+    """Compute contiguous ``[grad_gate, grad_up]`` in a single fused Triton kernel on CUDA."""
+    grad_gu, _ = _fused_gated_act_bwd_impl(gate_up, grad_act, act_fn, return_act=False)
+    return grad_gu
+
+
+def fused_gated_act_bwd_with_act(
+    gate_up: torch.Tensor,
+    grad_act: torch.Tensor,
+    act_fn: Callable[[torch.Tensor], torch.Tensor],
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Compute both ``[grad_gate, grad_up]`` and ``act = act_fn(gate) * up`` in one HBM sweep."""
+    grad_gu, act_val = _fused_gated_act_bwd_impl(gate_up, grad_act, act_fn, return_act=True)
+    assert act_val is not None
+    return grad_gu, act_val
+
+
+def fused_dispatch_gather_and_inv_order(
+    hidden_states: torch.Tensor,
+    topk_weights: torch.Tensor,
+    send_order: torch.Tensor,
+    top_k: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Single-launch Triton kernel replacing ``arange + scatter_ + 3x index_select`` in EP dispatch.
+
+    Returns ``(inv_order_2d, sorted_token_ids, sorted_weights, send_payload)`` with contiguous
+    ``send_payload`` ready for NCCL ``all_to_all_single``.
+    """
+    num_tokens, D = int(hidden_states.shape[0]), int(hidden_states.shape[1])
+    num_routed = int(send_order.numel())
+    if num_routed == 0:
+        return (
+            torch.empty((num_tokens, top_k), dtype=send_order.dtype, device=send_order.device),
+            torch.empty((0,), dtype=torch.long, device=send_order.device),
+            torch.empty((0,), dtype=topk_weights.dtype, device=topk_weights.device),
+            hidden_states.new_empty((0, D)),
+        )
+    if _HAS_TRITON and hidden_states.is_cuda:
+        x_c = hidden_states.detach().contiguous()
+        w_c = topk_weights.reshape(-1).contiguous()
+        so_c = send_order.contiguous()
+        inv_order = torch.empty((num_routed,), dtype=so_c.dtype, device=so_c.device)
+        sorted_token_ids = torch.empty((num_routed,), dtype=torch.long, device=so_c.device)
+        sorted_weights = torch.empty((num_routed,), dtype=w_c.dtype, device=w_c.device)
+        send_payload = torch.empty((num_routed, D), dtype=x_c.dtype, device=x_c.device)
+        block_d = 512 if D <= 512 else 1024
+        grid = (num_routed, triton.cdiv(D, block_d))
+        _dispatch_gather_and_inv_order_kernel[grid](
+            x_c,
+            w_c,
+            so_c,
+            inv_order,
+            sorted_token_ids,
+            sorted_weights,
+            send_payload,
+            D,
+            TOP_K=int(top_k),
+            stride_x_n=x_c.stride(0),
+            stride_pay_m=send_payload.stride(0),
+            BLOCK_D=block_d,
+        )
+        return inv_order.view(num_tokens, top_k), sorted_token_ids, sorted_weights, send_payload
+
+    inv_order = torch.empty_like(send_order)
+    inv_order.scatter_(
+        0,
+        send_order,
+        torch.arange(num_routed, device=send_order.device, dtype=send_order.dtype),
+    )
+    sorted_token_ids = torch.div(send_order, top_k, rounding_mode="floor").to(dtype=torch.long)
+    sorted_weights = topk_weights.reshape(-1).index_select(0, send_order)
+    send_payload = hidden_states.detach().index_select(0, sorted_token_ids).contiguous()
+    return inv_order.view(num_tokens, top_k), sorted_token_ids, sorted_weights, send_payload
 
 
 def fused_combine_bwd_prep(

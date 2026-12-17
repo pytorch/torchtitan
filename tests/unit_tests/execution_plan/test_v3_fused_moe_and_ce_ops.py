@@ -35,7 +35,9 @@ from torchtitan.distributed.execution_plan.compiler.fused_moe_ops import (
     fused_ce_chunk_loss_and_grad_inplace,
     fused_ce_chunk_loss_sum,
     fused_combine_bwd_prep,
+    fused_dispatch_gather_and_inv_order,
     fused_gated_act_bwd,
+    fused_gated_act_bwd_with_act,
     fused_gated_act_fwd,
     fused_gather_sum_bwd,
     fused_gather_weighted_combine_fwd,
@@ -337,3 +339,39 @@ def test_fx_fused_causal_conv1d_pass_and_compile_parity(idiom: str) -> None:
         assert mod_got.conv.bias is not None
         assert mod_got.conv.bias.grad is not None and mod_ref.conv.bias.grad is not None
         assert torch.allclose(mod_got.conv.bias.grad, mod_ref.conv.bias.grad, atol=1e-4, rtol=1e-4)
+
+
+def test_fused_gated_act_bwd_with_act_and_dispatch_gather_parity() -> None:
+    """Verify fused_gated_act_bwd_with_act and fused_dispatch_gather_and_inv_order parity."""
+    device = _test_device()
+    dtype = torch.bfloat16 if device.type == "cuda" else torch.float32
+    atol = 2e-2 if dtype == torch.bfloat16 else 1e-5
+    torch.manual_seed(101)
+
+    gate_up = torch.randn(37, 256, device=device, dtype=dtype)
+    grad_act = torch.randn(37, 128, device=device, dtype=dtype)
+    grad_gu_ref = fused_gated_act_bwd(gate_up, grad_act, F.silu)
+    act_ref = fused_gated_act_fwd(gate_up, F.silu)
+    grad_gu_got, act_got = fused_gated_act_bwd_with_act(gate_up, grad_act, F.silu)
+    assert torch.allclose(grad_gu_got, grad_gu_ref, atol=atol, rtol=atol)
+    assert torch.allclose(act_got, act_ref, atol=atol, rtol=atol)
+
+    num_tokens, top_k, dim = 48, 4, 192
+    x = torch.randn(num_tokens, dim, device=device, dtype=dtype)
+    w = torch.rand(num_tokens, top_k, device=device, dtype=torch.float32)
+    send_order = torch.randperm(num_tokens * top_k, device=device, dtype=torch.long)
+
+    inv_ref = torch.empty_like(send_order)
+    inv_ref.scatter_(0, send_order, torch.arange(send_order.numel(), device=device))
+    inv_ref_2d = inv_ref.view(num_tokens, top_k)
+    tok_ref = torch.div(send_order, top_k, rounding_mode="floor")
+    w_ref = w.reshape(-1).index_select(0, send_order)
+    pay_ref = x.index_select(0, tok_ref)
+
+    inv_got_2d, tok_got, w_got, pay_got = fused_dispatch_gather_and_inv_order(
+        x, w, send_order, top_k
+    )
+    assert torch.equal(inv_got_2d, inv_ref_2d)
+    assert torch.equal(tok_got, tok_ref)
+    assert torch.equal(w_got, w_ref)
+    assert torch.equal(pay_got, pay_ref)
