@@ -9,8 +9,7 @@
 Purpose and Design Rationale
 ----------------------------
 Translates a verified ``CompiledPlan`` and ``CapturedModelGraph`` into live PyTorch
-distributed primitives on each rank through two open-closed registries with zero
-dependency on PyTorch FSDP2 or DTensor monkey-patching:
+distributed primitives on each rank through two open-closed registries:
 - ``StateLayoutRegistry``: materializes orthogonal cross-step persistent state residency
   (``Pi``: ``CpuOffload``, native timeline-driven ``ZeRO-3 / ZeRO-2 / 2D HSDP / 2D TP /
   2D EP``, native coalesced ``DDP``, and ``SingleResident``) backed by
@@ -130,20 +129,36 @@ class DeviceMeshCache:
 
     def __init__(self, *, device_type: str = "cuda") -> None:
         self.device_type = device_type
-        self._groups: dict[tuple[int, ...], dist.ProcessGroup] = {}
+        self._groups: dict[tuple[str, tuple[int, ...]], dist.ProcessGroup] = {}
         self._meshes_1d: dict[tuple[int, ...], DeviceMesh] = {}
         self._meshes_2d: dict[tuple[tuple[int, ...], int, int, tuple[str, str]], DeviceMesh] = {}
 
-    def get_group(self, ranks: list[int]) -> dist.ProcessGroup | None:
-        """Create or retrieve a ProcessGroup for ``ranks`` (called collectively by all ranks)."""
+    def get_group(
+        self,
+        ranks: list[int],
+        *,
+        channel: str = "default",
+    ) -> dist.ProcessGroup | None:
+        """Create or retrieve a ProcessGroup for ``(channel, ranks)`` collectively across all ranks.
+
+        On CUDA/NCCL, distinct logical channels (e.g. ``"sharding_ag"``, ``"sharding_rs"``,
+        ``"sharding_ar"``, ``"ep"``) allocate independent NCCL communicators so cross-stream
+        collectives overlap on NVLink/RDMA without serializing on a single ``ncclComm_t``.
+        """
         if not dist.is_initialized():
             return None
-        key = tuple(ranks)
+        eff_channel = channel if self.device_type == "cuda" else "default"
+        rank_key = tuple(ranks)
+        key = (eff_channel, rank_key)
         if key not in self._groups:
-            if len(key) == dist.get_world_size() and key == tuple(range(len(key))):
+            if (
+                eff_channel == "default"
+                and len(rank_key) == dist.get_world_size()
+                and rank_key == tuple(range(len(rank_key)))
+            ):
                 self._groups[key] = dist.group.WORLD
             else:
-                self._groups[key] = dist.new_group(ranks=list(key))
+                self._groups[key] = dist.new_group(ranks=list(rank_key))
         return self._groups[key]
 
     def get_mesh_1d(self, ranks: list[int], dim_name: str = "dp_shard") -> DeviceMesh:
@@ -365,14 +380,20 @@ class _NativeShardedStateHandler:
 
         if is_ep:
             ep_size = total_devs // shard_size
-            full_dp_group = mesh_cache.get_group(residency.devices)
-            local_ep_dp_group: dist.ProcessGroup | None = None
+            # Intra-node collectives over the same NVLink switch share the default NCCL
+            # communicator so AllGather, ReduceScatter, and EP AllToAll never thrash
+            # NVLink lanes or compete for SMs across concurrent `ncclComm_t` instances.
+            full_dp_ag = mesh_cache.get_group(residency.devices, channel="default")
+            full_dp_rs = full_dp_ag
+            local_ep_ag: dist.ProcessGroup | None = None
+            local_ep_rs: dist.ProcessGroup | None = None
             if shard_size > 1:
                 for ep_r in range(ep_size):
                     sub = residency.devices[ep_r::ep_size]
-                    pg = mesh_cache.get_group(sub)
+                    pg_sub = mesh_cache.get_group(sub, channel="default")
                     if local_rank in sub:
-                        local_ep_dp_group = pg
+                        local_ep_ag = pg_sub
+                        local_ep_rs = pg_sub
             kind = "native_ep_2d" if shard_size > 1 else "native_ep_dense"
             registered = False
             if is_member:
@@ -386,7 +407,9 @@ class _NativeShardedStateHandler:
                     stream_ctx=sharding_engine.stream_ctx,
                     fqn_prefix=fqn_prefix,
                     exclude_params=ep_params,
-                    shard_group=full_dp_group,
+                    shard_group=full_dp_ag,
+                    ag_group=full_dp_ag,
+                    rs_group=full_dp_rs,
                     reshard_after_forward=eff_reshard,
                     defer_grad_sync=defer_sync,
                     grad_scale=dense_scale,
@@ -399,7 +422,9 @@ class _NativeShardedStateHandler:
                         stream_ctx=sharding_engine.stream_ctx,
                         fqn_prefix=fqn_prefix,
                         include_params=ep_params,
-                        shard_group=local_ep_dp_group if shard_size > 1 else None,
+                        shard_group=local_ep_ag if shard_size > 1 else None,
+                        ag_group=local_ep_ag if shard_size > 1 else None,
+                        rs_group=local_ep_rs if shard_size > 1 else None,
                         reshard_after_forward=eff_reshard if shard_size > 1 else False,
                         defer_grad_sync=defer_sync if shard_size > 1 else False,
                         grad_scale=1.0,
@@ -420,37 +445,41 @@ class _NativeShardedStateHandler:
                 residency=residency,
                 kind=kind,
                 is_local_rank_member=is_member,
-                dp_group=full_dp_group,
+                dp_group=full_dp_ag,
                 uses_sharding_engine=registered,
                 grad_sync_divisor=grad_sync_divisor,
             )
 
-        shard_group: dist.ProcessGroup | None = None
+        ag_group: dist.ProcessGroup | None = None
+        rs_group: dist.ProcessGroup | None = None
         dp_replicate_group: dist.ProcessGroup | None = None
         if is_tp_2d:
             tp_size = total_devs // shard_size
             for tp_r in range(tp_size):
                 sub = residency.devices[tp_r::tp_size]
-                pg = mesh_cache.get_group(sub)
+                pg_sub = mesh_cache.get_group(sub, channel="default")
                 if local_rank in sub:
-                    shard_group = pg
+                    ag_group = pg_sub
+                    rs_group = pg_sub
             kind = "native_tp_2d"
             grad_scale = 1.0
         elif is_hsdp:
             for base in range(0, total_devs, shard_size):
                 sub = residency.devices[base : base + shard_size]
-                pg = mesh_cache.get_group(sub)
+                pg_sub = mesh_cache.get_group(sub, channel="default")
                 if local_rank in sub:
-                    shard_group = pg
+                    ag_group = pg_sub
+                    rs_group = pg_sub
             for off in range(shard_size):
                 rep_sub = residency.devices[off::shard_size]
-                pg = mesh_cache.get_group(rep_sub)
+                pg_ar = mesh_cache.get_group(rep_sub, channel="default")
                 if local_rank in rep_sub:
-                    dp_replicate_group = pg
+                    dp_replicate_group = pg_ar
             kind = "native_hsdp_2d"
             grad_scale = float(total_devs) / float(max(1, grad_sync_divisor))
         else:
-            shard_group = mesh_cache.get_group(residency.devices)
+            ag_group = mesh_cache.get_group(residency.devices, channel="default")
+            rs_group = ag_group
             kind = "native_zero3" if eff_reshard else "native_zero2"
             grad_scale = float(total_devs) / float(max(1, grad_sync_divisor))
 
@@ -463,7 +492,9 @@ class _NativeShardedStateHandler:
                 device=device,
                 stream_ctx=sharding_engine.stream_ctx,
                 fqn_prefix=fqn_prefix,
-                shard_group=shard_group,
+                shard_group=ag_group,
+                ag_group=ag_group,
+                rs_group=rs_group,
                 dp_replicate_group=dp_replicate_group,
                 reshard_after_forward=eff_reshard,
                 defer_grad_sync=defer_sync,
@@ -480,7 +511,7 @@ class _NativeShardedStateHandler:
             residency=residency,
             kind=kind,
             is_local_rank_member=is_member,
-            dp_group=dp_replicate_group or shard_group,
+            dp_group=dp_replicate_group or ag_group,
             uses_sharding_engine=registered,
             grad_sync_divisor=grad_sync_divisor,
         )
@@ -514,7 +545,7 @@ class _DdpStateHandler:
     ) -> MaterializedStateHandle:
         del cpu_offload_mgr
         is_member = local_rank in residency.devices
-        dp_group = mesh_cache.get_group(residency.devices)
+        dp_group = mesh_cache.get_group(residency.devices, channel="default")
         fqn_prefix = fqns[0] if fqns else f"state_{state_id}"
         registered = False
         if is_member:

@@ -331,7 +331,7 @@ pub fn verify_and_pack_unified_memory(
                 && res.devices.len() == 1
                 && state.opt_bytes == 0;
             let (state_bytes, g_shard) = if has_split_moe_dense {
-                // Exact 2D EP x FSDP2 residency matching runtime materialization: routed experts
+                // Exact 2D EP x ZeRO residency matching runtime materialization: routed experts
                 // shard over `(ep, dp_for_moe)` while dense weights (attention, norms, router,
                 // shared experts) shard over `(tp, full_stage_dp)` without dividing by `ep`.
                 let exp_p = state.expert_param_bytes.min(state.param_bytes);
@@ -357,7 +357,7 @@ pub fn verify_and_pack_unified_memory(
                     && res.defer_grad_sync
                     && graph.wave.num_microbatches > 1
                 {
-                    // FSDP2 `no_sync` accumulates full unsharded grads across `mb = 0..M-2` and
+                    // Deferred ReduceScatter accumulates full unsharded grads across `mb = 0..M-2` and
                     // materializes sharded ReduceScatter outputs (`e_local_g / shard_n`) on the
                     // final microbatch while unsharded grads remain live.
                     align_up(e_local_g).saturating_add(align_up(e_local_g.div_ceil(shard_n)))
@@ -400,7 +400,7 @@ pub fn verify_and_pack_unified_memory(
                 )
             } else {
                 let p_shard = align_up(local_param_bytes.div_ceil(shard_n));
-                // When FSDP2 defers ReduceScatter (`no_sync`) across multiple microbatches, PyTorch
+                // When ReduceScatter is deferred across multiple microbatches, the runtime
                 // accumulates full unsharded gradients across `mb = 0..M-2` and co-allocates
                 // sharded ReduceScatter outputs (`local_grad_bytes / shard_n`) on the final microbatch.
                 let g_shard = if in_backward_lomo {
@@ -415,7 +415,7 @@ pub fn verify_and_pack_unified_memory(
                     align_up(local_grad_bytes.div_ceil(shard_n))
                 };
                 let o_shard = align_up(local_opt_bytes.div_ceil(shard_n));
-                // ZeRO-2 keeps both persistent sharded DTensor storage and unsharded parameter buffers
+                // ZeRO-2 keeps both persistent flat parameter shards and unsharded parameter buffers
                 // materialized across microbatch waves.
                 let resident_param = if res.is_sharded_collective() && !res.reshard_after_forward {
                     align_up(local_param_bytes).saturating_add(p_shard)
@@ -568,7 +568,7 @@ pub fn verify_and_pack_unified_memory(
                     }
                 }
                 // Account for O(1) active-layer GPU parameter (+ gradient) staging during CPU offload
-                // or FSDP2 ZeRO-3 unshard/reduce-scatter.
+                // or ZeRO-3 unshard/reduce-scatter.
                 if let Some(sid) = u.state_id {
                     let res = &plan.state_residencies[sid as usize];
                     let st = &graph.states[sid as usize];
@@ -669,9 +669,15 @@ pub fn verify_and_pack_unified_memory(
             continue;
         };
         let binding = &plan.unit_bindings[prod_uid as usize];
-        let shard_div = binding.parallel.total_group_size().max(1) as u64;
-        let per_dev_bytes = align_up(val.nbytes.div_ceil(shard_div));
+        // Hidden activations `[B, S, D]` shard across `(tp, sp, cp)` but NOT across `ep`
+        // (each EP rank holds its full local microbatch hidden state before/after routing).
+        let act_shard_div = (binding.parallel.tp.max(1) as u64)
+            .saturating_mul(binding.parallel.sp.max(1) as u64)
+            .saturating_mul(binding.parallel.cp.max(1) as u64)
+            .max(1);
+        let per_dev_bytes = align_up(val.nbytes.div_ceil(act_shard_div));
         let prod_u = &graph.units[prod_uid as usize];
+        let prod_arch = graph.archetype_for_unit(prod_uid);
         let mut prod_compute_parallel = binding.parallel;
         prod_compute_parallel.dp_shard = 1;
         prod_compute_parallel.dp_replicate = 1;
@@ -682,6 +688,21 @@ pub fn verify_and_pack_unified_memory(
             prod_u.kind,
             crate::ir::ExecUnitKind::Forward | crate::ir::ExecUnitKind::Glue
         ) && prod_u.outputs.first().copied() == Some(*vid);
+        // Under EP > 1 with `Keep` (no remat), differentiable AllToAll dispatch/combine and
+        // autograd-saved routed activations retain `~3 * top_k * hidden_bytes` beyond what
+        // single-GPU (`ep = 1`) local grouped-GEMM oracle probing retains.
+        let ep_routed_keep_extra = if binding.parallel.ep > 1
+            && prod_arch.is_moe
+            && prod_arch.top_k > 0
+        {
+            align_up(
+                per_dev_bytes
+                    .saturating_mul(prod_arch.top_k as u64)
+                    .saturating_mul(3),
+            )
+        } else {
+            0
+        };
         let retained_bytes = if !carries_saved_ctx {
             match &plan.value_lifecycles[*vid as usize] {
                 ValueLifecycle::Recompute
@@ -700,8 +721,12 @@ pub fn verify_and_pack_unified_memory(
                     binding.compile_mode,
                     &prod_u.precision,
                 )
-                .map(|r| align_up(r.steady_mem_delta_bytes).max(per_dev_bytes))
-                .unwrap_or(per_dev_bytes),
+                .map(|r| {
+                    align_up(r.steady_mem_delta_bytes)
+                        .saturating_add(ep_routed_keep_extra)
+                        .max(per_dev_bytes)
+                })
+                .unwrap_or_else(|| per_dev_bytes.saturating_add(ep_routed_keep_extra)),
                 ValueLifecycle::Recompute
                 | ValueLifecycle::HostOffload { .. }
                 | ValueLifecycle::PeerOffload { .. } => 0,

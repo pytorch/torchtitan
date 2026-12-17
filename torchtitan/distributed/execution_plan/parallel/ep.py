@@ -402,7 +402,9 @@ class ShardedGrouped3dExperts(nn.Module):
         hidden_states: torch.Tensor,
         top_k_index: torch.Tensor,
         top_k_weights: torch.Tensor,
-    ) -> torch.Tensor:
+        *,
+        parallel_branch_fn: Any | None = None,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         run_pipelined = getattr(self._ep_backend, "run_pipelined", None)
         if run_pipelined is not None:
             return run_pipelined(
@@ -412,7 +414,9 @@ class ShardedGrouped3dExperts(nn.Module):
                 num_experts=self.num_experts,
                 ep_group=self._ep_group,
                 expert_fn=self._run_local_experts,
+                parallel_branch_fn=parallel_branch_fn,
             )
+        branch_out = parallel_branch_fn() if parallel_branch_fn is not None else None
         routed_x, tokens_per_local, state = self._ep_backend.dispatch(
             hidden_states,
             top_k_index,
@@ -421,7 +425,10 @@ class ShardedGrouped3dExperts(nn.Module):
             ep_group=self._ep_group,
         )
         expert_out = self._run_local_experts(routed_x, tokens_per_local)
-        return self._ep_backend.combine(expert_out, state)
+        combined = self._ep_backend.combine(expert_out, state)
+        if branch_out is not None:
+            return combined, branch_out
+        return combined
 
 
 def is_3d_gated_experts_module(mod: nn.Module) -> bool:
@@ -446,8 +453,8 @@ class LocalGrouped3dExpertsShard(nn.Module):
     Replaces slow per-expert Python loops (`for expert_idx in expert_hit:`) with two fused
     `torch._grouped_mm` Tensor-Core kernels plus 32-bit radix routing and direct `index_add_`.
     When `preserve_params=True` (`ep_size == 1`), reuses the source module's exact `gate_up_proj`
-    and `down_proj` `nn.Parameter` objects (preserving meta tensors, state_dict keys, FSDP2,
-    DDP, and CPU-offload compatibility with zero memory copy).
+    and `down_proj` `nn.Parameter` objects (preserving meta tensors, state_dict keys, sharded
+    parameter engines, DDP, and CPU-offload compatibility with zero memory copy).
     """
 
     def __init__(
@@ -569,7 +576,7 @@ def vectorize_local_3d_experts(module: nn.Module) -> list[tuple[nn.Module, str, 
     """Replace any unsharded Python-loop 3D gated expert submodules with `LocalGrouped3dExpertsShard`.
 
     Preserves exact `gate_up_proj` and `down_proj` parameter objects (and meta tensors) so
-    downstream state handlers (`FSDP2`, `DDP`, `CpuStateOffloadManager`) and checkpoints work
+    downstream state handlers (`ShardedParameterEngine`, `DDP`, `CpuStateOffloadManager`) and checkpoints work
     identically while executing fused Tensor-Core `torch._grouped_mm` kernels.
     """
     replaced: list[tuple[nn.Module, str, nn.Module]] = []
@@ -593,6 +600,82 @@ def vectorize_local_3d_experts(module: nn.Module) -> list[tuple[nn.Module, str, 
 
 
 _is_3d_gated_experts_module = is_3d_gated_experts_module
+
+
+def _install_shared_branch_ep_overlap(parent: nn.Module) -> bool:
+    """Overlap a sibling dense shared-expert branch with async EP AllToAll dispatch.
+
+    Applies generally to any MoE container with ``(gate, experts=ShardedGrouped3dExperts,
+    shared_experts | shared_expert)`` (e.g. DeepSeek-V3/V4, Kimi-Linear, Mistral-4, Qwen4,
+    GLM-5.3) without modifying parameter names, state_dict keys, or math semantics.
+    """
+    if getattr(parent, "_ep_shared_overlap_installed", False):
+        return False
+    experts = getattr(parent, "experts", None)
+    gate = getattr(parent, "gate", None)
+    if not isinstance(experts, ShardedGrouped3dExperts) or not isinstance(gate, nn.Module):
+        return False
+    shared_attr: str | None = None
+    if isinstance(getattr(parent, "shared_experts", None), nn.Module):
+        shared_attr = "shared_experts"
+    elif isinstance(getattr(parent, "shared_expert", None), nn.Module):
+        shared_attr = "shared_expert"
+    if shared_attr is None:
+        return False
+    shared_gate = getattr(parent, "shared_expert_gate", None)
+    if shared_gate is not None and not isinstance(shared_gate, nn.Module):
+        return False
+
+    orig_forward = parent.forward
+    shared_mod: nn.Module = getattr(parent, shared_attr)
+    # Compile the router and shared-expert branch with Inductor so entering the
+    # `@torch.compiler.disable` async-EP boundary preserves full SwiGLU / router fusion
+    # (zero extra unfused eager kernels).
+    compiled_gate: Any | None = None
+    compiled_shared: Any | None = None
+
+    @torch.compiler.disable
+    def _overlapped_moe_forward(hidden_states: torch.Tensor) -> torch.Tensor:
+        nonlocal compiled_gate, compiled_shared
+        if not hidden_states.is_cuda:
+            return orig_forward(hidden_states)
+        if compiled_gate is None:
+            compiled_gate = torch.compile(gate, backend="inductor", dynamic=False)
+        if compiled_shared is None:
+            if shared_attr == "shared_expert" and shared_gate is not None:
+                def _gated_shared(x_2d: torch.Tensor) -> torch.Tensor:
+                    return F.sigmoid(shared_gate(x_2d)) * shared_mod(x_2d)
+
+                compiled_shared = torch.compile(_gated_shared, backend="inductor", dynamic=False)
+            else:
+                compiled_shared = torch.compile(shared_mod, backend="inductor", dynamic=False)
+
+        orig_shape = hidden_states.shape
+        h_2d = hidden_states.reshape(-1, orig_shape[-1])
+        gate_out = compiled_gate(h_2d if shared_attr == "shared_expert" else hidden_states)
+        if not isinstance(gate_out, tuple) or len(gate_out) < 3:
+            return orig_forward(hidden_states)
+        topk_weights, topk_indices = gate_out[1], gate_out[2]
+
+        def _run_shared() -> torch.Tensor:
+            if shared_attr == "shared_expert":
+                return compiled_shared(h_2d).view(*orig_shape)
+            return compiled_shared(hidden_states)
+
+        res = experts(
+            h_2d,
+            topk_indices,
+            topk_weights,
+            parallel_branch_fn=_run_shared,
+        )
+        if isinstance(res, tuple):
+            routed_out, shared_out = res
+            return routed_out.view(*orig_shape) + shared_out
+        return res.view(*orig_shape) + _run_shared()
+
+    setattr(parent, "forward", _overlapped_moe_forward)
+    setattr(parent, "_ep_shared_overlap_installed", True)
+    return True
 
 
 class ExpertParallelAdapter:
@@ -633,7 +716,7 @@ class ExpertParallelAdapter:
         local_group: dist.ProcessGroup | None = None
         for start in range(0, len(devices), ep):
             sub_ranks = devices[start : start + ep]
-            pg = mesh_cache.get_group(sub_ranks)
+            pg = mesh_cache.get_group(sub_ranks, channel="default")
             if local_rank in sub_ranks:
                 local_group = pg
 
@@ -674,3 +757,4 @@ class ExpertParallelAdapter:
                 device=device,
             )
             setattr(parent, child_name, sharded)
+            _install_shared_branch_ep_overlap(parent)

@@ -46,11 +46,25 @@ from torchtitan.distributed.execution_plan.annotations import (
     mark_component,
 )
 from torchtitan.distributed.execution_plan.capture import OptimizerSpec
+from torchtitan.distributed.execution_plan.compiler.hotspot_report import (
+    HotspotEntry,
+    OptimizationReport,
+)
+from torchtitan.distributed.execution_plan.compiler.kernel_registry import (
+    KernelBenchmarkResult,
+    KernelOverride,
+    KernelRegistry,
+    fused_chunked_cross_entropy,
+    get_default_kernel_registry,
+    register_kernel,
+)
 from torchtitan.distributed.execution_plan.config import (
     CompilePolicyConfig,
     ExecutionPlannerConfig,
+    LayerConstraint,
     MemoryPoolConfig,
     OracleConfig,
+    PlanConstraints,
     SearchConfig,
 )
 from torchtitan.distributed.execution_plan.dcp_adapter import ExecutionPlanDcpAdapter
@@ -104,11 +118,18 @@ __all__ = [
     "ExecutionPlanner",
     "ExecutionPlannerConfig",
     "Fp8Linear",
+    "HotspotEntry",
+    "KernelBenchmarkResult",
+    "KernelOverride",
+    "KernelRegistry",
+    "LayerConstraint",
     "LowPrecisionSpec",
     "MemoryPoolConfig",
+    "OptimizationReport",
     "OptimizerSpec",
     "OracleConfig",
     "ParameterShardGroup",
+    "PlanConstraints",
     "PlannedExecution",
     "ProtoCodec",
     "SearchConfig",
@@ -122,11 +143,14 @@ __all__ = [
     "build_default_component_registry",
     "component",
     "export_chrome_trace",
+    "fused_chunked_cross_entropy",
     "get_component_spec",
+    "get_default_kernel_registry",
     "install_global_unified_pool",
     "is_global_unified_pool_installed",
     "load_proto_codec",
     "load_rust_core",
     "mark_component",
+    "register_kernel",
     "render_plan_report_html",
 ]

@@ -4,12 +4,12 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-"""Native timeline-driven parameter sharding engine replacing PyTorch FSDP2.
+"""Native timeline-driven parameter sharding engine.
 
 Purpose and Design Rationale
 ----------------------------
-Provides a pure-OOP, timeline-driven parameter sharding engine with zero dependency on
-PyTorch FSDP2 or DTensor monkey-patching:
+Provides a pure-OOP, timeline-driven parameter sharding engine backed by explicit
+flat shard storage and non-blocking NCCL collectives:
 
 - ``ShardingStreamContext``: Allocates one shared set of high-priority CUDA streams
   per device (``all_gather_stream``, ``reduce_scatter_stream``, ``all_reduce_stream``)
@@ -110,6 +110,9 @@ class ShardingStreamContext:
                 device=device,
                 priority=-1,
             )
+            self.step_params_ready_ev: torch.cuda.Event | None = torch.cuda.Event(
+                enable_timing=False
+            )
             register_unified_pool_stream(device, self.all_gather_stream)
             register_unified_pool_stream(device, self.reduce_scatter_stream)
             register_unified_pool_stream(device, self.all_reduce_stream)
@@ -117,6 +120,20 @@ class ShardingStreamContext:
             self.all_gather_stream = None
             self.reduce_scatter_stream = None
             self.all_reduce_stream = None
+            self.step_params_ready_ev = None
+        self.step_started: bool = False
+
+    def begin_step(self) -> None:
+        """Order ``all_gather_stream`` once after the prior optimizer step on ``cur_stream``."""
+        if self.is_cuda and self.all_gather_stream is not None and self.step_params_ready_ev is not None:
+            cur_stream = torch.cuda.current_stream(self.device)
+            self.step_params_ready_ev.record(cur_stream)
+            self.all_gather_stream.wait_event(self.step_params_ready_ev)
+        self.step_started = True
+
+    def end_step(self) -> None:
+        """Mark the training step finished so standalone prefetches re-sync safely."""
+        self.step_started = False
 
     def all_streams(self) -> tuple[torch.cuda.Stream | None, ...]:
         """Return ``(all_gather_stream, reduce_scatter_stream, all_reduce_stream)``."""
@@ -147,6 +164,8 @@ class ParameterShardGroup:
         device: torch.device,
         stream_ctx: ShardingStreamContext,
         shard_group: dist.ProcessGroup | None = None,
+        ag_group: dist.ProcessGroup | None = None,
+        rs_group: dist.ProcessGroup | None = None,
         dp_replicate_group: dist.ProcessGroup | None = None,
         reshard_after_forward: bool = True,
         defer_grad_sync: bool = False,
@@ -169,10 +188,22 @@ class ParameterShardGroup:
             self.shard_group: dist.ProcessGroup | None = (
                 shard_group if self.shard_size > 1 else None
             )
+            self.ag_group: dist.ProcessGroup | None = (
+                (ag_group if ag_group is not None else shard_group)
+                if self.shard_size > 1
+                else None
+            )
+            self.rs_group: dist.ProcessGroup | None = (
+                (rs_group if rs_group is not None else shard_group)
+                if self.shard_size > 1
+                else None
+            )
         else:
             self.shard_size = 1
             self.shard_rank = 0
             self.shard_group = None
+            self.ag_group = None
+            self.rs_group = None
 
         if (
             dp_replicate_group is not None
@@ -299,6 +330,8 @@ class ParameterShardGroup:
         include_params: set[nn.Parameter] | None = None,
         exclude_params: set[nn.Parameter] | None = None,
         shard_group: dist.ProcessGroup | None = None,
+        ag_group: dist.ProcessGroup | None = None,
+        rs_group: dist.ProcessGroup | None = None,
         dp_replicate_group: dist.ProcessGroup | None = None,
         reshard_after_forward: bool = True,
         defer_grad_sync: bool = False,
@@ -327,6 +360,8 @@ class ParameterShardGroup:
                 device=device,
                 stream_ctx=stream_ctx,
                 shard_group=shard_group,
+                ag_group=ag_group,
+                rs_group=rs_group,
                 dp_replicate_group=dp_replicate_group,
                 reshard_after_forward=reshard_after_forward,
                 defer_grad_sync=defer_grad_sync,
@@ -389,33 +424,43 @@ class ParameterShardGroup:
             self._is_unsharded = True
             return
 
-        assert self.shard_group is not None
-        self._unsharded_buf = torch.empty(
-            self.padded_numel,
-            dtype=self.dtype,
-            device=self.device,
-        )
+        assert self.ag_group is not None
         ag_stream = self.stream_ctx.all_gather_stream
         if ag_stream is not None:
             assert self._ev_ready is not None and self._ev_ag is not None
-            cur_stream = torch.cuda.current_stream(self.device)
-            self._ev_ready.record(cur_stream)
+            # When `begin_step()` already ordered `ag_stream` after the prior optimizer step,
+            # `local_shard` is strictly read-only throughout forward/backward, so `AllGather`
+            # launches immediately on `ag_stream` without waiting for prior layer compute.
+            if not self.stream_ctx.step_started:
+                cur_stream = torch.cuda.current_stream(self.device)
+                self._ev_ready.record(cur_stream)
             with torch.cuda.stream(ag_stream):
-                ag_stream.wait_event(self._ev_ready)
+                if not self.stream_ctx.step_started:
+                    ag_stream.wait_event(self._ev_ready)
+                self._unsharded_buf = torch.empty(
+                    self.padded_numel,
+                    dtype=self.dtype,
+                    device=self.device,
+                )
                 _all_gather_flat(
                     self._unsharded_buf,
                     self.local_shard.detach(),
-                    group=self.shard_group,
+                    group=self.ag_group,
                 )
                 self._ev_ag.record(ag_stream)
                 self._ag_done_event = self._ev_ag
             self.local_shard.record_stream(ag_stream)
             self._unsharded_buf.record_stream(ag_stream)
         else:
+            self._unsharded_buf = torch.empty(
+                self.padded_numel,
+                dtype=self.dtype,
+                device=self.device,
+            )
             self._ag_work = _all_gather_flat(
                 self._unsharded_buf,
                 self.local_shard.detach(),
-                group=self.shard_group,
+                group=self.ag_group,
                 async_op=True,
             )
 
@@ -548,14 +593,9 @@ class ParameterShardGroup:
             if self.defer_grad_sync and not is_last_mb:
                 self._grad_buf = flat_grad
             else:
-                assert self.shard_group is not None
+                assert self.rs_group is not None
                 rs_in = flat_grad
                 self._grad_buf = None
-                rs_out = torch.empty(
-                    self.shard_numel,
-                    dtype=self.dtype,
-                    device=self.device,
-                )
                 rs_stream = self.stream_ctx.reduce_scatter_stream
                 if rs_stream is not None:
                     assert self._ev_ready is not None and self._ev_rs is not None
@@ -563,11 +603,16 @@ class ParameterShardGroup:
                     self._ev_ready.record(cur_stream)
                     with torch.cuda.stream(rs_stream):
                         rs_stream.wait_event(self._ev_ready)
+                        rs_out = torch.empty(
+                            self.shard_numel,
+                            dtype=self.dtype,
+                            device=self.device,
+                        )
                         _reduce_scatter_flat(
                             rs_out,
                             rs_in,
                             op=dist.ReduceOp.AVG,
-                            group=self.shard_group,
+                            group=self.rs_group,
                         )
                         if self._sharded_grad is None:
                             self._sharded_grad = rs_out
@@ -580,13 +625,18 @@ class ParameterShardGroup:
                     self._sharded_grad.record_stream(rs_stream)
                 else:
                     self._drain_pending_rs()
+                    rs_out = torch.empty(
+                        self.shard_numel,
+                        dtype=self.dtype,
+                        device=self.device,
+                    )
                     self._pending_rs_in = rs_in
                     self._pending_rs_out = rs_out
                     self._rs_work = _reduce_scatter_flat(
                         rs_out,
                         rs_in,
                         op=dist.ReduceOp.AVG,
-                        group=self.shard_group,
+                        group=self.rs_group,
                         async_op=True,
                     )
 
@@ -766,11 +816,18 @@ class ShardedParameterEngine:
                 reshard_now=reshard_now,
             )
 
+    def begin_step(self) -> None:
+        """Order read-only parameter prefetch streams once at the start of a training step."""
+        self.stream_ctx.begin_step()
+
     def finalize_step(self) -> None:
         """Drain all pending gradient collectives and publish ``local_shard.grad``."""
-        for sid in sorted(self.groups_by_state):
-            for group in self.groups_by_state[sid]:
-                group.finalize_step_grads()
+        try:
+            for sid in sorted(self.groups_by_state):
+                for group in self.groups_by_state[sid]:
+                    group.finalize_step_grads()
+        finally:
+            self.stream_ctx.end_step()
 
     def trainable_parameters(self) -> list[nn.Parameter]:
         """Return flat ``local_shard`` trainable parameters across all registered states."""

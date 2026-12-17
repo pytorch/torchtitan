@@ -13,7 +13,7 @@ coalescing slab allocator (`csrc/unified_pool.cpp`) via
 ``torch.cuda.memory.change_current_allocator``. Every CUDA tensor in the entire
 process across all threads (model parameters, gradients, optimizer states,
 main-thread forward activations, background-thread C++ autograd backward tensors,
-FSDP2 collectives, and transient workspaces) shares one contiguous pre-allocated
+collective communication buffers, and transient workspaces) shares one contiguous pre-allocated
 static GPU slab per device -- eliminating both external fragmentation and the
 dual-pool HBM partitioning caused by thread-local ``MemPool`` contexts.
 
@@ -386,9 +386,24 @@ class UnifiedMemoryPool:
         )
 
     @contextmanager
-    def scoped_autograd_hooks(self) -> Iterator[None]:
-        """Keep all in-step transient tensors on the high end and mark autograd-saved escapes."""
+    def scoped_step(self) -> Iterator[None]:
+        """Keep in-step transient allocations in the unified pool scope with zero Python hooks.
 
+        Unlike ``scoped_autograd_hooks()``, avoids PyTorch's Python ``saved_tensors_hooks``
+        callback overhead on every autograd-saved tensor as well as Dynamo recompilations and
+        unvisited-subgraph retention inside C++ ``saved_tensors_hooks``.
+        """
+        self.enter_scope(0)
+        try:
+            yield
+        finally:
+            self.exit_scope(0)
+
+    @contextmanager
+    def scoped_autograd_hooks(self) -> Iterator[None]:
+        """Opt-in diagnostic scope tracking autograd-saved escape bytes via saved_tensors_hooks."""
+
+        @torch.compiler.disable
         def _pack(tensor: torch.Tensor) -> torch.Tensor:
             if tensor.is_cuda and tensor.device.index == self.device_index:
                 ptr = tensor.data_ptr()
@@ -396,6 +411,7 @@ class UnifiedMemoryPool:
                     self._lib.ep_pool_mark_escaped(ctypes.c_void_p(ptr))
             return tensor
 
+        @torch.compiler.disable
         def _unpack(tensor: torch.Tensor) -> torch.Tensor:
             return tensor
 

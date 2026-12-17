@@ -1,0 +1,193 @@
+# Copyright (c) Meta Platforms, Inc. and affiliates.
+# All rights reserved.
+#
+# This source code is licensed under the BSD-style license found in the
+# LICENSE file in the root directory of this source tree.
+
+"""Unit tests for Stage-1 -> Stage-2 KernelRegistry, PlanConstraints, and OptimizationReport.
+
+Purpose and Design Rationale
+----------------------------
+Verifies the complete two-stage workflow (automatic Stage-1 optimization + non-invasive
+Stage-2 manual kernel refinement and human-in-the-loop constraints):
+1. ``KernelRegistry`` matches by ``ComponentRole`` and structural predicates, preserves
+   component metadata, and empirically selects the faster kernel during A/B autotuning.
+2. ``fused_chunked_cross_entropy`` matches full-logits ``F.cross_entropy`` on loss,
+   activation gradient, and LM-head weight gradient within ``atol=1e-5`` including
+   ``ignore_index=-100``.
+3. ``PlanConstraints`` enforces ``allowed_seeds``, ``forbidden_seeds``,
+   ``prefer_pure_rewrites``, and ``LayerConstraint.kernel_name`` pinning.
+4. ``ExecutionPlanEngineBridge.optimization_report()`` generates ranked per-archetype
+   hotspots and actionable ``@register_kernel(...)`` injection targets.
+"""
+
+import time
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+from torchtitan.distributed.execution_plan import (
+    ComponentRole,
+    ExecutionPlannerConfig,
+    KernelRegistry,
+    LayerConstraint,
+    PlanConstraints,
+    auto_plan_and_compile,
+    fused_chunked_cross_entropy,
+    get_component_spec,
+    mark_component,
+)
+
+
+class _FastBlock(nn.Module):
+    def __init__(self, orig: nn.Linear) -> None:
+        super().__init__()
+        self.weight = orig.weight
+        self.bias = orig.bias
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return F.linear(x, self.weight, self.bias)
+
+
+class _SlowBlock(nn.Module):
+    def __init__(self, orig: nn.Linear) -> None:
+        super().__init__()
+        self.weight = orig.weight
+        self.bias = orig.bias
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        time.sleep(0.002)
+        return F.linear(x, self.weight, self.bias)
+
+
+def test_kernel_registry_role_matching_and_ab_autotuning() -> None:
+    """Verify KernelRegistry rejects slower candidates and adopts faster ones."""
+    lin_fast_target = mark_component(nn.Linear(16, 16), role=ComponentRole.DENSE_BLOCK)
+    model = nn.Sequential(lin_fast_target)
+    x = torch.randn(4, 16)
+
+    # 1. Slower candidate must be rejected by live A/B autotuning.
+    reg_slow = KernelRegistry()
+
+    @reg_slow.register_kernel(
+        name="slow_mlp",
+        role=ComponentRole.DENSE_BLOCK,
+        autotune_against_default=True,
+    )
+    def _build_slow(orig: nn.Module) -> nn.Module:
+        assert isinstance(orig, nn.Linear)
+        return _SlowBlock(orig)
+
+    res_slow = reg_slow.apply(model, sample_inputs_by_fqn={"0": ((x,), {})})
+    assert len(res_slow) == 1
+    assert res_slow[0].selected == "default"
+    assert isinstance(model[0], nn.Linear)
+
+    # 2. Explicit force override installs the kernel and preserves component metadata.
+    reg_fast = KernelRegistry()
+
+    @reg_fast.register_kernel(
+        name="custom_fast_mlp",
+        role=ComponentRole.DENSE_BLOCK,
+        autotune_against_default=False,
+    )
+    def _build_fast(orig: nn.Module) -> nn.Module:
+        assert isinstance(orig, nn.Linear)
+        return _FastBlock(orig)
+
+    res_fast = reg_fast.apply(model)
+    assert len(res_fast) == 1
+    assert res_fast[0].selected == "custom_fast_mlp"
+    assert isinstance(model[0], _FastBlock)
+    spec = get_component_spec(model[0])
+    assert spec is not None and spec.role == ComponentRole.DENSE_BLOCK
+    assert getattr(model[0], "_ep_kernel_backend") == "custom_fast_mlp"
+
+
+def test_fused_chunked_cross_entropy_exact_gradient_parity() -> None:
+    """Verify chunked LM-head + cross-entropy matches eager reference on loss and grads."""
+    torch.manual_seed(7)
+    h_ref = torch.randn(3, 11, 16, requires_grad=True)
+    w_ref = torch.randn(41, 16, requires_grad=True)
+    targets = torch.randint(0, 41, (3, 11))
+    targets[0, 2] = -100
+    targets[2, 7] = -100
+
+    logits_ref = F.linear(h_ref, w_ref).float()
+    loss_ref = F.cross_entropy(logits_ref.reshape(-1, 41), targets.reshape(-1), ignore_index=-100)
+    loss_ref.backward()
+
+    h_chk = h_ref.detach().clone().requires_grad_(True)
+    w_chk = w_ref.detach().clone().requires_grad_(True)
+    loss_chk = fused_chunked_cross_entropy(h_chk, w_chk, targets, chunk_size=7, ignore_index=-100)
+    loss_chk.backward()
+
+    assert torch.allclose(loss_chk, loss_ref, atol=1e-5, rtol=1e-5)
+    assert h_chk.grad is not None and h_ref.grad is not None
+    assert w_chk.grad is not None and w_ref.grad is not None
+    assert torch.allclose(h_chk.grad, h_ref.grad, atol=1e-5, rtol=1e-5)
+    assert torch.allclose(w_chk.grad, w_ref.grad, atol=1e-5, rtol=1e-5)
+
+
+class _TwoStageTinyTransformer(nn.Module):
+    def __init__(self, dim: int = 16) -> None:
+        super().__init__()
+        self.blocks = nn.ModuleList(
+            [
+                mark_component(nn.Sequential(nn.Linear(dim, dim), nn.GELU(), nn.Linear(dim, dim)), role=ComponentRole.DENSE_BLOCK)
+                for _ in range(2)
+            ]
+        )
+        self.head = nn.Linear(dim, dim)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        for blk in self.blocks:
+            x = x + blk(x)
+        return self.head(x)
+
+
+def test_two_stage_planner_constraints_kernel_override_and_report() -> None:
+    """Verify Stage-1 report -> Stage-2 KernelRegistry + PlanConstraints end-to-end."""
+    reg = KernelRegistry()
+    applied_count = {"n": 0}
+
+    @reg.register_kernel(
+        name="stage2_mlp_v1",
+        role=ComponentRole.DENSE_BLOCK,
+        autotune_against_default=False,
+    )
+    def _tag_mlp(orig: nn.Module) -> nn.Module:
+        applied_count["n"] += 1
+        return orig
+
+    model = _TwoStageTinyTransformer(dim=16)
+    sample = torch.randn(4, 8, 16)
+    constraints = PlanConstraints(
+        layers=(LayerConstraint(match_role=ComponentRole.DENSE_BLOCK, kernel_name="stage2_mlp_v1"),),
+        prefer_pure_rewrites=True,
+    )
+    cfg = ExecutionPlannerConfig(
+        mode="plan_only",
+        plan_cache_dir="/tmp/ep_test_two_stage_cache",
+        constraints=constraints,
+        kernel_registry=reg,
+    )
+    bridge = auto_plan_and_compile(
+        model,
+        sample,
+        num_microbatches=2,
+        config=cfg,
+        device=torch.device("cpu"),
+        enable_gpu_probing=False,
+    )
+    assert applied_count["n"] == 2
+    assert len(bridge.planned.kernel_benchmarks) == 2
+    assert all(b.selected == "stage2_mlp_v1" for b in bridge.planned.kernel_benchmarks)
+
+    report = bridge.optimization_report()
+    text = report.format_text()
+    assert "ExecutionPlan Optimization Report" in text
+    assert "stage2_mlp_v1" in text
+    assert "@register_kernel(" in text
+    assert len(report.hotspots) >= 1

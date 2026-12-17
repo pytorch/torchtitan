@@ -49,9 +49,13 @@ Example
 """
 
 from dataclasses import dataclass, field
-from typing import Literal
+from typing import Any, Literal
 
 from torchtitan.config.configurable import Configurable
+from torchtitan.distributed.execution_plan.annotations import (
+    ComponentRole,
+    get_component_spec,
+)
 
 ExecutionPlanMode = Literal["auto", "plan_only", "load_only"]
 ExpertCommBackendKind = Literal["nccl_all_to_all", "deepep"]
@@ -178,6 +182,90 @@ class SearchConfig:
             raise ValueError("empirical_top_k_eval must be > 0.")
 
 
+@dataclass(frozen=True, slots=True)
+class LayerConstraint:
+    """Declarative Stage-2 human-in-the-loop constraint pinning local layer decisions.
+
+    Allows engineers to pin specific parallelism, recomputation, sharding, EP backend,
+    or registered custom kernel choices on matching layers/components while the global
+    Rust optimizer continues searching over all unconstrained degrees of freedom.
+    """
+
+    match_fqn_prefix: str | None = None
+    match_role: ComponentRole | None = None
+    match_archetype_name: str | None = None
+    tp: int | None = None
+    cp: int | None = None
+    sp: int | None = None
+    ep: int | None = None
+    remat_mode: str | None = None
+    reshard_after_forward: bool | None = None
+    ep_backend: ExpertCommBackendKind | None = None
+    kernel_name: str | None = None
+
+    def __post_init__(self) -> None:
+        if (
+            self.match_fqn_prefix is None
+            and self.match_role is None
+            and self.match_archetype_name is None
+        ):
+            raise ValueError(
+                "LayerConstraint requires at least one selector: "
+                "match_fqn_prefix, match_role, or match_archetype_name."
+            )
+        for name, val in (
+            ("tp", self.tp),
+            ("cp", self.cp),
+            ("sp", self.sp),
+            ("ep", self.ep),
+        ):
+            if val is not None and val <= 0:
+                raise ValueError(f"LayerConstraint.{name} must be > 0, got {val}.")
+
+
+@dataclass(frozen=True, slots=True)
+class PlanConstraints:
+    """Top-level human-in-the-loop constraint set attached to ``ExecutionPlannerConfig``."""
+
+    layers: tuple[LayerConstraint, ...] = ()
+    allowed_seeds: tuple[str, ...] = ()
+    forbidden_seeds: tuple[str, ...] = ()
+    prefer_pure_rewrites: bool = False
+
+    def allows_seed(self, seed_name: str) -> bool:
+        """Return True if ``seed_name`` satisfies ``allowed_seeds`` and ``forbidden_seeds``."""
+        if self.allowed_seeds and seed_name not in self.allowed_seeds:
+            return False
+        if seed_name in self.forbidden_seeds:
+            return False
+        return True
+
+    def forced_kernels_by_fqn(self, model: Any) -> dict[str, str]:
+        """Resolve ``fqn -> kernel_name`` pins for ``KernelRegistry.apply``."""
+        forced: dict[str, str] = {}
+        kernel_rules = [c for c in self.layers if c.kernel_name is not None]
+        if not kernel_rules:
+            return forced
+        for fqn, mod in model.named_modules():
+            if not fqn:
+                continue
+            spec = get_component_spec(mod)
+            for rule in kernel_rules:
+                if rule.match_fqn_prefix is not None and not fqn.startswith(rule.match_fqn_prefix):
+                    continue
+                if rule.match_role is not None and (spec is None or spec.role != rule.match_role):
+                    continue
+                if (
+                    rule.match_archetype_name is not None
+                    and type(mod).__name__ != rule.match_archetype_name
+                ):
+                    continue
+                assert rule.kernel_name is not None
+                forced[fqn] = rule.kernel_name
+                break
+        return forced
+
+
 @dataclass(kw_only=True, slots=True)
 class ExecutionPlannerConfig(Configurable.Config):
     """Top-level configuration for TorchTitan's unified execution planner."""
@@ -197,6 +285,8 @@ class ExecutionPlannerConfig(Configurable.Config):
     compile_policy: CompilePolicyConfig = field(default_factory=CompilePolicyConfig)
     memory_pool: MemoryPoolConfig = field(default_factory=MemoryPoolConfig)
     search: SearchConfig = field(default_factory=SearchConfig)
+    constraints: PlanConstraints | None = None
+    kernel_registry: Any | None = None
 
     def __post_init__(self) -> None:
         if self.mode not in ("auto", "plan_only", "load_only"):

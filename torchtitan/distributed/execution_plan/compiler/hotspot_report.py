@@ -1,0 +1,252 @@
+# Copyright (c) Meta Platforms, Inc. and affiliates.
+# All rights reserved.
+#
+# This source code is licensed under the BSD-style license found in the
+# LICENSE file in the root directory of this source tree.
+
+"""Actionable Stage-1 to Stage-2 optimization and hotspot diagnostic report.
+
+Purpose and Design Rationale
+----------------------------
+Bridges Stage-1 full-automatic optimization and Stage-2 surgical manual kernel
+refinement: after planning (and optional live runtime telemetry), produces a structured
+``OptimizationReport`` ranking every model archetype and component role by compute share,
+showing active Stage-1/Stage-2 kernel backends, and printing exact ``@register_kernel``
+injection targets for the top latency hotspots.
+
+Public API Overview
+-------------------
+- ``HotspotEntry``: Frozen per-archetype latency and kernel-backend summary row.
+- ``OptimizationReport``: Structured Stage-1/Stage-2 diagnostic summary with
+  ``format_text()`` rendering.
+- ``build_optimization_report``: Build an ``OptimizationReport`` from a planned runtime.
+
+Example
+-------
+>>> from torchtitan.distributed.execution_plan.compiler.hotspot_report import (
+...     HotspotEntry, OptimizationReport,
+... )
+>>> rep = OptimizationReport(
+...     winner_seed="ddp",
+...     expected_step_us=1000.0,
+...     predicted_peak_hbm_gb=12.5,
+...     predicted_bubble_pct=1.0,
+...     predicted_exposed_comm_pct=0.5,
+...     kernel_benchmarks=(),
+...     hotspots=(
+...         HotspotEntry(
+...             archetype_id=0,
+...             archetype_name="DecoderLayer",
+...             role="transformer_layer",
+...             num_instances=16,
+...             estimated_compute_us=850.0,
+...             share_of_step_pct=85.0,
+...             active_kernel_backend="inductor",
+...             recommended_override_target="role=ComponentRole.TRANSFORMER_LAYER",
+...             parallel_summary="dp=8,tp=1,ep=1",
+...             remat_mode="none",
+...         ),
+...     ),
+... )
+>>> "DecoderLayer" in rep.format_text()
+True
+"""
+
+from dataclasses import dataclass
+from typing import Any
+
+from torchtitan.distributed.execution_plan.annotations import get_component_spec
+from torchtitan.distributed.execution_plan.compiler.kernel_registry import (
+    KernelBenchmarkResult,
+)
+
+
+@dataclass(frozen=True, slots=True)
+class HotspotEntry:
+    """Per-archetype compute share and Stage-2 kernel override target."""
+
+    archetype_id: int
+    archetype_name: str
+    role: str
+    num_instances: int
+    estimated_compute_us: float
+    share_of_step_pct: float
+    active_kernel_backend: str
+    recommended_override_target: str
+    parallel_summary: str
+    remat_mode: str
+
+
+@dataclass(frozen=True, slots=True)
+class OptimizationReport:
+    """Structured Stage-1 diagnostic report guiding optional Stage-2 manual kernel work."""
+
+    winner_seed: str
+    expected_step_us: float
+    predicted_peak_hbm_gb: float
+    predicted_bubble_pct: float
+    predicted_exposed_comm_pct: float
+    kernel_benchmarks: tuple[KernelBenchmarkResult, ...]
+    hotspots: tuple[HotspotEntry, ...]
+
+    def format_text(self, *, top_k: int = 8) -> str:
+        """Render a concise plain-text report suitable for terminals and logs."""
+        lines = [
+            f"ExecutionPlan Optimization Report (winner={self.winner_seed})",
+            (
+                f"  expected_step={self.expected_step_us / 1000.0:.2f} ms | "
+                f"peak_hbm={self.predicted_peak_hbm_gb:.2f} GB | "
+                f"bubble={self.predicted_bubble_pct:.2f}% | "
+                f"exposed_comm={self.predicted_exposed_comm_pct:.2f}%"
+            ),
+        ]
+        if self.kernel_benchmarks:
+            lines.append("  Stage-2 Kernel Benchmarks:")
+            for b in self.kernel_benchmarks:
+                if b.default_us is not None and b.override_us is not None:
+                    lines.append(
+                        f"    {b.module_fqn}: {b.override_name} "
+                        f"({b.override_us:.1f} us vs default {b.default_us:.1f} us, "
+                        f"{b.speedup:.2f}x) -> selected={b.selected}"
+                    )
+                else:
+                    lines.append(f"    {b.module_fqn}: selected={b.selected}")
+        lines.append("  Top Compute Hotspots (Stage-2 Manual Kernel Targets):")
+        for h in self.hotspots[: max(1, top_k)]:
+            lines.append(
+                f"    [{h.share_of_step_pct:5.1f}%] {h.archetype_name} "
+                f"(x{h.num_instances}, {h.estimated_compute_us / 1000.0:.2f} ms, "
+                f"backend={h.active_kernel_backend}, {h.parallel_summary}, remat={h.remat_mode}) "
+                f"-> @register_kernel({h.recommended_override_target})"
+            )
+        return "\n".join(lines)
+
+
+def build_optimization_report(
+    planned: Any,
+    *,
+    kernel_benchmarks: tuple[KernelBenchmarkResult, ...] = (),
+) -> OptimizationReport:
+    """Construct an ``OptimizationReport`` from a ``PlannedExecution`` bundle."""
+    compiled = planned.compiled_plan
+    plan = compiled.get("plan", {})
+    metrics = compiled.get("metrics", {})
+    bottleneck = metrics.get("bottleneck", {})
+    graph = planned.graph
+    oracle_records = (
+        planned.oracle_table.records if planned.oracle_table is not None else ()
+    )
+
+    expected_step_us = float(metrics.get("expected_step_us", 0.0))
+    peak_bytes = float(bottleneck.get("memory_peak_bytes", 0.0))
+    bubble_pct = float(bottleneck.get("bubble_fraction", 0.0)) * 100.0
+    exposed_comm_us = float(bottleneck.get("exposed_comm_us", 0.0))
+    exposed_comm_pct = (
+        (exposed_comm_us / expected_step_us) * 100.0 if expected_step_us > 0.0 else 0.0
+    )
+
+    # Index representative oracle compute times per (archetype_id, unit_kind).
+    time_by_arch_kind: dict[tuple[int, str], float] = {}
+    for rec in oracle_records:
+        key = (int(rec.key.archetype_id), str(rec.key.unit_kind))
+        if key not in time_by_arch_kind or rec.mean_us < time_by_arch_kind[key]:
+            time_by_arch_kind[key] = float(rec.mean_us)
+
+    unit_bindings = plan.get("unit_bindings", [])
+    value_lifecycles = plan.get("value_lifecycles", [])
+    num_mbs = max(1, int(graph.wave.num_microbatches))
+
+    arch_time_us: dict[int, float] = {}
+    arch_instances: dict[int, int] = {}
+    arch_sample_uid: dict[int, int] = {}
+    for u in graph.units:
+        aid = int(u.archetype_id)
+        if u.kind == "Forward":
+            arch_instances[aid] = arch_instances.get(aid, 0) + 1
+            arch_sample_uid.setdefault(aid, int(u.id))
+        est_us = time_by_arch_kind.get((aid, str(u.kind)), 0.0) * float(num_mbs)
+        arch_time_us[aid] = arch_time_us.get(aid, 0.0) + est_us
+
+    total_est_us = sum(arch_time_us.values())
+    denom_us = max(total_est_us, expected_step_us, 1.0)
+
+    arch_by_id = {int(a.id): a for a in graph.archetypes}
+    hotspots: list[HotspotEntry] = []
+    for aid, comp_us in sorted(arch_time_us.items(), key=lambda kv: -kv[1]):
+        arch = arch_by_id.get(aid)
+        arch_name = str(arch.name) if arch is not None else f"archetype_{aid}"
+        sample_uid = arch_sample_uid.get(aid, 0)
+        sample_fqn = graph.units[sample_uid].fqn if sample_uid < len(graph.units) else ""
+        mod = planned.captured.fqn_to_module.get(sample_fqn)
+        if mod is None:
+            for st in planned.captured.steps:
+                if int(st.archetype_id) == aid:
+                    mod = st.module
+                    break
+        spec = get_component_spec(mod) if mod is not None else None
+        role_str = spec.role.value if spec is not None else ("moe_layer" if (arch and arch.is_moe) else "block")
+
+        backend = "inductor"
+        if mod is not None:
+            explicit_backend = getattr(mod, "_ep_kernel_backend", None)
+            if isinstance(explicit_backend, str) and explicit_backend:
+                backend = explicit_backend
+            else:
+                for sub in mod.modules():
+                    sub_backend = getattr(sub, "_ep_kernel_backend", None)
+                    if isinstance(sub_backend, str) and sub_backend:
+                        backend = sub_backend
+                        break
+                    if getattr(sub, "_ep_sharded_experts", False):
+                        backend = "inductor+grouped_mm_ep"
+
+        binding = unit_bindings[sample_uid] if sample_uid < len(unit_bindings) else {}
+        p = binding.get("parallel", {})
+        par_summary = (
+            f"dp={p.get('dp_shard', 1)}x{p.get('dp_replicate', 1)},"
+            f"tp={p.get('tp', 1)},cp={p.get('cp', 1)},ep={p.get('ep', 1)}"
+        )
+        remat_mode = "none"
+        if sample_uid < len(graph.units) and graph.units[sample_uid].outputs:
+            out_vid = int(graph.units[sample_uid].outputs[0])
+            if out_vid < len(value_lifecycles):
+                lc = value_lifecycles[out_vid]
+                if isinstance(lc, str):
+                    remat_mode = "full" if lc == "Recompute" else "none"
+                elif isinstance(lc, dict):
+                    if "SelectiveRemat" in lc:
+                        remat_mode = str(lc["SelectiveRemat"].get("mode", "selective"))
+                    elif "BubbleRemat" in lc:
+                        remat_mode = str(lc["BubbleRemat"].get("mode", "bubble_remat"))
+
+        if spec is not None:
+            target_hint = f"role=ComponentRole.{spec.role.name}"
+        elif arch is not None and arch.is_moe:
+            target_hint = "role=ComponentRole.MOE_EXPERTS"
+        else:
+            target_hint = f"matcher=lambda m: type(m).__name__ == {arch_name!r}"
+
+        hotspots.append(
+            HotspotEntry(
+                archetype_id=aid,
+                archetype_name=arch_name,
+                role=role_str,
+                num_instances=arch_instances.get(aid, 0),
+                estimated_compute_us=comp_us,
+                share_of_step_pct=(comp_us / denom_us) * 100.0,
+                active_kernel_backend=backend,
+                recommended_override_target=target_hint,
+                parallel_summary=par_summary,
+                remat_mode=remat_mode,
+            )
+        )
+
+    return OptimizationReport(
+        winner_seed=str(plan.get("seed_name", "unknown")),
+        expected_step_us=expected_step_us,
+        predicted_peak_hbm_gb=peak_bytes / 1e9,
+        predicted_bubble_pct=bubble_pct,
+        predicted_exposed_comm_pct=exposed_comm_pct,
+        kernel_benchmarks=tuple(kernel_benchmarks),
+        hotspots=tuple(hotspots),
+    )

@@ -44,6 +44,10 @@ import torch
 import torch.nn as nn
 
 from torchtitan.distributed.execution_plan.capture import OptimizerSpec
+from torchtitan.distributed.execution_plan.compiler.hotspot_report import (
+    OptimizationReport,
+    build_optimization_report,
+)
 from torchtitan.distributed.execution_plan.config import ExecutionPlannerConfig
 from torchtitan.distributed.execution_plan.dcp_adapter import ExecutionPlanDcpAdapter
 from torchtitan.distributed.execution_plan.ir import ClusterTopology, OracleTable, load_rust_core
@@ -289,6 +293,13 @@ class ExecutionPlanEngineBridge:
             "should_replan": should_replan,
             "candidate_plan": candidate if should_replan else None,
         }
+
+    def optimization_report(self) -> OptimizationReport:
+        """Build an actionable Stage-1 -> Stage-2 hotspot and kernel backend report."""
+        return build_optimization_report(
+            self.planned,
+            kernel_benchmarks=self.planned.kernel_benchmarks,
+        )
 
     def close(self) -> None:
         """Release compiled CUDA graphs and unified GPU memory pool."""

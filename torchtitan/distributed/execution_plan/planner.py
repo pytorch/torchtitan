@@ -66,9 +66,15 @@ from torchtitan.distributed.execution_plan.capture import (
     build_task_graph,
     capture_model_graph,
 )
+from torchtitan.distributed.execution_plan.compiler.kernel_registry import (
+    KernelBenchmarkResult,
+    KernelRegistry,
+    get_default_kernel_registry,
+)
 from torchtitan.distributed.execution_plan.config import ExecutionPlannerConfig
 from torchtitan.distributed.execution_plan.ir import (
     ClusterTopology,
+    OracleTable,
     TaskGraph,
     load_rust_core,
 )
@@ -114,6 +120,8 @@ class PlannedExecution:
     search_summary: dict[str, Any]
     oracle_table_json: str | None = None
     oracle_table_pb: bytes | None = None
+    oracle_table: OracleTable | None = None
+    kernel_benchmarks: tuple[KernelBenchmarkResult, ...] = ()
 
 
 class ExecutionPlanner:
@@ -245,11 +253,16 @@ class ExecutionPlanner:
             500,
             int((budget_s - (time.perf_counter() - wall_t0)) * 1000.0),
         )
+        eff_use_seeds = (
+            False
+            if (self.config.constraints is not None and self.config.constraints.prefer_pure_rewrites)
+            else self.config.search.use_seeds
+        )
         opts_pb = codec.encode_search_options(
             self.config.search,
             compile_budget_ms=remaining_ms,
             fragmentation_margin=self.config.memory_pool.initial_fragmentation_margin,
-            use_seeds=self.config.search.use_seeds,
+            use_seeds=eff_use_seeds,
         )
 
         if rank == 0:
@@ -279,7 +292,7 @@ class ExecutionPlanner:
                 self.config.search,
                 compile_budget_ms=rem_next,
                 fragmentation_margin=self.config.memory_pool.initial_fragmentation_margin,
-                use_seeds=self.config.search.use_seeds,
+                use_seeds=eff_use_seeds,
             )
             if rank == 0:
                 opt_pb_next: bytes | None = core.optimize_execution_plan_pb(
@@ -321,6 +334,23 @@ class ExecutionPlanner:
         rank = dist.get_rank() if dist.is_initialized() else 0
         opt_spec = optimizer_spec or OptimizerSpec(kind="AdamW")
 
+        # Stage-2 Kernel Registry: apply any registered custom kernel overrides BEFORE FX
+        # capture and oracle probing so distributed planning automatically re-optimizes
+        # around the measured latencies and memory footprints of custom kernels.
+        kreg: KernelRegistry = (
+            self.config.kernel_registry
+            if self.config.kernel_registry is not None
+            else get_default_kernel_registry()
+        )
+        kernel_benchmarks: tuple[KernelBenchmarkResult, ...] = ()
+        if kreg.list_overrides():
+            forced_kernels = (
+                self.config.constraints.forced_kernels_by_fqn(model)
+                if self.config.constraints is not None
+                else None
+            )
+            kernel_benchmarks = tuple(kreg.apply(model, forced_by_fqn=forced_kernels))
+
         # Steps 1-2: Zero-GPU FX capture + StaticPlanCacheKey.
         captured = capture_model_graph(
             model,
@@ -348,6 +378,18 @@ class ExecutionPlanner:
                 "memory_pool": asdict(self.config.memory_pool),
                 "compile_policy": asdict(self.config.compile_policy),
                 "expert_comm_backend": self.config.expert_comm_backend,
+                "kernel_overrides": [
+                    (b.module_fqn, b.selected) for b in kernel_benchmarks
+                ],
+                "constraints": (
+                    {
+                        "allowed_seeds": list(self.config.constraints.allowed_seeds),
+                        "forbidden_seeds": list(self.config.constraints.forbidden_seeds),
+                        "prefer_pure_rewrites": self.config.constraints.prefer_pure_rewrites,
+                    }
+                    if self.config.constraints is not None
+                    else None
+                ),
             },
             optimizer_kind=opt_spec.kind,
         )
@@ -383,6 +425,7 @@ class ExecutionPlanner:
                         "source": "static_cache",
                         "seed_name": compiled_plan["plan"]["seed_name"],
                     },
+                    kernel_benchmarks=kernel_benchmarks,
                 )
             if self.config.mode == "load_only":
                 raise RuntimeError(
@@ -406,6 +449,19 @@ class ExecutionPlanner:
                 enable_gpu_probing=enable_gpu_probing,
             )
             top_plans = opt_result.get("top_plans", [])
+            if self.config.constraints is not None and top_plans:
+                filtered = [
+                    p
+                    for p in top_plans
+                    if self.config.constraints.allows_seed(str(p["plan"]["seed_name"]))
+                ]
+                if not filtered:
+                    raise RuntimeError(
+                        "PlanConstraints excluded all feasible candidate plans "
+                        f"(allowed={self.config.constraints.allowed_seeds}, "
+                        f"forbidden={self.config.constraints.forbidden_seeds})."
+                    )
+                top_plans = filtered
             if not top_plans:
                 raise RuntimeError(
                     f"ExecutionPlanner found zero feasible execution plans (attempt {attempt})."
@@ -434,6 +490,8 @@ class ExecutionPlanner:
                     topology=topo,
                     cache_hit=False,
                     search_summary=summary,
+                    oracle_table=oracle.to_oracle_table(),
+                    kernel_benchmarks=kernel_benchmarks,
                 )
 
             try:
@@ -547,6 +605,8 @@ class ExecutionPlanner:
                     search_summary=summary,
                     oracle_table_json=calibrated_oracle_json,
                     oracle_table_pb=calibrated_oracle_pb,
+                    oracle_table=oracle_table,
+                    kernel_benchmarks=kernel_benchmarks,
                 )
             except ClusterOomError:
                 if attempt >= max_retries:

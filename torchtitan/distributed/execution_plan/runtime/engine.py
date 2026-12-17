@@ -10,7 +10,7 @@ Purpose and Design Rationale
 ----------------------------
 Drives training execution strictly through the Rust-generated, C++20-compiled native
 plan extension (``ep_plan_<hash>.so``) composed from clean single-responsibility OOP
-subsystems with zero PyTorch FSDP2 black-box dependencies:
+subsystems:
 - ``ShardedParameterEngine`` (``runtime/sharding.py``): Native timeline-driven parameter
   sharding (ZeRO-3, ZeRO-2 + ``no_sync``, 2D HSDP, 2D TP/EP, coalesced DDP) unlocking
   native Zero-Bubble ``F / B_x / B_w`` split execution on sharded states.
@@ -896,10 +896,11 @@ class ExecutionRuntime:
             else 0
         )
 
-        hooks_ctx = pool.scoped_autograd_hooks() if pool is not None else nullcontext()
+        hooks_ctx = pool.scoped_step() if pool is not None else nullcontext()
 
         t0 = time.perf_counter()
         with hooks_ctx:
+            self.sharding.begin_step()
             host_dispatch_us, ops_dispatched, cg_replays = self.plan_module.execute_step(
                 self.rank,
                 stream_ptr,

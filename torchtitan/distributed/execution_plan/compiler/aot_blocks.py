@@ -138,6 +138,9 @@ def _configure_inductor_runtime() -> None:
         # Avoid PyTorch's cross-process FxGraphCache SymPy guard collision on dynamic MoE graphs;
         # identical layer archetypes are already deduplicated in-process via `_INDUCTOR_SUBGRAPH_CACHE`.
         torch._inductor.config.fx_graph_cache = False
+        # Enable automatic GEMM + activation/bias/residual epilogue fusion across all models.
+        if hasattr(torch._inductor.config, "epilogue_fusion"):
+            torch._inductor.config.epilogue_fusion = True
 
 
 def _inductor_mode_for(compile_mode: str) -> str:
