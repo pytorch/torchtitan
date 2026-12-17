@@ -94,6 +94,8 @@ def _configure_pool_lib(lib: ctypes.CDLL) -> None:
     lib.ep_pool_configure_default_fraction.restype = None
     lib.ep_pool_init.argtypes = [ctypes.c_size_t, ctypes.c_size_t, ctypes.c_int]
     lib.ep_pool_init.restype = ctypes.c_int
+    lib.ep_pool_register_stream.argtypes = [ctypes.c_int, ctypes.c_void_p]
+    lib.ep_pool_register_stream.restype = None
     lib.ep_pool_enter_scope.argtypes = [ctypes.c_int32]
     lib.ep_pool_enter_scope.restype = None
     lib.ep_pool_exit_scope.argtypes = [ctypes.c_int32, ctypes.c_void_p]
@@ -119,6 +121,24 @@ _GLOBAL_PLUGGABLE_ALLOCATOR: torch.cuda.memory.CUDAPluggableAllocator | None = N
 def is_global_unified_pool_installed() -> bool:
     """Return True if the process-global single static GPU pool is installed."""
     return _GLOBAL_POOL_INSTALLED
+
+
+def register_unified_pool_stream(
+    device: int | torch.device,
+    stream: torch.cuda.Stream | None,
+) -> None:
+    """Register an auxiliary CUDA stream (e.g. D2H/H2D/P2P) with the unified pool's fence tracker.
+
+    Because PyTorch's `CUDAPluggableAllocator` ABI does not forward `Tensor.record_stream`
+    callbacks, any stream that reads tensors allocated on another stream without itself
+    calling `ep_unified_malloc` must be registered so freed extents are fenced against it.
+    """
+    if not _GLOBAL_POOL_INSTALLED or _GLOBAL_POOL_LIB is None or stream is None:
+        return
+    _GLOBAL_POOL_LIB.ep_pool_register_stream(
+        ctypes.c_int(_resolve_device_index(device)),
+        ctypes.c_void_p(int(stream.cuda_stream)),
+    )
 
 
 def _resolve_device_index(device: int | torch.device) -> int:

@@ -62,6 +62,10 @@ from typing import Any
 import torch
 import torch.distributed as dist
 
+from torchtitan.distributed.execution_plan.runtime.memory_pool import (
+    register_unified_pool_stream,
+)
+
 
 @dataclass(slots=True)
 class OffloadedHandle:
@@ -85,6 +89,9 @@ class PinnedHostOffloadPool:
         self.is_cuda = device.type == "cuda"
         self.d2h_stream = torch.cuda.Stream(device=device) if self.is_cuda else None
         self.h2d_stream = torch.cuda.Stream(device=device) if self.is_cuda else None
+        if self.is_cuda:
+            register_unified_pool_stream(device, self.d2h_stream)
+            register_unified_pool_stream(device, self.h2d_stream)
         self._entries: dict[Any, OffloadedHandle] = {}
         self._reusable_buffers: dict[tuple[tuple[int, ...], torch.dtype], list[torch.Tensor]] = {}
         self.active_host_bytes: int = 0

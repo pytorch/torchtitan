@@ -19,13 +19,13 @@ import torch
 import torch.distributed as dist
 import torch.nn.functional as F
 
+import torchtitan.distributed.execution_plan.unified_pool_bootstrap  # noqa: F401
 from hf_models.configuration_mistral4 import Mistral4Config
 from hf_models.modeling_mistral4 import Mistral4ForCausalLM
-from torchtitan.distributed.execution_plan import auto_plan_and_compile, install_global_unified_pool
+from torchtitan.distributed.execution_plan import auto_plan_and_compile
 
 
 def main() -> None:
-    install_global_unified_pool()
     dist.init_process_group(backend="nccl")
     rank = dist.get_rank()
     local_rank = int(os.environ.get("LOCAL_RANK", str(rank % torch.cuda.device_count())))
@@ -42,7 +42,7 @@ def main() -> None:
     bridge = auto_plan_and_compile(
         model, input_ids[:1], num_microbatches=2, device=device
     )
-    optimizer = bridge.build_optimizer(torch.optim.AdamW, lr=1e-4)
+    optimizer = bridge.build_optimizer(torch.optim.AdamW, lr=2e-5)
 
     for step in range(5):
         res = bridge.train_step(

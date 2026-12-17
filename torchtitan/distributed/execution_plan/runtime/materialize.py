@@ -75,7 +75,10 @@ from torchtitan.distributed.execution_plan.runtime.redistribute import (
 from torchtitan.distributed.execution_plan.runtime.cpu_state_offload import (
     CpuStateOffloadManager,
 )
-from torchtitan.distributed.execution_plan.runtime.memory_pool import UnifiedMemoryPool
+from torchtitan.distributed.execution_plan.runtime.memory_pool import (
+    UnifiedMemoryPool,
+    register_unified_pool_stream,
+)
 from torchtitan.distributed.execution_plan.runtime.offload import (
     PeerOffloadPool,
     PinnedHostOffloadPool,
@@ -97,6 +100,17 @@ class MaterializedStateHandle:
     extra_fsdp_modules: tuple[nn.Module, ...] = ()
     extra_replicated_params: tuple[nn.Parameter, ...] = ()
     extra_replicated_group: dist.ProcessGroup | None = None
+    tied_param_links: tuple[tuple[nn.Module, str, nn.Module, str], ...] = ()
+    grad_sync_divisor: int = 1
+
+
+def _resolve_param_owner(root: nn.Module, rel_param_name: str) -> tuple[nn.Module, str]:
+    """Return `(owner_submodule, attr_name)` for a dotted `named_parameters()` key."""
+    cur = getattr(root, "_checkpoint_wrapped_module", root)
+    if "." not in rel_param_name:
+        return cur, rel_param_name
+    sub_path, attr = rel_param_name.rsplit(".", 1)
+    return cur.get_submodule(sub_path), attr
 
 
 class DeviceMeshCache:
@@ -189,6 +203,11 @@ class DirectionalP2pChannels:
             if self.is_cuda
             else []
         )
+        if self.is_cuda:
+            for s in self.forward_streams:
+                register_unified_pool_stream(device, s)
+            for s in self.backward_streams:
+                register_unified_pool_stream(device, s)
 
         if dist.is_initialized() and dist.get_world_size() > 1:
             rank = dist.get_rank()
@@ -590,10 +609,14 @@ class _Fsdp2AndHsdpStateHandler:
             if minor:
                 extra_rep_params.extend(minor)
                 extra_rep_group = dp_all_group
+            # Weight-tied states (`len(fqns) > 1`, e.g. `embed_tokens` + `lm_head`) keep
+            # unsharded storage live across forward so tied aliases share the live parameter
+            # and accumulate gradients into the canonical module's single post-backward hook.
+            eff_reshard = False if len(fqns) > 1 else bool(residency.reshard_after_forward)
             fully_shard(
                 module,
                 mesh=mesh,
-                reshard_after_forward=bool(residency.reshard_after_forward),
+                reshard_after_forward=eff_reshard,
                 ignored_params=minor if minor else None,
             )
             fsdp_mod = module
@@ -968,7 +991,7 @@ def materialize_plan(
                 sac_wrapped_states.add(sid)
 
         handler = s_reg.resolve(residency)
-        state_handles[sid] = handler.materialize(
+        handle = handler.materialize(
             state_id=sid,
             fqns=fqns,
             module=canonical_mod,
@@ -978,6 +1001,26 @@ def materialize_plan(
             mesh_cache=mesh_cache,
             cpu_offload_mgr=cpu_offload_mgr,
         )
+        handle.grad_sync_divisor = (
+            max(1, len(unit_bindings[step_match.step_idx]["devices"]))
+            if step_match is not None
+            else max(1, len(residency.devices))
+        )
+        raw_tied_links = captured.state_tied_param_links.get(sid, ())
+        if raw_tied_links and handle.is_local_rank_member:
+            resolved_links: list[tuple[nn.Module, str, nn.Module, str]] = []
+            for other_fqn, other_pname, canon_pname in raw_tied_links:
+                other_mod = captured.fqn_to_module[other_fqn]
+                other_sub, other_attr = _resolve_param_owner(other_mod, other_pname)
+                canon_sub, canon_attr = _resolve_param_owner(canonical_mod, canon_pname)
+                other_sub._parameters[other_attr] = canon_sub._parameters[canon_attr]
+                resolved_links.append((other_sub, other_attr, canon_sub, canon_attr))
+            handle.tied_param_links = tuple(resolved_links)
+            for other_fqn in fqns[1:]:
+                other_mod = captured.fqn_to_module[other_fqn]
+                if has_meta_tensors(other_mod):
+                    materialize_meta_module_(other_mod, device, seed=42 + sid)
+        state_handles[sid] = handle
 
     # 3. Compile blocks and construct operator-agnostic F/Bx/Bw SplitBlockRunners.
     block_compiler = AotBlockCompiler(compile_policy)

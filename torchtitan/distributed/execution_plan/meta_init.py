@@ -122,7 +122,11 @@ def materialize_meta_module_(
             if "inv_freq" in name:
                 continue
             if buf.is_floating_point():
-                buf.zero_()
+                lname = name.lower()
+                if any(tok in lname for tok in ("scale", "scalar", "gain")):
+                    buf.fill_(1.0)
+                else:
+                    buf.zero_()
             elif buf.dtype == torch.bool:
                 buf.fill_(False)
             else:

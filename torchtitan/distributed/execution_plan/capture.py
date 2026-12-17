@@ -74,6 +74,8 @@ References
 
 import hashlib
 import operator
+from collections import UserDict
+from collections.abc import MutableMapping
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
@@ -133,26 +135,57 @@ class _ArgSlot:
 
 @dataclass(slots=True)
 class StepCallAdapter:
-    """Reconstructs structured `(*args, **kwargs)` from flat positional ValueId tensors."""
+    """Reconstructs structured `(*args, **kwargs)` from flat positional ValueId tensors.
+
+    Also functionalizes in-place mutated container kwargs (e.g. Gemma-4 `shared_kv_states`)
+    into explicit tuple outputs so inter-layer side-channel tensors participate cleanly in
+    autograd, pipeline P2P, activation liveness, and unified pool packing.
+    """
 
     args_template: tuple[Any, ...]
     kwargs_template: dict[str, Any]
+    mutated_dict_outputs: tuple[tuple[str, Any], ...] = ()
 
     def build_call(self, flat_inputs: tuple[Any, ...]) -> tuple[tuple[Any, ...], dict[str, Any]]:
-        """Substitute `_ArgSlot` markers with tensors from `flat_inputs`."""
+        """Substitute `_ArgSlot` markers with tensors from `flat_inputs`, cloning mutable containers."""
+        mutated_kw_names = {kw for kw, _ in self.mutated_dict_outputs}
+
         def _resolve(obj: Any) -> Any:
             if isinstance(obj, _ArgSlot):
                 return flat_inputs[obj.idx]
+            if isinstance(obj, MutableMapping):
+                return {k: _resolve(v) for k, v in obj.items()}
+            if isinstance(obj, list):
+                return [_resolve(v) for v in obj]
+            if isinstance(obj, tuple):
+                return tuple(_resolve(v) for v in obj)
             return obj
 
-        args = tree_map(_resolve, self.args_template)
-        kwargs = tree_map(_resolve, self.kwargs_template)
+        args = _resolve(self.args_template)
+        kwargs = _resolve(self.kwargs_template)
+        for kw_name in mutated_kw_names:
+            val = kwargs.get(kw_name)
+            if isinstance(val, MutableMapping):
+                # Use `UserDict` (not a `dict` subclass) so PyTorch FSDP2 `_pre_forward`
+                # (`_apply_to_tensors` / `pytree` traversal) passes the mapping by reference
+                # without cloning it before in-place side-channel mutations occur.
+                kwargs[kw_name] = UserDict(val)
         return tuple(args), dict(kwargs)
 
     def invoke(self, fn: Callable[..., Any], flat_inputs: tuple[Any, ...]) -> Any:
-        """Invoke `fn` with reconstructed `(*args, **kwargs)`."""
+        """Invoke `fn` with reconstructed `(*args, **kwargs)`, appending side-channel outputs."""
         args, kwargs = self.build_call(flat_inputs)
-        return fn(*args, **kwargs)
+        out = fn(*args, **kwargs)
+        if not self.mutated_dict_outputs:
+            return out
+        flat_out = [t for t in tree_flatten(out)[0] if isinstance(t, torch.Tensor)]
+        for kw_name, dict_key in self.mutated_dict_outputs:
+            container = kwargs.get(kw_name)
+            if isinstance(container, MutableMapping) and dict_key in container:
+                for t in tree_flatten(container[dict_key])[0]:
+                    if isinstance(t, torch.Tensor):
+                        flat_out.append(t)
+        return tuple(flat_out)
 
 
 class GlueRegionModule(nn.Module):
@@ -202,6 +235,40 @@ class CapturedModelGraph:
     optimizer_spec: OptimizerSpec
     numeric_equiv: str = "StrictLossless"
     differentiable_value_ids: set[int] = field(default_factory=set)
+    state_tied_param_links: dict[int, list[tuple[str, str, str]]] = field(
+        default_factory=dict
+    )
+
+
+def _collect_state_tied_param_links(
+    state_id_to_fqns: list[list[str]],
+    fqn_to_module: dict[str, nn.Module],
+) -> dict[int, list[tuple[str, str, str]]]:
+    """Record `(other_fqn, other_param_name, canon_param_name)` for shared parameters.
+
+    Captured once on the pristine model before any `to_empty()` / `dematerialize_to_meta_()`
+    during streaming activation capture or plan materialization can replace `nn.Parameter`
+    objects and break `id(param)` identity across weight-tied modules (e.g., `embed_tokens`
+    and `lm_head`).
+    """
+    links: dict[int, list[tuple[str, str, str]]] = {}
+    for sid, fqns in enumerate(state_id_to_fqns):
+        if len(fqns) <= 1:
+            continue
+        canon_mod = fqn_to_module[fqns[0]]
+        canon_by_id: dict[int, str] = {
+            id(p): pname for pname, p in canon_mod.named_parameters(recurse=True)
+        }
+        state_links: list[tuple[str, str, str]] = []
+        for other_fqn in fqns[1:]:
+            other_mod = fqn_to_module[other_fqn]
+            for pname, p in other_mod.named_parameters(recurse=True):
+                canon_name = canon_by_id.get(id(p))
+                if canon_name is not None:
+                    state_links.append((other_fqn, pname, canon_name))
+        if state_links:
+            links[sid] = state_links
+    return links
 
 
 _ATOMIC_CLASS_SUFFIXES = (
@@ -571,18 +638,45 @@ def _capture_via_atomic_dispatch(
     dev_node = fx_graph.call_function(getattr, args=(first_tensor_ph, "device"))
     tracer = _AtomicDispatchTracer(dev_node)
 
-    # Track multi-output call_module -> list[getitem_node] so we avoid redundant getitem glue.
+    # Track multi-output call_module -> (parent_node, out_slot) and in-place mutated dict kwargs.
     multi_out_map: dict[fx.Node, tuple[fx.Node, int]] = {}
-    call_arg_stack: list[tuple[Any, Any]] = []
+    node_mutated_dict_outputs: dict[fx.Node, tuple[tuple[str, Any], ...]] = {}
+    call_arg_stack: list[tuple[Any, Any, dict[str, dict[Any, tuple[int, ...]]]]] = []
+
+    def _map_and_clone_fx(obj: Any) -> Any:
+        # Always allocate fresh dict/list/tuple containers (including `MutableMapping` such as
+        # Gemma-4's `UserDict` `shared_kv_states`) so subsequent in-place mutations to shared
+        # containers never retroactively corrupt earlier FX node kwargs.
+        if isinstance(obj, MutableMapping):
+            return {k: _map_and_clone_fx(v) for k, v in obj.items()}
+        if isinstance(obj, list):
+            return [_map_and_clone_fx(v) for v in obj]
+        if isinstance(obj, tuple):
+            return tuple(_map_and_clone_fx(v) for v in obj)
+        return tracer.map_arg(obj)
+
     hooks: list[Any] = []
     for fqn, child in atomic_modules.items():
         def _make_pre() -> Callable[..., None]:
             def _pre(_mod: nn.Module, args: Any, kw: Any) -> None:
                 if tracer.depth == 0:
-                    # Snapshot mapped args/kwargs before module execution so in-place mutations
-                    # to mutable container kwargs (e.g., shared KV dicts) never corrupt FX args.
+                    # Snapshot mapped args/kwargs and per-key tensor IDs before execution so
+                    # both new insertions and in-place overwrites in mutable mapping kwargs
+                    # (e.g., Gemma-4 `shared_kv_states[layer_type]`) become explicit SSA outputs.
+                    pre_snap = {
+                        k: {
+                            dk: tuple(
+                                id(t)
+                                for t in tree_flatten(dv)[0]
+                                if isinstance(t, torch.Tensor)
+                            )
+                            for dk, dv in v.items()
+                        }
+                        for k, v in kw.items()
+                        if isinstance(v, MutableMapping)
+                    }
                     call_arg_stack.append(
-                        (tree_map(tracer.map_arg, args), tree_map(tracer.map_arg, kw))
+                        (_map_and_clone_fx(args), _map_and_clone_fx(kw), pre_snap)
                     )
                 tracer.depth += 1
 
@@ -592,13 +686,29 @@ def _capture_via_atomic_dispatch(
             def _post(_mod: nn.Module, args: Any, kw: Any, out: Any) -> None:
                 tracer.depth -= 1
                 if tracer.depth == 0:
-                    fx_args, fx_kw = (
+                    fx_args, fx_kw, pre_snap = (
                         call_arg_stack.pop()
                         if call_arg_stack
-                        else (tree_map(tracer.map_arg, args), tree_map(tracer.map_arg, kw))
+                        else (_map_and_clone_fx(args), _map_and_clone_fx(kw), {})
                     )
                     node = tracer.graph.call_module(mod_fqn, args=fx_args, kwargs=fx_kw)
                     tensors = [o for o in tree_flatten(out)[0] if isinstance(o, torch.Tensor)]
+                    added_dict_outs: list[tuple[str, Any]] = []
+                    for k, v in kw.items():
+                        if isinstance(v, MutableMapping):
+                            before_map = pre_snap.get(k, {})
+                            for dk, dv in v.items():
+                                val_tensors = [
+                                    t
+                                    for t in tree_flatten(dv)[0]
+                                    if isinstance(t, torch.Tensor)
+                                ]
+                                cur_ids = tuple(id(t) for t in val_tensors)
+                                if val_tensors and cur_ids != before_map.get(dk):
+                                    added_dict_outs.append((k, dk))
+                                    tensors.extend(val_tensors)
+                    if added_dict_outs:
+                        node_mutated_dict_outputs[node] = tuple(added_dict_outs)
                     if len(tensors) == 1:
                         tracer.register_tensor(tensors[0], node)
                     elif len(tensors) > 1:
@@ -841,33 +951,20 @@ def _capture_via_atomic_dispatch(
                 node_to_val_id[node] = ov
                 out_vids.append(ov)
             else:
-                # Bind each getitem consumer of this multi-output call_module directly.
+                # Register one ValueSpec per output slot (preserving exact runtime tuple arity
+                # even when DCE prunes unused side-channel outputs) and bind every getitem node.
+                for out_slot, oi in enumerate(out_infos):
+                    ov = _add_value(
+                        f"{fqn}.out_{out_slot}",
+                        "Transient",
+                        step_idx,
+                        oi,
+                        opt_in_lp=prec.is_user_opt_in_low_precision,
+                    )
+                    out_vids.append(ov)
                 for gi_node, (parent_n, out_slot) in multi_out_map.items():
-                    if parent_n is node:
-                        gi_info = (
-                            out_infos[out_slot]
-                            if out_slot < len(out_infos)
-                            else out_infos[0]
-                        )
-                        ov = _add_value(
-                            f"{fqn}.out_{out_slot}",
-                            "Transient",
-                            step_idx,
-                            gi_info,
-                            opt_in_lp=prec.is_user_opt_in_low_precision,
-                        )
-                        node_to_val_id[gi_node] = ov
-                        out_vids.append(ov)
-                if not out_vids:
-                    for out_slot, oi in enumerate(out_infos):
-                        ov = _add_value(
-                            f"{fqn}.out_{out_slot}",
-                            "Transient",
-                            step_idx,
-                            oi,
-                            opt_in_lp=prec.is_user_opt_in_low_precision,
-                        )
-                        out_vids.append(ov)
+                    if parent_n is node and out_slot < len(out_vids):
+                        node_to_val_id[gi_node] = out_vids[out_slot]
                 node_to_val_id[node] = out_vids[0]
 
             is_moe, num_experts, top_k = _detect_moe_metadata(submod)
@@ -899,6 +996,9 @@ def _capture_via_atomic_dispatch(
                 )
 
             call_adapter = _build_call_adapter(node, input_nodes)
+            mutated_dict_outs = node_mutated_dict_outputs.get(node, ())
+            if mutated_dict_outs:
+                call_adapter.mutated_dict_outputs = mutated_dict_outs
             needs_bwd = any(v in differentiable_value_ids for v in out_vids)
             fqn_to_module[fqn] = submod
             steps.append(
@@ -1041,6 +1141,9 @@ def _capture_via_atomic_dispatch(
         optimizer_spec=opt_spec,
         numeric_equiv=numeric_equiv,
         differentiable_value_ids=differentiable_value_ids,
+        state_tied_param_links=_collect_state_tied_param_links(
+            state_id_to_fqns, fqn_to_module
+        ),
     )
 
 
@@ -1309,6 +1412,9 @@ def capture_model_graph(
         optimizer_spec=opt_spec,
         numeric_equiv=numeric_equiv,
         differentiable_value_ids=differentiable_value_ids,
+        state_tied_param_links=_collect_state_tied_param_links(
+            state_id_to_fqns, fqn_to_module
+        ),
     )
 
 

@@ -225,7 +225,7 @@ class ExecutionRuntime:
         self._loss_fn: Callable[[tuple[torch.Tensor, ...], int], torch.Tensor] | None = None
         self._fused_bw_done: set[tuple[int, int]] = set()
         self._ddp_reduced_states: set[int] = set()
-        self._pending_ddp_works: list[tuple[Any, torch.Tensor, list[torch.Tensor]]] = []
+        self._pending_ddp_works: list[tuple[Any, torch.Tensor, list[torch.Tensor], float]] = []
         self._pending_fsdp_finalize: list[Any] = []
         self._pending_p2p_sends: list[tuple[Any, torch.Tensor]] = []
         self._pending_p2p_recvs: dict[
@@ -552,6 +552,23 @@ class ExecutionRuntime:
                 self._values[gkey] = tensor
                 self._pending_p2p_recvs.pop(gkey, None)
 
+    def _sync_tied_state_params(self, state_id: int | None) -> None:
+        if state_id is None:
+            return
+        st_handle = self.materialized.state_handles.get(state_id)
+        if st_handle is None or not st_handle.tied_param_links:
+            return
+        if st_handle.fsdp_module is not None:
+            needs_unshard = any(
+                hasattr(canon_sub._parameters[canon_attr], "to_local")
+                for _, _, canon_sub, canon_attr in st_handle.tied_param_links
+                if canon_sub._parameters.get(canon_attr) is not None
+            )
+            if needs_unshard and hasattr(st_handle.fsdp_module, "unshard"):
+                st_handle.fsdp_module.unshard()
+        for other_sub, other_attr, canon_sub, canon_attr in st_handle.tied_param_links:
+            other_sub._parameters[other_attr] = canon_sub._parameters[canon_attr]
+
     def _exec_unit(self, op_id: int, unit_id: int, mb: int, is_recompute: bool) -> None:
         self._trigger_lookahead_prefetch(op_id)
         unit = self._unit_by_id[unit_id]
@@ -560,6 +577,7 @@ class ExecutionRuntime:
             runner = self.materialized.unit_runners[unit_id]
             if unit.state_id is not None and unit.state_id in self.materialized.cpu_state_offload.slots:
                 self.materialized.cpu_state_offload.wait_gpu_ready(unit.state_id)
+            self._sync_tied_state_params(unit.state_id)
             for vid in unit.inputs:
                 self._wait_p2p_key((vid, mb))
             inputs = tuple(self._values[(vid, mb)] for vid in unit.inputs)
@@ -641,22 +659,36 @@ class ExecutionRuntime:
         fsdp_needs_finalize = False
         if unit.state_id is not None:
             st_handle = self.materialized.state_handles.get(unit.state_id)
+            is_canonical_step = (
+                st_handle is None
+                or not st_handle.fqns
+                or fwd_unit.fqn == st_handle.fqns[0]
+            )
             if st_handle is not None and (
                 st_handle.fsdp_module is not None or st_handle.extra_fsdp_modules
             ):
-                if st_handle.fsdp_module is not None:
-                    fsdp_mods_for_bwd.append(st_handle.fsdp_module)
-                fsdp_mods_for_bwd.extend(st_handle.extra_fsdp_modules)
-                sync_now = is_last_mb or (not st_handle.residency.defer_grad_sync)
-                reshard_bwd = is_last_mb or bool(st_handle.residency.reshard_after_forward)
-                fsdp_needs_finalize = sync_now or reshard_bwd
-                for fmod in fsdp_mods_for_bwd:
-                    if hasattr(fmod, "set_requires_gradient_sync"):
-                        fmod.set_requires_gradient_sync(sync_now)
-                    if hasattr(fmod, "set_reshard_after_backward"):
-                        fmod.set_reshard_after_backward(reshard_bwd)
-                    if hasattr(fmod, "set_is_last_backward"):
-                        fmod.set_is_last_backward(False)
+                if is_canonical_step:
+                    if st_handle.fsdp_module is not None:
+                        fsdp_mods_for_bwd.append(st_handle.fsdp_module)
+                    fsdp_mods_for_bwd.extend(st_handle.extra_fsdp_modules)
+                    sync_now = is_last_mb or (not st_handle.residency.defer_grad_sync)
+                    reshard_bwd = (
+                        is_last_mb
+                        or (
+                            bool(st_handle.residency.reshard_after_forward)
+                            and len(st_handle.fqns) <= 1
+                        )
+                    )
+                    fsdp_needs_finalize = sync_now or reshard_bwd
+                    for fmod in fsdp_mods_for_bwd:
+                        if hasattr(fmod, "set_requires_gradient_sync"):
+                            fmod.set_requires_gradient_sync(sync_now)
+                        if hasattr(fmod, "set_reshard_after_backward"):
+                            fmod.set_reshard_after_backward(reshard_bwd)
+                        if hasattr(fmod, "set_is_last_backward"):
+                            fmod.set_is_last_backward(False)
+                else:
+                    self._sync_tied_state_params(unit.state_id)
 
         if kind == "BackwardInput":
             if (not self._defer_bw) or bool(fsdp_mods_for_bwd):
@@ -768,7 +800,15 @@ class ExecutionRuntime:
             )
             if self.rank == src_dev:
                 self._wait_p2p_key((value_id, mb))
-                tensor = self._values[(value_id, mb)].contiguous()
+                if (value_id, mb) in self._values:
+                    tensor = self._values[(value_id, mb)].contiguous()
+                elif v_spec.kind == "Grad":
+                    # An unused cross-stage differentiable input (e.g. a shared KV cache entry
+                    # forwarded through a layer that does not attend to that layer_type) has
+                    # `None` autograd gradient, which contributes an exact zero gradient.
+                    tensor = torch.zeros(v_spec.shape, dtype=dtype, device=self.device)
+                else:
+                    raise KeyError((value_id, mb))
                 if dtype == torch.bool:
                     tensor = tensor.to(torch.uint8)
                 work = dist.batch_isend_irecv(
@@ -794,17 +834,29 @@ class ExecutionRuntime:
     def _launch_coalesced_ddp_allreduce(self, state_id: int, handle: Any) -> None:
         if state_id in self._ddp_reduced_states or handle.dp_group is None:
             return
-        grads = [
-            p.grad.to_local() if hasattr(p.grad, "to_local") else p.grad
-            for p in handle.module.parameters()
-            if p.grad is not None
-        ]
+        grads: list[torch.Tensor] = []
+        for p in handle.module.parameters():
+            if p.grad is not None:
+                grads.append(p.grad.to_local() if hasattr(p.grad, "to_local") else p.grad)
+            elif handle.tied_param_links and p.requires_grad:
+                # Cross-stage tied states may only receive local grads on a subset of
+                # stages; materialize a zero tensor so all ranks in `dp_group` match.
+                z = torch.zeros_like(p.to_local() if hasattr(p, "to_local") else p)
+                p.grad = z
+                grads.append(z)
         if not grads:
             self._ddp_reduced_states.add(state_id)
             return
         flat = _flatten_dense_tensors(grads)
-        work = dist.all_reduce(flat, op=dist.ReduceOp.AVG, group=handle.dp_group, async_op=True)
-        self._pending_ddp_works.append((work, flat, grads))
+        divisor = max(1, int(getattr(handle, "grad_sync_divisor", 1)))
+        group_world = dist.get_world_size(handle.dp_group)
+        if divisor == group_world:
+            work = dist.all_reduce(flat, op=dist.ReduceOp.AVG, group=handle.dp_group, async_op=True)
+            scale = 1.0
+        else:
+            work = dist.all_reduce(flat, op=dist.ReduceOp.SUM, group=handle.dp_group, async_op=True)
+            scale = 1.0 / float(divisor)
+        self._pending_ddp_works.append((work, flat, grads, scale))
         self._ddp_reduced_states.add(state_id)
 
     def _exec_collective(
@@ -1078,13 +1130,22 @@ class ExecutionRuntime:
                 group=grp,
                 async_op=True,
             )
-            self._pending_ddp_works.append((work, flat, grads))
+            self._pending_ddp_works.append((work, flat, grads, 1.0))
 
-        for work, flat, grads in self._pending_ddp_works:
+        for work, flat, grads, scale in self._pending_ddp_works:
             work.wait()
+            if scale != 1.0:
+                flat.mul_(scale)
             for g, u in zip(grads, _unflatten_dense_tensors(flat, grads), strict=True):
                 g.copy_(u)
         self._pending_ddp_works.clear()
+
+        # Re-bind tied parameter aliases back to their canonical post-reshard parameters
+        # so weight tying (`embed_tokens.weight is lm_head.weight`) holds at rest too.
+        for handle in self.materialized.state_handles.values():
+            if handle.tied_param_links and handle.is_local_rank_member:
+                for other_sub, other_attr, canon_sub, canon_attr in handle.tied_param_links:
+                    other_sub._parameters[other_attr] = canon_sub._parameters[canon_attr]
 
     def probe_step_with_oom_gate(
         self,

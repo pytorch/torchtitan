@@ -38,11 +38,19 @@ import sys
 import tempfile
 from pathlib import Path
 
+import pytest
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 import torch.nn as nn
 import torch.nn.functional as F
+
+try:
+    from transformers.models.gemma4.configuration_gemma4 import Gemma4TextConfig
+    from transformers.models.gemma4.modeling_gemma4 import Gemma4ForCausalLM
+except ImportError:
+    Gemma4TextConfig = None
+    Gemma4ForCausalLM = None
 
 from torchtitan.distributed.execution_plan import (
     CompilePolicyConfig,
@@ -138,6 +146,7 @@ def _compile_specific_seed(
 def _worker_core_schedules(rank: int, world_size: int, port: int, cache_dir: str) -> None:
     os.environ["MASTER_ADDR"] = "127.0.0.1"
     os.environ["MASTER_PORT"] = str(port)
+    os.environ.setdefault("GLOO_SOCKET_IFNAME", "lo")
     dist.init_process_group("gloo", rank=rank, world_size=world_size)
     try:
         device = torch.device("cpu")
@@ -243,6 +252,7 @@ def _worker_2h2026_models(rank: int, world_size: int, port: int, cache_dir: str)
     from hf_models.modeling_olmo_hybrid import OlmoHybridForCausalLM
     from hf_models.modeling_qwen4_exp import Qwen4ExpForCausalLM, Qwen4ExpTextExperts
 
+    os.environ.setdefault("GLOO_SOCKET_IFNAME", "lo")
     dist.init_process_group("gloo", rank=rank, world_size=world_size)
     try:
         device = torch.device("cpu")
@@ -672,12 +682,141 @@ def test_multirank_gloo_schedules_converge() -> None:
         )
 
 
+def _worker_gemma4_kv_sharing(
+    rank: int, world_size: int, port: int, cache_dir: str
+) -> None:
+    os.environ["MASTER_ADDR"] = "127.0.0.1"
+    os.environ["MASTER_PORT"] = str(port)
+    os.environ.setdefault("GLOO_SOCKET_IFNAME", "lo")
+    assert Gemma4TextConfig is not None and Gemma4ForCausalLM is not None
+
+    dist.init_process_group("gloo", rank=rank, world_size=world_size)
+    try:
+        device = torch.device("cpu")
+        topo = discover_cluster_topology(world_size=world_size)
+        oracle = OracleTable()
+        cases = [
+            ("gemma4_dense_fsdp2", False, "fsdp2_zero2_nosync"),
+            ("gemma4_dense_pipe2_fsdp2", False, "pipe2_fsdp2_zero2"),
+            ("gemma4_moe_ep2_fsdp", True, "moe_ep2_fsdp"),
+            ("gemma4_moe_pipe2_ep2", True, "pipe2_ep2"),
+        ]
+        for label, moe, target_seed in cases:
+            tcfg = Gemma4TextConfig(
+                vocab_size=128,
+                vocab_size_per_layer_input=128,
+                hidden_size_per_layer_input=16,
+                hidden_size=64,
+                intermediate_size=128,
+                num_hidden_layers=6,
+                num_attention_heads=4,
+                num_key_value_heads=2,
+                head_dim=16,
+                global_head_dim=16,
+                num_global_key_value_heads=2,
+                num_kv_shared_layers=2,
+                layer_types=[
+                    "sliding_attention",
+                    "sliding_attention",
+                    "full_attention",
+                    "sliding_attention",
+                    "sliding_attention",
+                    "full_attention",
+                ],
+                sliding_window=32,
+                tie_word_embeddings=True,
+                enable_moe_block=moe,
+                num_experts=8 if moe else None,
+                top_k_experts=2 if moe else None,
+                moe_intermediate_size=64 if moe else None,
+                use_cache=False,
+            )
+            if moe:
+                tcfg._experts_implementation = "eager"
+            with torch.device("meta"):
+                model = Gemma4ForCausalLM(tcfg).to(torch.float32)
+
+            torch.manual_seed(777)
+            sample_ids = torch.randint(0, 128, (2, 16), dtype=torch.long)
+            captured = capture_model_graph(
+                model,
+                (sample_ids,),
+                optimizer_spec=OptimizerSpec("AdamW", 8),
+            )
+            graph = build_task_graph(captured, num_microbatches=4, split_bw=True)
+            compiled = _compile_specific_seed(
+                graph_json=graph.to_json(),
+                topo_json=topo.to_json(),
+                oracle_json=oracle.to_json(),
+                seed_name=target_seed,
+            )
+            cpol = CompilePolicyConfig(
+                artifact_cache_dir=os.path.join(cache_dir, f"{label}_r{rank}"),
+                non_exportable_module_fqns=tuple(n for n, _ in model.named_modules() if n),
+            )
+            rt = ExecutionRuntime.from_compiled_plan(
+                captured=captured,
+                graph=graph,
+                topology=topo,
+                compiled_plan_dict=compiled,
+                device=device,
+                compile_policy=cpol,
+                memory_pool_cfg=MemoryPoolConfig(),
+                parallel_registry=build_full_parallel_registry(),
+            )
+            params = rt.materialized.local_trainable_parameters()
+            opt = torch.optim.AdamW(params, lr=1e-2) if params else None
+
+            def _loss_fn(outs: tuple[torch.Tensor, ...], mb_idx: int) -> torch.Tensor:
+                del mb_idx
+                logits = outs[0].logits if hasattr(outs[0], "logits") else outs[0]
+                return F.cross_entropy(logits.reshape(-1, 128), sample_ids.reshape(-1))
+
+            losses: list[float] = []
+            for _ in range(3):
+                if opt is not None:
+                    opt.zero_grad(set_to_none=True)
+                res = rt.train_step([(sample_ids,) for _ in range(4)], loss_fn=_loss_fn)
+                if opt is not None:
+                    opt.step()
+                losses.append(float(res.loss.item()))
+
+            st0 = rt.materialized.state_handles[0]
+            if st0.is_local_rank_member:
+                assert model.model.embed_tokens.weight is model.lm_head.weight, (
+                    f"{label} rank {rank} untied embed_tokens and lm_head"
+                )
+            loss_vec = torch.tensor(losses, dtype=torch.float32)
+            dist.all_reduce(loss_vec, op=dist.ReduceOp.MAX)
+            assert float(loss_vec[-1]) < float(loss_vec[0]) - 0.1, (
+                f"{label} ({target_seed}) failed to converge: {loss_vec.tolist()}"
+            )
+            rt.close()
+            dist.barrier()
+    finally:
+        dist.destroy_process_group()
+
+
 def test_multirank_gloo_2h2026_qwen4_and_olmo_hybrid() -> None:
     """Verify 4-rank EP parity and unmodified 2H-2026 Qwen4Exp + OlmoHybrid convergence."""
     port = _find_free_port()
     with tempfile.TemporaryDirectory(prefix="ep_gloo_2h2026_") as cache_dir:
         mp.spawn(
             _worker_2h2026_models,
+            args=(4, port, cache_dir),
+            nprocs=4,
+            join=True,
+        )
+
+
+def test_multirank_gloo_gemma4_kv_sharing_and_tied_weights() -> None:
+    """Verify 4-rank unmodified Gemma-4 (KV-sharing SSA + tied weights) across FSDP2, PP, and EP."""
+    if Gemma4TextConfig is None or Gemma4ForCausalLM is None:
+        pytest.skip("transformers Gemma4 model not installed")
+    port = _find_free_port()
+    with tempfile.TemporaryDirectory(prefix="ep_gloo_gemma4_") as cache_dir:
+        mp.spawn(
+            _worker_gemma4_kv_sharing,
             args=(4, port, cache_dir),
             nprocs=4,
             join=True,

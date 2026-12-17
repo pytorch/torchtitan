@@ -47,7 +47,7 @@ use crate::ir::topology::ClusterTopology;
 use crate::ir::{ExecUnitKind, TaskGraph};
 use crate::seeds::{
     balanced_contiguous_stage_map, build_data_parallel_plan, build_pipeline_plan,
-    default_compile_mode, oracle_layer_costs, partition_stage_groups,
+    default_compile_mode, oracle_layer_costs, partition_stage_groups, state_tied_devices,
 };
 use crate::traits::SeedGenerator;
 
@@ -260,9 +260,22 @@ impl SeedGenerator for LoopPPSeed {
             .iter()
             .map(|s| {
                 let st = (s.id as usize / per_s).min(pp - 1);
+                let (devs, cross_stage_tied) = state_tied_devices(s, &unit_bindings, &groups[st]);
+                if cross_stage_tied {
+                    return StateResidency {
+                        state_id: s.id,
+                        devices: devs,
+                        shard_axes: vec!["dp_replicate".to_string()],
+                        shard_group_size: 1,
+                        reshard_after_forward: false,
+                        cpu_offload: false,
+                        defer_grad_sync: false,
+                        prefetch_distance: 0,
+                    };
+                }
                 StateResidency {
                     state_id: s.id,
-                    devices: groups[st].clone(),
+                    devices: devs,
                     shard_axes: if dp > 1 {
                         vec!["dp_shard".to_string()]
                     } else {
@@ -353,11 +366,19 @@ fn build_moe_plan(
         .states
         .iter()
         .map(|s| {
-            let anchor_uid = s.tied_unit_ids.first().copied().unwrap_or(0) as usize;
-            let devs = unit_bindings
-                .get(anchor_uid)
-                .map(|b| b.devices.clone())
-                .unwrap_or_else(|| stage_groups[0].clone());
+            let (devs, cross_stage_tied) = state_tied_devices(s, &unit_bindings, &stage_groups[0]);
+            if cross_stage_tied {
+                return StateResidency {
+                    state_id: s.id,
+                    devices: devs,
+                    shard_axes: vec!["dp_replicate".to_string()],
+                    shard_group_size: 1,
+                    reshard_after_forward: false,
+                    cpu_offload: false,
+                    defer_grad_sync: false,
+                    prefetch_distance: 0,
+                };
+            }
             let is_moe = s
                 .tied_unit_ids
                 .first()

@@ -22,13 +22,13 @@ import torch
 import torch.distributed as dist
 import torch.nn.functional as F
 
+import torchtitan.distributed.execution_plan.unified_pool_bootstrap  # noqa: F401
 from hf_models.configuration_deepseek_v4 import DeepseekV4Config
 from hf_models.modeling_deepseek_v4 import DeepseekV4ForCausalLM
-from torchtitan.distributed.execution_plan import OptimizerSpec, auto_plan_and_compile, install_global_unified_pool
+from torchtitan.distributed.execution_plan import OptimizerSpec, auto_plan_and_compile
 
 
 def main() -> None:
-    install_global_unified_pool()
     dist.init_process_group(backend="nccl")
     rank = dist.get_rank()
     local_rank = int(os.environ.get("LOCAL_RANK", str(rank % torch.cuda.device_count())))

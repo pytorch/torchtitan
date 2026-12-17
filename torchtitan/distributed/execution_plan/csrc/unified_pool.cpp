@@ -70,7 +70,9 @@
 #include <deque>
 #include <map>
 #include <mutex>
+#include <set>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -79,7 +81,7 @@ constexpr size_t kAlignmentBytes = 256;
 constexpr int kMaxDevices = 32;
 constexpr size_t kMinAutoSlabBytes = 64ULL * 1024ULL * 1024ULL;
 constexpr size_t kDriverHeadroomBytes = 2ULL * 1024ULL * 1024ULL * 1024ULL;
-constexpr size_t kMaxTrackedStreams = 16;
+constexpr size_t kMaxTrackedStreams = 64;
 constexpr size_t kFenceBatchMaxBlocks = 32;
 constexpr size_t kFenceBatchMaxBytes = 64ULL * 1024ULL * 1024ULL;
 
@@ -123,8 +125,12 @@ struct DeviceSlab {
     size_t planned_reserve_bytes = 0;
     int32_t current_scope_op_id = -1;
 
-    // Coalesced free intervals keyed by byte offset: offset -> length.
+    // Coalesced free intervals keyed by byte offset (`offset -> length`) for O(log N)
+    // neighbor coalescing, paired with a size-ordered index `(length, offset)` for O(log N)
+    // Best-Fit hole lookup and O(1) wilderness / fragmentation telemetry.
     std::map<size_t, size_t> free_by_offset;
+    std::set<std::pair<size_t, size_t>> free_by_size;
+    size_t total_free_bytes = 0;
     // Live allocations keyed by device pointer.
     std::unordered_map<void*, LiveBlock> live_blocks;
     // Unfenced recently freed extents staged for batched multi-stream event recording.
@@ -178,6 +184,27 @@ struct DeviceSlab {
         events.clear();
     }
 
+    void add_free_interval_locked(size_t offset, size_t size) {
+        if (size == 0) {
+            return;
+        }
+        free_by_offset.emplace(offset, size);
+        free_by_size.emplace(size, offset);
+        total_free_bytes += size;
+    }
+
+    void remove_free_interval_locked(std::map<size_t, size_t>::iterator it) {
+        free_by_size.erase({it->second, it->first});
+        total_free_bytes -= it->second;
+        free_by_offset.erase(it);
+    }
+
+    void clear_free_lists_locked() {
+        free_by_offset.clear();
+        free_by_size.clear();
+        total_free_bytes = 0;
+    }
+
     void insert_and_coalesce_locked(size_t offset, size_t size) {
         if (size == 0) {
             return;
@@ -188,14 +215,14 @@ struct DeviceSlab {
             if (prev->first + prev->second == offset) {
                 offset = prev->first;
                 size += prev->second;
-                free_by_offset.erase(prev);
+                remove_free_interval_locked(prev);
             }
         }
         if (next != free_by_offset.end() && offset + size == next->first) {
             size += next->second;
-            free_by_offset.erase(next);
+            remove_free_interval_locked(next);
         }
-        free_by_offset[offset] = size;
+        add_free_interval_locked(offset, size);
     }
 
     void flush_staging_fence_locked() {
@@ -323,14 +350,13 @@ struct DeviceSlab {
         base = static_cast<uint8_t*>(raw);
         slab_bytes = aligned_total;
         planned_reserve_bytes = 0;
-        free_by_offset.clear();
+        clear_free_lists_locked();
         live_blocks.clear();
         staging_frees.clear();
         staging_free_bytes = 0;
         deferred_batches.clear();
         deferred_block_count = 0;
-        observed_streams.clear();
-        free_by_offset[0] = aligned_total;
+        add_free_interval_locked(0, aligned_total);
         active_bytes = 0;
         peak_active_bytes = 0;
         escaped_bytes = 0;
@@ -341,57 +367,39 @@ struct DeviceSlab {
         return true;
     }
 
-    // Dual-ended wilderness + best-fit hole allocator:
-    // 1. Identify the largest contiguous free interval ("wilderness").
-    // 2. First search non-wilderness recycled holes using strict Best-Fit so freed extents
-    //    are reused tightly without chipping away at the contiguous middle wilderness.
-    // 3. Only if no recycled hole fits, carve from the wilderness (low end upward for
-    //    persistent/out-of-scope allocations, high end downward for in-scope transients).
+    // O(log N) dual-ended wilderness + strict best-fit hole allocator:
+    // 1. Find the smallest fitting interval via `free_by_size.lower_bound({aligned_size, 0})`
+    //    in O(log N): any non-wilderness match is strictly the best-fit recycled hole; if the
+    //    only fitting interval is the largest contiguous free interval ("wilderness"), carve
+    //    from its low end (persistent) or high end (in-scope transient) to preserve one large
+    //    contiguous middle window.
     void* dual_ended_alloc_locked(size_t aligned_size, cudaStream_t stream) {
-        if (free_by_offset.empty()) {
+        if (free_by_size.empty()) {
             return nullptr;
         }
         const bool place_high = (current_scope_op_id >= 0);
 
-        auto wilderness = free_by_offset.begin();
-        for (auto it = free_by_offset.begin(); it != free_by_offset.end(); ++it) {
-            if (it->second > wilderness->second) {
-                wilderness = it;
-            }
-        }
-
-        auto chosen = free_by_offset.end();
-        size_t best_hole_len = static_cast<size_t>(-1);
-        for (auto it = free_by_offset.begin(); it != free_by_offset.end(); ++it) {
-            if (it == wilderness) {
-                continue;
-            }
-            if (it->second >= aligned_size && it->second < best_hole_len) {
-                best_hole_len = it->second;
-                chosen = it;
-            }
-        }
-        if (chosen == free_by_offset.end() && wilderness->second >= aligned_size) {
-            chosen = wilderness;
-        }
-        if (chosen == free_by_offset.end()) {
+        auto best_sz_it = free_by_size.lower_bound({aligned_size, 0});
+        if (best_sz_it == free_by_size.end()) {
             return nullptr;
         }
 
-        size_t block_off = chosen->first;
-        size_t block_len = chosen->second;
-        free_by_offset.erase(chosen);
+        const size_t block_len = best_sz_it->first;
+        const size_t block_off = best_sz_it->second;
+        free_by_size.erase(best_sz_it);
+        free_by_offset.erase(block_off);
+        total_free_bytes -= block_len;
 
         size_t alloc_off = block_off;
         size_t rem = block_len - aligned_size;
         if (place_high) {
             alloc_off = block_off + rem;
             if (rem > 0) {
-                free_by_offset[block_off] = rem;
+                add_free_interval_locked(block_off, rem);
             }
         } else {
             if (rem > 0) {
-                free_by_offset[block_off + aligned_size] = rem;
+                add_free_interval_locked(block_off + aligned_size, rem);
             }
         }
 
@@ -475,14 +483,13 @@ int ep_pool_init(size_t pool_bytes, size_t planned_reserve_bytes, int device) {
     slab->base = static_cast<uint8_t*>(raw);
     slab->slab_bytes = aligned_total;
     slab->planned_reserve_bytes = std::min(align_up(planned_reserve_bytes), aligned_total);
-    slab->free_by_offset.clear();
+    slab->clear_free_lists_locked();
     slab->live_blocks.clear();
     slab->staging_frees.clear();
     slab->staging_free_bytes = 0;
     slab->deferred_batches.clear();
     slab->deferred_block_count = 0;
-    slab->observed_streams.clear();
-    slab->free_by_offset[0] = aligned_total;
+    slab->add_free_interval_locked(0, aligned_total);
     slab->active_bytes = 0;
     slab->peak_active_bytes = 0;
     slab->escaped_bytes = 0;
@@ -491,6 +498,15 @@ int ep_pool_init(size_t pool_bytes, size_t planned_reserve_bytes, int device) {
     slab->current_scope_op_id = -1;
     slab->initialized = true;
     return 0;
+}
+
+void ep_pool_register_stream(int device, cudaStream_t stream) {
+    DeviceSlab* slab = slab_for_device(device);
+    if (slab == nullptr) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(slab->mu);
+    slab->track_stream_locked(stream);
 }
 
 void* ep_unified_malloc(ssize_t size, int device, cudaStream_t stream) {
@@ -536,14 +552,9 @@ void* ep_unified_malloc(ssize_t size, int device, cudaStream_t stream) {
         ptr = slab->dual_ended_alloc_locked(aligned, stream);
     }
     if (ptr == nullptr) {
-        size_t total_free = 0;
-        size_t largest_free = 0;
-        for (const auto& kv : slab->free_by_offset) {
-            total_free += kv.second;
-            if (kv.second > largest_free) {
-                largest_free = kv.second;
-            }
-        }
+        const size_t total_free = slab->total_free_bytes;
+        const size_t largest_free =
+            slab->free_by_size.empty() ? 0 : slab->free_by_size.rbegin()->first;
         std::fprintf(
             stderr,
             "[ep_unified_pool] OOM dev=%d req=%.2fMiB slab=%.2fGiB active=%.2fGiB "
@@ -711,14 +722,9 @@ int ep_pool_get_stats(int device, EpPoolStats* out_stats) {
     slab->flush_staging_fence_locked();
     slab->poll_deferred_locked(/*block_all=*/false);
 
-    uint64_t total_free = 0;
-    uint64_t largest_free = 0;
-    for (const auto& kv : slab->free_by_offset) {
-        total_free += kv.second;
-        if (kv.second > largest_free) {
-            largest_free = kv.second;
-        }
-    }
+    const uint64_t total_free = slab->total_free_bytes;
+    const uint64_t largest_free =
+        slab->free_by_size.empty() ? 0 : slab->free_by_size.rbegin()->first;
 
     out_stats->slab_bytes = slab->slab_bytes;
     out_stats->planned_reserve_bytes = slab->planned_reserve_bytes;
@@ -767,7 +773,7 @@ void ep_pool_destroy(int device) {
         cudaFree(slab->base);
         slab->base = nullptr;
     }
-    slab->free_by_offset.clear();
+    slab->clear_free_lists_locked();
     slab->live_blocks.clear();
     slab->initialized = false;
 }

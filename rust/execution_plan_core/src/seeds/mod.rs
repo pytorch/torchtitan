@@ -42,14 +42,52 @@ pub mod hetero_moe;
 pub mod memory_offload;
 pub mod zero_bubble_pp;
 
+use std::collections::BTreeSet;
+
 use crate::ir::plan::{
     BlockCompileMode, BlockParallelSpec, DataLayout, EdgeLayoutSpec, PlanState, ScheduleSpec,
     SlackInsertionPolicy, StateResidency, UnitBinding, ValueLifecycle,
 };
 use crate::ir::probe::{OracleTable, ProbeKey};
 use crate::ir::topology::{ClusterTopology, CollectiveAlgorithm};
-use crate::ir::{DeviceId, ExecUnitKind, TaskGraph, ValueKind};
+use crate::ir::{DeviceId, ExecUnitKind, StateSpec, TaskGraph, ValueKind};
 use crate::traits::StrategyRegistry;
+
+/// Resolve the device set for `state` across all `state.tied_unit_ids`.
+///
+/// Returns `(devices, spans_multiple_groups)`. When weight-tied modules (such as
+/// `embed_tokens` on Stage 0 and `lm_head` on Stage P-1) execute on distinct pipeline
+/// stage groups, `spans_multiple_groups` is `true` and `devices` is the sorted union
+/// across all participating stages so callers configure replicated cross-stage residency
+/// (`dp_replicate`, `shard_group_size = 1`) matching Megatron-LM tied-weight reduction.
+pub(crate) fn state_tied_devices(
+    state: &StateSpec,
+    unit_bindings: &[UnitBinding],
+    fallback: &[DeviceId],
+) -> (Vec<DeviceId>, bool) {
+    let mut first_group: Option<&[DeviceId]> = None;
+    let mut multi_group = false;
+    let mut union = BTreeSet::new();
+    for &uid in &state.tied_unit_ids {
+        if let Some(b) = unit_bindings.get(uid as usize) {
+            if let Some(fg) = first_group {
+                if fg != b.devices.as_slice() {
+                    multi_group = true;
+                }
+            } else {
+                first_group = Some(b.devices.as_slice());
+            }
+            union.extend(b.devices.iter().copied());
+        }
+    }
+    if union.is_empty() {
+        (fallback.to_vec(), false)
+    } else if multi_group {
+        (union.into_iter().collect(), true)
+    } else {
+        (first_group.unwrap_or(fallback).to_vec(), false)
+    }
+}
 
 /// Estimate per-layer compute cost from measured `OracleTable` records, falling back to
 /// parameter + activation byte footprint so heterogeneous layers (e.g. large vocab `lm_head`
@@ -363,11 +401,19 @@ pub fn build_pipeline_plan(
         .states
         .iter()
         .map(|s| {
-            let anchor_uid = s.tied_unit_ids.first().copied().unwrap_or(0) as usize;
-            let devs = unit_bindings
-                .get(anchor_uid)
-                .map(|b| b.devices.clone())
-                .unwrap_or_else(|| stage_groups[0].clone());
+            let (devs, cross_stage_tied) = state_tied_devices(s, &unit_bindings, &stage_groups[0]);
+            if cross_stage_tied {
+                return StateResidency {
+                    state_id: s.id,
+                    devices: devs,
+                    shard_axes: vec!["dp_replicate".to_string()],
+                    shard_group_size: 1,
+                    reshard_after_forward: false,
+                    cpu_offload,
+                    defer_grad_sync: false,
+                    prefetch_distance: if cpu_offload { 1 } else { 0 },
+                };
+            }
             let mut axes = Vec::new();
             if stage_parallel.dp_replicate > 1 {
                 axes.push("dp_replicate".to_string());

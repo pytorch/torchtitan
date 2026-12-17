@@ -168,26 +168,34 @@ class ExecutionPlanEngineBridge:
         optimizer_cls: type[torch.optim.Optimizer],
         **kwargs: Any,
     ) -> torch.optim.Optimizer:
-        """Build an optimizer splitting DTensor, GPU Tensor, and CPU-offloaded params cleanly."""
+        """Build an optimizer for GPU-resident params and sync hyperparams to CPU offload slots."""
         params = self.local_trainable_parameters()
         dt_params = [p for p in params if hasattr(p, "to_local")]
         plain_params = [p for p in params if not hasattr(p, "to_local")]
-        cpu_params: list[nn.Parameter] = []
-        if self.planned.runtime is not None:
-            for slot in self.planned.runtime.materialized.cpu_state_offload.slots.values():
-                for p in slot.cpu_params:
-                    if p.requires_grad:
-                        cpu_params.append(p)
+        if self.planned.runtime is not None and self.planned.runtime.materialized.cpu_state_offload.slots:
+            # Offloaded CPU parameters are owned and stepped with multi-threaded fused
+            # CPU optimizers inside `CpuStateOffloadManager.step_cpu_optimizers()` to avoid
+            # duplicate host optimizer states and single-threaded CPU stepping.
+            self.planned.runtime.materialized.cpu_state_offload.configure_optimizers(
+                optimizer_kind=optimizer_cls.__name__,
+                lr=kwargs.get("lr"),
+                weight_decay=kwargs.get("weight_decay"),
+            )
         groups = []
         if dt_params:
             groups.append({"params": dt_params})
         if plain_params:
             groups.append({"params": plain_params})
-        if cpu_params:
-            groups.append({"params": cpu_params})
         if not groups:
             return optimizer_cls([torch.zeros(1, requires_grad=True)], **kwargs)
-        return optimizer_cls(groups, **kwargs)
+        opt_kwargs = dict(kwargs)
+        if (
+            optimizer_cls in (torch.optim.Adam, torch.optim.AdamW)
+            and "fused" not in opt_kwargs
+            and all(p.is_cuda for p in params)
+        ):
+            opt_kwargs["fused"] = True
+        return optimizer_cls(groups, **opt_kwargs)
 
     def close(self) -> None:
         """Release compiled CUDA graphs and unified GPU memory pool."""

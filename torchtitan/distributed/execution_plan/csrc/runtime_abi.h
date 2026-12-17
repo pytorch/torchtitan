@@ -101,6 +101,7 @@ void ep_unified_free(void* ptr, ssize_t size, int device, cudaStream_t stream);
 
 void ep_pool_configure_default_fraction(double fraction);
 int ep_pool_init(size_t pool_bytes, size_t planned_reserve_bytes, int device);
+void ep_pool_register_stream(int device, cudaStream_t stream);
 void ep_pool_enter_scope(int32_t op_id);
 void ep_pool_exit_scope(int32_t op_id, cudaStream_t stream);
 void ep_pool_mark_escaped(void* ptr);
