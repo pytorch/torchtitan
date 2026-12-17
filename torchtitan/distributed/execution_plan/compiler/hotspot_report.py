@@ -149,7 +149,11 @@ def build_optimization_report(
     time_by_arch_kind: dict[tuple[int, str], float] = {}
     for rec in oracle_records:
         raw_key = rec.key
-        block_key = raw_key.get("Block") if isinstance(raw_key, dict) else None
+        block_key = (
+            (raw_key.get("BlockExec") or raw_key.get("Block"))
+            if isinstance(raw_key, dict)
+            else None
+        )
         if not isinstance(block_key, dict):
             continue
         aid_raw = block_key.get("archetype_id")
