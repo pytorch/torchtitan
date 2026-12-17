@@ -23,6 +23,9 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from torchtitan.distributed.execution_plan.compiler.fused_conv1d_ops import (
+    fused_causal_conv1d,
+)
 from torchtitan.distributed.execution_plan.compiler.fused_moe_ops import (
     fused_ce_chunk_grad_inplace,
     fused_ce_chunk_loss_and_grad_inplace,
@@ -211,3 +214,51 @@ def test_chunked_linear_cross_entropy_single_pass_fwd_bwd_parity() -> None:
     assert torch.allclose(grad_h, hidden_ref.grad, atol=atol, rtol=atol)
     assert torch.allclose(grad_w, weight_ref.grad, atol=atol, rtol=atol)
     assert torch.allclose(grad_b, bias_ref.grad, atol=atol, rtol=atol)
+
+
+@pytest.mark.parametrize("kernel_size", [3, 4])
+@pytest.mark.parametrize("use_bias", [False, True])
+@pytest.mark.parametrize("activation", [None, "silu"])
+def test_fused_causal_conv1d_fwd_bwd_parity(
+    kernel_size: int,
+    use_bias: bool,
+    activation: str | None,
+) -> None:
+    """Verify fused Triton causal depthwise conv1d (+ bias + SiLU) matches PyTorch F.conv1d."""
+    dev = _test_device()
+    dtype = torch.bfloat16 if dev.type == "cuda" else torch.float32
+    atol = 3e-2 if dtype == torch.bfloat16 else 1e-4
+    torch.manual_seed(53)
+
+    B, D, S = 2, 37, 263
+    x_ref = torch.randn(B, D, S, device=dev, dtype=dtype, requires_grad=True)
+    w_ref = torch.randn(D, kernel_size, device=dev, dtype=dtype, requires_grad=True)
+    b_ref = torch.randn(D, device=dev, dtype=dtype, requires_grad=True) if use_bias else None
+
+    out_ref = F.conv1d(
+        x_ref,
+        w_ref.unsqueeze(1),
+        bias=b_ref,
+        padding=kernel_size - 1,
+        groups=D,
+    )[:, :, :S]
+    if activation == "silu":
+        out_ref = F.silu(out_ref)
+    dy = torch.randn_like(out_ref)
+    out_ref.backward(dy)
+
+    x_got = x_ref.detach().clone().requires_grad_(True)
+    w_got = w_ref.detach().clone().requires_grad_(True)
+    b_got = b_ref.detach().clone().requires_grad_(True) if b_ref is not None else None
+    out_got = fused_causal_conv1d(x_got, w_got, bias=b_got, activation=activation)
+    out_got.backward(dy)
+
+    assert torch.allclose(out_got, out_ref.detach(), atol=atol, rtol=atol)
+    assert x_got.grad is not None and x_ref.grad is not None
+    assert w_got.grad is not None and w_ref.grad is not None
+    assert torch.allclose(x_got.grad, x_ref.grad, atol=atol, rtol=atol)
+    dw_atol = 8e-2 if dtype == torch.bfloat16 else 1e-4
+    assert torch.allclose(w_got.grad, w_ref.grad, atol=dw_atol, rtol=atol)
+    if b_ref is not None:
+        assert b_got is not None and b_got.grad is not None and b_ref.grad is not None
+        assert torch.allclose(b_got.grad, b_ref.grad, atol=dw_atol, rtol=atol)
