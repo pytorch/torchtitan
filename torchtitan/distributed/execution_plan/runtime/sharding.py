@@ -185,8 +185,14 @@ class ParameterShardGroup:
 
         first_dtype = param_specs[0][3].dtype
         self.dtype = first_dtype
+        elem_bytes = max(1, int(torch.empty(0, dtype=first_dtype).element_size()))
+        # Align every logical parameter view and rank shard to 256 bytes so
+        # cuBLAS, Hopper TMA, Triton/Inductor, and NCCL always receive aligned
+        # base pointers regardless of preceding scalar or odd-sized parameters.
+        align_elems = max(1, (256 + elem_bytes - 1) // elem_bytes)
 
         slices: list[ParamSliceMeta] = []
+        padding_ranges: list[tuple[int, int]] = []
         seen_ids: set[int] = set()
         offset = 0
         for fqn, owner_module, attr_name, param in param_specs:
@@ -198,6 +204,10 @@ class ParameterShardGroup:
                     f"got {param.dtype} for {fqn!r}."
                 )
             seen_ids.add(id(param))
+            aligned_offset = ((offset + align_elems - 1) // align_elems) * align_elems
+            if aligned_offset > offset:
+                padding_ranges.append((offset, aligned_offset))
+            offset = aligned_offset
             numel = int(param.numel())
             shape = tuple(int(dim) for dim in param.shape)
             slices.append(
@@ -215,11 +225,15 @@ class ParameterShardGroup:
 
         self.slices: tuple[ParamSliceMeta, ...] = tuple(slices)
         self.total_numel = offset
+        shard_granularity = self.shard_size * align_elems
         self.padded_numel = (
-            ((self.total_numel + self.shard_size - 1) // self.shard_size) * self.shard_size
+            ((self.total_numel + shard_granularity - 1) // shard_granularity) * shard_granularity
             if self.total_numel > 0
-            else self.shard_size
+            else shard_granularity
         )
+        if self.padded_numel > self.total_numel:
+            padding_ranges.append((self.total_numel, self.padded_numel))
+        self._padding_ranges: tuple[tuple[int, int], ...] = tuple(padding_ranges)
         self.shard_numel = self.padded_numel // self.shard_size
 
         flat = torch.zeros(self.padded_numel, dtype=self.dtype, device=self.device)
@@ -490,8 +504,8 @@ class ParameterShardGroup:
                             zero_views.append(view)
                     if g is not None:
                         s.param.grad = None
-                if self.padded_numel > self.total_numel:
-                    zero_views.append(flat_grad[self.total_numel : self.padded_numel])
+                for pad_start, pad_end in self._padding_ranges:
+                    zero_views.append(flat_grad[pad_start:pad_end])
                 if len(dst_views) > 1:
                     torch._foreach_copy_(dst_views, src_grads)
                 elif len(dst_views) == 1:

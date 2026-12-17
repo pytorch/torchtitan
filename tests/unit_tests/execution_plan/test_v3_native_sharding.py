@@ -879,3 +879,46 @@ def test_runtime_drift_monitor() -> None:
     assert mon.drifted is False
     assert mon.steps_observed == 0
     assert mon.recent_step_times_us == []
+
+
+def test_parameter_shard_group_enforces_256_byte_alignment_and_zero_padding() -> None:
+    """Every parameter view and rank shard must be 256-byte aligned with zeroed padding gaps."""
+
+    class _OddScalarModel(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.scalar = nn.Parameter(torch.ones(1, dtype=torch.bfloat16))
+            self.small = nn.Parameter(torch.ones(13, dtype=torch.bfloat16))
+            self.weight = nn.Parameter(torch.randn(16, 16, dtype=torch.bfloat16))
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return (x @ self.weight) * self.scalar + self.small.sum()
+
+    model = _OddScalarModel()
+    engine = ShardedParameterEngine(device=torch.device("cpu"))
+    groups = ParameterShardGroup.from_module(
+        state_id=0,
+        module=model,
+        device=torch.device("cpu"),
+        stream_ctx=engine.stream_ctx,
+    )
+    assert len(groups) == 1
+    grp = groups[0]
+    elem_bytes = torch.empty(0, dtype=torch.bfloat16).element_size()
+    assert elem_bytes == 2
+    for s in grp.slices:
+        assert (s.offset * elem_bytes) % 256 == 0, f"{s.fqn} offset {s.offset} not 256B aligned"
+    assert (grp.shard_numel * elem_bytes) % 256 == 0
+    assert len(grp._padding_ranges) >= 2
+
+    # Run forward/backward and verify padding gaps stay strictly zero in flat_grad.
+    x = torch.randn(4, 16, dtype=torch.bfloat16)
+    loss = model(x).pow(2).mean()
+    loss.backward()
+    grp.post_backward_grad_sync(is_last_mb=True, reshard_now=False)
+    grp.finalize_step_grads()
+    assert grp.local_shard.grad is not None
+    assert torch.isfinite(grp.local_shard.grad).all()
+    for pad_start, pad_end in grp._padding_ranges:
+        assert torch.all(grp.local_shard.grad[pad_start:pad_end] == 0)
+
