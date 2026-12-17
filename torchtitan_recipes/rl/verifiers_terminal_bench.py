@@ -173,6 +173,7 @@ def rl_grpo_qwen35_9b_terminal_bench() -> Controller.Config:
         attn_backend="varlen",
         trainer_parallelism=trainer_parallelism,
         generator_parallelism=generator_parallelism,
+        num_generator_mtp_layers=1,
     )
     return Controller.Config(
         hf_assets_path="./assets/hf/Qwen3.5-9B",
@@ -248,10 +249,11 @@ def rl_grpo_qwen35_9b_terminal_bench() -> Controller.Config:
         generator=Generator.Config(
             model=generator_model,
             engine=VLLMEngine.Config(
-                cuda_graph=VLLMCudaGraphConfig(mode="FULL_DECODE_ONLY")
+                cuda_graph=VLLMCudaGraphConfig(mode="FULL_DECODE_ONLY"),
+                num_speculative_tokens=3,
             ),
             parallelism=generator_parallelism,
-            checkpointer=None,
+            checkpointer=CheckpointManager.Config(initial_load_in_hf=True),
             sampling=SamplingConfig(
                 temperature=1.0,
                 top_p=1.0,
