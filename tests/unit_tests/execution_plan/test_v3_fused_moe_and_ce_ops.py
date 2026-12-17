@@ -31,11 +31,13 @@ from torchtitan.distributed.execution_plan.compiler.fused_conv1d_ops import (
     fused_causal_conv1d,
 )
 from torchtitan.distributed.execution_plan.compiler.fused_moe_ops import (
+    compute_ep_block_permute_table,
     fused_ce_chunk_grad_inplace,
     fused_ce_chunk_loss_and_grad_inplace,
     fused_ce_chunk_loss_sum,
     fused_combine_bwd_prep,
     fused_dispatch_gather_and_inv_order,
+    fused_ep_block_permute,
     fused_gated_act_bwd,
     fused_gated_act_bwd_with_act,
     fused_gated_act_fwd,
@@ -375,3 +377,37 @@ def test_fused_gated_act_bwd_with_act_and_dispatch_gather_parity() -> None:
     assert torch.equal(tok_got, tok_ref)
     assert torch.equal(w_got, w_ref)
     assert torch.equal(pay_got, pay_ref)
+
+
+def test_fused_ep_block_permute_roundtrip_parity() -> None:
+    """Verify O(P*E) block-transpose permute matches repeat_interleave+argsort+index_copy_."""
+    device = _test_device()
+    dtype = torch.bfloat16 if device.type == "cuda" else torch.float32
+    torch.manual_seed(102)
+
+    ep_size, experts_per_rank, dim = 8, 16, 256
+    # Include deliberate zero-count blocks to verify empty-slice handling.
+    counts = torch.randint(0, 12, (ep_size, experts_per_rank), device=device, dtype=torch.int64)
+    counts[0, 0] = 0
+    counts[3, 7] = 0
+    total_recv = int(counts.sum().item())
+    recv_payload = torch.randn(total_recv, dim, device=device, dtype=dtype)
+
+    # Reference: repeat_interleave + stable argsort + index_select + index_copy_
+    local_id_grid = torch.arange(experts_per_rank, dtype=torch.int32, device=device).repeat(ep_size)
+    recv_local_experts = torch.repeat_interleave(
+        local_id_grid, counts.reshape(-1), output_size=total_recv
+    )
+    sort_order = torch.argsort(recv_local_experts, stable=True)
+    routed_ref = recv_payload.index_select(0, sort_order)
+    unsorted_ref = torch.empty_like(routed_ref)
+    unsorted_ref.index_copy_(0, sort_order, routed_ref)
+
+    src_starts, dst_starts, flat_counts, tok_per_local = compute_ep_block_permute_table(counts)
+    routed_got = fused_ep_block_permute(recv_payload, src_starts, dst_starts, flat_counts)
+    unsorted_got = fused_ep_block_permute(routed_got, dst_starts, src_starts, flat_counts)
+
+    assert torch.equal(tok_per_local, counts.sum(dim=0))
+    assert torch.equal(routed_got, routed_ref)
+    assert torch.equal(unsorted_got, unsorted_ref)
+    assert torch.equal(unsorted_got, recv_payload)

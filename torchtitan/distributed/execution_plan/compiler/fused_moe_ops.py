@@ -190,6 +190,36 @@ if _HAS_TRITON:
         tl.store(payload_ptr + row * stride_pay_m + offs, x_val, mask=mask)
 
     @triton.jit
+    def _ep_block_permute_kernel(
+        src_ptr,
+        dst_ptr,
+        src_off_ptr,
+        dst_off_ptr,
+        counts_ptr,
+        D,
+        stride_src_m,
+        stride_dst_m,
+        ROW_CHUNKS: tl.constexpr,
+        BLOCK_D: tl.constexpr,
+    ):
+        pid0 = tl.program_id(0)
+        col_blk = tl.program_id(1)
+        blk_id = pid0 // ROW_CHUNKS
+        chunk_id = pid0 % ROW_CHUNKS
+
+        cnt = tl.load(counts_ptr + blk_id).to(tl.int64)
+        if cnt <= chunk_id:
+            return
+        s_base = tl.load(src_off_ptr + blk_id).to(tl.int64)
+        d_base = tl.load(dst_off_ptr + blk_id).to(tl.int64)
+
+        offs = col_blk * BLOCK_D + tl.arange(0, BLOCK_D)
+        mask = offs < D
+        for i in range(chunk_id, cnt, ROW_CHUNKS):
+            val = tl.load(src_ptr + (s_base + i) * stride_src_m + offs, mask=mask)
+            tl.store(dst_ptr + (d_base + i) * stride_dst_m + offs, val, mask=mask)
+
+    @triton.jit
     def _combine_bwd_prep_kernel(
         grad_out_ptr,
         tok_ids_ptr,
@@ -540,6 +570,76 @@ def fused_dispatch_gather_and_inv_order(
     sorted_weights = topk_weights.reshape(-1).index_select(0, send_order)
     send_payload = hidden_states.detach().index_select(0, sorted_token_ids).contiguous()
     return inv_order.view(num_tokens, top_k), sorted_token_ids, sorted_weights, send_payload
+
+
+def compute_ep_block_permute_table(
+    recv_counts_per_rank: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Compute ``(src_starts, dst_starts, flat_counts, tokens_per_local)`` for EP block transpose.
+
+    Tokens received from ``all_to_all_single`` arrive in contiguous ``(rank, local_expert)``
+    blocks of sizes ``recv_counts_per_rank[r, e]``. Transposing those blocks into
+    ``(local_expert, rank)`` order for ``torch._grouped_mm`` is purely deterministic from
+    the ``[P, E_local]`` count table—eliminating ``repeat_interleave`` and CUB radix
+    ``argsort`` completely.
+    """
+    ep_size, experts_per_rank = int(recv_counts_per_rank.shape[0]), int(recv_counts_per_rank.shape[1])
+    flat_counts = recv_counts_per_rank.reshape(-1).to(dtype=torch.int64).contiguous()
+    src_starts = torch.cumsum(flat_counts, dim=0) - flat_counts
+
+    counts_er = recv_counts_per_rank.transpose(0, 1).contiguous().reshape(-1).to(dtype=torch.int64)
+    dst_starts_er = torch.cumsum(counts_er, dim=0) - counts_er
+    dst_starts = (
+        dst_starts_er.view(experts_per_rank, ep_size).transpose(0, 1).contiguous().reshape(-1)
+    )
+    tokens_per_local = recv_counts_per_rank.sum(dim=0).to(dtype=torch.int64)
+    return src_starts, dst_starts, flat_counts, tokens_per_local
+
+
+def fused_ep_block_permute(
+    src: torch.Tensor,
+    src_starts: torch.Tensor,
+    dst_starts: torch.Tensor,
+    flat_counts: torch.Tensor,
+) -> torch.Tensor:
+    """Coalesced block-transpose copy mapping ``src[src_starts[b]:+c] -> dst[dst_starts[b]:+c]``.
+
+    Passing ``(src_starts, dst_starts)`` sorts ``(rank, expert) -> (expert, rank)``;
+    swapping to ``(dst_starts, src_starts)`` performs the exact inverse unsort without
+    random-scatter ``index_copy_``.
+    """
+    num_rows, D = int(src.shape[0]), int(src.shape[1])
+    if num_rows == 0 or flat_counts.numel() == 0:
+        return src.new_empty((num_rows, D))
+    if _HAS_TRITON and src.is_cuda:
+        src_c = src.contiguous()
+        dst = torch.empty((num_rows, D), dtype=src_c.dtype, device=src_c.device)
+        num_blocks = int(flat_counts.numel())
+        row_chunks = 1 if num_blocks >= 64 else 4
+        block_d = 512 if D <= 512 else 1024
+        grid = (num_blocks * row_chunks, triton.cdiv(D, block_d))
+        _ep_block_permute_kernel[grid](
+            src_c,
+            dst,
+            src_starts,
+            dst_starts,
+            flat_counts,
+            D,
+            stride_src_m=src_c.stride(0),
+            stride_dst_m=dst.stride(0),
+            ROW_CHUNKS=row_chunks,
+            BLOCK_D=block_d,
+        )
+        return dst
+
+    dst = torch.empty((num_rows, D), dtype=src.dtype, device=src.device)
+    s_list = src_starts.tolist()
+    d_list = dst_starts.tolist()
+    c_list = flat_counts.tolist()
+    for s_off, d_off, cnt in zip(s_list, d_list, c_list, strict=True):
+        if cnt > 0:
+            dst[d_off : d_off + cnt].copy_(src[s_off : s_off + cnt])
+    return dst
 
 
 def fused_combine_bwd_prep(

@@ -59,8 +59,10 @@ import torch.distributed as dist
 import torch.nn.functional as F
 
 from torchtitan.distributed.execution_plan.compiler.fused_moe_ops import (
+    compute_ep_block_permute_table,
     fused_combine_bwd_prep,
     fused_dispatch_gather_and_inv_order,
+    fused_ep_block_permute,
     fused_gated_act_bwd_with_act,
     fused_gated_act_fwd,
     fused_gather_sum_bwd,
@@ -69,7 +71,6 @@ from torchtitan.distributed.execution_plan.compiler.fused_moe_ops import (
 from torchtitan.distributed.execution_plan.parallel.ep_nccl import (
     _enqueue_a2a_on_comm_stream,
     _get_ep_comm_stream,
-    _get_local_id_grid,
     _get_pinned_split_buf,
 )
 
@@ -179,35 +180,13 @@ def _grouped_linear_bwd_weight(
 def _sort_received_tokens(
     recv_payload: torch.Tensor,
     recv_counts_per_rank: torch.Tensor,
-    total_recv: int,
-    ep_size: int,
-    experts_per_rank: int,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    if total_recv > 0:
-        local_id_grid = _get_local_id_grid(experts_per_rank, ep_size, recv_payload.device)
-        recv_local_experts = torch.repeat_interleave(
-            local_id_grid,
-            recv_counts_per_rank.reshape(-1),
-            output_size=total_recv,
-        )
-        local_sort_order = torch.argsort(recv_local_experts, stable=False)
-        routed_tokens = recv_payload.index_select(0, local_sort_order)
-    else:
-        local_sort_order = torch.empty(0, dtype=torch.long, device=recv_payload.device)
-        routed_tokens = recv_payload
-    tokens_per_local = recv_counts_per_rank.sum(dim=0).to(dtype=torch.int64)
-    return routed_tokens, tokens_per_local, local_sort_order
-
-
-def _unsort_tokens(
-    expert_outputs: torch.Tensor,
-    local_sort_order: torch.Tensor,
-) -> torch.Tensor:
-    if local_sort_order.numel() == 0:
-        return expert_outputs
-    unsorted = torch.empty_like(expert_outputs)
-    unsorted.index_copy_(0, local_sort_order, expert_outputs)
-    return unsorted
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Reorder received ``(rank, local_expert)`` blocks into ``(local_expert, rank)`` order."""
+    src_starts, dst_starts, flat_counts, tokens_per_local = compute_ep_block_permute_table(
+        recv_counts_per_rank
+    )
+    routed_tokens = fused_ep_block_permute(recv_payload, src_starts, dst_starts, flat_counts)
+    return routed_tokens, tokens_per_local, src_starts, dst_starts, flat_counts
 
 
 @dataclass(frozen=True, slots=True)
@@ -253,7 +232,9 @@ class _BwdSavedSlot:
     sorted_weights: torch.Tensor
     in_splits: list[int]
     out_splits: list[int]
-    local_sort_order: torch.Tensor
+    src_starts: torch.Tensor | None
+    dst_starts: torch.Tensor | None
+    flat_counts: torch.Tensor | None
     returned_unweighted: torch.Tensor
     routed_tokens: torch.Tensor
     gate_up: torch.Tensor
@@ -553,14 +534,12 @@ def _ep_experts_and_combine(
     if fwd.ep_size == 1:
         routed_tokens = fwd.recv_payload
         tokens_per_local = fwd.recv_counts_per_rank.reshape(-1)
-        local_sort_order = torch.empty(0, dtype=torch.long, device=routed_tokens.device)
+        src_starts = None
+        dst_starts = None
+        flat_counts = None
     else:
-        routed_tokens, tokens_per_local, local_sort_order = _sort_received_tokens(
-            fwd.recv_payload,
-            fwd.recv_counts_per_rank,
-            fwd.total_recv,
-            fwd.ep_size,
-            fwd.experts_per_rank,
+        routed_tokens, tokens_per_local, src_starts, dst_starts, flat_counts = (
+            _sort_received_tokens(fwd.recv_payload, fwd.recv_counts_per_rank)
         )
 
     offs = (
@@ -572,32 +551,24 @@ def _ep_experts_and_combine(
     act = fused_gated_act_fwd(gate_up, ctx.act_fn)
     expert_out = _grouped_linear_op(act, down_proj, tokens_per_local, offs=offs)
 
-    unsorted = _unsort_tokens(expert_out, local_sort_order)
+    if src_starts is not None and dst_starts is not None and flat_counts is not None:
+        unsorted = fused_ep_block_permute(expert_out, dst_starts, src_starts, flat_counts)
+    else:
+        unsorted = expert_out
     if fwd.ep_size > 1:
-        if unsorted.is_cuda:
-            comm_stream = _get_ep_comm_stream(unsorted.device)
-            returned, comb_done_ev = _enqueue_a2a_on_comm_stream(
-                unsorted,
-                fwd.in_splits,
-                fwd.out_splits,
-                ctx.ep_group,
-                comm_stream,
-            )
-            torch.cuda.current_stream(unsorted.device).wait_event(comb_done_ev)
-        else:
-            unsorted_c = unsorted.contiguous()
-            returned = torch.empty(
-                (sum(fwd.in_splits), unsorted_c.shape[-1]),
-                dtype=unsorted_c.dtype,
-                device=unsorted_c.device,
-            )
-            dist.all_to_all_single(
-                returned,
-                unsorted_c,
-                output_split_sizes=fwd.in_splits,
-                input_split_sizes=fwd.out_splits,
-                group=ctx.ep_group,
-            )
+        unsorted_c = unsorted.contiguous()
+        returned = torch.empty(
+            (sum(fwd.in_splits), unsorted_c.shape[-1]),
+            dtype=unsorted_c.dtype,
+            device=unsorted_c.device,
+        )
+        dist.all_to_all_single(
+            returned,
+            unsorted_c,
+            output_split_sizes=fwd.in_splits,
+            input_split_sizes=fwd.out_splits,
+            group=ctx.ep_group,
+        )
     else:
         returned = unsorted
 
@@ -619,7 +590,9 @@ def _ep_experts_and_combine(
                 sorted_weights=fwd.sorted_weights.detach(),
                 in_splits=fwd.in_splits,
                 out_splits=fwd.out_splits,
-                local_sort_order=local_sort_order,
+                src_starts=src_starts,
+                dst_starts=dst_starts,
+                flat_counts=flat_counts,
                 returned_unweighted=returned.detach(),
                 routed_tokens=routed_tokens.detach(),
                 gate_up=gate_up.detach(),
@@ -743,8 +716,17 @@ def _ep_experts_bwd_finish(
     if pending.comb_bwd_done_ev is not None:
         torch.cuda.current_stream(hidden_states.device).wait_event(pending.comb_bwd_done_ev)
 
-    if saved.local_sort_order.numel() > 0:
-        grad_expert_out = pending.grad_unsorted.index_select(0, saved.local_sort_order)
+    if (
+        saved.src_starts is not None
+        and saved.dst_starts is not None
+        and saved.flat_counts is not None
+    ):
+        grad_expert_out = fused_ep_block_permute(
+            pending.grad_unsorted,
+            saved.src_starts,
+            saved.dst_starts,
+            saved.flat_counts,
+        )
     else:
         grad_expert_out = pending.grad_unsorted
 
@@ -773,7 +755,19 @@ def _ep_experts_bwd_finish(
         act = None
         grad_routed = torch.zeros_like(saved.routed_tokens)
 
-    grad_recv = _unsort_tokens(grad_routed, saved.local_sort_order)
+    if (
+        saved.src_starts is not None
+        and saved.dst_starts is not None
+        and saved.flat_counts is not None
+    ):
+        grad_recv = fused_ep_block_permute(
+            grad_routed,
+            saved.dst_starts,
+            saved.src_starts,
+            saved.flat_counts,
+        )
+    else:
+        grad_recv = grad_routed
     del grad_routed
 
     # Launch inverse-dispatch AllToAll asynchronously on the EP comm stream so

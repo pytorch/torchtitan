@@ -42,7 +42,6 @@ Example
 False
 """
 
-import gc
 import time
 from collections.abc import Callable
 from contextlib import nullcontext
@@ -1146,32 +1145,23 @@ class ExecutionRuntime:
         hooks_ctx = pool.scoped_step() if pool is not None else nullcontext()
 
         t0 = time.perf_counter()
-        # Guard against uncoordinated per-rank Python cyclic GC pauses stalling distributed
-        # collectives (causing sibling ranks to spin in SendRecv/AllGather) during the hot step.
-        gc_was_enabled = gc.isenabled()
-        if gc_was_enabled:
-            gc.disable()
-        try:
-            with hooks_ctx:
-                self.sharding.begin_step()
-                host_dispatch_us, ops_dispatched, cg_replays = self.plan_module.execute_step(
-                    self.rank,
-                    stream_ptr,
-                    self._dispatch_op,
-                    bool(enable_cuda_graphs),
-                )
-                self._finalize_step_gradients()
+        with hooks_ctx:
+            self.sharding.begin_step()
+            host_dispatch_us, ops_dispatched, cg_replays = self.plan_module.execute_step(
+                self.rank,
+                stream_ptr,
+                self._dispatch_op,
+                bool(enable_cuda_graphs),
+            )
+            self._finalize_step_gradients()
 
-            if optimizer_step_fn is not None:
-                optimizer_step_fn()
-            if self.materialized.cpu_state_offload.slots:
-                self.materialized.cpu_state_offload.step_cpu_optimizers()
+        if optimizer_step_fn is not None:
+            optimizer_step_fn()
+        if self.materialized.cpu_state_offload.slots:
+            self.materialized.cpu_state_offload.step_cpu_optimizers()
 
-            if sync_step_boundary and self.device.type == "cuda":
-                torch.cuda.synchronize(self.device)
-        finally:
-            if gc_was_enabled:
-                gc.enable()
+        if sync_step_boundary and self.device.type == "cuda":
+            torch.cuda.synchronize(self.device)
         step_time_us = (time.perf_counter() - t0) * 1e6
         if sync_step_boundary:
             self.drifted = self.drift_monitor.observe(step_time_us)
