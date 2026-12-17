@@ -53,6 +53,7 @@ from typing import Any
 import torch
 import torch.distributed as dist
 from torch._utils import _flatten_dense_tensors, _unflatten_dense_tensors
+from torch.distributed.fsdp._fully_shard._fsdp_param_group import FSDPParamGroup
 
 from torchtitan.distributed.execution_plan.capture import CapturedModelGraph
 from torchtitan.distributed.execution_plan.compiler.aot_blocks import SplitBackwardContext
@@ -87,6 +88,27 @@ _COMM_HOST_D2H = 6
 _COMM_HOST_H2D = 7
 _COMM_PEER_SEND = 8
 _COMM_PEER_RELOAD = 9
+
+
+def _fsdp_async_prefetch(fsdp_mod: Any, pass_type: str) -> None:
+    """Launch FSDP2 AllGather asynchronously on FSDP2's high-priority `all_gather_stream`.
+
+    Calling `FSDPModule.unshard(async_op=True)` directly routes the AllGather onto the
+    caller's current compute stream in PyTorch FSDP2 (`get_all_gather_streams` only returns
+    `all_gather_stream` when `async_op=False` under `TrainingState.FORWARD`/`PRE_BACKWARD`).
+    Dispatching through `FSDPParamGroup._prefetch_unshard` uses FSDP2's native dedicated
+    high-priority prefetch streams for true 3-way AG/RS/compute overlap.
+    """
+    get_state = getattr(fsdp_mod, "_get_fsdp_state", None)
+    if get_state is not None:
+        st = get_state()
+        groups = getattr(st, "_fsdp_param_groups", None) if st is not None else None
+        if groups:
+            for pg in groups:
+                FSDPParamGroup._prefetch_unshard(pg, pass_type)
+            return
+    if hasattr(fsdp_mod, "unshard"):
+        fsdp_mod.unshard(async_op=True)
 
 
 class ClusterOomError(RuntimeError):
@@ -189,8 +211,8 @@ class ExecutionRuntime:
         self._defer_bw: bool = has_pipeline_stages and bool(
             compiled_plan_dict["plan"]["schedule"].get("defer_backward_weight", False)
         )
-        self._prefetch_before_op: dict[int, list[int]] = self._build_prefetch_schedule(
-            compiled_plan_dict["timeline"]
+        self._prefetch_before_op: dict[int, list[tuple[int, str]]] = (
+            self._build_prefetch_schedule(compiled_plan_dict["timeline"])
         )
         self._last_bwd_op_for_state: dict[int, int] = self._build_last_bwd_op_for_state(
             compiled_plan_dict["timeline"]
@@ -228,7 +250,7 @@ class ExecutionRuntime:
         self._pending_ddp_works: list[
             tuple[Any, torch.Tensor | None, list[torch.Tensor], float]
         ] = []
-        self._pending_fsdp_finalize: list[tuple[Any, ...]] = []
+        self._pending_fsdp_finalize: dict[int, tuple[Any, ...]] = {}
         self._pending_p2p_sends: list[tuple[Any, torch.Tensor]] = []
         self._pending_p2p_recvs: dict[
             tuple[int | str, int],
@@ -316,8 +338,8 @@ class ExecutionRuntime:
     def _build_prefetch_schedule(
         self,
         timeline: list[dict[str, Any]],
-    ) -> dict[int, list[int]]:
-        """Precompute lookahead state prefetch triggers honoring each state's `prefetch_distance`."""
+    ) -> dict[int, list[tuple[int, str]]]:
+        """Precompute lookahead `(state_id, pass_type)` prefetch triggers honoring `prefetch_distance`."""
         rank_ops: list[tuple[int, int | None, str]] = []
         for op in timeline:
             kind_dict = op.get("kind")
@@ -327,14 +349,22 @@ class ExecutionRuntime:
                 continue
             uid = int(kind_dict["ExecUnit"]["unit_id"])
             unit = self._unit_by_id[uid]
-            if unit.kind == "BackwardWeight" and not self._defer_bw:
-                continue
+            if unit.kind == "BackwardWeight":
+                st_h = (
+                    self.materialized.state_handles.get(unit.state_id)
+                    if unit.state_id is not None
+                    else None
+                )
+                is_fsdp_wrapped = st_h is not None and (
+                    st_h.fsdp_module is not None or bool(st_h.extra_fsdp_modules)
+                )
+                if (not self._defer_bw) or is_fsdp_wrapped:
+                    continue
             rank_ops.append((int(op["op_id"]), unit.state_id, unit.kind))
 
         stateful_indices = [idx for idx, (_, sid, _) in enumerate(rank_ops) if sid is not None]
-        schedule: dict[int, list[int]] = {}
+        schedule: dict[int, list[tuple[int, str]]] = {}
         last_use_pos: dict[int, int] = {}
-        last_use_kind: dict[int, str] = {}
 
         for pos_i, op_idx in enumerate(stateful_indices):
             _, sid, ukind = rank_ops[op_idx]
@@ -352,7 +382,6 @@ class ExecutionRuntime:
                 )
             ):
                 prev_pos = last_use_pos.get(sid)
-                prev_kind = last_use_kind.get(sid)
                 has_fsdp = handle.fsdp_module is not None or bool(handle.extra_fsdp_modules)
                 already_unsharded = (
                     has_fsdp
@@ -366,11 +395,15 @@ class ExecutionRuntime:
                         target_pos = max(target_pos, prev_pos + 1)
                     if target_pos < pos_i:
                         trigger_op_id = rank_ops[stateful_indices[target_pos]][0]
+                        pass_type = (
+                            "backward"
+                            if ukind in ("BackwardInput", "BackwardWeight", "BackwardCombined")
+                            else "forward"
+                        )
                         bucket = schedule.setdefault(trigger_op_id, [])
-                        if sid not in bucket:
-                            bucket.append(sid)
+                        if all(existing_sid != sid for existing_sid, _ in bucket):
+                            bucket.append((sid, pass_type))
             last_use_pos[sid] = pos_i
-            last_use_kind[sid] = ukind
 
         return schedule
 
@@ -527,16 +560,16 @@ class ExecutionRuntime:
             self._values.pop(key, None)
 
     def _trigger_lookahead_prefetch(self, op_id: int) -> None:
-        for future_sid in self._prefetch_before_op.get(op_id, ()):
+        for future_sid, pass_type in self._prefetch_before_op.get(op_id, ()):
             handle = self.materialized.state_handles.get(future_sid)
             if handle is None or not handle.is_local_rank_member:
                 continue
             if handle.fsdp_module is not None or handle.extra_fsdp_modules:
-                if handle.fsdp_module is not None and hasattr(handle.fsdp_module, "unshard"):
-                    handle.fsdp_module.unshard(async_op=True)
+                self._finalize_pending_fsdp_state(future_sid)
+                if handle.fsdp_module is not None:
+                    _fsdp_async_prefetch(handle.fsdp_module, pass_type)
                 for extra_mod in handle.extra_fsdp_modules:
-                    if hasattr(extra_mod, "unshard"):
-                        extra_mod.unshard(async_op=True)
+                    _fsdp_async_prefetch(extra_mod, pass_type)
             elif future_sid in self.materialized.cpu_state_offload.slots:
                 self.materialized.cpu_state_offload.prefetch_to_gpu_async(future_sid)
 
@@ -580,8 +613,10 @@ class ExecutionRuntime:
         kind = unit.kind
         if kind in ("Forward", "Glue"):
             runner = self.materialized.unit_runners[unit_id]
-            if unit.state_id is not None and unit.state_id in self.materialized.cpu_state_offload.slots:
-                self.materialized.cpu_state_offload.wait_gpu_ready(unit.state_id)
+            if unit.state_id is not None:
+                self._finalize_pending_fsdp_state(unit.state_id)
+                if unit.state_id in self.materialized.cpu_state_offload.slots:
+                    self.materialized.cpu_state_offload.wait_gpu_ready(unit.state_id)
             self._sync_tied_state_params(unit.state_id)
             for vid in unit.inputs:
                 self._wait_p2p_key((vid, mb))
@@ -684,44 +719,64 @@ class ExecutionRuntime:
                             and len(st_handle.fqns) <= 1
                         )
                     )
-                    fsdp_needs_finalize = sync_now or reshard_bwd
+                    fsdp_needs_finalize = sync_now
+                    restore_reshard_fwd = (
+                        runner.remat_mode == "full"
+                        and bool(st_handle.residency.reshard_after_forward)
+                        and len(st_handle.fqns) <= 1
+                    )
                     for fmod in fsdp_mods_for_bwd:
                         if hasattr(fmod, "set_requires_gradient_sync"):
                             fmod.set_requires_gradient_sync(sync_now)
+                        if restore_reshard_fwd and hasattr(fmod, "set_reshard_after_forward"):
+                            # Prevent full-recompute forward inside backward from resharding
+                            # prefetched parameters before `torch.autograd.grad` consumes them.
+                            fmod.set_reshard_after_forward(False)
                         if hasattr(fmod, "set_reshard_after_backward"):
                             fmod.set_reshard_after_backward(reshard_bwd)
                         if hasattr(fmod, "set_is_last_backward"):
                             fmod.set_is_last_backward(False)
                 else:
                     self._sync_tied_state_params(unit.state_id)
+                    restore_reshard_fwd = False
+            else:
+                restore_reshard_fwd = False
+        else:
+            restore_reshard_fwd = False
 
-        if kind == "BackwardInput":
-            if (not self._defer_bw) or bool(fsdp_mods_for_bwd):
-                # Non-zero-bubble schedule or FSDP2-wrapped block (whose one-shot unshard/post-backward
-                # hooks require a single autograd pass): fuse B_x + B_w cleanly.
+        try:
+            if kind == "BackwardInput":
+                if (not self._defer_bw) or bool(fsdp_mods_for_bwd):
+                    # Non-zero-bubble schedule or FSDP2-wrapped block (whose one-shot unshard/post-backward
+                    # hooks require a single autograd pass): fuse B_x + B_w cleanly.
+                    grad_inputs = runner.run_backward_combined(ctx, go_tuple)
+                    self._store_grad_inputs(unit, fwd_unit, mb, grad_inputs)
+                    self._bwd_ctxs.pop((paired_fwd, mb), None)
+                    self._fused_bw_done.add((paired_fwd, mb))
+                else:
+                    grad_inputs = runner.run_backward_input(ctx, go_tuple)
+                    self._store_grad_inputs(unit, fwd_unit, mb, grad_inputs)
+                    # Save grad_outputs for deferred BackwardWeight execution.
+                    for out_vid, g in zip(fwd_unit.outputs, go_tuple, strict=True):
+                        self._values[(f"saved_go_{paired_fwd}_{out_vid}", mb)] = g
+            elif kind == "BackwardWeight":
+                saved_go = tuple(
+                    self._values.pop((f"saved_go_{paired_fwd}_{out_vid}", mb), go_tuple[idx])
+                    for idx, out_vid in enumerate(fwd_unit.outputs)
+                )
+                runner.run_backward_weight(ctx, saved_go)
+                self._bwd_ctxs.pop((paired_fwd, mb), None)
+            elif kind == "BackwardCombined":
                 grad_inputs = runner.run_backward_combined(ctx, go_tuple)
                 self._store_grad_inputs(unit, fwd_unit, mb, grad_inputs)
                 self._bwd_ctxs.pop((paired_fwd, mb), None)
-                self._fused_bw_done.add((paired_fwd, mb))
             else:
-                grad_inputs = runner.run_backward_input(ctx, go_tuple)
-                self._store_grad_inputs(unit, fwd_unit, mb, grad_inputs)
-                # Save grad_outputs for deferred BackwardWeight execution.
-                for out_vid, g in zip(fwd_unit.outputs, go_tuple, strict=True):
-                    self._values[(f"saved_go_{paired_fwd}_{out_vid}", mb)] = g
-        elif kind == "BackwardWeight":
-            saved_go = tuple(
-                self._values.pop((f"saved_go_{paired_fwd}_{out_vid}", mb), go_tuple[idx])
-                for idx, out_vid in enumerate(fwd_unit.outputs)
-            )
-            runner.run_backward_weight(ctx, saved_go)
-            self._bwd_ctxs.pop((paired_fwd, mb), None)
-        elif kind == "BackwardCombined":
-            grad_inputs = runner.run_backward_combined(ctx, go_tuple)
-            self._store_grad_inputs(unit, fwd_unit, mb, grad_inputs)
-            self._bwd_ctxs.pop((paired_fwd, mb), None)
-        else:
-            raise ValueError(f"Unsupported ExecUnitKind {kind!r} for unit {unit_id}.")
+                raise ValueError(f"Unsupported ExecUnitKind {kind!r} for unit {unit_id}.")
+        finally:
+            if restore_reshard_fwd:
+                for fmod in fsdp_mods_for_bwd:
+                    if hasattr(fmod, "set_reshard_after_forward"):
+                        fmod.set_reshard_after_forward(True)
 
         bwd_done = (
             kind in ("BackwardCombined", "BackwardWeight")
@@ -730,14 +785,11 @@ class ExecutionRuntime:
                 and ((not self._defer_bw) or bool(fsdp_mods_for_bwd))
             )
         )
-        if bwd_done and fsdp_mods_for_bwd and fsdp_needs_finalize:
-            self._pending_fsdp_finalize.append(tuple(fsdp_mods_for_bwd))
-            # Sliding window of 2 in-flight layers keeps full-duplex ReduceScatter overlap
-            # with backward compute (including 2D EP x FSDP2 layers with multiple FSDP
-            # submodules) while bounding transient RS buffer memory to O(2 layers).
-            while len(self._pending_fsdp_finalize) > 2:
-                for fmod in self._pending_fsdp_finalize.pop(0):
-                    self._finalize_one_fsdp_module(fmod)
+        if bwd_done and fsdp_mods_for_bwd and fsdp_needs_finalize and unit.state_id is not None:
+            # Defer `_root_post_backward_final_callback()` until this state is next entered
+            # (on the following microbatch) or at end-of-step so ReduceScatter and AllGather
+            # overlap uninterrupted across the entire backward pass without mid-backward stalls.
+            self._pending_fsdp_finalize[unit.state_id] = tuple(fsdp_mods_for_bwd)
         if bwd_done and unit.state_id is not None:
             st_handle = self.materialized.state_handles.get(unit.state_id)
             if unit.state_id in self.materialized.cpu_state_offload.slots:
@@ -919,12 +971,10 @@ class ExecutionRuntime:
                 if (
                     comm_kind_id == _COMM_ALL_GATHER
                     and handle.residency.prefetch_distance == 0
-                    and hasattr(handle.fsdp_module, "unshard")
                 ):
-                    handle.fsdp_module.unshard(async_op=True)
+                    _fsdp_async_prefetch(handle.fsdp_module, "forward")
                     for extra_mod in handle.extra_fsdp_modules:
-                        if hasattr(extra_mod, "unshard"):
-                            extra_mod.unshard(async_op=True)
+                        _fsdp_async_prefetch(extra_mod, "forward")
             elif handle.kind == "ddp" and comm_kind_id == _COMM_ALL_REDUCE:
                 op_dict = self._timeline_by_op_id[op_id]
                 mb = microbatch if microbatch >= 0 else self._infer_comm_microbatch(op_dict)
@@ -1115,6 +1165,14 @@ class ExecutionRuntime:
             for vid, tensor in zip(self._aux_vids, mb_inputs, strict=True):
                 self._values[(vid, mb_idx)] = tensor.to(device=self.device, non_blocking=True)
 
+    def _finalize_pending_fsdp_state(self, state_id: int | None) -> None:
+        if state_id is None:
+            return
+        mods = self._pending_fsdp_finalize.pop(state_id, None)
+        if mods is not None:
+            for fmod in mods:
+                self._finalize_one_fsdp_module(fmod)
+
     def _finalize_one_fsdp_module(self, fsdp_mod: Any) -> None:
         if hasattr(fsdp_mod, "_get_fsdp_state"):
             fsdp_state = fsdp_mod._get_fsdp_state()
@@ -1129,10 +1187,11 @@ class ExecutionRuntime:
         for pending_key in list(self._pending_p2p_recvs.keys()):
             self._wait_p2p_key(pending_key)
 
-        # Drain remaining sliding-window async FSDP2 ReduceScatter operations before optimizer.step().
-        while self._pending_fsdp_finalize:
-            for fmod in self._pending_fsdp_finalize.pop(0):
+        # Drain remaining async FSDP2 ReduceScatter operations before optimizer.step().
+        for mods in self._pending_fsdp_finalize.values():
+            for fmod in mods:
                 self._finalize_one_fsdp_module(fmod)
+        self._pending_fsdp_finalize.clear()
 
         # Reduce remaining DDP gradients and coalesce minority-dtype replicated params (e.g. FP32
         # SSM/DeltaNet A_log/dt_bias excluded from BF16 FSDP2 param groups) across all layers

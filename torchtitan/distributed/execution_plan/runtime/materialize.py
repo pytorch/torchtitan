@@ -863,6 +863,78 @@ def _sac_policy_fn(mode: str) -> Callable[[Any, Any, Any, Any], CheckpointPolicy
     return _policy
 
 
+def _unify_fsdp_comm_contexts(
+    state_handles: dict[int, MaterializedStateHandle],
+    device: torch.device,
+) -> None:
+    """Bind all local FSDP2 modules onto a single shared `FSDPCommContext`.
+
+    Wrapping each block independently with `fully_shard` gives each block its own
+    `_state_ctx` (required for per-op backward scheduling) while otherwise creating
+    four distinct CUDA streams per block (`4 * L` streams). Sharing one `FSDPCommContext`
+    across all local FSDP2 states keeps total comm streams O(1) (4 high-priority streams
+    total), enables true cross-layer `all_gather_stream` / `reduce_scatter_stream`
+    pipelining, and registers every FSDP2 comm stream once with the unified memory pool.
+    """
+    if device.type != "cuda":
+        return
+    fsdp_states: list[Any] = []
+    seen_state_ids: set[int] = set()
+    for handle in state_handles.values():
+        if not handle.is_local_rank_member:
+            continue
+        mods: list[Any] = []
+        if handle.fsdp_module is not None:
+            mods.append(handle.fsdp_module)
+        mods.extend(handle.extra_fsdp_modules)
+        for mod in mods:
+            get_state = getattr(mod, "_get_fsdp_state", None)
+            if get_state is None:
+                continue
+            st = get_state()
+            if st is None or id(st) in seen_state_ids:
+                continue
+            seen_state_ids.add(id(st))
+            fsdp_states.append(st)
+    if not fsdp_states:
+        return
+
+    first = fsdp_states[0]
+    if hasattr(first, "_lazy_init"):
+        first._lazy_init()
+    shared_comm_ctx = getattr(first, "_comm_ctx", None)
+    if shared_comm_ctx is None:
+        return
+
+    for attr in (
+        "all_gather_copy_in_stream",
+        "all_gather_stream",
+        "reduce_scatter_stream",
+        "all_reduce_stream",
+    ):
+        stream = getattr(shared_comm_ctx, attr, None)
+        if isinstance(stream, torch.cuda.Stream):
+            register_unified_pool_stream(device, stream)
+
+    if len(fsdp_states) <= 1:
+        return
+
+    # Neutralize `lazy_init` on the already-initialized shared comm context while running
+    # `_lazy_init()` on remaining states so zero duplicate CUDA streams are allocated.
+    orig_lazy_init = shared_comm_ctx.lazy_init
+    try:
+        shared_comm_ctx.lazy_init = lambda _dev: None  # type: ignore[method-assign]
+        for st in fsdp_states[1:]:
+            st._comm_ctx = shared_comm_ctx
+            if hasattr(st, "_lazy_init"):
+                st._lazy_init()
+            st._comm_ctx = shared_comm_ctx
+            for pg in getattr(st, "_fsdp_param_groups", ()):
+                pg.comm_ctx = shared_comm_ctx
+    finally:
+        shared_comm_ctx.lazy_init = orig_lazy_init
+
+
 def materialize_plan(
     *,
     captured: CapturedModelGraph,
@@ -964,7 +1036,6 @@ def materialize_plan(
                 residency.shard_axes = [*residency.shard_axes, "ep"]
         is_fsdp_sharded = (
             not residency.cpu_offload
-            and residency.shard_group_size > 1
             and len(residency.devices) > 1
             and "dp_shard" in residency.shard_axes
         )
@@ -1063,12 +1134,27 @@ def materialize_plan(
             and not is_non_exportable
             and not isinstance(step.module, FSDPModule)
         )
+        # Always apply Selective Activation Checkpointing (`checkpoint_wrapper`) *inside*
+        # `torch.compile` rather than wrapping `activation_checkpoint` around an already-compiled
+        # block (whose graph breaks otherwise collide with AOTAutograd view-meta recomputation).
+        runner_module = step.module
+        if (not use_aot_split_compile) and remat_mode in ("attn_only", "ffn_only"):
+            policy_fn = _sac_policy_fn(remat_mode)
+            runner_module = checkpoint_wrapper(
+                step.module,
+                preserve_rng_state=False,
+                context_fn=lambda p=policy_fn: create_selective_checkpoint_contexts(
+                    p,
+                    allow_cache_entry_mutation=True,
+                ),
+            )
+            remat_mode = "none"
         compiled_fn = (
-            step.module
+            runner_module
             if use_aot_split_compile
             else block_compiler.compile_block(
                 step.fqn,
-                step.module,
+                runner_module,
                 compile_mode,
                 non_exportable=is_non_exportable,
             )
@@ -1079,7 +1165,7 @@ def materialize_plan(
             else None
         )
         unit_runners[step.step_idx] = SplitBlockRunner(
-            step.module,
+            runner_module,
             remat_mode=remat_mode,
             compile_mode=compile_mode if not is_non_exportable else "ExplicitPythonOp",
             compiled_callable=compiled_fn,
@@ -1119,6 +1205,10 @@ def materialize_plan(
             pg = mesh_cache.get_group(devs)
             if rank in devs and pg is not None:
                 edge_redistributors[vid] = build_edge_redistributor(src_l, dst_l, pg)
+
+    # 3c. Unify all local FSDP2 modules onto a single shared high-priority `FSDPCommContext`
+    # (4 shared CUDA streams total instead of `4 * L`) and register them with the unified pool.
+    _unify_fsdp_comm_contexts(state_handles, device)
 
     # 4. Attach to the process-global single static GPU memory pool (auto-installing when
     # CUDA has not yet initialized its default allocator, and never creating a second side-pool).
