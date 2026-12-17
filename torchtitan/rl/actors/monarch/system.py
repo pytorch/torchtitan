@@ -21,6 +21,7 @@ from monarch.actor import ProcMesh
 
 from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.observability import structured_logger as sl
+from torchtitan.rl.actors.monarch.errors import is_generator_unavailable
 from torchtitan.rl.actors.monarch.provisioning import (
     compute_generator_world_size,
     compute_trainer_world_size,
@@ -315,6 +316,9 @@ class MonarchActorSystem(ActorSystem):
                 for generator_index, generator in enumerate(self._generators)
             )
         )
+
+    # The function itself, not a wrapper, so a shipped `GenerateFn` pickles a reference to errors.py.
+    is_generator_unavailable = staticmethod(is_generator_unavailable)
 
     def _generator_label(self, index: int) -> str:
         """How logs name generator ``index``: its actor name and rank 0's host."""

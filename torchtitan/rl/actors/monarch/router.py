@@ -43,6 +43,10 @@ class _InterGeneratorRouterActorEndpoints:
         super().release_reservation(request_id)
 
     @concurrent_endpoint
+    async def mark_failed(self, request_id: str, *, error: BaseException) -> None:
+        super().mark_failed(request_id, error=error)
+
+    @concurrent_endpoint
     async def generator_health(self) -> list[GeneratorHealth]:
         return super().generator_health()
 

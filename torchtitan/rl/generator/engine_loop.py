@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import concurrent.futures
 import enum
+import functools
 import gc
 import logging
 import threading
@@ -36,6 +37,10 @@ _T = TypeVar("_T")
 def _deadline_s(timeout_s: float | None) -> float | None:
     """`timeout_s` from now on the monotonic clock, or None for no deadline."""
     return None if timeout_s is None else time.monotonic() + timeout_s
+
+
+class GeneratorUnavailableError(RuntimeError):
+    """This generator's engine loop failed, so the generator serves no more calls."""
 
 
 class EngineLoopThread:
@@ -273,7 +278,10 @@ class EngineLoop:
         the loop quit, and later calls raise.
         """
         if self._rank == 0:
-            self._queue.close(CloseMessage(), reason="generator is closed")
+            self._queue.close(
+                CloseMessage(),
+                error_factory=functools.partial(RuntimeError, "generator is closed"),
+            )
 
         if self._future is None:
             # The loop never started (or an earlier `close` already awaited it), so release here, on
@@ -294,7 +302,7 @@ class EngineLoop:
         """Guard for the rank-0-only calls"""
         assert self._rank == 0, f"{endpoint_name} must be routed to rank 0 only"
         if self._queue.closed:
-            raise RuntimeError(f"generator is closed; cannot call {endpoint_name}")
+            raise self._queue.closed_error()
         if self._future is None:
             raise RuntimeError(
                 "engine loop not started; call start_engine_loop on all ranks "
@@ -444,17 +452,24 @@ class EngineLoop:
         except Exception as exc:
             logger.exception("engine loop crashed; failing all outstanding replies")
             if self._rank == 0:
-                self._request_dispatcher.fail_outstanding_generations(exc)
+                # Pickling drops `__cause__`, so the message names the crash for the caller.
+                error_factory = functools.partial(
+                    GeneratorUnavailableError,
+                    f"generator's engine loop crashed: {exc!r}",
+                )
+                self._request_dispatcher.fail_outstanding_generations(error_factory())
                 _fail_loads(pending_load_messages, exc)
-                await self._rank0_close_and_fail_queue(exc)
+                await self._rank0_close_and_fail_queue(error_factory)
             raise
         finally:
             await self._release_resources()
 
-    async def _rank0_close_and_fail_queue(self, exc: Exception) -> None:
-        """RANK 0: after the loop crashed, close the queue so later calls raise, and fail the
-        replies of the calls still on it."""
-        self._queue.close(CloseMessage(), reason="engine loop crashed")
+    async def _rank0_close_and_fail_queue(
+        self, error_factory: Callable[[], GeneratorUnavailableError]
+    ) -> None:
+        """RANK 0: after the loop crashed, close the queue with `error_factory` if open and fail queued and later
+        calls with the queue's error."""
+        self._queue.close(CloseMessage(), error_factory=error_factory)
         # Puts that beat the close have scheduled their enqueue ahead of this task's next step.
         await asyncio.sleep(0)
         while not self._queue.empty():
@@ -465,13 +480,16 @@ class EngineLoop:
             ):
                 continue
             if message.reply.set_running_or_notify_cancel():
-                message.reply.set_exception(exc)
+                message.reply.set_exception(self._queue.closed_error())
 
     def _rank0_result_drain_failed(self, exc: Exception) -> None:
         """Wake the engine loop and make it fail with a result-drain error."""
         assert self._rank == 0
         self._queue.close(
-            ResultDrainFailureMessage(exc=exc), reason="result drain failed"
+            ResultDrainFailureMessage(exc=exc),
+            error_factory=functools.partial(
+                GeneratorUnavailableError, f"generator's result drain failed: {exc!r}"
+            ),
         )
 
     async def _decide_next_action(
@@ -694,7 +712,7 @@ EngineLoopMessage = (
 class EngineLoopQueue:
     """Rank 0's queue of `EngineLoopMessage`s for the engine loop.
 
-    `put`, `close` and `closed` may run on any thread. The other methods must run on `event_loop`,
+    `put`, `close`, `closed`, and `closed_error` may run on any thread. The other methods must run on `event_loop`,
     which owns the queue.
 
     Args:
@@ -704,30 +722,41 @@ class EngineLoopQueue:
     def __init__(self, event_loop: asyncio.AbstractEventLoop) -> None:
         self._event_loop = event_loop
         self._queue: asyncio.Queue[EngineLoopMessage] = asyncio.Queue()
-        self._closed_reason: str | None = None
+        # The function `close` gave, which builds the error each later put raises.
+        self._closed_error_factory: Callable[[], RuntimeError] | None = None
         # Orders each put against `close`, so that no message can land behind the last one.
         self._lock = threading.Lock()
 
     @property
     def closed(self) -> bool:
         """Whether `close` has been called."""
-        return self._closed_reason is not None
+        return self._closed_error_factory is not None
+
+    def closed_error(self) -> RuntimeError:
+        """A new error from `close`'s `error_factory`, since each raise of one instance adds to its traceback."""
+        assert self._closed_error_factory is not None, "the queue is not closed"
+        return self._closed_error_factory()
 
     def put(self, message: EngineLoopMessage) -> None:
         """Enqueue `message`; it lands on the next iteration of `event_loop`. Raises once closed."""
         with self._lock:
-            if self._closed_reason is not None:
-                raise RuntimeError(self._closed_reason)
+            if self._closed_error_factory is not None:
+                raise self.closed_error()
             # asyncio.Queue is not thread-safe, so hand the put to the loop that owns it.
             self._event_loop.call_soon_threadsafe(self._queue.put_nowait, message)
 
-    def close(self, last_message: EngineLoopMessage, reason: str) -> None:
-        """Queue `last_message` behind every message already put; later puts raise `RuntimeError(reason)`.
+    def close(
+        self,
+        last_message: EngineLoopMessage,
+        *,
+        error_factory: Callable[[], RuntimeError],
+    ) -> None:
+        """Queue `last_message` behind every message already put. Each later put raises `error_factory()`.
         No-op once closed."""
         with self._lock:
-            if self._closed_reason is not None:
+            if self._closed_error_factory is not None:
                 return
-            self._closed_reason = reason
+            self._closed_error_factory = error_factory
             self._event_loop.call_soon_threadsafe(self._queue.put_nowait, last_message)
 
     async def get(self) -> EngineLoopMessage:

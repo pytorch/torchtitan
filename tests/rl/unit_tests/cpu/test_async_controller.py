@@ -1186,13 +1186,24 @@ def test_validation_schedule(
     ] == logged
 
 
-def _generate_fn(*, reserve, release) -> GenerateFn:
+class _GeneratorGone(Exception):
+    """Stands in for the errors the actor system says mean a gone generator."""
+
+
+_ACTOR_SYSTEM = SimpleNamespace(
+    is_generator_unavailable=lambda error: isinstance(error, _GeneratorGone)
+)
+
+
+def _generate_fn(*, reserve, release, mark_failed=None) -> GenerateFn:
     """The controller's `GenerateFn` over stand-in router calls."""
     controller = object.__new__(Controller)
     controller.generator_router = SimpleNamespace(
         reserve=SimpleNamespace(call_one=reserve),
+        mark_failed=SimpleNamespace(call_one=mark_failed),
         release_reservation=SimpleNamespace(broadcast=release),
     )
+    controller.actor_system = _ACTOR_SYSTEM
     return controller._make_generate_fn()
 
 
@@ -1250,7 +1261,12 @@ def test_a_turn_cancelled_while_its_reserve_is_in_flight_still_releases() -> Non
         # The reply never arrives.
         await asyncio.Event().wait()
 
-    generate = _generate_fn(reserve=reserve, release=router.release_reservation)
+    async def mark_failed(request_id: str, *, error: BaseException) -> None:
+        router.mark_failed(request_id, error=error)
+
+    generate = _generate_fn(
+        reserve=reserve, release=router.release_reservation, mark_failed=mark_failed
+    )
 
     async def run() -> None:
         turn = asyncio.create_task(
@@ -1381,6 +1397,7 @@ def test_validate_rolls_out_each_prompt_n_times(
     controller.generator_router = SimpleNamespace(
         release_groups=SimpleNamespace(call_one=AsyncMock())
     )
+    controller.actor_system = _ACTOR_SYSTEM
     controller.rollout_recorder = SimpleNamespace(record=lambda **kwargs: None)
     run_group_rollouts = AsyncMock(
         side_effect=[
@@ -1691,3 +1708,109 @@ def test_run_with_fault_tolerance_stops_a_failed_generator_and_keeps_training(
     )
 
     assert stops == [0]
+
+
+_GONE = _GeneratorGone("engine loop crashed")
+_REJECTED = ValueError("prompt too long")
+_STOPPED, _KILLED = _GeneratorGone("stopped"), _GeneratorGone("killed")
+
+
+@pytest.mark.parametrize(
+    "errors, events",
+    [
+        (
+            (_GONE, None),
+            [
+                ("reserve", "r0"),
+                ("mark_failed", "r0", _GONE),
+                ("release", "r0"),
+                ("reserve", "r0/rerun"),
+                ("release", "r0/rerun"),
+            ],
+        ),
+        ((_REJECTED,), [("reserve", "r0"), ("release", "r0")]),
+        (
+            (_STOPPED, _KILLED),
+            [
+                ("reserve", "r0"),
+                ("mark_failed", "r0", _STOPPED),
+                ("release", "r0"),
+                ("reserve", "r0/rerun"),
+                ("mark_failed", "r0/rerun", _KILLED),
+                ("release", "r0/rerun"),
+            ],
+        ),
+    ],
+    ids=["generator_gone", "request_error", "rerun_fails_too"],
+)
+def test_generate_fn_reruns_a_turn_once_when_its_generator_is_gone(
+    errors, events
+) -> None:
+    """A gone generator is marked failed before release, the rerun keeps the request id, and a second failure raises."""
+    recorded: list[tuple] = []
+    attempts = iter(errors)
+    completion = SimpleNamespace(request_id="r0")
+
+    async def generate(*args, **kwargs):
+        assert kwargs["request_id"] == "r0"
+        error = next(attempts)
+        if error is None:
+            return completion
+        raise error
+
+    async def reserve(request_id: str, *, routing_session_id: str | None):
+        recorded.append(("reserve", request_id))
+        return SimpleNamespace(generate=SimpleNamespace(call_one=generate))
+
+    async def mark_failed(request_id: str, *, error: BaseException) -> None:
+        recorded.append(("mark_failed", request_id, error))
+
+    def release(request_id: str) -> None:
+        recorded.append(("release", request_id))
+
+    turn = _generate_fn(reserve=reserve, release=release, mark_failed=mark_failed)(
+        Prompt(token_ids=[1, 2]),
+        request_id="r0",
+        group_id=0,
+        routing_session_id="s0",
+        sampling_config=RequestSampling(
+            stop_token_ids=[], num_topk_logprobs=0, seed=None
+        ),
+    )
+
+    if errors[-1] is None:
+        assert asyncio.run(turn) is completion
+    else:
+        with pytest.raises(type(errors[-1])) as excinfo:
+            asyncio.run(turn)
+        assert excinfo.value is errors[-1]
+    assert recorded == events
+
+
+def test_a_failed_reserve_raises_with_no_rerun() -> None:
+    """A reserve that fails, even with an error of a gone process such as the router's, raises with no rerun or mark."""
+    recorded: list[tuple] = []
+
+    async def reserve(request_id: str, *, routing_session_id: str | None):
+        recorded.append(("reserve", request_id))
+        raise _GONE
+
+    async def mark_failed(request_id: str, *, error: BaseException) -> None:
+        recorded.append(("mark_failed", request_id, error))
+
+    def release(request_id: str) -> None:
+        recorded.append(("release", request_id))
+
+    turn = _generate_fn(reserve=reserve, release=release, mark_failed=mark_failed)(
+        Prompt(token_ids=[1, 2]),
+        request_id="r0",
+        group_id=0,
+        sampling_config=RequestSampling(
+            stop_token_ids=[], num_topk_logprobs=0, seed=None
+        ),
+    )
+
+    with pytest.raises(_GeneratorGone) as excinfo:
+        asyncio.run(turn)
+    assert excinfo.value is _GONE
+    assert recorded == [("reserve", "r0"), ("release", "r0")]
