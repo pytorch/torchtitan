@@ -405,22 +405,27 @@ def is_3d_gated_experts_module(mod: nn.Module) -> bool:
 
 
 class LocalGrouped3dExpertsShard(nn.Module):
-    """Single-rank `1 / ep_size` local 3D grouped-GEMM shard for empirical EP block probing.
+    """Vectorized local 3D `torch._grouped_mm` module for both `ep == 1` execution and EP probing.
 
-    Measures exact local fused `torch._grouped_mm` compute and HBM footprint of `E / ep_size`
-    experts without materializing all `E` experts or double-counting collective `AllToAll`.
+    Replaces slow per-expert Python loops (`for expert_idx in expert_hit:`) with two fused
+    `torch._grouped_mm` Tensor-Core kernels plus 32-bit radix routing and direct `index_add_`.
+    When `preserve_params=True` (`ep_size == 1`), reuses the source module's exact `gate_up_proj`
+    and `down_proj` `nn.Parameter` objects (preserving meta tensors, state_dict keys, FSDP2,
+    DDP, and CPU-offload compatibility with zero memory copy).
     """
 
     def __init__(
         self,
         *,
         local_experts: int,
+        num_experts: int,
         gate_up_proj: nn.Parameter,
         down_proj: nn.Parameter,
         act_fn: Any,
     ) -> None:
         super().__init__()
         self.local_experts = int(local_experts)
+        self.num_experts = int(num_experts)
         self.gate_up_proj = gate_up_proj
         self.down_proj = down_proj
         self.act_fn = act_fn
@@ -430,14 +435,25 @@ class LocalGrouped3dExpertsShard(nn.Module):
         cls,
         src_mod: nn.Module,
         *,
-        ep_size: int,
-        device: torch.device,
+        ep_size: int = 1,
+        device: torch.device | None = None,
+        preserve_params: bool = False,
     ) -> "LocalGrouped3dExpertsShard":
         gate_up = getattr(src_mod, "gate_up_proj")
         down = getattr(src_mod, "down_proj")
         num_experts = int(getattr(src_mod, "num_experts", gate_up.shape[0]))
         act_fn = getattr(src_mod, "act_fn", F.silu)
-        per_rank = max(1, num_experts // max(1, int(ep_size)))
+        ep = max(1, int(ep_size))
+        per_rank = max(1, num_experts // ep)
+        if ep == 1 and preserve_params:
+            return cls(
+                local_experts=num_experts,
+                num_experts=num_experts,
+                gate_up_proj=gate_up,
+                down_proj=down,
+                act_fn=act_fn,
+            )
+        target_dev = device if device is not None else gate_up.device
         with torch.no_grad():
             if gate_up.is_meta or down.is_meta:
                 hidden_dim = int(gate_up.shape[2])
@@ -450,7 +466,7 @@ class LocalGrouped3dExpertsShard(nn.Module):
                         dtype=gate_up.dtype,
                     )
                     .mul_(scale)
-                    .to(device=device)
+                    .to(device=target_dev)
                 )
                 local_down = nn.Parameter(
                     torch.randn(
@@ -459,15 +475,16 @@ class LocalGrouped3dExpertsShard(nn.Module):
                         dtype=down.dtype,
                     )
                     .mul_(scale)
-                    .to(device=device)
+                    .to(device=target_dev)
                 )
             else:
                 local_gate_up = nn.Parameter(
-                    gate_up.data[:per_rank].to(device=device).contiguous()
+                    gate_up.data[:per_rank].to(device=target_dev).contiguous()
                 )
-                local_down = nn.Parameter(down.data[:per_rank].to(device=device).contiguous())
+                local_down = nn.Parameter(down.data[:per_rank].to(device=target_dev).contiguous())
         return cls(
             local_experts=per_rank,
+            num_experts=num_experts,
             gate_up_proj=local_gate_up,
             down_proj=local_down,
             act_fn=act_fn,
@@ -481,35 +498,65 @@ class LocalGrouped3dExpertsShard(nn.Module):
     ) -> torch.Tensor:
         num_tokens, dim = hidden_states.shape
         top_k = top_k_index.shape[1]
-        local_idx = torch.remainder(top_k_index, self.local_experts).reshape(-1)
+        if self.local_experts < self.num_experts:
+            local_idx = torch.remainder(top_k_index, self.local_experts).reshape(-1)
+        else:
+            local_idx = top_k_index.reshape(-1)
         flat_toks = (
-            torch.arange(num_tokens, device=hidden_states.device)
+            torch.arange(num_tokens, dtype=torch.long, device=hidden_states.device)
             .unsqueeze(1)
             .expand(num_tokens, top_k)
             .reshape(-1)
         )
-        order = torch.argsort(local_idx, stable=True)
-        sorted_experts = local_idx.index_select(0, order)
-        sorted_x = hidden_states.index_select(0, flat_toks.index_select(0, order))
-        counts = torch.bincount(sorted_experts, minlength=self.local_experts)
+        order = torch.argsort(local_idx.to(dtype=torch.int32), stable=False)
+        sorted_toks = flat_toks.index_select(0, order)
+        sorted_weights = top_k_weights.reshape(-1).index_select(0, order)
+        sorted_x = hidden_states.index_select(0, sorted_toks)
+        counts = torch.bincount(local_idx, minlength=self.local_experts)
 
         gate_up = _grouped_linear(sorted_x, self.gate_up_proj, counts)
         gate, up = gate_up.chunk(2, dim=-1)
         act = self.act_fn(gate) * up
         expert_out = _grouped_linear(act, self.down_proj, counts)
 
-        inv = torch.empty_like(order)
-        inv.scatter_(0, order, torch.arange(order.numel(), device=hidden_states.device))
-        restored = expert_out.index_select(0, inv).view(num_tokens, top_k, dim)
-        weights = top_k_weights.to(dtype=restored.dtype).unsqueeze(-1)
-        return (restored * weights).sum(dim=1)
+        weighted = expert_out * sorted_weights.to(dtype=expert_out.dtype).unsqueeze(-1)
+        out = expert_out.new_zeros((num_tokens, dim))
+        out.index_add_(0, sorted_toks, weighted)
+        return out
+
+
+def vectorize_local_3d_experts(module: nn.Module) -> list[tuple[nn.Module, str, nn.Module]]:
+    """Replace any unsharded Python-loop 3D gated expert submodules with `LocalGrouped3dExpertsShard`.
+
+    Preserves exact `gate_up_proj` and `down_proj` parameter objects (and meta tensors) so
+    downstream state handlers (`FSDP2`, `DDP`, `CpuStateOffloadManager`) and checkpoints work
+    identically while executing fused Tensor-Core `torch._grouped_mm` kernels.
+    """
+    replaced: list[tuple[nn.Module, str, nn.Module]] = []
+    targets: list[tuple[nn.Module, str, nn.Module]] = []
+    for parent in module.modules():
+        for child_name, child_mod in parent.named_children():
+            if (
+                not isinstance(child_mod, (ShardedGrouped3dExperts, LocalGrouped3dExpertsShard))
+                and is_3d_gated_experts_module(child_mod)
+            ):
+                targets.append((parent, child_name, child_mod))
+    for parent, child_name, child_mod in targets:
+        vec_mod = LocalGrouped3dExpertsShard.from_experts_module(
+            child_mod,
+            ep_size=1,
+            preserve_params=True,
+        )
+        setattr(parent, child_name, vec_mod)
+        replaced.append((parent, child_name, child_mod))
+    return replaced
 
 
 _is_3d_gated_experts_module = is_3d_gated_experts_module
 
 
 class ExpertParallelAdapter:
-    """Open-Closed `ParallelAdapter` sharding MoE modules (native or 3D experts) when `ep > 1`."""
+    """Open-Closed `ParallelAdapter` vectorizing local 3D MoE experts and sharding when `ep > 1`."""
 
     name: str = "expert_parallel"
 
@@ -517,7 +564,9 @@ class ExpertParallelAdapter:
         self.backend = backend
 
     def can_handle(self, parallel: BlockParallelSpec) -> bool:
-        return parallel.ep > 1
+        return parallel.ep > 1 or (
+            parallel.tp <= 1 and parallel.sp <= 1 and parallel.cp <= 1
+        )
 
     def apply(
         self,
@@ -532,6 +581,10 @@ class ExpertParallelAdapter:
     ) -> None:
         del fqn
         ep = parallel.ep
+        if ep <= 1:
+            if local_rank in devices:
+                vectorize_local_3d_experts(module)
+            return
         if len(devices) % ep != 0:
             raise ValueError(
                 f"Device count {len(devices)} must be divisible by ep={ep}."

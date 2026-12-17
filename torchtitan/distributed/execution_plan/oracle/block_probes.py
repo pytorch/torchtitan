@@ -195,25 +195,25 @@ class BlockExecProbeExecutor(ProbeExecutor):
             (p.device for p in mod.parameters(recurse=True)),
             next((b.device for b in mod.buffers(recurse=True)), ctx.device),
         )
-        # When probing EP > 1 on a 3D gated-MLP MoE archetype, temporarily substitute a local
-        # `1 / ep` grouped-GEMM shard BEFORE materializing so all `E` experts never touch HBM
-        # and the measured kernel time reflects exact `E / ep` local Tensor-Core execution.
+        # Substitute any Python-loop 3D gated-MLP expert submodule with `LocalGrouped3dExpertsShard`
+        # (`ep_size=parallel.ep`) BEFORE materializing so both `ep == 1` and `ep > 1` probes measure
+        # exact fused Tensor-Core `torch._grouped_mm` execution and `E / ep` HBM footprint.
         saved_ep_children: list[tuple[torch.nn.Module, str, torch.nn.Module]] = []
-        if parallel.ep > 1:
-            for parent in mod.modules():
-                for child_name, child_mod in parent.named_children():
-                    if is_3d_gated_experts_module(child_mod):
-                        saved_ep_children.append((parent, child_name, child_mod))
-            for parent, child_name, child_mod in saved_ep_children:
-                setattr(
-                    parent,
-                    child_name,
-                    LocalGrouped3dExpertsShard.from_experts_module(
-                        child_mod,
-                        ep_size=parallel.ep,
-                        device=ctx.device,
-                    ),
-                )
+        for parent in mod.modules():
+            for child_name, child_mod in parent.named_children():
+                if is_3d_gated_experts_module(child_mod):
+                    saved_ep_children.append((parent, child_name, child_mod))
+        for parent, child_name, child_mod in saved_ep_children:
+            setattr(
+                parent,
+                child_name,
+                LocalGrouped3dExpertsShard.from_experts_module(
+                    child_mod,
+                    ep_size=parallel.ep,
+                    device=ctx.device,
+                    preserve_params=(parallel.ep <= 1),
+                ),
+            )
         moved = False
         if has_meta_tensors(mod):
             materialize_meta_module_(mod, ctx.device, seed=42 + archetype_id)

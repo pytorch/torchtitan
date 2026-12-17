@@ -35,6 +35,10 @@ from torchtitan.distributed.execution_plan.parallel import (
     VectorizedGroupedMoE,
     build_full_parallel_registry,
 )
+from torchtitan.distributed.execution_plan.parallel.ep import (
+    LocalGrouped3dExpertsShard,
+    vectorize_local_3d_experts,
+)
 from torchtitan.distributed.execution_plan.parallel.ep_nccl import NcclAllToAllBackend
 from torchtitan.distributed.execution_plan.precision import (
     Fp8Linear,
@@ -242,3 +246,73 @@ def test_nccl_ep_index_copy_and_index_add_gradient_exactness() -> None:
     u_ref.backward(g_u)
     u_dut.backward(g_u)
     assert torch.allclose(e_dut.grad, e_ref.grad, atol=1e-6, rtol=1e-6)
+
+
+def test_vectorize_local_3d_experts_matches_python_loop_and_preserves_params() -> None:
+    """`vectorize_local_3d_experts` preserves exact Parameter identity and matches loop gradients."""
+
+    class LoopExperts(nn.Module):
+        def __init__(self, num_experts: int, hidden_dim: int, inter_dim: int) -> None:
+            super().__init__()
+            self.num_experts = num_experts
+            self.gate_up_proj = nn.Parameter(torch.randn(num_experts, 2 * inter_dim, hidden_dim) * 0.2)
+            self.down_proj = nn.Parameter(torch.randn(num_experts, hidden_dim, inter_dim) * 0.2)
+            self.act_fn = F.silu
+
+        def forward(
+            self,
+            hidden_states: torch.Tensor,
+            top_k_index: torch.Tensor,
+            top_k_weights: torch.Tensor,
+        ) -> torch.Tensor:
+            out = torch.zeros_like(hidden_states)
+            for e in range(self.num_experts):
+                tok_idx, k_pos = torch.where(top_k_index == e)
+                if tok_idx.numel() == 0:
+                    continue
+                g, u = F.linear(hidden_states[tok_idx], self.gate_up_proj[e]).chunk(2, dim=-1)
+                h = F.linear(self.act_fn(g) * u, self.down_proj[e])
+                out.index_add_(0, tok_idx, h * top_k_weights[tok_idx, k_pos, None])
+            return out
+
+    class Wrapper(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.experts = LoopExperts(num_experts=6, hidden_dim=16, inter_dim=24)
+
+        def forward(
+            self,
+            x: torch.Tensor,
+            idx: torch.Tensor,
+            w: torch.Tensor,
+        ) -> torch.Tensor:
+            return self.experts(x, idx, w)
+
+    torch.manual_seed(19)
+    ref = Wrapper()
+    dut = copy.deepcopy(ref)
+    orig_gu = dut.experts.gate_up_proj
+    orig_dn = dut.experts.down_proj
+
+    replaced = vectorize_local_3d_experts(dut)
+    assert len(replaced) == 1
+    assert isinstance(dut.experts, LocalGrouped3dExpertsShard)
+    assert dut.experts.gate_up_proj is orig_gu
+    assert dut.experts.down_proj is orig_dn
+    assert set(dut.state_dict().keys()) == set(ref.state_dict().keys())
+
+    x_ref = torch.randn(12, 16, requires_grad=True)
+    x_dut = x_ref.detach().clone().requires_grad_(True)
+    idx = torch.randint(0, 6, (12, 2))
+    w = torch.softmax(torch.randn(12, 2), dim=-1)
+    go = torch.randn(12, 16)
+
+    y_ref = ref(x_ref, idx, w)
+    y_dut = dut(x_dut, idx, w)
+    assert torch.allclose(y_dut, y_ref, atol=1e-5, rtol=1e-5)
+
+    y_ref.backward(go)
+    y_dut.backward(go)
+    assert torch.allclose(x_dut.grad, x_ref.grad, atol=1e-5, rtol=1e-5)
+    assert torch.allclose(dut.experts.gate_up_proj.grad, ref.experts.gate_up_proj.grad, atol=1e-5, rtol=1e-5)
+    assert torch.allclose(dut.experts.down_proj.grad, ref.experts.down_proj.grad, atol=1e-5, rtol=1e-5)
