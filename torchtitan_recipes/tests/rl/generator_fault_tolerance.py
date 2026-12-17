@@ -209,6 +209,6 @@ def rl_grpo_generator_fault_tolerance() -> FailureInjectionController.Config:
     )
     config.generator_scheduler = GeneratorScheduler.Config(min_healthy_generators=1)
     # Both failures fire by policy version 2's load, and the run trains to step 10 with the base recipe's validations.
-    # A real-Monarch unit test, not this entry, checks that the generator's owner absorbs Monarch's report of the kill.
+    # A real-Monarch unit test, not this entry, checks that the generator's owner logs Monarch's report of the kill.
     config.async_loop.num_training_steps = 10
     return config
