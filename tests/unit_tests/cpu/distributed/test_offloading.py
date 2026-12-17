@@ -13,8 +13,11 @@ from torch.numa.binding import AffinityMode
 
 from torchtitan.distributed import maybe_apply_numa_binding
 from torchtitan.distributed.offloading import (
+    _cached_numa_topology,
     _local_reclaimable_bytes,
     _MPOL_BIND,
+    _physical_gpus_on_numa_node,
+    _WARNED_REASONS,
     local_numa_memory_policy,
 )
 
@@ -57,7 +60,26 @@ def test_local_reclaimable_bytes_excludes_unreclaimable_file_pages(tmp_path) -> 
     assert reclaimable == 59_000_000 * 1024
 
 
-def test_local_numa_memory_policy_binds_and_restores_on_exception() -> None:
+def test_physical_gpus_on_numa_node_counts_all_pci_accelerators(tmp_path) -> None:
+    # 2 display/3D accelerators on node 0, 1 NIC on node 0, 1 accelerator on node 1.
+    for name, pci_class, node in (
+        ("0000:01:00.0", "0x030200", "0"),
+        ("0000:02:00.0", "0x030000", "0"),
+        ("0000:03:00.0", "0x020000", "0"),
+        ("0000:81:00.0", "0x030200", "1"),
+    ):
+        dev = tmp_path / name
+        dev.mkdir()
+        (dev / "class").write_text(f"{pci_class}\n")
+        (dev / "numa_node").write_text(f"{node}\n")
+
+    assert _physical_gpus_on_numa_node(0, pci_devices_dir=str(tmp_path)) == 2
+    assert _physical_gpus_on_numa_node(1, pci_devices_dir=str(tmp_path)) == 1
+
+
+def test_local_numa_memory_policy_binds_restores_and_respects_physical_gpu_guard() -> (
+    None
+):
     set_calls: list[tuple[int, int]] = []
 
     def fake_syscall(nr, *args) -> int:
@@ -69,6 +91,8 @@ def test_local_numa_memory_policy_binds_and_restores_on_exception() -> None:
 
     fake_libc = MagicMock()
     fake_libc.syscall.side_effect = fake_syscall
+    _cached_numa_topology.cache_clear()
+    _WARNED_REASONS.clear()
 
     with (
         patch("torchtitan.distributed.offloading.sys.platform", "linux"),
@@ -92,9 +116,14 @@ def test_local_numa_memory_policy_binds_and_restores_on_exception() -> None:
             "torch.numa.binding._get_numa_node_index_for_device_index",
             return_value=1,
         ),
+        # Co-located process sees only 2 visible GPUs, while 4 physical GPUs share node 1.
         patch(
             "torch.numa.binding._get_device_indices_for_numa_node",
-            return_value=[2, 3],
+            return_value=[0, 1],
+        ),
+        patch(
+            "torchtitan.distributed.offloading._physical_gpus_on_numa_node",
+            return_value=4,
         ),
         patch(
             "torchtitan.distributed.offloading._local_reclaimable_bytes",
@@ -102,12 +131,13 @@ def test_local_numa_memory_policy_binds_and_restores_on_exception() -> None:
         ),
         patch("torchtitan.distributed.offloading._get_libc", return_value=fake_libc),
     ):
-        # 2 local devices x 24 GiB + 1 GiB = 49 GiB <= 100 GiB -> binds node 1, restores 0
+        # 4 physical GPUs x 24 GiB + 1 GiB = 97 GiB <= 100 GiB -> binds node 1, restores 0
         with pytest.raises(RuntimeError, match="boom"):
-            with local_numa_memory_policy(24 << 30, device_index=2):
+            with local_numa_memory_policy(24 << 30, device_index=0):
                 raise RuntimeError("boom")
-        # 2 local devices x 60 GiB + 1 GiB = 121 GiB > 100 GiB -> skips bind (OOM guard)
-        with local_numa_memory_policy(60 << 30, device_index=2):
+        # 4 physical GPUs x 30 GiB + 1 GiB = 121 GiB > 100 GiB -> skips bind even though 2*30 < 100
+        with local_numa_memory_policy(30 << 30, device_index=0):
             pass
 
+    _cached_numa_topology.cache_clear()
     assert set_calls == [(_MPOL_BIND, 1 << 1), (0, 0)]

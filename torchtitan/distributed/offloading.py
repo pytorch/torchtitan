@@ -33,6 +33,77 @@ def _get_libc() -> ctypes.CDLL:
     return ctypes.CDLL("libc.so.6", use_errno=True)
 
 
+_WARNED_REASONS: set[str] = set()
+
+
+def _warn_once(reason: str, msg: str, *args: object) -> None:
+    if reason not in _WARNED_REASONS:
+        _WARNED_REASONS.add(reason)
+        logger.warning(msg, *args)
+
+
+def _physical_gpus_on_numa_node(
+    numa_node: int, pci_devices_dir: str = "/sys/bus/pci/devices"
+) -> int:
+    """Count display/3D PCI accelerators physically attached to ``numa_node``.
+
+    Reads PCI sysfs directly so co-located processes with partitioned
+    ``CUDA_VISIBLE_DEVICES`` masks still see every GPU sharing ``numa_node``.
+    """
+    count = 0
+    try:
+        entries = os.listdir(pci_devices_dir)
+    except OSError:
+        return 0
+    for entry in entries:
+        dev_dir = os.path.join(pci_devices_dir, entry)
+        try:
+            with open(os.path.join(dev_dir, "class")) as f:
+                pci_class = f.read().strip()
+            # PCI base class 0x03 = display controller (0x0300 VGA, 0x0302 3D GPU).
+            if not pci_class.startswith("0x03"):
+                continue
+            with open(os.path.join(dev_dir, "numa_node")) as f:
+                dev_node = int(f.read().strip())
+        except (OSError, ValueError):
+            continue
+        if max(dev_node, 0) == numa_node:
+            count += 1
+    return count
+
+
+@cache
+def _cached_numa_topology(device_index: int) -> tuple[tuple[int, ...], int, int] | None:
+    """Return ``(all_nodes, numa_node, devices_on_node)`` for ``device_index``."""
+    # TODO: replace private torch.numa.binding helpers and raw Linux mempolicy
+    # syscalls once PyTorch exposes a public NUMA memory-binding API in
+    # torch.numa (no upstream issue yet; to be filed with PyTorch maintainers).
+    from torch.numa.binding import (
+        _get_device_indices_for_numa_node,
+        _get_numa_node_index_for_device_index,
+        _get_systemwide_numa_node_indices,
+    )
+
+    try:
+        all_nodes = tuple(_get_systemwide_numa_node_indices())
+        if len(all_nodes) <= 1:
+            return None
+        numa_node = _get_numa_node_index_for_device_index(device_index=device_index)
+        visible_on_node = len(
+            _get_device_indices_for_numa_node(numa_node_index=numa_node)
+        )
+        physical_on_node = _physical_gpus_on_numa_node(numa_node)
+        devices_on_node = max(1, visible_on_node, physical_on_node)
+        return all_nodes, numa_node, devices_on_node
+    except (OSError, RuntimeError) as exc:
+        _warn_once(
+            f"topology:{device_index}",
+            "Skipping MPOL_BIND: failed to resolve local NUMA node (%s).",
+            exc,
+        )
+        return None
+
+
 def _local_reclaimable_bytes(
     numa_node: int, meminfo_path: str | None = None
 ) -> int | None:
@@ -77,11 +148,13 @@ def local_numa_memory_policy(
     spill new pinned buffers onto a remote NUMA node instead of reclaiming
     clean local page cache. ``MPOL_BIND`` forces local page-cache reclaim.
 
-    Multi-rank OOM guard: ``nbytes`` is multiplied by the number of devices on
-    the local NUMA node (plus 1 GiB headroom) before checking free plus clean
-    file cache, assuming homogeneous per-rank allocations on that node. If
-    local reclaimable capacity is smaller, ``MPOL_BIND`` is skipped with a
-    warning so oversized allocations spill instead of invoking the OOM killer.
+    Multi-rank OOM guard: ``nbytes`` is multiplied by the number of physical
+    accelerators attached to the local NUMA node (read from PCI sysfs so
+    co-located roles with partitioned ``CUDA_VISIBLE_DEVICES`` masks are all
+    counted), plus 1 GiB headroom, assuming no rank on the node exceeds
+    ``nbytes`` simultaneously. If local free plus clean file cache is smaller,
+    ``MPOL_BIND`` is skipped with a warning so oversized allocations spill
+    instead of invoking the OOM killer.
 
     Every multi-GiB pinned host allocator should wrap its allocation in this
     context manager so pages stay local even after large checkpoint reads.
@@ -99,40 +172,22 @@ def local_numa_memory_policy(
         yield
         return
 
-    # TODO: replace private torch.numa.binding helpers and raw Linux mempolicy
-    # syscalls once PyTorch exposes a public NUMA memory-binding API in
-    # torch.numa (no upstream issue yet).
-    from torch.numa.binding import (
-        _get_device_indices_for_numa_node,
-        _get_numa_node_index_for_device_index,
-        _get_systemwide_numa_node_indices,
+    idx = (
+        torch.accelerator.current_device_index()
+        if device_index is None
+        else device_index
     )
-
-    try:
-        all_nodes = _get_systemwide_numa_node_indices()
-        if len(all_nodes) <= 1:
-            yield
-            return
-        idx = (
-            torch.accelerator.current_device_index()
-            if device_index is None
-            else device_index
-        )
-        numa_node = _get_numa_node_index_for_device_index(device_index=idx)
-        devices_on_node = max(
-            1, len(_get_device_indices_for_numa_node(numa_node_index=numa_node))
-        )
-    except (OSError, RuntimeError) as exc:
-        logger.warning(
-            "Skipping MPOL_BIND: failed to resolve local NUMA node (%s).", exc
-        )
+    topo = _cached_numa_topology(idx)
+    if topo is None:
         yield
         return
+    all_nodes, numa_node, devices_on_node = topo
 
     reclaimable = _local_reclaimable_bytes(numa_node)
     required = nbytes * devices_on_node + _MIN_LOCAL_HEADROOM_BYTES
     if reclaimable is None or reclaimable < required:
-        logger.warning(
+        _warn_once(
+            f"oom_guard:{numa_node}",
             "Skipping MPOL_BIND on NUMA node %d for %.2f GiB x %d local devices "
             "(available free + reclaimable file cache: %s).",
             numa_node,
@@ -162,7 +217,8 @@ def local_numa_memory_policy(
         != 0
     ):
         err = ctypes.get_errno()
-        logger.warning(
+        _warn_once(
+            f"get_mempolicy:{err}",
             "Skipping MPOL_BIND: get_mempolicy failed (errno=%d: %s).",
             err,
             os.strerror(err),
@@ -182,7 +238,8 @@ def local_numa_memory_policy(
         != 0
     ):
         err = ctypes.get_errno()
-        logger.warning(
+        _warn_once(
+            f"set_mempolicy:{numa_node}:{err}",
             "Skipping MPOL_BIND on NUMA node %d: set_mempolicy failed (errno=%d: %s).",
             numa_node,
             err,

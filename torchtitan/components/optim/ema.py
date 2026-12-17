@@ -93,8 +93,11 @@ class _EMAParamOptimizer(Optimizer):
                 # Native support must handle process-group membership changes
                 # across resumes and world-size changes before replacing this.
                 local = get_local_tensor(t.detach())
-                nbytes = local.numel() * local.element_size() * len(ema_keys)
-                with local_numa_memory_policy(nbytes, local.device.index):
+                per_key_bytes = local.numel() * local.element_size()
+                rounded_bytes = (1 << max(per_key_bytes - 1, 0).bit_length()) * len(
+                    ema_keys
+                )
+                with local_numa_memory_policy(rounded_bytes, local.device.index):
                     self.state[t][_EMA_STATE_KEY] = {
                         key: torch.empty_like(
                             local, device="cpu", pin_memory=True
