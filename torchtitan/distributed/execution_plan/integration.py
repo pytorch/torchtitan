@@ -130,13 +130,14 @@ class ExecutionPlanEngineBridge:
     planned: PlannedExecution
     batch_adapter: BatchAdapter
     dcp_adapter: ExecutionPlanDcpAdapter
+    default_loss_fn: Callable[[torch.Tensor, Any], torch.Tensor] | None = None
 
     def train_step(
         self,
         batch: Any,
         *,
         num_microbatches: int,
-        loss_fn: Callable[[torch.Tensor, Any], torch.Tensor],
+        loss_fn: Callable[[torch.Tensor, Any], torch.Tensor] | None = None,
         optimizer: torch.optim.Optimizer | None = None,
         enable_cuda_graphs: bool = True,
         sync_step_boundary: bool = True,
@@ -144,10 +145,13 @@ class ExecutionPlanEngineBridge:
         """Execute one compiled native training step with optional optimizer step."""
         if self.planned.runtime is None:
             raise RuntimeError("ExecutionPlanEngineBridge has no live runtime (plan_only mode).")
+        eff_loss_fn = loss_fn if loss_fn is not None else self.default_loss_fn
+        if eff_loss_fn is None:
+            raise ValueError("loss_fn must be supplied to either auto_plan_and_compile or train_step.")
         mbs, targets = self.batch_adapter.split_microbatches(batch, num_microbatches)
 
         def _mb_loss(outs: tuple[torch.Tensor, ...], mb_idx: int) -> torch.Tensor:
-            return loss_fn(outs[0], targets[mb_idx])
+            return eff_loss_fn(outs[0], targets[mb_idx])
 
         def _opt_step() -> None:
             if optimizer is not None:
@@ -166,8 +170,8 @@ class ExecutionPlanEngineBridge:
             enable_cuda_graphs=enable_cuda_graphs,
             in_backward_lr=lr,
             sync_step_boundary=sync_step_boundary,
-            fused_lm_head_loss=(loss_fn, targets)
-            if isinstance(loss_fn, ChunkedCrossEntropyLoss)
+            fused_lm_head_loss=(eff_loss_fn, targets)
+            if isinstance(eff_loss_fn, ChunkedCrossEntropyLoss)
             else None,
         )
 
@@ -370,4 +374,5 @@ def auto_plan_and_compile(
         planned=planned,
         batch_adapter=batch_adapter or BatchAdapter(),
         dcp_adapter=dcp_adapter,
+        default_loss_fn=loss_fn if isinstance(loss_fn, ChunkedCrossEntropyLoss) else None,
     )

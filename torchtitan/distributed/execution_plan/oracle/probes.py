@@ -69,6 +69,8 @@ class ProbeContext:
     group: dist.ProcessGroup | None = None
     gloo_group: dist.ProcessGroup | None = None
     domain_groups: dict[tuple[int, int], dist.ProcessGroup] = field(default_factory=dict)
+    fused_chunked_loss_archetype_id: int | None = None
+    fused_chunked_loss_chunk_size: int = 1024
 
 
 class ProbeExecutor(ABC):

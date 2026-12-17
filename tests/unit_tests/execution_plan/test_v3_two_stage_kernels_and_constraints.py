@@ -255,6 +255,7 @@ def test_chunked_cross_entropy_loss_engine_bridge_exact_parity() -> None:
         loss_mb.backward()
         loss_ref = loss_ref + loss_mb.detach()
 
+    chunked_loss = ChunkedCrossEntropyLoss(chunk_size=5, ignore_index=-100)
     bridge = auto_plan_and_compile(
         m_chk,
         x[:2],
@@ -263,13 +264,21 @@ def test_chunked_cross_entropy_loss_engine_bridge_exact_parity() -> None:
             plan_cache_dir="/tmp/ep_test_chunked_ce_bridge_cache",
         ),
         device=torch.device("cpu"),
+        loss_fn=chunked_loss,
         enable_gpu_probing=False,
     )
     try:
+        lm_fwd = next(
+            u
+            for u in bridge.planned.graph.units
+            if u.kind == "Forward" and u.fqn == "lm_head"
+        )
+        val_by_id = {int(v.id): v for v in bridge.planned.graph.values}
+        assert all(val_by_id[int(vid)].nbytes == 0 for vid in lm_fwd.outputs)
+
         res = bridge.train_step(
             (x, targets),
             num_microbatches=2,
-            loss_fn=ChunkedCrossEntropyLoss(chunk_size=5, ignore_index=-100),
             optimizer=None,
             enable_cuda_graphs=False,
         )

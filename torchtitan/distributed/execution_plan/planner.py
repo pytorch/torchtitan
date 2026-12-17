@@ -67,6 +67,7 @@ from torchtitan.distributed.execution_plan.capture import (
     capture_model_graph,
 )
 from torchtitan.distributed.execution_plan.compiler.kernel_registry import (
+    ChunkedCrossEntropyLoss,
     KernelBenchmarkResult,
     KernelRegistry,
     get_default_kernel_registry,
@@ -177,6 +178,8 @@ class ExecutionPlanner:
         static_hw_id: str,
         mem_scale: float = 1.0,
         enable_gpu_probing: bool = True,
+        fused_chunked_loss_archetype_id: int | None = None,
+        fused_chunked_loss_chunk_size: int = 1024,
     ) -> tuple[dict[str, Any], MeasurementOracle]:
         core = load_rust_core()
         codec = load_proto_codec()
@@ -225,6 +228,8 @@ class ExecutionPlanner:
             device=device,
             config=self.config.oracle,
             group=dist.group.WORLD if dist.is_initialized() else None,
+            fused_chunked_loss_archetype_id=fused_chunked_loss_archetype_id,
+            fused_chunked_loss_chunk_size=fused_chunked_loss_chunk_size,
         )
         oracle = MeasurementOracle(probe_ctx, static_hw_id=static_hw_id)
 
@@ -366,6 +371,35 @@ class ExecutionPlanner:
             explicit_per_mb_limit=self.config.search.explicit_per_mb_limit,
             split_bw=True,
         )
+        # Planner-aware ChunkedCrossEntropyLoss: when the caller supplies a
+        # ChunkedCrossEntropyLoss at compile time, the terminal nn.Linear LM-head never
+        # materializes full [B, S, V] logits in HBM. Reflect this in both TaskGraph value
+        # sizes and empirical BlockExec probing so memory verification unlocks zero-remat /
+        # ZeRO-2 plans across large-vocabulary models automatically.
+        fused_lm_head_arch_id: int | None = None
+        fused_lm_head_chunk_size: int = 1024
+        if isinstance(loss_fn, ChunkedCrossEntropyLoss):
+            fused_lm_head_chunk_size = int(loss_fn.chunk_size)
+            fwd_consumed_vids = {
+                int(vid)
+                for u in graph.units
+                if u.kind == "Forward"
+                for vid in u.inputs
+            }
+            val_by_id = {int(v.id): v for v in graph.values}
+            for u in reversed(graph.units):
+                if u.kind != "Forward" or not u.outputs:
+                    continue
+                if any(int(v) in fwd_consumed_vids for v in u.outputs):
+                    continue
+                mod_u = captured.fqn_to_module.get(u.fqn)
+                if isinstance(mod_u, nn.Linear):
+                    fused_lm_head_arch_id = int(u.archetype_id)
+                    for vid in u.outputs:
+                        vspec = val_by_id.get(int(vid))
+                        if vspec is not None:
+                            vspec.nbytes = 0
+                    break
         topo = topology or discover_cluster_topology(world_size=world_size)
         hw_id = static_hardware_identity(device, world_size)
 
@@ -378,6 +412,11 @@ class ExecutionPlanner:
                 "memory_pool": asdict(self.config.memory_pool),
                 "compile_policy": asdict(self.config.compile_policy),
                 "expert_comm_backend": self.config.expert_comm_backend,
+                "fused_chunked_loss": (
+                    (fused_lm_head_arch_id, fused_lm_head_chunk_size)
+                    if fused_lm_head_arch_id is not None
+                    else None
+                ),
                 "kernel_overrides": [
                     (b.module_fqn, b.selected) for b in kernel_benchmarks
                 ],
@@ -447,6 +486,8 @@ class ExecutionPlanner:
                 static_hw_id=hw_id,
                 mem_scale=mem_scale,
                 enable_gpu_probing=enable_gpu_probing,
+                fused_chunked_loss_archetype_id=fused_lm_head_arch_id,
+                fused_chunked_loss_chunk_size=fused_lm_head_chunk_size,
             )
             top_plans = opt_result.get("top_plans", [])
             if self.config.constraints is not None and top_plans:
@@ -503,6 +544,7 @@ class ExecutionPlanner:
                 if (
                     model_factory is not None
                     and loss_fn is not None
+                    and not isinstance(loss_fn, ChunkedCrossEntropyLoss)
                     and self.config.search.empirical_top_k_eval > 1
                     and len(top_plans) > 1
                 ):
@@ -566,7 +608,7 @@ class ExecutionPlanner:
                         state_registry=self.state_registry,
                         parallel_registry=self.parallel_registry,
                     )
-                    if loss_fn is not None:
+                    if loss_fn is not None and not isinstance(loss_fn, ChunkedCrossEntropyLoss):
                         probe_mbs = [sample_args for _ in range(num_microbatches)]
                         step_res = runtime.probe_step_with_oom_gate(probe_mbs, loss_fn)
                         cal_samples_pb = codec.encode_calibration_samples(

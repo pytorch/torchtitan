@@ -49,6 +49,9 @@ from torchtitan.distributed.execution_plan.compiler.aot_blocks import (
     _configure_inductor_runtime,
     _make_ep_overlap_inductor_backend,
 )
+from torchtitan.distributed.execution_plan.compiler.kernel_registry import (
+    chunked_linear_cross_entropy_fwd_bwd,
+)
 from torchtitan.distributed.execution_plan.ir import (
     BlockParallelSpec,
     EmpiricalDistribution,
@@ -278,7 +281,49 @@ class BlockExecProbeExecutor(ProbeExecutor):
         )
 
         try:
-            if kind in ("Forward", "Glue"):
+            is_fused_lm_head = (
+                ctx.fused_chunked_loss_archetype_id is not None
+                and int(archetype_id) == int(ctx.fused_chunked_loss_archetype_id)
+                and isinstance(mod, torch.nn.Linear)
+                and len(inputs) == 1
+                and isinstance(inputs[0], torch.Tensor)
+            )
+            if is_fused_lm_head:
+                x_in = inputs[0]
+                vocab_sz = int(mod.weight.shape[0])
+                fake_tgt = torch.zeros(
+                    x_in.shape[:-1], dtype=torch.long, device=x_in.device
+                )
+                chunk_sz = int(ctx.fused_chunked_loss_chunk_size)
+                if kind in ("Forward", "Glue"):
+                    def _run_fused_lm_fwd() -> Any:
+                        loss_val, gx, gw, gb = chunked_linear_cross_entropy_fwd_bwd(
+                            x_in,
+                            mod.weight,
+                            mod.bias,
+                            fake_tgt,
+                            chunk_size=chunk_sz,
+                            need_weight_grad=bool(mod.weight.requires_grad),
+                        )
+                        del gx, gw, gb
+                        return loss_val
+
+                    samples, peak_b, _ = _time_callable_us(
+                        _run_fused_lm_fwd,
+                        ctx.device,
+                        ctx.config.num_warmup_iters,
+                        ctx.config.num_profile_samples,
+                    )
+                    # Single-pass fused LM-head CE never retains full [B, S, V] logits across
+                    # forward->backward; only scalar loss + input hidden state remain live.
+                    steady_b = 0
+                else:
+                    # Gradients (dX, dW, dB) were already computed in the single-pass forward.
+                    samples = [1.0] * max(1, int(ctx.config.num_profile_samples))
+                    peak_b = 0
+                    steady_b = 0
+                del fake_tgt, vocab_sz
+            elif kind in ("Forward", "Glue"):
                 def _run_fwd() -> Any:
                     return runner.run_forward(inputs, is_recompute=False)
 
