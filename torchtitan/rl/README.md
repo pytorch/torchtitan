@@ -287,6 +287,21 @@ Install the batch-invariant kernels shown in [Prerequisites](#prerequisites), th
 
 For background, see [train/inference mismatch in asynchronous RL](https://yichuan-w.github.io/blog/GDN-train-inference-mismatch-asyncRL/) and [Defeating Nondeterminism in LLM Inference](https://thinkingmachines.ai/blog/defeating-nondeterminism-in-llm-inference/).
 
+## Generator fault tolerance
+
+By default the first generator failure ends the run. With `generator_scheduler.min_healthy_generators` set below `num_generators`, the run keeps training while at least that many generators are healthy, meaning in routing:
+
+```python
+from torchtitan.rl.scheduling.generator_scheduler import GeneratorScheduler
+
+config.num_generators = 3
+config.generator_scheduler = GeneratorScheduler.Config(min_healthy_generators=2)
+```
+
+- A crashed engine loop or a failed pull, load, or other router call takes that generator out of routing, and `GeneratorScheduler` stops it off the training path.
+- The run ends once fewer than `min_healthy_generators` generators are healthy, at Monarch's report of a failed generator process (not every death brings one), or, while it trains or validates, when a generator's stop fails or times out and a reservation on it is still recorded 30s later.
+- Fault tolerance requires `model_state_dict_transport` and `cpu_prefetch` loads.
+
 ## Observability
 
 TitanRL exposes four complementary views of a run:
