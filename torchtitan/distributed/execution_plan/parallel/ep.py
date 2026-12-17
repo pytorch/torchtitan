@@ -59,6 +59,10 @@ import torch.distributed as dist
 import torch.nn as nn
 import torch.nn.functional as F
 
+from torchtitan.distributed.execution_plan.annotations import (
+    ComponentRole,
+    get_component_spec,
+)
 from torchtitan.distributed.execution_plan.ir import BlockParallelSpec
 from torchtitan.distributed.execution_plan.meta_init import (
     has_meta_tensors,
@@ -310,6 +314,7 @@ class ShardedGrouped3dExperts(nn.Module):
     ) -> None:
         super().__init__()
         self.num_experts = int(num_experts)
+        self.local_experts = int(gate_up_proj.shape[0])
         self.gate_up_proj = gate_up_proj
         self.down_proj = down_proj
         self.act_fn = act_fn
@@ -653,7 +658,13 @@ class ExpertParallelAdapter:
             for child_name, child_mod in parent.named_children():
                 if isinstance(child_mod, ShardedGrouped3dExperts):
                     continue
-                if _is_3d_gated_experts_module(child_mod):
+                comp_spec = get_component_spec(child_mod)
+                is_annotated_experts = (
+                    comp_spec is not None and comp_spec.role == ComponentRole.MOE_EXPERTS
+                )
+                if _is_3d_gated_experts_module(child_mod) and (
+                    is_annotated_experts or comp_spec is None
+                ):
                     replacements.append((parent, child_name, child_mod))
         for parent, child_name, child_mod in replacements:
             sharded = ShardedGrouped3dExperts.from_experts_module(

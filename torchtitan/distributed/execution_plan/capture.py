@@ -87,6 +87,12 @@ from torch.fx.passes.shape_prop import ShapeProp
 from torch.utils._python_dispatch import TorchDispatchMode
 from torch.utils._pytree import tree_flatten, tree_map
 
+from torchtitan.distributed.execution_plan.annotations import (
+    ComponentMatcherRegistry,
+    ComponentSpec,
+    build_default_component_registry,
+    get_component_spec,
+)
 from torchtitan.distributed.execution_plan.ir import (
     ArchetypeSpec,
     ExecUnit,
@@ -362,11 +368,28 @@ _ATOMIC_CLASS_SUFFIXES = (
 )
 
 
+def _has_annotated_atomic_descendant(module: nn.Module) -> bool:
+    for sub in module.modules():
+        if sub is module:
+            continue
+        spec = get_component_spec(sub)
+        if spec is not None and spec.atomic_boundary:
+            return True
+    return False
+
+
 def _is_atomic_boundary(
     module: nn.Module,
     atomic_types: frozenset[str],
     no_split_types: frozenset[str],
 ) -> bool:
+    spec = get_component_spec(module)
+    if spec is not None and spec.atomic_boundary:
+        return True
+    if _has_annotated_atomic_descendant(module):
+        # Descend into enclosing containers whenever inner sub-components declare
+        # fine-grained `atomic_boundary=True` scheduling nodes.
+        return False
     cls_name = type(module).__name__
     if (
         cls_name in atomic_types
@@ -540,70 +563,51 @@ def _extract_moe_top_k(mod: nn.Module, cand: nn.Module, default: int = 2) -> int
     return default
 
 
-def _detect_moe_metadata(mod: nn.Module) -> tuple[bool, int, int]:
-    """Detect MoE modules across TorchTitan native 3D weights and HuggingFace Transformers v5."""
-    candidates = [mod]
-    for attr in ("mlp", "feed_forward", "block_sparse_moe"):
-        sub = getattr(mod, attr, None)
-        if isinstance(sub, nn.Module):
-            candidates.append(sub)
-
-    for cand in candidates:
-        experts = getattr(cand, "experts", None)
-        if isinstance(experts, nn.ModuleList) and len(experts) > 1:
-            top_k = _extract_moe_top_k(mod, cand)
-            return True, len(experts), min(top_k, len(experts))
-        if isinstance(experts, nn.Module):
-            n_exp = getattr(experts, "num_experts", None)
-            if isinstance(n_exp, int) and n_exp > 1:
-                top_k = _extract_moe_top_k(mod, cand)
-                return True, n_exp, min(top_k, n_exp)
-            for p in experts.parameters(recurse=False):
-                if p.ndim == 3 and p.shape[0] > 1:
-                    top_k = _extract_moe_top_k(mod, cand)
-                    return True, int(p.shape[0]), min(top_k, int(p.shape[0]))
-        w1 = getattr(cand, "w1_3d", None)
-        if isinstance(w1, torch.Tensor) and w1.ndim == 3 and w1.shape[0] > 1:
-            top_k = _extract_moe_top_k(mod, cand)
-            return True, int(w1.shape[0]), min(top_k, int(w1.shape[0]))
+def _detect_moe_metadata(
+    mod: nn.Module,
+    *,
+    base_fqn: str = "",
+    root_model: nn.Module | None = None,
+    component_registry: ComponentMatcherRegistry | None = None,
+) -> tuple[bool, int, int]:
+    """Detect MoE modules via Open-Closed ``ComponentMatcherRegistry`` (annotations + structure)."""
+    reg = component_registry or build_default_component_registry()
+    for rel_fqn, submod in mod.named_modules():
+        full_fqn = f"{base_fqn}.{rel_fqn}".strip(".") if rel_fqn else base_fqn
+        spec: ComponentSpec | None = reg.resolve(full_fqn, submod, root_model=root_model)
+        if spec is None or not spec.is_moe_experts:
+            continue
+        if isinstance(submod, nn.ModuleList) and len(submod) > 1:
+            top_k = _extract_moe_top_k(mod, submod)
+            return True, len(submod), min(top_k, len(submod))
+        n_exp = getattr(submod, "num_experts", None)
+        if isinstance(n_exp, int) and n_exp > 1:
+            top_k = _extract_moe_top_k(mod, submod)
+            return True, n_exp, min(top_k, n_exp)
+        exp_dim = int(spec.expert_dim) if spec.expert_dim is not None else 0
+        for p in submod.parameters(recurse=False):
+            if p.ndim >= exp_dim + 1 and p.ndim >= 3 and p.shape[exp_dim] > 1:
+                top_k = _extract_moe_top_k(mod, submod)
+                return True, int(p.shape[exp_dim]), min(top_k, int(p.shape[exp_dim]))
+        for p in submod.parameters(recurse=True):
+            if p.ndim >= 3 and p.shape[0] > 1:
+                top_k = _extract_moe_top_k(mod, submod)
+                return True, int(p.shape[0]), min(top_k, int(p.shape[0]))
+        top_k = _extract_moe_top_k(mod, submod)
+        return True, max(2, top_k), top_k
     return False, 0, 0
 
 
-def _expert_param_bytes(mod: nn.Module) -> int:
+def _expert_param_bytes(
+    mod: nn.Module,
+    *,
+    base_fqn: str = "",
+    root_model: nn.Module | None = None,
+    component_registry: ComponentMatcherRegistry | None = None,
+) -> int:
     """Return total bytes of EP-shardable routed expert parameters inside `mod`."""
-    candidates = [mod]
-    for attr in ("mlp", "feed_forward", "block_sparse_moe"):
-        sub = getattr(mod, attr, None)
-        if isinstance(sub, nn.Module):
-            candidates.append(sub)
-
-    seen_ids: set[int] = set()
-    total = 0
-    for cand in candidates:
-        experts = getattr(cand, "experts", None)
-        if isinstance(experts, nn.ModuleList) and len(experts) > 1:
-            for p in experts.parameters(recurse=True):
-                if id(p) not in seen_ids:
-                    seen_ids.add(id(p))
-                    total += int(p.numel()) * int(p.element_size())
-            return total
-        if isinstance(experts, nn.Module):
-            n_exp = getattr(experts, "num_experts", None)
-            has_3d = any(p.ndim == 3 and p.shape[0] > 1 for p in experts.parameters(recurse=False))
-            if (isinstance(n_exp, int) and n_exp > 1) or has_3d:
-                for p in experts.parameters(recurse=True):
-                    if id(p) not in seen_ids:
-                        seen_ids.add(id(p))
-                        total += int(p.numel()) * int(p.element_size())
-                return total
-        w1 = getattr(cand, "w1_3d", None)
-        if isinstance(w1, torch.Tensor) and w1.ndim == 3 and w1.shape[0] > 1:
-            for p in cand.parameters(recurse=False):
-                if p.ndim == 3 and p.shape[0] == w1.shape[0] and id(p) not in seen_ids:
-                    seen_ids.add(id(p))
-                    total += int(p.numel()) * int(p.element_size())
-            return total
-    return 0
+    reg = component_registry or build_default_component_registry()
+    return reg.expert_param_bytes(mod, base_fqn=base_fqn, root_model=root_model)
 
 
 def _tensor_meta_to_shape_dtype(meta: Any) -> tuple[list[int], torch.dtype]:
@@ -1038,7 +1042,7 @@ def _capture_via_atomic_dispatch(
                         for p in params
                         if p.requires_grad
                     )
-                    exp_bytes = _expert_param_bytes(submod)
+                    exp_bytes = _expert_param_bytes(submod, base_fqn=fqn, root_model=model)
                     states.append(
                         StateSpec(
                             id=sid,
@@ -1092,7 +1096,9 @@ def _capture_via_atomic_dispatch(
                         node_to_val_id[gi_node] = out_vids[out_slot]
                 node_to_val_id[node] = out_vids[0]
 
-            is_moe, num_experts, top_k = _detect_moe_metadata(submod)
+            is_moe, num_experts, top_k = _detect_moe_metadata(
+                submod, base_fqn=fqn, root_model=model
+            )
             param_shapes = tuple(
                 tuple(int(d) for d in p.shape) for p in submod.parameters(recurse=True)
             )
@@ -1424,7 +1430,7 @@ def capture_model_graph(
                         for p in params
                         if p.requires_grad
                     )
-                    exp_bytes = _expert_param_bytes(submod)
+                    exp_bytes = _expert_param_bytes(submod, base_fqn=fqn, root_model=model)
                     states.append(
                         StateSpec(
                             id=sid,
@@ -1482,7 +1488,9 @@ def capture_model_graph(
             differentiable_value_ids.add(out_vid)
         node_to_val_id[node] = out_vid
 
-        is_moe, num_experts, top_k = _detect_moe_metadata(submod)
+        is_moe, num_experts, top_k = _detect_moe_metadata(
+            submod, base_fqn=fqn, root_model=model
+        )
         param_shapes = tuple(tuple(int(d) for d in p.shape) for p in submod.parameters(recurse=True))
         in_shapes = tuple(tuple(values[v].shape) for v in input_vids)
         arch_raw = (
