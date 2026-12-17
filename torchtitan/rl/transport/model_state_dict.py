@@ -13,7 +13,9 @@ See ``MODEL_STATE_DICT_TRANSPORT.md``.
 from __future__ import annotations
 
 import asyncio
+import logging
 import math
+import os
 import weakref
 from collections.abc import Iterable
 from contextlib import nullcontext
@@ -402,6 +404,32 @@ def _plan_reads(
     return reads, packed
 
 
+_logger = logging.getLogger(__name__)
+
+
+def _new_transport_for_config(config: "ModelStateDictTransport.Config") -> Any:
+    """Instantiate the transport, applying per-local-rank ``UCX_NET_DEVICES`` if configured."""
+    devices = config.ucx_net_devices_per_local_rank
+    if not devices or not torch.accelerator.is_available():
+        return new_transport(config.backend)
+    device_index = torch.accelerator.current_device_index()
+    selected = devices[device_index % len(devices)]
+    previous = os.environ.get("UCX_NET_DEVICES")
+    os.environ["UCX_NET_DEVICES"] = selected
+    _logger.info(
+        "ModelStateDictTransport device %d -> UCX_NET_DEVICES=%s",
+        device_index,
+        selected,
+    )
+    try:
+        return new_transport(config.backend)
+    finally:
+        if previous is None:
+            os.environ.pop("UCX_NET_DEVICES", None)
+        else:
+            os.environ["UCX_NET_DEVICES"] = previous
+
+
 class ModelStateDictTransport(Configurable):
     """Moves the model state dict from the trainer into the generators' prefetched
     model state dicts.
@@ -435,14 +463,23 @@ class ModelStateDictTransport(Configurable):
         """Slowest per-rank read speed that counts as progress: a rank's reads raise after 60s plus
         the time its bytes take at this speed. 100MB/s lets hundreds of ranks share one RDMA NIC."""
 
+        ucx_net_devices_per_local_rank: tuple[str, ...] = ()
+        """Optional per-local-rank ``UCX_NET_DEVICES`` values, indexed by
+        ``current_device_index() % len(...)``. Spreads multi-GPU hosts across
+        dedicated RDMA NIC planes so ranks do not bottleneck on one shared NIC."""
+
         def __post_init__(self) -> None:
             if self.gpu_staging_nbytes <= 0:
                 raise ValueError(
                     f"gpu_staging_nbytes must be positive, got {self.gpu_staging_nbytes}"
                 )
+            if any(not dev.strip() for dev in self.ucx_net_devices_per_local_rank):
+                raise ValueError(
+                    "ucx_net_devices_per_local_rank entries must be non-empty"
+                )
 
     def __init__(self, config: Config):
-        self._transport = new_transport(config.backend)
+        self._transport = _new_transport_for_config(config)
         self._min_read_bytes_per_s = config.min_read_bytes_per_s
         self._gpu_staging_nbytes = config.gpu_staging_nbytes
         # Group staging copies by key so full sync casts each local tensor once.

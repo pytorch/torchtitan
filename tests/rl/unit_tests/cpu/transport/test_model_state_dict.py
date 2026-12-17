@@ -11,6 +11,7 @@ transport."""
 
 import asyncio
 import itertools
+import os
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -963,3 +964,42 @@ class TestStageDTensors(DTensorTestBase):
                             rtol=0,
                             atol=0,
                         )
+
+
+def test_ucx_net_devices_per_local_rank_selects_and_restores_env(monkeypatch):
+    seen: list[str | None] = []
+
+    def fake_new_transport(_backend):
+        seen.append(os.environ.get("UCX_NET_DEVICES"))
+        return object()
+
+    monkeypatch.setenv("UCX_NET_DEVICES", "mlx5_0:1")
+    monkeypatch.setattr(m, "new_transport", fake_new_transport)
+    monkeypatch.setattr(torch.accelerator, "is_available", lambda: True)
+    monkeypatch.setattr(torch.accelerator, "current_device_index", lambda: 2)
+
+    cfg = ModelStateDictTransport.Config(
+        ucx_net_devices_per_local_rank=("mlx5_0:1", "mlx5_4:1", "mlx5_8:1", "mlx5_12:1")
+    )
+    ModelStateDictTransport(cfg)
+
+    assert seen == ["mlx5_8:1"]
+    assert os.environ["UCX_NET_DEVICES"] == "mlx5_0:1"
+
+
+def test_ucx_net_devices_per_local_rank_restores_on_error(monkeypatch):
+    def failing_transport(_backend):
+        raise RuntimeError("init failed")
+
+    monkeypatch.delenv("UCX_NET_DEVICES", raising=False)
+    monkeypatch.setattr(m, "new_transport", failing_transport)
+    monkeypatch.setattr(torch.accelerator, "is_available", lambda: True)
+    monkeypatch.setattr(torch.accelerator, "current_device_index", lambda: 1)
+
+    cfg = ModelStateDictTransport.Config(
+        ucx_net_devices_per_local_rank=("mlx5_0:1", "mlx5_4:1")
+    )
+    with pytest.raises(RuntimeError, match="init failed"):
+        ModelStateDictTransport(cfg)
+
+    assert "UCX_NET_DEVICES" not in os.environ
