@@ -137,6 +137,7 @@ class StepResult:
     ops_dispatched: int
     cg_replays: int
     pool_stats: UnifiedPoolStats | None
+    drifted: bool = False
 
 
 class RuntimeDriftMonitor:
@@ -241,6 +242,8 @@ class ExecutionRuntime:
 
         expected_us = float(compiled_plan_dict["metrics"].get("expected_step_us", 1000.0))
         self.drift_monitor = RuntimeDriftMonitor(expected_step_us=expected_us)
+        self.drifted: bool = False
+        self._recent_step_times_us: list[float] = []
 
         # Lightweight CPU Gloo group for zero-hang 1-byte OOM synchronization.
         self._gloo_pg: dist.ProcessGroup | None = None
@@ -1329,7 +1332,10 @@ class ExecutionRuntime:
             torch.cuda.synchronize(self.device)
         step_time_us = (time.perf_counter() - t0) * 1e6
         if sync_step_boundary:
-            self.drift_monitor.observe(step_time_us)
+            self.drifted = self.drift_monitor.observe(step_time_us)
+            self._recent_step_times_us.append(float(step_time_us))
+            if len(self._recent_step_times_us) > 16:
+                self._recent_step_times_us = self._recent_step_times_us[-16:]
 
         if self._terminal_losses:
             local_loss = torch.stack(self._terminal_losses).sum().to(dtype=torch.float32)
@@ -1355,6 +1361,7 @@ class ExecutionRuntime:
             ops_dispatched=int(ops_dispatched),
             cg_replays=int(cg_replays),
             pool_stats=pool_stats,
+            drifted=self.drifted,
         )
 
     def close(self) -> None:

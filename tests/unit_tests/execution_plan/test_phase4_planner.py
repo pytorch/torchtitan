@@ -44,6 +44,7 @@ from torchtitan.distributed.execution_plan.config import (
     SearchConfig,
 )
 from torchtitan.distributed.execution_plan.capture import OptimizerSpec
+from torchtitan.distributed.execution_plan.integration import auto_plan_and_compile
 from torchtitan.distributed.execution_plan.ir import load_rust_core
 from torchtitan.distributed.execution_plan.topology_discovery import discover_cluster_topology
 from torchtitan.distributed.execution_plan.planner import ExecutionPlanner
@@ -248,3 +249,42 @@ def test_phase4_probing_handles_dynamic_moe_and_unsupported_sp(tmp_path: Path) -
         if hasattr(torch.compiler, "_is_exporting_flag"):
             torch.compiler._is_exporting_flag = prev_export
         torch.set_default_dtype(prev_dtype)
+
+
+def test_bridge_online_drift_calibration_and_replan_check(tmp_path: Path) -> None:
+    """Verify ExecutionPlanEngineBridge connects RuntimeDriftMonitor to Rust residual calibration."""
+    torch.manual_seed(7)
+    model = MiniBackbone(dim=64, n_layers=4)
+    x = torch.randn(4, 16, 64)
+    y = torch.randn(4, 16, 64)
+    cfg = ExecutionPlannerConfig(
+        plan_cache_dir=str(tmp_path / "cache"),
+        compile_policy=CompilePolicyConfig(artifact_cache_dir=str(tmp_path / "aot")),
+        search=SearchConfig(num_iterations=3),
+    )
+    bridge = auto_plan_and_compile(
+        model,
+        x[:2],
+        num_microbatches=2,
+        config=cfg,
+        device=torch.device("cpu"),
+        enable_gpu_probing=False,
+    )
+    try:
+        opt = bridge.build_optimizer(torch.optim.AdamW, lr=1e-3)
+        for _ in range(5):
+            res = bridge.train_step(
+                (x, y),
+                num_microbatches=2,
+                loss_fn=lambda out, tgt: (out - tgt).pow(2).mean(),
+                optimizer=opt,
+                enable_cuda_graphs=False,
+            )
+            assert res.ops_dispatched > 0
+        check = bridge.calibrate_and_check_replan(search_budget_ms=500)
+        assert check["num_observed_steps"] == 5
+        assert check["calibration_summary"]["num_samples"] == 5
+        assert check["calibration_summary"]["total_joint_snapshots"] >= 5
+        assert check["current_objective_us"] > 0.0
+    finally:
+        bridge.close()

@@ -36,7 +36,7 @@
 //! - Shah et al., "TACCL: Guiding Collective Algorithm Synthesis using Communication
 //!   Sketches," NSDI 2023.
 
-use crate::ir::plan::{BottleneckReport, DataLayout, PlanState};
+use crate::ir::plan::{BottleneckKind, BottleneckReport, DataLayout, PlanState};
 use crate::ir::probe::OracleTable;
 use crate::ir::topology::ClusterTopology;
 use crate::ir::{DeviceId, TaskGraph, ValueKind};
@@ -80,7 +80,11 @@ impl MoveOperator for BottleneckPlacementMove {
         plan: &PlanState,
         bottleneck: &BottleneckReport,
     ) -> Vec<PlanState> {
-        let crit = bottleneck.critical_device;
+        let crit = if bottleneck.kind == BottleneckKind::MemoryExceeded {
+            bottleneck.memory_peak_device
+        } else {
+            bottleneck.critical_device
+        };
         let light = bottleneck.lightest_device;
         if crit == light {
             return Vec::new();
@@ -251,7 +255,11 @@ impl MoveOperator for HeterogeneousStageBalanceMove {
         plan: &PlanState,
         bottleneck: &BottleneckReport,
     ) -> Vec<PlanState> {
-        let crit = bottleneck.critical_device;
+        let crit = if bottleneck.kind == BottleneckKind::MemoryExceeded {
+            bottleneck.memory_peak_device
+        } else {
+            bottleneck.critical_device
+        };
         let max_layer = graph.units.iter().map(|u| u.layer_id).max().unwrap_or(0);
         if max_layer < 2 {
             return Vec::new();

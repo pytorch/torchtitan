@@ -106,6 +106,7 @@ class PlannedExecution:
     topology: ClusterTopology
     cache_hit: bool
     search_summary: dict[str, Any]
+    oracle_table_json: str | None = None
 
 
 class ExecutionPlanner:
@@ -418,6 +419,7 @@ class ExecutionPlanner:
                     state_registry=self.state_registry,
                     parallel_registry=self.parallel_registry,
                 )
+                calibrated_oracle_json = oracle.to_oracle_table().to_json()
                 if loss_fn is not None:
                     probe_mbs = [sample_args for _ in range(num_microbatches)]
                     step_res = runtime.probe_step_with_oom_gate(probe_mbs, loss_fn)
@@ -432,11 +434,13 @@ class ExecutionPlanner:
                     )
                     cal_resp = json.loads(
                         load_rust_core().calibrate_oracle_residuals(
-                            oracle.to_oracle_table().to_json(),
+                            calibrated_oracle_json,
                             cal_payload,
                         )
                     )
                     summary["tier3_calibration"] = cal_resp["summary"]
+                    if "oracle" in cal_resp:
+                        calibrated_oracle_json = json.dumps(cal_resp["oracle"])
 
                 if self.cache_store is not None and rank == 0:
                     self.cache_store.save(
@@ -453,6 +457,7 @@ class ExecutionPlanner:
                     topology=topo,
                     cache_hit=False,
                     search_summary=summary,
+                    oracle_table_json=calibrated_oracle_json,
                 )
             except ClusterOomError:
                 if attempt >= max_retries:

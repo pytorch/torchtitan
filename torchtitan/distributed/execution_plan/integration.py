@@ -36,6 +36,7 @@ Example
 (2, torch.Size([2, 8]))
 """
 
+import json
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
@@ -46,7 +47,7 @@ import torch.nn as nn
 from torchtitan.distributed.execution_plan.capture import OptimizerSpec
 from torchtitan.distributed.execution_plan.config import ExecutionPlannerConfig
 from torchtitan.distributed.execution_plan.dcp_adapter import ExecutionPlanDcpAdapter
-from torchtitan.distributed.execution_plan.ir import ClusterTopology
+from torchtitan.distributed.execution_plan.ir import ClusterTopology, OracleTable, load_rust_core
 from torchtitan.distributed.execution_plan.parallel.registry import (
     build_full_parallel_registry,
 )
@@ -196,6 +197,94 @@ class ExecutionPlanEngineBridge:
         ):
             opt_kwargs["fused"] = True
         return optimizer_cls(groups, **opt_kwargs)
+
+    def calibrate_and_check_replan(
+        self,
+        *,
+        min_improvement_ratio: float = 0.05,
+        search_budget_ms: int = 1000,
+    ) -> dict[str, Any]:
+        """Feed recent observed step times into Rust residual calibration and check for a better plan.
+
+        Connects ``ExecutionRuntime.drift_monitor`` directly to Rust's non-parametric
+        ``OnlineResidualCalibrator`` and fast Batch-Lazy re-optimization (zero GPU re-probing)
+        so training loops can trigger checkpoint-boundary plan switches when real-cluster
+        performance drifts from initial compilation.
+        """
+        rt = self.planned.runtime
+        recent = list(rt._recent_step_times_us) if rt is not None else []
+        predicted_us = float(
+            self.planned.compiled_plan.get("metrics", {}).get("expected_step_us", 0.0)
+        )
+        oracle_json = self.planned.oracle_table_json or OracleTable().to_json()
+        core = load_rust_core()
+        cal_summary: dict[str, Any] = {}
+        if recent and predicted_us > 0.0:
+            payload = json.dumps(
+                [
+                    {
+                        "predicted_us": predicted_us,
+                        "actual_us": float(t_us),
+                        "moe_layer_skew_ratios": {},
+                    }
+                    for t_us in recent
+                ]
+            )
+            cal_resp = json.loads(core.calibrate_oracle_residuals(oracle_json, payload))
+            cal_summary = dict(cal_resp.get("summary", {}))
+            if "oracle" in cal_resp:
+                oracle_json = json.dumps(cal_resp["oracle"])
+                self.planned.oracle_table_json = oracle_json
+
+        cur_obj = float(
+            self.planned.compiled_plan.get("metrics", {}).get("objective_us", float("inf"))
+        )
+        cur_fp = str(self.planned.compiled_plan.get("fingerprint", ""))
+        search_opts = json.dumps(
+            {
+                "num_iterations": 4,
+                "beam_width": 6,
+                "tier2_pool_size": 4,
+                "tier2_mc_trials": 16,
+                "top_k": 1,
+                "cvar_weight": 0.15,
+                "subproblem_budget_ms": 200,
+                "compile_budget_ms": int(max(200, search_budget_ms)),
+                "random_seed": 42,
+                "fragmentation_margin": 0.05,
+            }
+        )
+        opt_resp = json.loads(
+            core.optimize_execution_plan(
+                self.planned.graph.to_json(),
+                self.planned.topology.to_json(),
+                oracle_json,
+                search_opts,
+            )
+        )
+        top_plans = opt_resp.get("top_plans", [])
+        candidate = top_plans[0] if top_plans else None
+        cand_obj = (
+            float(candidate.get("metrics", {}).get("objective_us", float("inf")))
+            if candidate is not None
+            else float("inf")
+        )
+        cand_fp = str(candidate.get("fingerprint", "")) if candidate is not None else ""
+        should_replan = (
+            candidate is not None
+            and cand_fp != cur_fp
+            and cur_obj > 0.0
+            and cand_obj < cur_obj * (1.0 - float(min_improvement_ratio))
+        )
+        return {
+            "drifted": bool(rt.drifted) if rt is not None else False,
+            "num_observed_steps": len(recent),
+            "calibration_summary": cal_summary,
+            "current_objective_us": cur_obj,
+            "candidate_objective_us": cand_obj,
+            "should_replan": should_replan,
+            "candidate_plan": candidate if should_replan else None,
+        }
 
     def close(self) -> None:
         """Release compiled CUDA graphs and unified GPU memory pool."""
