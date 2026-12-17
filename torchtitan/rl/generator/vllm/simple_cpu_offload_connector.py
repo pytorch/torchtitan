@@ -4,11 +4,8 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-"""Adapt local CPU offload to Titan's TP groups and session release hints."""
+"""Adapt local CPU offload to Titan's session release hints."""
 
-from vllm.config import VllmConfig
-from vllm.distributed import get_tp_group
-from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
 from vllm.distributed.kv_transfer.kv_connector.v1.simple_cpu_offload_connector import (
     SimpleCPUOffloadConnector as VllmSimpleCPUOffloadConnector,
 )
@@ -17,28 +14,14 @@ from vllm.v1.core.kv_cache_utils import (
     get_block_hash,
     make_block_hash_with_group_id,
 )
-from vllm.v1.kv_cache_interface import KVCacheConfig
 
 
 class SimpleCPUOffloadConnector(VllmSimpleCPUOffloadConnector):
-    """Local CPU caches with a save-completion quorum scoped to one TP group.
+    """Local CPU caches with session release hints.
 
     Every scheduler queries its own CPU cache. Coordinated store completions and
     block release keep those caches consistent; no leader lookup is needed.
     """
-
-    def __init__(
-        self,
-        vllm_config: VllmConfig,
-        role: KVConnectorRole,
-        kv_cache_config: KVCacheConfig,
-    ):
-        super().__init__(vllm_config, role, kv_cache_config)
-        if self.scheduler_manager is not None:
-            # external_launcher world_size includes independent DP replicas.
-            # TODO(acisseJZhong): vLLM has no TP-scoped save quorum, so this sets the
-            # private _expected_worker_count: https://github.com/vllm-project/vllm/issues/69786
-            self.scheduler_manager._expected_worker_count = get_tp_group().world_size
 
     def get_pending_save_ids(self) -> set[int]:
         """Snapshot queued/in-flight saves, including the next finish-time batch."""
