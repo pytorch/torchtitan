@@ -59,10 +59,11 @@ impl SubproblemSolver for CriticalWindowSolver {
         oracle: &OracleTable,
         plan: &PlanState,
         bottleneck: &BottleneckReport,
+        fragmentation_margin: f64,
         time_budget_ms: u64,
     ) -> Option<PlanState> {
         let start = Instant::now();
-        let base_eval = evaluate_tier1(graph, topology, oracle, plan, 0.05);
+        let base_eval = evaluate_tier1(graph, topology, oracle, plan, fragmentation_margin);
         if !base_eval.metrics.feasible {
             return None;
         }
@@ -114,7 +115,7 @@ impl SubproblemSolver for CriticalWindowSolver {
             if start.elapsed().as_millis() as u64 >= time_budget_ms {
                 break;
             }
-            let ev = evaluate_tier1(graph, topology, oracle, &cand, 0.05);
+            let ev = evaluate_tier1(graph, topology, oracle, &cand, fragmentation_margin);
             if ev.metrics.feasible && ev.metrics.deterministic_step_us + 1e-3 < best_us {
                 best_us = ev.metrics.deterministic_step_us;
                 best_plan = Some(cand);

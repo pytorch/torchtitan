@@ -184,18 +184,18 @@ impl MoveOperator for AcesoResourceTradeMove {
     ) -> Vec<PlanState> {
         let mut out = Vec::new();
         // Trade 1: Flip FSDP2 ZeRO-3 <-> ZeRO-2 globally.
-        if plan.state_residencies.iter().any(|s| s.is_sharded_collective()) {
+        if plan.state_residencies.iter().any(|s| s.has_fsdp_collective()) {
             let mut flipped = plan.clone();
             for s in &mut flipped.state_residencies {
-                if s.is_sharded_collective() {
+                if s.has_fsdp_collective() {
                     s.reshard_after_forward = !s.reshard_after_forward;
                 }
             }
             out.push(flipped);
-            // Trade 1b: Flip deferred gradient ReduceScatter (`no_sync`) globally on sharded states.
+            // Trade 1b: Flip deferred gradient ReduceScatter (`no_sync`) globally on FSDP states.
             let mut flipped_sync = plan.clone();
             for s in &mut flipped_sync.state_residencies {
-                if s.is_sharded_collective() {
+                if s.has_fsdp_collective() {
                     s.defer_grad_sync = !s.defer_grad_sync;
                 }
             }

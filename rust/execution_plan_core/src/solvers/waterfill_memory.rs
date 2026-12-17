@@ -72,11 +72,13 @@ impl SubproblemSolver for WaterfillMemorySolver {
         oracle: &OracleTable,
         plan: &PlanState,
         bottleneck: &BottleneckReport,
+        fragmentation_margin: f64,
         time_budget_ms: u64,
     ) -> Option<PlanState> {
         let start = Instant::now();
         let mut working = plan.clone();
-        let mut cur_eval = evaluate_tier1(graph, topology, oracle, &working, 0.05);
+        let mut cur_eval =
+            evaluate_tier1(graph, topology, oracle, &working, fragmentation_margin);
 
         // Sort transient activation edges by descending byte footprint.
         let mut transient_vids: Vec<usize> = graph
@@ -105,61 +107,142 @@ impl SubproblemSolver for WaterfillMemorySolver {
         });
 
         if !cur_eval.metrics.feasible || bottleneck.kind == BottleneckKind::MemoryExceeded {
-            // Phase 1: Activation rematerialization on the live peak GPU.
-            for &vid in &transient_vids {
+            let max_stage_rounds = topology.gpu_devices().len().max(1);
+
+            // Monotone prefix bisection helper: given an ordered candidate list on the live peak
+            // GPU, test applying all `candidates` in ONE evaluation. If that becomes feasible,
+            // binary-search the exact minimal prefix `k* in [1, len]` in `O(log N)` evaluations
+            // so even 80-100 layer 700B+ models repair cleanly well within the solver budget.
+            let bisect_phase = |working: &mut PlanState,
+                                cur_eval: &mut crate::eval::Tier1Outcome,
+                                candidates: &[usize],
+                                apply_prefix: &dyn Fn(&mut PlanState, &[usize])|
+             -> bool {
+                if candidates.is_empty() || start.elapsed().as_millis() as u64 >= time_budget_ms {
+                    return false;
+                }
+                let mut all_applied = working.clone();
+                apply_prefix(&mut all_applied, candidates);
+                let all_eval =
+                    evaluate_tier1(graph, topology, oracle, &all_applied, fragmentation_margin);
+                if !all_eval.metrics.feasible {
+                    *working = all_applied;
+                    *cur_eval = all_eval;
+                    return false;
+                }
+                // Feasible at full prefix `candidates.len()`: binary search minimal feasible prefix.
+                let mut lo: usize = 1;
+                let mut hi: usize = candidates.len();
+                let mut best_plan = all_applied;
+                let mut best_eval = all_eval;
+                while lo < hi && (start.elapsed().as_millis() as u64) < time_budget_ms {
+                    let mid = lo + (hi - lo) / 2;
+                    let mut probe = working.clone();
+                    apply_prefix(&mut probe, &candidates[..mid]);
+                    let ev = evaluate_tier1(graph, topology, oracle, &probe, fragmentation_margin);
+                    if ev.metrics.feasible {
+                        best_plan = probe;
+                        best_eval = ev;
+                        hi = mid;
+                    } else {
+                        lo = mid + 1;
+                    }
+                }
+                *working = best_plan;
+                *cur_eval = best_eval;
+                true
+            };
+
+            // Phase 1: Activation rematerialization on the live peak GPU (`O(P + log N)`).
+            for _ in 0..max_stage_rounds {
                 if start.elapsed().as_millis() as u64 >= time_budget_ms {
                     break;
                 }
                 let peak_dev = cur_eval.metrics.bottleneck.memory_peak_device;
-                let prod = graph.values[vid].producer.unwrap() as usize;
-                if !working.unit_bindings[prod].devices.contains(&peak_dev) {
-                    continue;
+                let cands: Vec<usize> = transient_vids
+                    .iter()
+                    .copied()
+                    .filter(|&vid| {
+                        let prod = graph.values[vid].producer.unwrap() as usize;
+                        working.unit_bindings[prod].devices.contains(&peak_dev)
+                            && matches!(
+                                working.value_lifecycles[vid],
+                                ValueLifecycle::Keep | ValueLifecycle::SelectiveRemat { .. }
+                            )
+                    })
+                    .collect();
+                if cands.is_empty() {
+                    break;
                 }
-                if !matches!(
-                    working.value_lifecycles[vid],
-                    ValueLifecycle::Keep | ValueLifecycle::SelectiveRemat { .. }
-                ) {
-                    continue;
-                }
-                working.value_lifecycles[vid] = ValueLifecycle::Recompute;
-                cur_eval = evaluate_tier1(graph, topology, oracle, &working, 0.05);
-                if cur_eval.metrics.feasible {
+                if bisect_phase(&mut working, &mut cur_eval, &cands, &|p, slice| {
+                    for &vid in slice {
+                        p.value_lifecycles[vid] = ValueLifecycle::Recompute;
+                    }
+                }) {
                     return Some(working);
                 }
             }
 
-            // Phase 2: Release ZeRO-2 / no_sync persistent buffering on the live peak GPU.
-            for &sid in &state_ids_desc {
+            // Phase 2a: Disable `defer_grad_sync` (`no_sync`) on FSDP states on the live peak GPU.
+            for _ in 0..max_stage_rounds {
                 if start.elapsed().as_millis() as u64 >= time_budget_ms {
                     break;
                 }
                 let peak_dev = cur_eval.metrics.bottleneck.memory_peak_device;
-                let res = &mut working.state_residencies[sid];
-                if res.cpu_offload || !res.is_sharded_collective() || !res.devices.contains(&peak_dev)
-                {
-                    continue;
+                let cands: Vec<usize> = state_ids_desc
+                    .iter()
+                    .copied()
+                    .filter(|&sid| {
+                        let res = &working.state_residencies[sid];
+                        !res.cpu_offload
+                            && res.has_fsdp_collective()
+                            && res.defer_grad_sync
+                            && res.devices.contains(&peak_dev)
+                    })
+                    .collect();
+                if cands.is_empty() {
+                    break;
                 }
-                if res.defer_grad_sync {
-                    res.defer_grad_sync = false;
-                    cur_eval = evaluate_tier1(graph, topology, oracle, &working, 0.05);
-                    if cur_eval.metrics.feasible {
-                        return Some(working);
+                if bisect_phase(&mut working, &mut cur_eval, &cands, &|p, slice| {
+                    for &sid in slice {
+                        p.state_residencies[sid].defer_grad_sync = false;
                     }
-                }
-                let res = &mut working.state_residencies[sid];
-                if !res.reshard_after_forward {
-                    res.reshard_after_forward = true;
-                    cur_eval = evaluate_tier1(graph, topology, oracle, &working, 0.05);
-                    if cur_eval.metrics.feasible {
-                        return Some(working);
-                    }
+                }) {
+                    return Some(working);
                 }
             }
 
-            // Phase 3: Graduated partial CPU state offload (batch-estimate excess bytes on the
-            // live peak GPU to offload only the minimal subset of states needed to fit, then verify
-            // cleanly in O(1) evaluations even on 80-layer 700B+ models).
-            for _round in 0..graph.states.len() {
+            // Phase 2b: Enable `reshard_after_forward` (ZeRO-2 -> ZeRO-3) on the live peak GPU.
+            for _ in 0..max_stage_rounds {
+                if start.elapsed().as_millis() as u64 >= time_budget_ms {
+                    break;
+                }
+                let peak_dev = cur_eval.metrics.bottleneck.memory_peak_device;
+                let cands: Vec<usize> = state_ids_desc
+                    .iter()
+                    .copied()
+                    .filter(|&sid| {
+                        let res = &working.state_residencies[sid];
+                        !res.cpu_offload
+                            && res.has_fsdp_collective()
+                            && !res.reshard_after_forward
+                            && res.devices.contains(&peak_dev)
+                    })
+                    .collect();
+                if cands.is_empty() {
+                    break;
+                }
+                if bisect_phase(&mut working, &mut cur_eval, &cands, &|p, slice| {
+                    for &sid in slice {
+                        p.state_residencies[sid].reshard_after_forward = true;
+                    }
+                }) {
+                    return Some(working);
+                }
+            }
+
+            // Phase 3: Exact minimal partial CPU state offload on the live peak GPU (`O(P + log N)`).
+            for _ in 0..max_stage_rounds {
                 if start.elapsed().as_millis() as u64 >= time_budget_ms {
                     break;
                 }
@@ -167,85 +250,57 @@ impl SubproblemSolver for WaterfillMemorySolver {
                 if topology.host_cpu_for_gpu(peak_dev).is_none() {
                     break;
                 }
-                let peak_bytes = cur_eval
-                    .metrics
-                    .per_device_peak_bytes
-                    .get(peak_dev as usize)
+                let cands: Vec<usize> = state_ids_desc
+                    .iter()
                     .copied()
-                    .unwrap_or(0);
-                let cap_bytes = topology
-                    .device_node(peak_dev)
-                    .map(|n| n.mem_capacity_bytes)
-                    .unwrap_or(0);
-                let excess_bytes = peak_bytes.saturating_sub((cap_bytes as f64 * 0.92) as u64);
-
-                let mut offloaded_any = false;
-                let mut saved_est = 0u64;
-                for &sid in &state_ids_desc {
-                    if !graph.states[sid].can_offload_cpu
-                        || working.state_residencies[sid].cpu_offload
-                        || !working.state_residencies[sid].devices.contains(&peak_dev)
-                    {
-                        continue;
-                    }
-                    let st = &graph.states[sid];
-                    let res = &working.state_residencies[sid];
-                    let intra_shard = st
-                        .tied_unit_ids
-                        .first()
-                        .map(|&uid| {
-                            let p = working.unit_bindings[uid as usize].parallel;
-                            (p.tp.max(1) as u64).saturating_mul(p.ep.max(1) as u64)
-                        })
-                        .unwrap_or(1)
-                        .max(1);
-                    let total_shard = (res.shard_group_size.max(1) as u64)
-                        .saturating_mul(intra_shard)
-                        .max(1);
-                    let state_gpu_bytes = st
-                        .param_bytes
-                        .saturating_add(st.grad_bytes)
-                        .saturating_add(st.opt_bytes)
-                        .div_ceil(total_shard);
-                    working.state_residencies[sid].cpu_offload = true;
-                    working.state_residencies[sid].reshard_after_forward = false;
-                    working.state_residencies[sid].defer_grad_sync = false;
-                    offloaded_any = true;
-                    saved_est = saved_est.saturating_add(state_gpu_bytes);
-                    if saved_est >= excess_bytes {
-                        break;
-                    }
-                }
-                if !offloaded_any {
+                    .filter(|&sid| {
+                        graph.states[sid].can_offload_cpu
+                            && !working.state_residencies[sid].cpu_offload
+                            && working.state_residencies[sid].devices.contains(&peak_dev)
+                    })
+                    .collect();
+                if cands.is_empty() {
                     break;
                 }
-                cur_eval = evaluate_tier1(graph, topology, oracle, &working, 0.05);
-                if cur_eval.metrics.feasible {
+                if bisect_phase(&mut working, &mut cur_eval, &cands, &|p, slice| {
+                    for &sid in slice {
+                        p.state_residencies[sid].cpu_offload = true;
+                        p.state_residencies[sid].reshard_after_forward = false;
+                        p.state_residencies[sid].defer_grad_sync = false;
+                    }
+                }) {
                     return Some(working);
                 }
             }
 
             // Phase 4: Offload remaining activations on the live peak GPU to pinned host RAM.
-            for &vid in &transient_vids {
+            for _ in 0..max_stage_rounds {
                 if start.elapsed().as_millis() as u64 >= time_budget_ms {
                     break;
                 }
                 let peak_dev = cur_eval.metrics.bottleneck.memory_peak_device;
                 let Some(host_dev) = topology.host_cpu_for_gpu(peak_dev) else {
-                    continue;
+                    break;
                 };
-                let prod = graph.values[vid].producer.unwrap() as usize;
-                if !working.unit_bindings[prod].devices.contains(&peak_dev) {
-                    continue;
+                let cands: Vec<usize> = transient_vids
+                    .iter()
+                    .copied()
+                    .filter(|&vid| {
+                        let prod = graph.values[vid].producer.unwrap() as usize;
+                        working.unit_bindings[prod].devices.contains(&peak_dev)
+                            && matches!(working.value_lifecycles[vid], ValueLifecycle::Recompute)
+                    })
+                    .collect();
+                if cands.is_empty() {
+                    break;
                 }
-                if !matches!(working.value_lifecycles[vid], ValueLifecycle::Recompute) {
-                    continue;
-                }
-                working.value_lifecycles[vid] = ValueLifecycle::HostOffload {
-                    host_device: host_dev,
-                };
-                cur_eval = evaluate_tier1(graph, topology, oracle, &working, 0.05);
-                if cur_eval.metrics.feasible {
+                if bisect_phase(&mut working, &mut cur_eval, &cands, &|p, slice| {
+                    for &vid in slice {
+                        p.value_lifecycles[vid] = ValueLifecycle::HostOffload {
+                            host_device: host_dev,
+                        };
+                    }
+                }) {
                     return Some(working);
                 }
             }
@@ -267,10 +322,10 @@ impl SubproblemSolver for WaterfillMemorySolver {
             }
             let prev = working.state_residencies[sid].clone();
             working.state_residencies[sid].cpu_offload = false;
-            if working.state_residencies[sid].is_sharded_collective() {
+            if working.state_residencies[sid].has_fsdp_collective() {
                 working.state_residencies[sid].reshard_after_forward = true;
             }
-            let ev = evaluate_tier1(graph, topology, oracle, &working, 0.05);
+            let ev = evaluate_tier1(graph, topology, oracle, &working, fragmentation_margin);
             if ev.metrics.feasible && ev.metrics.deterministic_step_us + 1e-3 < best_us {
                 best_us = ev.metrics.deterministic_step_us;
                 improved = true;
@@ -288,7 +343,7 @@ impl SubproblemSolver for WaterfillMemorySolver {
             }
             let prev = working.value_lifecycles[vid].clone();
             working.value_lifecycles[vid] = ValueLifecycle::Keep;
-            let ev = evaluate_tier1(graph, topology, oracle, &working, 0.05);
+            let ev = evaluate_tier1(graph, topology, oracle, &working, fragmentation_margin);
             if ev.metrics.feasible && ev.metrics.deterministic_step_us + 1e-3 < best_us {
                 best_us = ev.metrics.deterministic_step_us;
                 improved = true;

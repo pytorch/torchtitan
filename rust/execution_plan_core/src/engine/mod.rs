@@ -333,7 +333,13 @@ pub fn optimize_plan_batch_lazy(
             .iter()
             .filter_map(|&d| o.metrics.per_device_peak_bytes.get(d as usize).copied())
             .max()
-            .unwrap_or(u64::MAX)
+            .unwrap_or_else(|| {
+                if o.metrics.bottleneck.memory_peak_bytes > 0 {
+                    o.metrics.bottleneck.memory_peak_bytes
+                } else {
+                    u64::MAX
+                }
+            })
     };
 
     let mut repair_order: Vec<usize> = pool
@@ -353,9 +359,10 @@ pub fn optimize_plan_batch_lazy(
             repair_order.sort_by_key(|&idx| gpu_peak(&pool[idx].1));
             repair_targets.extend(repair_order.into_iter().take(opts.beam_width.max(8)));
         } else {
-            // Mix top fastest optimistic seeds (by global-batch-normalized `objective_us`, e.g.,
-            // `pipe2_ep8`, `moe_ep8_zero2_nosync`, `fsdp2_zero2_nosync`) with top tightest-memory
-            // seeds (e.g., pure PP) for balanced repair across all parallelism paradigms.
+            // Stratified parallelism-family diversity repair: pick the fastest infeasible seed
+            // from EACH distinct `(pp_stages, max_ep, max_tp)` family (so high-throughput EP/DP
+            // seeds like `moe_ep8_fsdp` are never crowded out by multiple infeasible DDP/ZeRO-2
+            // variants), plus top tightest-memory seeds for balanced coverage across paradigms.
             let mut by_speed = repair_order.clone();
             by_speed.sort_by(|&a, &b| {
                 pool[a]
@@ -365,9 +372,37 @@ pub fn optimize_plan_batch_lazy(
                     .total_cmp(&pool[b].1.metrics.objective_us)
                     .then_with(|| gpu_peak(&pool[a].1).cmp(&gpu_peak(&pool[b].1)))
             });
+            let mut seen_families: HashSet<(usize, u32, u32)> = HashSet::new();
+            for &idx in &by_speed {
+                let p = &pool[idx].0;
+                let stage_groups: HashSet<&[u32]> = p
+                    .unit_bindings
+                    .iter()
+                    .map(|b| b.devices.as_slice())
+                    .collect();
+                let max_ep = p
+                    .unit_bindings
+                    .iter()
+                    .map(|b| b.parallel.ep)
+                    .max()
+                    .unwrap_or(1);
+                let max_tp = p
+                    .unit_bindings
+                    .iter()
+                    .map(|b| b.parallel.tp)
+                    .max()
+                    .unwrap_or(1);
+                let fam = (stage_groups.len(), max_ep, max_tp);
+                if seen_families.insert(fam) {
+                    repair_targets.push(idx);
+                    if repair_targets.len() >= 10 {
+                        break;
+                    }
+                }
+            }
             let mut by_mem = repair_order;
             by_mem.sort_by_key(|&idx| gpu_peak(&pool[idx].1));
-            for idx in by_speed.into_iter().take(4).chain(by_mem.into_iter().take(3)) {
+            for idx in by_mem.into_iter().take(4) {
                 if !repair_targets.contains(&idx) {
                     repair_targets.push(idx);
                 }
@@ -386,6 +421,7 @@ pub fn optimize_plan_batch_lazy(
                             oracle,
                             p,
                             &o.metrics.bottleneck,
+                            opts.fragmentation_margin,
                             opts.subproblem_budget_ms.max(500),
                         ) {
                             local.push(rp);
@@ -519,6 +555,7 @@ pub fn optimize_plan_batch_lazy(
                         oracle,
                         plan,
                         &outcome.metrics.bottleneck,
+                        opts.fragmentation_margin,
                         opts.subproblem_budget_ms,
                     ) {
                         refined_raw.push(rp);

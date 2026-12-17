@@ -246,6 +246,14 @@ impl StateResidency {
         self.shard_group_size > 1 && self.devices.len() > 1
     }
 
+    /// Returns true if this state runs FSDP2 AllGather/ReduceScatter collectives either across
+    /// its primary shard group (`is_sharded_collective()`) or across all stage devices for its
+    /// dense non-expert parameters under pure `EP = stage_size` (`shard_axes` has `"dp_shard"`).
+    #[inline]
+    pub fn has_fsdp_collective(&self) -> bool {
+        self.is_sharded_collective() || (self.devices.len() > 1 && self.has_axis("dp_shard"))
+    }
+
     /// Returns true if state is replicated across multiple shard groups requiring DP AllReduce.
     ///
     /// When `devices.len() > shard_group_size` solely due to orthogonal intra-block sharding

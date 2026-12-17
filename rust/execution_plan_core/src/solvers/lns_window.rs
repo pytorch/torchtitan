@@ -58,6 +58,7 @@ impl SubproblemSolver for LnsWindowSolver {
         oracle: &OracleTable,
         plan: &PlanState,
         bottleneck: &BottleneckReport,
+        fragmentation_margin: f64,
         time_budget_ms: u64,
     ) -> Option<PlanState> {
         let start = Instant::now();
@@ -66,7 +67,7 @@ impl SubproblemSolver for LnsWindowSolver {
         if crit_dev == light_dev {
             return None;
         }
-        let base_eval = evaluate_tier1(graph, topology, oracle, plan, 0.05);
+        let base_eval = evaluate_tier1(graph, topology, oracle, plan, fragmentation_margin);
         if !base_eval.metrics.feasible {
             return None;
         }
@@ -112,7 +113,7 @@ impl SubproblemSolver for LnsWindowSolver {
                     }
                 }
             }
-            let ev = evaluate_tier1(graph, topology, oracle, &cand, 0.05);
+            let ev = evaluate_tier1(graph, topology, oracle, &cand, fragmentation_margin);
             if ev.metrics.feasible && ev.metrics.deterministic_step_us + 1e-3 < best_us {
                 best_us = ev.metrics.deterministic_step_us;
                 best_plan = Some(cand);

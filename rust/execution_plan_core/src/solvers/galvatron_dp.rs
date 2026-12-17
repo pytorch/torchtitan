@@ -90,10 +90,11 @@ impl SubproblemSolver for GalvatronDpSolver {
         oracle: &OracleTable,
         plan: &PlanState,
         _bottleneck: &BottleneckReport,
+        fragmentation_margin: f64,
         time_budget_ms: u64,
     ) -> Option<PlanState> {
         let start = Instant::now();
-        let base_eval = evaluate_tier1(graph, topology, oracle, plan, 0.05);
+        let base_eval = evaluate_tier1(graph, topology, oracle, plan, fragmentation_margin);
         let mut best_plan = plan.clone();
         let mut best_us = if base_eval.metrics.feasible {
             base_eval.metrics.objective_us
@@ -160,7 +161,7 @@ impl SubproblemSolver for GalvatronDpSolver {
                         }
                     }
                 }
-                let ev = evaluate_tier1(graph, topology, oracle, &cand, 0.05);
+                let ev = evaluate_tier1(graph, topology, oracle, &cand, fragmentation_margin);
                 if ev.metrics.feasible && ev.metrics.objective_us + 1e-3 < best_us {
                     best_us = ev.metrics.objective_us;
                     best_plan = cand;

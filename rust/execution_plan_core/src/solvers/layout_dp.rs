@@ -148,6 +148,7 @@ impl SubproblemSolver for LayoutDpSolver {
         oracle: &OracleTable,
         plan: &PlanState,
         _bottleneck: &BottleneckReport,
+        fragmentation_margin: f64,
         time_budget_ms: u64,
     ) -> Option<PlanState> {
         let start = Instant::now();
@@ -302,8 +303,9 @@ impl SubproblemSolver for LayoutDpSolver {
             return None;
         }
 
-        let base_eval = evaluate_tier1(graph, topology, oracle, plan, 0.05);
-        let cand_eval = evaluate_tier1(graph, topology, oracle, &candidate, 0.05);
+        let base_eval = evaluate_tier1(graph, topology, oracle, plan, fragmentation_margin);
+        let cand_eval =
+            evaluate_tier1(graph, topology, oracle, &candidate, fragmentation_margin);
         if cand_eval.metrics.feasible
             && cand_eval.metrics.objective_us + 1e-3 < base_eval.metrics.objective_us
         {

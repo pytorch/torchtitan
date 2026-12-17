@@ -86,6 +86,9 @@ from torchtitan.distributed.execution_plan.runtime.materialize import (
     ParallelAdapterRegistry,
     StateLayoutRegistry,
 )
+from torchtitan.distributed.execution_plan.runtime.memory_pool import (
+    unified_pool_slab_bytes,
+)
 from torchtitan.distributed.execution_plan.topology_discovery import (
     discover_cluster_topology,
     static_hardware_identity,
@@ -171,6 +174,24 @@ class ExecutionPlanner:
             )
         else:
             act_store = ActivationSnapshotStore(max_host_bytes=max_host_bytes)
+
+        # Align the planner's per-GPU HBM budget with the exact physical single-slab capacity
+        # when the process-global unified pool is active so compile-time verification never
+        # assumes raw device `total_memory` beyond the actual allocatable slab.
+        if device.type == "cuda":
+            local_slab = unified_pool_slab_bytes(device)
+            if local_slab > 0:
+                if dist.is_initialized() and dist.get_world_size() > 1:
+                    gathered: list[int] = [0] * dist.get_world_size()
+                    dist.all_gather_object(gathered, local_slab)
+                    positive = [b for b in gathered if b > 0]
+                    eff_slab = min(positive) if positive else local_slab
+                else:
+                    eff_slab = local_slab
+                scaled_slab = int(eff_slab * mem_scale)
+                for node in eff_topo.nodes:
+                    if node.kind == "Gpu":
+                        node.mem_capacity_bytes = min(node.mem_capacity_bytes, scaled_slab)
 
         probe_ctx = ProbeContext(
             captured=captured,

@@ -200,6 +200,57 @@ fn pack_intervals(
     (placed, high_water)
 }
 
+/// Resolve the closest `ProbeStatus::Ok` block probe for memory accounting.
+///
+/// Order of conservative fallbacks (never silently under-reporting saved activations or
+/// transient workspaces as zero when a specialized compile/SAC probe is absent or unsupported):
+/// 1. Exact `(archetype, kind, parallel, remat_mode, compile_mode, precision)`.
+/// 2. Same `remat_mode` across alternate `BlockCompileMode` variants.
+/// 3. Baseline `remat_mode = "none"` across `compile_mode` and alternate compile modes.
+fn lookup_block_probe_ok<'a>(
+    oracle: &'a OracleTable,
+    archetype_id: u32,
+    kind: crate::ir::ExecUnitKind,
+    parallel: crate::ir::plan::BlockParallelSpec,
+    remat_mode: &str,
+    compile_mode: crate::ir::plan::BlockCompileMode,
+    precision: &crate::ir::PrecisionSpec,
+) -> Option<&'a crate::ir::probe::ProbeRecord> {
+    use crate::ir::plan::BlockCompileMode;
+    let try_key = |rm: &str, cm: BlockCompileMode| {
+        let key = ProbeKey::BlockExec {
+            archetype_id,
+            kind,
+            parallel,
+            remat_mode: rm.to_string(),
+            compile_mode: cm,
+            precision: precision.clone(),
+        };
+        oracle
+            .get(&key)
+            .filter(|r| r.status == crate::ir::probe::ProbeStatus::Ok)
+    };
+    let compile_candidates = [
+        compile_mode,
+        BlockCompileMode::AotInductorEager,
+        BlockCompileMode::AotInductorCudaGraph,
+        BlockCompileMode::ExplicitPythonOp,
+    ];
+    for &cm in &compile_candidates {
+        if let Some(rec) = try_key(remat_mode, cm) {
+            return Some(rec);
+        }
+    }
+    if remat_mode != "none" {
+        for &cm in &compile_candidates {
+            if let Some(rec) = try_key("none", cm) {
+                return Some(rec);
+            }
+        }
+    }
+    None
+}
+
 /// Run sweep-line unified memory envelope verification and compile-time offset packing.
 pub fn verify_and_pack_unified_memory(
     graph: &TaskGraph,
@@ -306,7 +357,10 @@ pub fn verify_and_pack_unified_memory(
                     && res.defer_grad_sync
                     && graph.wave.num_microbatches > 1
                 {
-                    align_up(e_local_g)
+                    // FSDP2 `no_sync` accumulates full unsharded grads across `mb = 0..M-2` and
+                    // materializes sharded ReduceScatter outputs (`e_local_g / shard_n`) on the
+                    // final microbatch while unsharded grads remain live.
+                    align_up(e_local_g).saturating_add(align_up(e_local_g.div_ceil(shard_n)))
                 } else {
                     align_up(e_local_g.div_ceil(shard_n))
                 };
@@ -331,7 +385,7 @@ pub fn verify_and_pack_unified_memory(
                     && res.defer_grad_sync
                     && graph.wave.num_microbatches > 1
                 {
-                    align_up(d_local_g)
+                    align_up(d_local_g).saturating_add(align_up(d_local_g.div_ceil(d_shard_n)))
                 } else {
                     align_up(d_local_g.div_ceil(d_shard_n))
                 };
@@ -347,7 +401,8 @@ pub fn verify_and_pack_unified_memory(
             } else {
                 let p_shard = align_up(local_param_bytes.div_ceil(shard_n));
                 // When FSDP2 defers ReduceScatter (`no_sync`) across multiple microbatches, PyTorch
-                // accumulates full unsharded gradients in HBM until the final microbatch.
+                // accumulates full unsharded gradients across `mb = 0..M-2` and co-allocates
+                // sharded ReduceScatter outputs (`local_grad_bytes / shard_n`) on the final microbatch.
                 let g_shard = if in_backward_lomo {
                     0
                 } else if res.is_sharded_collective()
@@ -355,6 +410,7 @@ pub fn verify_and_pack_unified_memory(
                     && graph.wave.num_microbatches > 1
                 {
                     align_up(local_grad_bytes)
+                        .saturating_add(align_up(local_grad_bytes.div_ceil(shard_n)))
                 } else {
                     align_up(local_grad_bytes.div_ceil(shard_n))
                 };
@@ -459,14 +515,6 @@ pub fn verify_and_pack_unified_memory(
                 let mut compute_parallel = binding.parallel;
                 compute_parallel.dp_shard = 1;
                 compute_parallel.dp_replicate = 1;
-                let key = ProbeKey::BlockExec {
-                    archetype_id: u.archetype_id,
-                    kind: u.kind,
-                    parallel: compute_parallel,
-                    remat_mode,
-                    compile_mode: binding.compile_mode,
-                    precision: u.precision.clone(),
-                };
                 let is_fwd_like = matches!(
                     u.kind,
                     crate::ir::ExecUnitKind::Forward | crate::ir::ExecUnitKind::Glue
@@ -474,22 +522,29 @@ pub fn verify_and_pack_unified_memory(
                 // For Forward/Glue ops, steady_mem_delta_bytes is already tracked in the long-lived
                 // activation interval starting at `pos`; only the excess transient scratch above
                 // steady retention belongs in the scoped per-op dynamic workspace.
-                let raw_ws = oracle
-                    .get(&key)
-                    .map(|r| {
-                        if is_fwd_like {
-                            r.peak_mem_delta_bytes
-                                .saturating_sub(r.steady_mem_delta_bytes)
-                        } else {
-                            r.peak_mem_delta_bytes
-                        }
-                    })
-                    .unwrap_or_else(|| {
-                        u.outputs
-                            .iter()
-                            .map(|&vid| graph.values[vid as usize].nbytes)
-                            .sum::<u64>()
-                    });
+                let raw_ws = lookup_block_probe_ok(
+                    oracle,
+                    u.archetype_id,
+                    u.kind,
+                    compute_parallel,
+                    &remat_mode,
+                    binding.compile_mode,
+                    &u.precision,
+                )
+                .map(|r| {
+                    if is_fwd_like {
+                        r.peak_mem_delta_bytes
+                            .saturating_sub(r.steady_mem_delta_bytes)
+                    } else {
+                        r.peak_mem_delta_bytes
+                    }
+                })
+                .unwrap_or_else(|| {
+                    u.outputs
+                        .iter()
+                        .map(|&vid| graph.values[vid as usize].nbytes)
+                        .sum::<u64>()
+                });
                 let mut ws_bytes = if arch.is_moe {
                     ((raw_ws as f64) * moe_skew_bound).ceil() as u64
                 } else {
@@ -636,36 +691,32 @@ pub fn verify_and_pack_unified_memory(
             }
         } else {
             match &plan.value_lifecycles[*vid as usize] {
-                ValueLifecycle::Keep => {
-                    let key = ProbeKey::BlockExec {
-                        archetype_id: prod_u.archetype_id,
-                        kind: prod_u.kind,
-                        parallel: prod_compute_parallel,
-                        remat_mode: "none".to_string(),
-                        compile_mode: binding.compile_mode,
-                        precision: prod_u.precision.clone(),
-                    };
-                    oracle
-                        .get(&key)
-                        .map(|r| align_up(r.steady_mem_delta_bytes).max(per_dev_bytes))
-                        .unwrap_or(per_dev_bytes)
-                }
+                ValueLifecycle::Keep => lookup_block_probe_ok(
+                    oracle,
+                    prod_u.archetype_id,
+                    prod_u.kind,
+                    prod_compute_parallel,
+                    "none",
+                    binding.compile_mode,
+                    &prod_u.precision,
+                )
+                .map(|r| align_up(r.steady_mem_delta_bytes).max(per_dev_bytes))
+                .unwrap_or(per_dev_bytes),
                 ValueLifecycle::Recompute
                 | ValueLifecycle::HostOffload { .. }
                 | ValueLifecycle::PeerOffload { .. } => 0,
                 ValueLifecycle::SelectiveRemat { mode } | ValueLifecycle::BubbleRemat { mode } => {
-                    let key = ProbeKey::BlockExec {
-                        archetype_id: prod_u.archetype_id,
-                        kind: prod_u.kind,
-                        parallel: prod_compute_parallel,
-                        remat_mode: mode.clone(),
-                        compile_mode: binding.compile_mode,
-                        precision: prod_u.precision.clone(),
-                    };
-                    oracle
-                        .get(&key)
-                        .map(|r| align_up(r.steady_mem_delta_bytes))
-                        .unwrap_or(per_dev_bytes)
+                    lookup_block_probe_ok(
+                        oracle,
+                        prod_u.archetype_id,
+                        prod_u.kind,
+                        prod_compute_parallel,
+                        mode,
+                        binding.compile_mode,
+                        &prod_u.precision,
+                    )
+                    .map(|r| align_up(r.steady_mem_delta_bytes).max(per_dev_bytes))
+                    .unwrap_or(per_dev_bytes)
                 }
             }
         };

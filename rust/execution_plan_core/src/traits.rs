@@ -81,6 +81,7 @@ pub trait MoveOperator: Send + Sync {
 /// Exact or dynamic-programming subproblem solver operating over a structured subspace.
 pub trait SubproblemSolver: Send + Sync {
     fn name(&self) -> &'static str;
+    #[allow(clippy::too_many_arguments)]
     fn refine(
         &self,
         graph: &TaskGraph,
@@ -88,6 +89,7 @@ pub trait SubproblemSolver: Send + Sync {
         oracle: &OracleTable,
         plan: &PlanState,
         bottleneck: &BottleneckReport,
+        fragmentation_margin: f64,
         time_budget_ms: u64,
     ) -> Option<PlanState>;
 }

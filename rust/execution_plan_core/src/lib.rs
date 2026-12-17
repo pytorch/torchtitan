@@ -2057,7 +2057,7 @@ mod tests {
         assert!(!base_eval.metrics.feasible, "192 GB model must OOM on 128 GB GPU");
 
         let repaired = WaterfillMemorySolver
-            .refine(&g, &topo, &oracle, ddp, &base_eval.metrics.bottleneck, 500)
+            .refine(&g, &topo, &oracle, ddp, &base_eval.metrics.bottleneck, 0.05, 500)
             .expect("WaterfillMemorySolver must repair oversized model via partial CPU offload");
         let rep_eval = evaluate_tier1(&g, &topo, &oracle, &repaired, 0.05);
         assert!(rep_eval.metrics.feasible, "repaired plan must be feasible");
@@ -2081,7 +2081,7 @@ mod tests {
         let full_eval = evaluate_tier1(&g, &topo, &oracle, &full_offload, 0.05);
         assert!(full_eval.metrics.feasible);
         let reclaimed = WaterfillMemorySolver
-            .refine(&g, &topo, &oracle, &full_offload, &full_eval.metrics.bottleneck, 500)
+            .refine(&g, &topo, &oracle, &full_offload, &full_eval.metrics.bottleneck, 0.05, 500)
             .expect("WaterfillMemorySolver must pull states back from CPU when GPU headroom exists");
         let rec_eval = evaluate_tier1(&g, &topo, &oracle, &reclaimed, 0.05);
         assert!(rec_eval.metrics.feasible);
@@ -2277,6 +2277,7 @@ mod tests {
             &oracle,
             pipe2_ep8,
             &ev_pipe.metrics.bottleneck,
+            0.05,
             200,
         ) {
             for (uid, u) in g.units.iter().enumerate() {
@@ -2428,7 +2429,7 @@ mod tests {
     #[test]
     fn test_moe_dense_vs_expert_memory_accounting_for_ep_zero2() {
         use crate::seeds::hetero_moe::MoeOverlapDualSeed;
-        use crate::traits::SeedGenerator;
+        use crate::traits::{SeedGenerator, SubproblemSolver};
         let topo = ClusterTopology::single_node_nvswitch(8, 141 * (1u64 << 30));
         let mut g = TaskGraph {
             units: vec![
@@ -2528,5 +2529,26 @@ mod tests {
         g.states[0].expert_param_bytes = 0;
         let ev_compat = evaluate_tier1(&g, &topo, &oracle, z3, 0.05);
         assert!(ev_compat.metrics.feasible);
+
+        // Verify StallEliminatorSolver optimizes pure-EP dense FSDP2 states (`dp_for_moe == 1`)
+        // by enabling `defer_grad_sync` / `reshard_after_forward = false` to cut AllGather/RS.
+        g.states[0].expert_param_bytes = 8_000_000_000;
+        let ev_before = evaluate_tier1(&g, &topo, &oracle, z3, 0.05);
+        let improved = crate::solvers::stall_eliminator::StallEliminatorSolver
+            .refine(&g, &topo, &oracle, z3, &ev_before.metrics.bottleneck, 0.05, 500)
+            .expect("StallEliminatorSolver must optimize pure-EP dense FSDP2 stalls");
+        assert!(
+            improved.state_residencies[0].defer_grad_sync
+                || !improved.state_residencies[0].reshard_after_forward,
+            "pure-EP dense FSDP2 state must enable defer_grad_sync or ZeRO-2"
+        );
+        let ev_after = evaluate_tier1(&g, &topo, &oracle, &improved, 0.05);
+        assert!(ev_after.metrics.feasible);
+        assert!(
+            ev_after.metrics.deterministic_step_us < ev_before.metrics.deterministic_step_us,
+            "eliminating repeated dense AllGather/RS must reduce step time: {} vs {}",
+            ev_after.metrics.deterministic_step_us,
+            ev_before.metrics.deterministic_step_us
+        );
     }
 }

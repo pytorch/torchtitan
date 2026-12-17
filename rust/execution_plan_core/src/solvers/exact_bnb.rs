@@ -55,6 +55,7 @@ struct BnbContext<'a> {
     oracle: &'a OracleTable,
     target_vids: &'a [usize],
     options: &'a [ValueLifecycle],
+    fragmentation_margin: f64,
     start: Instant,
     budget_ms: u64,
     best_us: f64,
@@ -69,7 +70,13 @@ impl<'a> BnbContext<'a> {
         }
         if depth == self.target_vids.len() {
             self.nodes_visited += 1;
-            let ev = evaluate_tier1(self.graph, self.topology, self.oracle, current, 0.05);
+            let ev = evaluate_tier1(
+                self.graph,
+                self.topology,
+                self.oracle,
+                current,
+                self.fragmentation_margin,
+            );
             if ev.metrics.feasible && ev.metrics.deterministic_step_us + 1e-3 < self.best_us {
                 self.best_us = ev.metrics.deterministic_step_us;
                 self.best_plan = Some(current.clone());
@@ -101,9 +108,10 @@ impl SubproblemSolver for ExactBnbSolver {
         oracle: &OracleTable,
         plan: &PlanState,
         bottleneck: &BottleneckReport,
+        fragmentation_margin: f64,
         time_budget_ms: u64,
     ) -> Option<PlanState> {
-        let base_eval = evaluate_tier1(graph, topology, oracle, plan, 0.05);
+        let base_eval = evaluate_tier1(graph, topology, oracle, plan, fragmentation_margin);
         let base_us = if base_eval.metrics.feasible {
             base_eval.metrics.deterministic_step_us
         } else {
@@ -145,6 +153,7 @@ impl SubproblemSolver for ExactBnbSolver {
             oracle,
             target_vids: &vids,
             options: &options,
+            fragmentation_margin,
             start: Instant::now(),
             budget_ms: time_budget_ms,
             best_us: base_us,

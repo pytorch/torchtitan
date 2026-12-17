@@ -57,13 +57,14 @@ impl SubproblemSolver for LynxBubbleRematSolver {
         oracle: &OracleTable,
         plan: &PlanState,
         bottleneck: &BottleneckReport,
+        fragmentation_margin: f64,
         time_budget_ms: u64,
     ) -> Option<PlanState> {
         let start = Instant::now();
         if bottleneck.bubble_fraction < 0.02 && bottleneck.memory_peak_bytes < bottleneck.memory_limit_bytes {
             return None;
         }
-        let base_eval = evaluate_tier1(graph, topology, oracle, plan, 0.05);
+        let base_eval = evaluate_tier1(graph, topology, oracle, plan, fragmentation_margin);
         let base_us = if base_eval.metrics.feasible {
             base_eval.metrics.deterministic_step_us
         } else {
@@ -98,7 +99,7 @@ impl SubproblemSolver for LynxBubbleRematSolver {
             if !changed {
                 continue;
             }
-            let ev = evaluate_tier1(graph, topology, oracle, &cand, 0.05);
+            let ev = evaluate_tier1(graph, topology, oracle, &cand, fragmentation_margin);
             if ev.metrics.feasible && ev.metrics.deterministic_step_us + 1e-3 < best_us {
                 best_us = ev.metrics.deterministic_step_us;
                 best_plan = Some(cand);

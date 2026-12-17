@@ -178,32 +178,32 @@ impl MoveOperator for PrefetchGranularityMove {
         let mut out = Vec::new();
         // Variant 1: Toggle alternating layer reshard_after_forward (partial ZeRO-2/ZeRO-3 hybrid).
         if plan.state_residencies.len() >= 2
-            && plan.state_residencies.iter().any(|s| s.is_sharded_collective())
+            && plan.state_residencies.iter().any(|s| s.has_fsdp_collective())
         {
             let mut c = plan.clone();
             for (idx, s) in c.state_residencies.iter_mut().enumerate() {
-                if s.is_sharded_collective() {
+                if s.has_fsdp_collective() {
                     s.reshard_after_forward = idx % 2 == 0;
                 }
             }
             out.push(c);
         }
-        // Variant 1b: Tune async cross-layer weight prefetch distance `{0, 1, 2}` for sharded/offloaded states.
+        // Variant 1b: Tune async cross-layer weight prefetch distance `{0, 1, 2}` for FSDP/offloaded states.
         if plan
             .state_residencies
             .iter()
-            .any(|s| s.is_sharded_collective() || s.cpu_offload)
+            .any(|s| s.has_fsdp_collective() || s.cpu_offload)
         {
             for dist in [0u32, 1u32, 2u32] {
                 let already = plan
                     .state_residencies
                     .iter()
-                    .filter(|s| s.is_sharded_collective() || s.cpu_offload)
+                    .filter(|s| s.has_fsdp_collective() || s.cpu_offload)
                     .all(|s| s.prefetch_distance == dist);
                 if !already {
                     let mut c = plan.clone();
                     for s in &mut c.state_residencies {
-                        if s.is_sharded_collective() || s.cpu_offload {
+                        if s.has_fsdp_collective() || s.cpu_offload {
                             s.prefetch_distance = dist;
                         }
                     }
