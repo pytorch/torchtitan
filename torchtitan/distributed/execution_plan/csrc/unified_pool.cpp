@@ -21,19 +21,23 @@
  * Dual-Ended Lifetime Segregation & Multi-Stream Hazard Freedom
  * -------------------------------------------------------------
  * 1. Dual-ended placement inside `[0, slab_bytes)`:
- *    - Persistent / out-of-scope allocations (`current_scope_op_id < 0`) take the
+ *    - Persistent / out-of-scope allocations (`scope_depth == 0`) take the
  *      LOWEST-offset fitting free block and carve from its low end (packing tightly
  *      upward from offset 0).
- *    - Block-scoped transient allocations (`current_scope_op_id >= 0`, valid within
- *      `[t_start, t_end]`) take the HIGHEST-offset fitting free block and carve from
- *      its high end (packing tightly downward from `slab_bytes`), preserving one
- *      large contiguous free window in the middle.
- * 2. Multi-stream hazard freedom (including `Tensor.record_stream` consumers):
+ *    - Small/medium transient activations (`scope_depth > 0 && size < 64 MiB`) pack
+ *      upward via O(log N) lowest-offset Best-Fit.
+ *    - Large transient buffers (`scope_depth > 0 && size >= 64 MiB`) take the
+ *      HIGHEST-offset fitting free block and carve from its high end (packing
+ *      tightly downward from `slab_bytes`), preserving one large contiguous free
+ *      window in the middle.
+ * 2. Multi-stream hazard freedom with zero-stall same-stream FIFO reuse:
  *    Because PyTorch's `CUDAPluggableAllocator` ABI does not forward `record_stream`
- *    callbacks, a freed block is NEVER recycled to the global free list until
- *    non-timing `cudaEvent`s recorded on all observed active streams for that device
- *    confirm GPU completion (zero cross-stream write-after-read corruption under
- *    FSDP2 AG/RS overlap and async P2P).
+ *    callbacks, a freed block is never recycled until non-timing `cudaEvent`s
+ *    recorded on all OTHER observed streams confirm GPU completion. Once all other
+ *    streams have passed the free point, the freeing stream can immediately reuse
+ *    and coalesce the block via CUDA stream FIFO ordering (with zero host stall and
+ *    zero deferred backlog), while any other stream skips it for globally clean
+ *    space or orders via a non-blocking GPU-side `cudaStreamWaitEvent`.
  *
  * Academic Background and Formal Definitions
  * ------------------------------------------
@@ -68,6 +72,8 @@
 #include <cstdio>
 #include <cstring>
 #include <deque>
+#include <dlfcn.h>
+#include <limits>
 #include <map>
 #include <mutex>
 #include <set>
@@ -77,13 +83,92 @@
 
 namespace {
 
+// Minimal CUDA Driver API Virtual Memory Management (VMM) ABI loaded dynamically via
+// `libcuda.so.1` (zero extra link-time dependency). Backs the single static physical HBM
+// pool with fixed physical chunks mapped inside an oversized contiguous virtual address
+// reservation so rare external fragmentation is resolved in-place via zero-copy page-table
+// remapping (`cuMemUnmap` + `cuMemMap` on free chunks) without ever moving live tensors.
+using CUresult = int;
+using CUdeviceptr = unsigned long long;
+using CUmemGenericAllocationHandle = unsigned long long;
+constexpr CUresult kCuSuccess = 0;
+constexpr int kCuMemAllocationTypePinned = 1;
+constexpr int kCuMemLocationTypeDevice = 1;
+constexpr int kCuMemAllocGranularityMinimum = 0;
+constexpr int kCuMemAccessFlagsProtReadWrite = 3;
+
+struct EpCuMemLocation {
+    int type;
+    int id;
+};
+
+struct EpCuMemAllocationProp {
+    int type;
+    int requestedHandleTypes;
+    EpCuMemLocation location;
+    void* win32HandleMetaData;
+    struct {
+        unsigned char compressionType;
+        unsigned char gpuDirectRDMACapable;
+        unsigned short usage;
+        unsigned char reserved[4];
+    } allocFlags;
+};
+
+struct EpCuMemAccessDesc {
+    EpCuMemLocation location;
+    int flags;
+};
+
+struct VmmApi {
+    bool available = false;
+    CUresult (*cuMemGetAllocationGranularity)(size_t*, const EpCuMemAllocationProp*, int) = nullptr;
+    CUresult (*cuMemAddressReserve)(CUdeviceptr*, size_t, size_t, CUdeviceptr, unsigned long long) = nullptr;
+    CUresult (*cuMemAddressFree)(CUdeviceptr, size_t) = nullptr;
+    CUresult (*cuMemCreate)(CUmemGenericAllocationHandle*, size_t, const EpCuMemAllocationProp*, unsigned long long) = nullptr;
+    CUresult (*cuMemRelease)(CUmemGenericAllocationHandle) = nullptr;
+    CUresult (*cuMemMap)(CUdeviceptr, size_t, size_t, CUmemGenericAllocationHandle, unsigned long long) = nullptr;
+    CUresult (*cuMemUnmap)(CUdeviceptr, size_t) = nullptr;
+    CUresult (*cuMemSetAccess)(CUdeviceptr, size_t, const EpCuMemAccessDesc*, size_t) = nullptr;
+
+    VmmApi() {
+        void* handle = dlopen("libcuda.so.1", RTLD_LAZY | RTLD_LOCAL);
+        if (handle == nullptr) {
+            return;
+        }
+        cuMemGetAllocationGranularity = reinterpret_cast<decltype(cuMemGetAllocationGranularity)>(
+            dlsym(handle, "cuMemGetAllocationGranularity")
+        );
+        cuMemAddressReserve = reinterpret_cast<decltype(cuMemAddressReserve)>(
+            dlsym(handle, "cuMemAddressReserve")
+        );
+        cuMemAddressFree = reinterpret_cast<decltype(cuMemAddressFree)>(
+            dlsym(handle, "cuMemAddressFree")
+        );
+        cuMemCreate = reinterpret_cast<decltype(cuMemCreate)>(dlsym(handle, "cuMemCreate"));
+        cuMemRelease = reinterpret_cast<decltype(cuMemRelease)>(dlsym(handle, "cuMemRelease"));
+        cuMemMap = reinterpret_cast<decltype(cuMemMap)>(dlsym(handle, "cuMemMap"));
+        cuMemUnmap = reinterpret_cast<decltype(cuMemUnmap)>(dlsym(handle, "cuMemUnmap"));
+        cuMemSetAccess = reinterpret_cast<decltype(cuMemSetAccess)>(dlsym(handle, "cuMemSetAccess"));
+        available = (cuMemGetAllocationGranularity != nullptr && cuMemAddressReserve != nullptr &&
+                     cuMemAddressFree != nullptr && cuMemCreate != nullptr &&
+                     cuMemRelease != nullptr && cuMemMap != nullptr && cuMemUnmap != nullptr &&
+                     cuMemSetAccess != nullptr);
+    }
+};
+
+const VmmApi& get_vmm_api() {
+    static const VmmApi api;
+    return api;
+}
+
 constexpr size_t kAlignmentBytes = 256;
 constexpr int kMaxDevices = 32;
 constexpr size_t kMinAutoSlabBytes = 64ULL * 1024ULL * 1024ULL;
 constexpr size_t kDriverHeadroomBytes = 2ULL * 1024ULL * 1024ULL * 1024ULL;
 constexpr size_t kMaxTrackedStreams = 64;
-constexpr size_t kFenceBatchMaxBlocks = 32;
-constexpr size_t kFenceBatchMaxBytes = 64ULL * 1024ULL * 1024ULL;
+constexpr size_t kFenceBatchMaxBlocks = 16;
+constexpr size_t kFenceBatchMaxBytes = 16ULL * 1024ULL * 1024ULL;
 constexpr size_t kLargeTransientThresholdBytes = 64ULL * 1024ULL * 1024ULL;
 
 std::atomic<double> g_default_hbm_fraction{0.90};
@@ -110,11 +195,33 @@ struct LiveBlock {
 struct FreedExtent {
     size_t offset = 0;
     size_t size = 0;
+    cudaStream_t free_stream = nullptr;
+};
+
+struct FreeInterval {
+    size_t size = 0;
+    // When `!has_owner` (or `ready_epoch <= completed_epoch[owner_stream]`),
+    // all observed CUDA streams have passed the free point -> globally clean.
+    // Otherwise, every OTHER stream has passed the free point, so `owner_stream`
+    // (which may legitimately be the default stream `nullptr`) can reuse and
+    // coalesce this extent immediately via CUDA stream FIFO ordering, while any
+    // other stream prefers globally clean blocks or orders via `cudaStreamWaitEvent`.
+    bool has_owner = false;
+    cudaStream_t owner_stream = nullptr;
+    uint64_t ready_epoch = 0;
+};
+
+struct StreamEpochFence {
+    uint64_t epoch = 0;
+    cudaEvent_t event = nullptr;
 };
 
 struct DeferredFenceBatch {
     std::vector<FreedExtent> blocks;
-    std::vector<cudaEvent_t> events;
+    bool has_common_stream = false;
+    cudaStream_t common_stream = nullptr;
+    cudaEvent_t common_event = nullptr;
+    std::vector<cudaEvent_t> wait_events;
 };
 
 struct DeviceSlab {
@@ -127,10 +234,19 @@ struct DeviceSlab {
     int32_t current_scope_op_id = -1;
     int32_t scope_depth = 0;
 
-    // Coalesced free intervals keyed by byte offset (`offset -> length`) for O(log N)
+    // Optional CUDA Driver VMM backing for zero-copy hardware-MMU defragmentation of free chunks.
+    bool vmm_enabled = false;
+    CUdeviceptr vmm_va_base = 0;
+    size_t vmm_va_bytes = 0;
+    size_t vmm_chunk_bytes = 0;
+    std::unordered_map<size_t, CUmemGenericAllocationHandle> vmm_mapped_chunks;
+    std::map<size_t, size_t> vmm_unmapped_va_by_offset;
+    uint64_t vmm_defrag_count = 0;
+
+    // Coalesced free intervals keyed by byte offset (`offset -> FreeInterval`) for O(log N)
     // neighbor coalescing, paired with a size-ordered index `(length, offset)` for O(log N)
     // Best-Fit hole lookup and O(1) wilderness / fragmentation telemetry.
-    std::map<size_t, size_t> free_by_offset;
+    std::map<size_t, FreeInterval> free_by_offset;
     std::set<std::pair<size_t, size_t>> free_by_size;
     size_t total_free_bytes = 0;
     // Live allocations keyed by device pointer.
@@ -138,9 +254,14 @@ struct DeviceSlab {
     // Unfenced recently freed extents staged for batched multi-stream event recording.
     std::vector<FreedExtent> staging_frees;
     size_t staging_free_bytes = 0;
-    // FIFO queue of fenced batches awaiting completion across all observed CUDA streams.
+    // FIFO queue of fenced batches awaiting completion on non-owner observed CUDA streams.
     std::deque<DeferredFenceBatch> deferred_batches;
     size_t deferred_block_count = 0;
+    // Per-stream FIFO epoch events tracking when same-stream-reclaimed blocks become
+    // globally clean for every other CUDA stream.
+    std::unordered_map<cudaStream_t, std::deque<StreamEpochFence>> stream_epochs;
+    std::unordered_map<cudaStream_t, uint64_t> completed_epoch;
+    uint64_t next_epoch = 1;
     // Reusable non-timing CUDA event pool.
     std::vector<cudaEvent_t> event_pool;
     // Distinct CUDA streams observed on this device (for safe cross-stream reclamation).
@@ -163,6 +284,51 @@ struct DeviceSlab {
         }
     }
 
+    static bool is_stream_capturing(cudaStream_t s) {
+        if (s == nullptr) {
+            return false;
+        }
+        cudaStreamCaptureStatus s_cap = cudaStreamCaptureStatusNone;
+        return (cudaStreamIsCapturing(s, &s_cap) == cudaSuccess &&
+                s_cap != cudaStreamCaptureStatusNone);
+    }
+
+    uint64_t completed_epoch_locked(cudaStream_t s) const {
+        auto it = completed_epoch.find(s);
+        return (it == completed_epoch.end()) ? 0 : it->second;
+    }
+
+    void normalize_owner_locked(bool& has_owner, cudaStream_t& owner, uint64_t& epoch) const {
+        if (has_owner && epoch <= completed_epoch_locked(owner)) {
+            has_owner = false;
+            owner = nullptr;
+            epoch = 0;
+        }
+    }
+
+    bool is_interval_clean_for_stream_locked(const FreeInterval& fi, cudaStream_t req_stream) const {
+        if (!fi.has_owner || fi.owner_stream == req_stream) {
+            return true;
+        }
+        return fi.ready_epoch <= completed_epoch_locked(fi.owner_stream);
+    }
+
+    cudaEvent_t find_epoch_event_locked(bool has_owner, cudaStream_t owner, uint64_t epoch) const {
+        if (!has_owner || epoch <= completed_epoch_locked(owner)) {
+            return nullptr;
+        }
+        auto it = stream_epochs.find(owner);
+        if (it == stream_epochs.end()) {
+            return nullptr;
+        }
+        for (const StreamEpochFence& f : it->second) {
+            if (f.epoch >= epoch) {
+                return f.event;
+            }
+        }
+        return nullptr;
+    }
+
     cudaEvent_t acquire_event_locked() {
         if (!event_pool.empty()) {
             cudaEvent_t ev = event_pool.back();
@@ -177,6 +343,12 @@ struct DeviceSlab {
         return ev;
     }
 
+    void release_event_locked(cudaEvent_t ev) {
+        if (ev != nullptr) {
+            event_pool.push_back(ev);
+        }
+    }
+
     void release_events_locked(std::vector<cudaEvent_t>& events) {
         for (cudaEvent_t ev : events) {
             if (ev != nullptr) {
@@ -186,18 +358,25 @@ struct DeviceSlab {
         events.clear();
     }
 
-    void add_free_interval_locked(size_t offset, size_t size) {
+    void add_free_interval_locked(
+        size_t offset,
+        size_t size,
+        bool has_owner = false,
+        cudaStream_t owner_stream = nullptr,
+        uint64_t ready_epoch = 0
+    ) {
         if (size == 0) {
             return;
         }
-        free_by_offset.emplace(offset, size);
+        normalize_owner_locked(has_owner, owner_stream, ready_epoch);
+        free_by_offset.emplace(offset, FreeInterval{size, has_owner, owner_stream, ready_epoch});
         free_by_size.emplace(size, offset);
         total_free_bytes += size;
     }
 
-    void remove_free_interval_locked(std::map<size_t, size_t>::iterator it) {
-        free_by_size.erase({it->second, it->first});
-        total_free_bytes -= it->second;
+    void remove_free_interval_locked(std::map<size_t, FreeInterval>::iterator it) {
+        free_by_size.erase({it->second.size, it->first});
+        total_free_bytes -= it->second.size;
         free_by_offset.erase(it);
     }
 
@@ -207,71 +386,235 @@ struct DeviceSlab {
         total_free_bytes = 0;
     }
 
-    void insert_and_coalesce_locked(size_t offset, size_t size) {
+    void clear_stream_epochs_locked() {
+        for (auto& kv : stream_epochs) {
+            for (const StreamEpochFence& f : kv.second) {
+                release_event_locked(f.event);
+            }
+            kv.second.clear();
+        }
+        stream_epochs.clear();
+        completed_epoch.clear();
+        next_epoch = 1;
+    }
+
+    void insert_and_coalesce_locked(
+        size_t offset,
+        size_t size,
+        bool has_owner = false,
+        cudaStream_t owner_stream = nullptr,
+        uint64_t ready_epoch = 0
+    ) {
         if (size == 0) {
             return;
         }
+        normalize_owner_locked(has_owner, owner_stream, ready_epoch);
         auto next = free_by_offset.lower_bound(offset);
         if (next != free_by_offset.begin()) {
             auto prev = std::prev(next);
-            if (prev->first + prev->second == offset) {
+            bool prev_has_owner = prev->second.has_owner;
+            cudaStream_t prev_owner = prev->second.owner_stream;
+            uint64_t prev_epoch = prev->second.ready_epoch;
+            normalize_owner_locked(prev_has_owner, prev_owner, prev_epoch);
+            if (prev->first + prev->second.size == offset &&
+                (!prev_has_owner || !has_owner || prev_owner == owner_stream)) {
                 offset = prev->first;
-                size += prev->second;
+                size += prev->second.size;
+                if (!has_owner) {
+                    has_owner = prev_has_owner;
+                    owner_stream = prev_owner;
+                    ready_epoch = prev_epoch;
+                } else if (prev_has_owner && prev_owner == owner_stream) {
+                    ready_epoch = std::max(ready_epoch, prev_epoch);
+                }
                 remove_free_interval_locked(prev);
             }
         }
         if (next != free_by_offset.end() && offset + size == next->first) {
-            size += next->second;
-            remove_free_interval_locked(next);
+            bool next_has_owner = next->second.has_owner;
+            cudaStream_t next_owner = next->second.owner_stream;
+            uint64_t next_epoch = next->second.ready_epoch;
+            normalize_owner_locked(next_has_owner, next_owner, next_epoch);
+            if (!next_has_owner || !has_owner || next_owner == owner_stream) {
+                size += next->second.size;
+                if (!has_owner) {
+                    has_owner = next_has_owner;
+                    owner_stream = next_owner;
+                    ready_epoch = next_epoch;
+                } else if (next_has_owner && next_owner == owner_stream) {
+                    ready_epoch = std::max(ready_epoch, next_epoch);
+                }
+                remove_free_interval_locked(next);
+            }
         }
-        add_free_interval_locked(offset, size);
+        add_free_interval_locked(offset, size, has_owner, owner_stream, ready_epoch);
+    }
+
+    // Coalesce any adjacent free intervals whose stream epochs have since completed.
+    void coalesce_adjacent_clean_locked() {
+        if (free_by_offset.size() < 2) {
+            return;
+        }
+        auto it = free_by_offset.begin();
+        while (it != free_by_offset.end()) {
+            normalize_owner_locked(
+                it->second.has_owner, it->second.owner_stream, it->second.ready_epoch
+            );
+            auto next = std::next(it);
+            if (next == free_by_offset.end()) {
+                break;
+            }
+            normalize_owner_locked(
+                next->second.has_owner, next->second.owner_stream, next->second.ready_epoch
+            );
+            if (it->first + it->second.size == next->first &&
+                (!it->second.has_owner || !next->second.has_owner ||
+                 it->second.owner_stream == next->second.owner_stream)) {
+                size_t merged_off = it->first;
+                size_t merged_sz = it->second.size + next->second.size;
+                bool merged_has_owner = it->second.has_owner || next->second.has_owner;
+                cudaStream_t merged_owner =
+                    it->second.has_owner ? it->second.owner_stream : next->second.owner_stream;
+                uint64_t merged_epoch = std::max(it->second.ready_epoch, next->second.ready_epoch);
+                remove_free_interval_locked(next);
+                remove_free_interval_locked(it);
+                add_free_interval_locked(
+                    merged_off, merged_sz, merged_has_owner, merged_owner, merged_epoch
+                );
+                it = free_by_offset.find(merged_off);
+            } else {
+                ++it;
+            }
+        }
+    }
+
+    void poll_stream_epochs_locked(bool block_all) {
+        for (auto& kv : stream_epochs) {
+            cudaStream_t s = kv.first;
+            auto& q = kv.second;
+            while (!q.empty()) {
+                StreamEpochFence& front = q.front();
+                if (front.event != nullptr) {
+                    if (block_all) {
+                        cudaEventSynchronize(front.event);
+                    } else if (cudaEventQuery(front.event) != cudaSuccess) {
+                        break;
+                    }
+                    release_event_locked(front.event);
+                }
+                uint64_t& comp = completed_epoch[s];
+                if (front.epoch > comp) {
+                    comp = front.epoch;
+                }
+                q.pop_front();
+            }
+        }
     }
 
     void flush_staging_fence_locked() {
         if (staging_frees.empty()) {
             return;
         }
-        // Fast path: if every observed stream is already idle (e.g. after cudaDeviceSynchronize),
-        // coalesce staged frees immediately without recording new events.
-        bool all_idle = true;
-        for (cudaStream_t s : observed_streams) {
-            cudaStreamCaptureStatus s_cap = cudaStreamCaptureStatusNone;
-            if (s != nullptr && cudaStreamIsCapturing(s, &s_cap) == cudaSuccess &&
-                s_cap != cudaStreamCaptureStatusNone) {
-                continue;
-            }
-            if (cudaStreamQuery(s) != cudaSuccess) {
-                all_idle = false;
+        bool same_stream = true;
+        cudaStream_t common_s = staging_frees[0].free_stream;
+        for (size_t i = 1; i < staging_frees.size(); ++i) {
+            if (staging_frees[i].free_stream != common_s) {
+                same_stream = false;
                 break;
             }
         }
-        if (all_idle) {
+
+        // Check whether all non-owner observed streams (or all streams if mixed) are already idle.
+        bool all_others_idle = true;
+        bool common_idle = true;
+        for (cudaStream_t s : observed_streams) {
+            if (is_stream_capturing(s)) {
+                continue;
+            }
+            bool idle = (cudaStreamQuery(s) == cudaSuccess);
+            if (same_stream && s == common_s) {
+                common_idle = idle;
+            } else if (!idle) {
+                all_others_idle = false;
+            }
+        }
+
+        // Fast path 1: every observed stream is idle -> globally clean immediately.
+        if (all_others_idle && (!same_stream || common_idle)) {
             for (const FreedExtent& blk : staging_frees) {
-                insert_and_coalesce_locked(blk.offset, blk.size);
+                insert_and_coalesce_locked(blk.offset, blk.size, false, nullptr, 0);
             }
             staging_frees.clear();
             staging_free_bytes = 0;
             return;
         }
+
+        // Fast path 2: all OTHER observed streams are idle while `common_s` is busy ->
+        // immediately reclaim into `free_by_offset` tagged with `(common_s, epoch)` so
+        // subsequent layers on `common_s` reuse this memory with zero stall/backlog.
+        if (same_stream && all_others_idle && !is_stream_capturing(common_s)) {
+            cudaEvent_t owner_ev = acquire_event_locked();
+            uint64_t epoch = 0;
+            bool has_owner_tag = false;
+            cudaStream_t owner_tag = nullptr;
+            if (owner_ev != nullptr && cudaEventRecord(owner_ev, common_s) == cudaSuccess) {
+                epoch = next_epoch++;
+                has_owner_tag = true;
+                owner_tag = common_s;
+                stream_epochs[common_s].push_back(StreamEpochFence{epoch, owner_ev});
+            } else if (owner_ev != nullptr) {
+                release_event_locked(owner_ev);
+            }
+            for (const FreedExtent& blk : staging_frees) {
+                insert_and_coalesce_locked(blk.offset, blk.size, has_owner_tag, owner_tag, epoch);
+            }
+            staging_frees.clear();
+            staging_free_bytes = 0;
+            return;
+        }
+
+        // General multi-stream path: record events on busy non-owner streams (and an optional
+        // epoch event on `common_s`) so blocks reclaim as soon as non-owner streams finish.
         DeferredFenceBatch batch;
         batch.blocks.swap(staging_frees);
         staging_free_bytes = 0;
+        batch.has_common_stream = same_stream;
+        batch.common_stream = same_stream ? common_s : nullptr;
+
         for (cudaStream_t s : observed_streams) {
-            cudaStreamCaptureStatus s_cap = cudaStreamCaptureStatusNone;
-            if (s != nullptr && cudaStreamIsCapturing(s, &s_cap) == cudaSuccess &&
-                s_cap != cudaStreamCaptureStatusNone) {
+            if (is_stream_capturing(s)) {
+                continue;
+            }
+            if (cudaStreamQuery(s) == cudaSuccess) {
                 continue;
             }
             cudaEvent_t ev = acquire_event_locked();
             if (ev != nullptr && cudaEventRecord(ev, s) == cudaSuccess) {
-                batch.events.push_back(ev);
+                if (same_stream && s == common_s) {
+                    batch.common_event = ev;
+                } else {
+                    batch.wait_events.push_back(ev);
+                }
             } else if (ev != nullptr) {
-                event_pool.push_back(ev);
+                release_event_locked(ev);
             }
         }
-        if (batch.events.empty()) {
+
+        if (batch.wait_events.empty()) {
+            uint64_t epoch = 0;
+            bool has_owner_tag = false;
+            cudaStream_t owner_tag = nullptr;
+            if (batch.has_common_stream && batch.common_event != nullptr) {
+                epoch = next_epoch++;
+                has_owner_tag = true;
+                owner_tag = batch.common_stream;
+                stream_epochs[batch.common_stream].push_back(
+                    StreamEpochFence{epoch, batch.common_event}
+                );
+                batch.common_event = nullptr;
+            }
             for (const FreedExtent& blk : batch.blocks) {
-                insert_and_coalesce_locked(blk.offset, blk.size);
+                insert_and_coalesce_locked(blk.offset, blk.size, has_owner_tag, owner_tag, epoch);
             }
         } else {
             deferred_block_count += batch.blocks.size();
@@ -283,34 +626,369 @@ struct DeviceSlab {
         if (block_all) {
             flush_staging_fence_locked();
         }
+        poll_stream_epochs_locked(block_all);
         // Events recorded on each CUDA stream complete strictly in FIFO order, so polling
         // stops immediately at the first incomplete front batch (O(1) fast path).
         while (!deferred_batches.empty()) {
             DeferredFenceBatch& front = deferred_batches.front();
             bool ready = true;
-            for (cudaEvent_t ev : front.events) {
+            for (cudaEvent_t ev : front.wait_events) {
                 if (ev == nullptr) {
                     continue;
                 }
                 if (block_all) {
                     cudaEventSynchronize(ev);
-                } else {
-                    if (cudaEventQuery(ev) != cudaSuccess) {
-                        ready = false;
-                        break;
-                    }
+                } else if (cudaEventQuery(ev) != cudaSuccess) {
+                    ready = false;
+                    break;
                 }
             }
             if (!ready) {
                 break;
             }
+            bool has_owner_tag = false;
+            cudaStream_t owner_tag = nullptr;
+            uint64_t epoch = 0;
+            if (front.has_common_stream && front.common_event != nullptr) {
+                if (block_all) {
+                    cudaEventSynchronize(front.common_event);
+                    release_event_locked(front.common_event);
+                    front.common_event = nullptr;
+                } else if (cudaEventQuery(front.common_event) == cudaSuccess) {
+                    release_event_locked(front.common_event);
+                    front.common_event = nullptr;
+                } else {
+                    epoch = next_epoch++;
+                    has_owner_tag = true;
+                    owner_tag = front.common_stream;
+                    stream_epochs[front.common_stream].push_back(
+                        StreamEpochFence{epoch, front.common_event}
+                    );
+                    front.common_event = nullptr;
+                }
+            }
             deferred_block_count -= front.blocks.size();
             for (const FreedExtent& blk : front.blocks) {
-                insert_and_coalesce_locked(blk.offset, blk.size);
+                insert_and_coalesce_locked(blk.offset, blk.size, has_owner_tag, owner_tag, epoch);
             }
-            release_events_locked(front.events);
+            release_events_locked(front.wait_events);
             deferred_batches.pop_front();
         }
+    }
+
+    void insert_unmapped_va_locked(size_t offset, size_t size) {
+        if (size == 0) {
+            return;
+        }
+        auto next = vmm_unmapped_va_by_offset.lower_bound(offset);
+        if (next != vmm_unmapped_va_by_offset.begin()) {
+            auto prev = std::prev(next);
+            if (prev->first + prev->second == offset) {
+                offset = prev->first;
+                size += prev->second;
+                vmm_unmapped_va_by_offset.erase(prev);
+            }
+        }
+        if (next != vmm_unmapped_va_by_offset.end() && offset + size == next->first) {
+            size += next->second;
+            vmm_unmapped_va_by_offset.erase(next);
+        }
+        vmm_unmapped_va_by_offset.emplace(offset, size);
+    }
+
+    bool alloc_unmapped_va_locked(size_t need_bytes, size_t& out_offset) {
+        for (auto it = vmm_unmapped_va_by_offset.begin(); it != vmm_unmapped_va_by_offset.end(); ++it) {
+            if (it->second >= need_bytes) {
+                out_offset = it->first;
+                size_t rem = it->second - need_bytes;
+                vmm_unmapped_va_by_offset.erase(it);
+                if (rem > 0) {
+                    vmm_unmapped_va_by_offset.emplace(out_offset + need_bytes, rem);
+                }
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void release_slab_memory_locked() {
+        if (vmm_enabled) {
+            const VmmApi& vmm = get_vmm_api();
+            if (vmm.available && vmm_va_base != 0) {
+                for (const auto& kv : vmm_mapped_chunks) {
+                    vmm.cuMemUnmap(vmm_va_base + kv.first * vmm_chunk_bytes, vmm_chunk_bytes);
+                    vmm.cuMemRelease(kv.second);
+                }
+                vmm.cuMemAddressFree(vmm_va_base, vmm_va_bytes);
+            }
+            vmm_mapped_chunks.clear();
+            vmm_unmapped_va_by_offset.clear();
+            vmm_va_base = 0;
+            vmm_va_bytes = 0;
+            vmm_chunk_bytes = 0;
+            vmm_enabled = false;
+            base = nullptr;
+            return;
+        }
+        if (base != nullptr) {
+            cudaFree(base);
+            base = nullptr;
+        }
+    }
+
+    bool try_alloc_vmm_slab_locked(
+        int dev,
+        size_t target_bytes,
+        bool allow_shrink,
+        size_t min_bytes,
+        size_t& out_slab_bytes
+    ) {
+        const VmmApi& vmm = get_vmm_api();
+        if (!vmm.available) {
+            return false;
+        }
+        EpCuMemAllocationProp prop{};
+        prop.type = kCuMemAllocationTypePinned;
+        prop.requestedHandleTypes = 0;
+        prop.location.type = kCuMemLocationTypeDevice;
+        prop.location.id = dev;
+
+        size_t min_gran = 0;
+        if (vmm.cuMemGetAllocationGranularity(&min_gran, &prop, kCuMemAllocGranularityMinimum) !=
+                kCuSuccess ||
+            min_gran == 0) {
+            return false;
+        }
+        size_t chunk_sz = min_gran;
+        if (target_bytes > static_cast<size_t>(4ULL * 1024ULL * 1024ULL * 1024ULL)) {
+            chunk_sz = std::max<size_t>(min_gran, static_cast<size_t>(8ULL * 1024ULL * 1024ULL));
+        } else if (target_bytes > static_cast<size_t>(256ULL * 1024ULL * 1024ULL)) {
+            chunk_sz = std::max<size_t>(min_gran, static_cast<size_t>(4ULL * 1024ULL * 1024ULL));
+        }
+        if (chunk_sz % min_gran != 0) {
+            chunk_sz = ((chunk_sz + min_gran - 1) / min_gran) * min_gran;
+        }
+        size_t aligned_total = allow_shrink
+            ? (target_bytes / chunk_sz) * chunk_sz
+            : ((target_bytes + chunk_sz - 1) / chunk_sz) * chunk_sz;
+        if (aligned_total < chunk_sz) {
+            aligned_total = chunk_sz;
+        }
+        size_t num_chunks = aligned_total / chunk_sz;
+
+        // Reserve 4x virtual address space (zero physical HBM cost) for zero-copy remapping.
+        size_t va_mult = 4;
+        CUdeviceptr va_base = 0;
+        size_t va_bytes = aligned_total * va_mult;
+        if (vmm.cuMemAddressReserve(&va_base, va_bytes, chunk_sz, 0, 0) != kCuSuccess) {
+            va_mult = 2;
+            va_bytes = aligned_total * va_mult;
+            if (vmm.cuMemAddressReserve(&va_base, va_bytes, chunk_sz, 0, 0) != kCuSuccess) {
+                return false;
+            }
+        }
+
+        std::vector<CUmemGenericAllocationHandle> handles;
+        handles.reserve(num_chunks);
+        for (size_t i = 0; i < num_chunks; ++i) {
+            CUmemGenericAllocationHandle h = 0;
+            if (vmm.cuMemCreate(&h, chunk_sz, &prop, 0) != kCuSuccess) {
+                if (!allow_shrink || handles.size() * chunk_sz < min_bytes) {
+                    for (CUmemGenericAllocationHandle prev_h : handles) {
+                        vmm.cuMemRelease(prev_h);
+                    }
+                    vmm.cuMemAddressFree(va_base, va_bytes);
+                    return false;
+                }
+                break;
+            }
+            handles.push_back(h);
+        }
+
+        size_t actual_bytes = handles.size() * chunk_sz;
+        for (size_t i = 0; i < handles.size(); ++i) {
+            if (vmm.cuMemMap(va_base + i * chunk_sz, chunk_sz, 0, handles[i], 0) != kCuSuccess) {
+                for (size_t j = 0; j < i; ++j) {
+                    vmm.cuMemUnmap(va_base + j * chunk_sz, chunk_sz);
+                }
+                for (CUmemGenericAllocationHandle h : handles) {
+                    vmm.cuMemRelease(h);
+                }
+                vmm.cuMemAddressFree(va_base, va_bytes);
+                return false;
+            }
+        }
+
+        EpCuMemAccessDesc desc{};
+        desc.location.type = kCuMemLocationTypeDevice;
+        desc.location.id = dev;
+        desc.flags = kCuMemAccessFlagsProtReadWrite;
+        if (vmm.cuMemSetAccess(va_base, actual_bytes, &desc, 1) != kCuSuccess) {
+            for (size_t i = 0; i < handles.size(); ++i) {
+                vmm.cuMemUnmap(va_base + i * chunk_sz, chunk_sz);
+                vmm.cuMemRelease(handles[i]);
+            }
+            vmm.cuMemAddressFree(va_base, va_bytes);
+            return false;
+        }
+
+        vmm_enabled = true;
+        vmm_va_base = va_base;
+        vmm_va_bytes = va_bytes;
+        vmm_chunk_bytes = chunk_sz;
+        vmm_mapped_chunks.clear();
+        vmm_mapped_chunks.reserve(handles.size() * 2);
+        for (size_t i = 0; i < handles.size(); ++i) {
+            vmm_mapped_chunks.emplace(i, handles[i]);
+        }
+        vmm_unmapped_va_by_offset.clear();
+        if (va_bytes > actual_bytes) {
+            vmm_unmapped_va_by_offset.emplace(actual_bytes, va_bytes - actual_bytes);
+        }
+        base = reinterpret_cast<uint8_t*>(va_base);
+        out_slab_bytes = actual_bytes;
+        return true;
+    }
+
+    // Zero-copy hardware MMU defragmentation: unmaps completely free physical VMM chunks
+    // scattered across fragmented holes and remaps them contiguously into spare virtual
+    // address space without moving any live tensor or copying a single byte of HBM.
+    bool defragment_via_vmm_locked(size_t need_bytes) {
+        if (!vmm_enabled || vmm_chunk_bytes == 0 || total_free_bytes < need_bytes) {
+            return false;
+        }
+        const VmmApi& vmm = get_vmm_api();
+        if (!vmm.available) {
+            return false;
+        }
+        const size_t chunk_sz = vmm_chunk_bytes;
+        const size_t need_chunks = (need_bytes + chunk_sz - 1) / chunk_sz;
+        const size_t target_bytes = need_chunks * chunk_sz;
+
+        std::vector<size_t> harvest_offsets;
+        harvest_offsets.reserve(need_chunks);
+        for (const auto& kv : free_by_offset) {
+            size_t off = kv.first;
+            size_t end = off + kv.second.size;
+            size_t first_aligned = ((off + chunk_sz - 1) / chunk_sz) * chunk_sz;
+            size_t last_aligned = (end / chunk_sz) * chunk_sz;
+            for (size_t c = first_aligned; c + chunk_sz <= last_aligned; c += chunk_sz) {
+                if (vmm_mapped_chunks.find(c / chunk_sz) == vmm_mapped_chunks.end()) {
+                    continue;
+                }
+                harvest_offsets.push_back(c);
+                if (harvest_offsets.size() == need_chunks) {
+                    break;
+                }
+            }
+            if (harvest_offsets.size() == need_chunks) {
+                break;
+            }
+        }
+        if (harvest_offsets.size() < need_chunks) {
+            return false;
+        }
+
+        size_t dst_off = 0;
+        if (!alloc_unmapped_va_locked(target_bytes, dst_off)) {
+            return false;
+        }
+
+        int prev_dev = -1;
+        cudaGetDevice(&prev_dev);
+        cudaSetDevice(device);
+
+        // Unmap harvested free physical chunks and remap them contiguously at `dst_off`.
+        std::vector<std::pair<size_t, CUmemGenericAllocationHandle>> moved;
+        moved.reserve(need_chunks);
+        bool ok = true;
+        for (size_t idx = 0; idx < need_chunks; ++idx) {
+            size_t src_off = harvest_offsets[idx];
+            size_t src_idx = src_off / chunk_sz;
+            auto h_it = vmm_mapped_chunks.find(src_idx);
+            if (h_it == vmm_mapped_chunks.end()) {
+                ok = false;
+                break;
+            }
+            CUmemGenericAllocationHandle h = h_it->second;
+            if (vmm.cuMemUnmap(vmm_va_base + src_off, chunk_sz) != kCuSuccess) {
+                ok = false;
+                break;
+            }
+            size_t cur_dst = dst_off + idx * chunk_sz;
+            if (vmm.cuMemMap(vmm_va_base + cur_dst, chunk_sz, 0, h, 0) != kCuSuccess) {
+                // Restore original mapping before aborting.
+                vmm.cuMemMap(vmm_va_base + src_off, chunk_sz, 0, h, 0);
+                EpCuMemAccessDesc rdesc{};
+                rdesc.location.type = kCuMemLocationTypeDevice;
+                rdesc.location.id = device;
+                rdesc.flags = kCuMemAccessFlagsProtReadWrite;
+                vmm.cuMemSetAccess(vmm_va_base + src_off, chunk_sz, &rdesc, 1);
+                ok = false;
+                break;
+            }
+            vmm_mapped_chunks.erase(h_it);
+            vmm_mapped_chunks.emplace(cur_dst / chunk_sz, h);
+            moved.emplace_back(src_off, h);
+        }
+
+        EpCuMemAccessDesc desc{};
+        desc.location.type = kCuMemLocationTypeDevice;
+        desc.location.id = device;
+        desc.flags = kCuMemAccessFlagsProtReadWrite;
+        if (ok && vmm.cuMemSetAccess(vmm_va_base + dst_off, target_bytes, &desc, 1) != kCuSuccess) {
+            ok = false;
+        }
+
+        if (!ok) {
+            // Roll back all partially remapped chunks cleanly.
+            for (size_t idx = 0; idx < moved.size(); ++idx) {
+                size_t src_off = moved[idx].first;
+                CUmemGenericAllocationHandle h = moved[idx].second;
+                size_t cur_dst = dst_off + idx * chunk_sz;
+                vmm.cuMemUnmap(vmm_va_base + cur_dst, chunk_sz);
+                vmm_mapped_chunks.erase(cur_dst / chunk_sz);
+                vmm.cuMemMap(vmm_va_base + src_off, chunk_sz, 0, h, 0);
+                vmm.cuMemSetAccess(vmm_va_base + src_off, chunk_sz, &desc, 1);
+                vmm_mapped_chunks.emplace(src_off / chunk_sz, h);
+            }
+            insert_unmapped_va_locked(dst_off, target_bytes);
+            if (prev_dev >= 0 && prev_dev != device) {
+                cudaSetDevice(prev_dev);
+            }
+            return false;
+        }
+
+        // Commit free-list updates: carve harvested free chunks from old intervals, return
+        // their old VA ranges to `vmm_unmapped_va_by_offset`, and add the new contiguous span.
+        for (size_t src_off : harvest_offsets) {
+            auto ub = free_by_offset.upper_bound(src_off);
+            if (ub != free_by_offset.begin()) {
+                auto it = std::prev(ub);
+                size_t int_off = it->first;
+                size_t int_end = int_off + it->second.size;
+                if (src_off >= int_off && src_off + chunk_sz <= int_end) {
+                    size_t left_len = src_off - int_off;
+                    size_t right_off = src_off + chunk_sz;
+                    size_t right_len = int_end - right_off;
+                    remove_free_interval_locked(it);
+                    if (left_len > 0) {
+                        add_free_interval_locked(int_off, left_len, false, nullptr, 0);
+                    }
+                    if (right_len > 0) {
+                        add_free_interval_locked(right_off, right_len, false, nullptr, 0);
+                    }
+                }
+            }
+            insert_unmapped_va_locked(src_off, chunk_sz);
+        }
+        insert_and_coalesce_locked(dst_off, target_bytes, false, nullptr, 0);
+        vmm_defrag_count += 1;
+
+        if (prev_dev >= 0 && prev_dev != device) {
+            cudaSetDevice(prev_dev);
+        }
+        return true;
     }
 
     bool lazy_init_locked(int dev) {
@@ -335,22 +1013,33 @@ struct DeviceSlab {
             target = std::min(target, free_bytes - kDriverHeadroomBytes);
         }
         size_t aligned_total = align_down(std::max(target, kMinAutoSlabBytes));
-        void* raw = nullptr;
-        cudaError_t err = cudaMalloc(&raw, aligned_total);
-        if ((err != cudaSuccess || raw == nullptr) && aligned_total > kMinAutoSlabBytes) {
-            cudaGetLastError();
-            aligned_total = align_down(static_cast<size_t>(static_cast<double>(aligned_total) * 0.92));
-            err = cudaMalloc(&raw, aligned_total);
+        size_t vmm_slab_bytes = 0;
+        if (!try_alloc_vmm_slab_locked(
+                dev, aligned_total, /*allow_shrink=*/true, kMinAutoSlabBytes, vmm_slab_bytes
+            )) {
+            void* raw = nullptr;
+            cudaError_t err = cudaMalloc(&raw, aligned_total);
+            if ((err != cudaSuccess || raw == nullptr) && aligned_total > kMinAutoSlabBytes) {
+                cudaGetLastError();
+                aligned_total =
+                    align_down(static_cast<size_t>(static_cast<double>(aligned_total) * 0.92));
+                err = cudaMalloc(&raw, aligned_total);
+            }
+            if (err != cudaSuccess || raw == nullptr) {
+                if (prev_dev >= 0 && prev_dev != dev) {
+                    cudaSetDevice(prev_dev);
+                }
+                return false;
+            }
+            base = static_cast<uint8_t*>(raw);
+            vmm_enabled = false;
+            vmm_slab_bytes = aligned_total;
         }
         if (prev_dev >= 0 && prev_dev != dev) {
             cudaSetDevice(prev_dev);
         }
-        if (err != cudaSuccess || raw == nullptr) {
-            return false;
-        }
         device = dev;
-        base = static_cast<uint8_t*>(raw);
-        slab_bytes = aligned_total;
+        slab_bytes = vmm_slab_bytes;
         planned_reserve_bytes = 0;
         clear_free_lists_locked();
         live_blocks.clear();
@@ -358,7 +1047,8 @@ struct DeviceSlab {
         staging_free_bytes = 0;
         deferred_batches.clear();
         deferred_block_count = 0;
-        add_free_interval_locked(0, aligned_total);
+        clear_stream_epochs_locked();
+        add_free_interval_locked(0, vmm_slab_bytes, false, nullptr, 0);
         active_bytes = 0;
         peak_active_bytes = 0;
         escaped_bytes = 0;
@@ -370,7 +1060,7 @@ struct DeviceSlab {
         return true;
     }
 
-    // Dual-ended size-segregated allocator:
+    // Dual-ended size-segregated allocator with stream-aware zero-stall reuse:
     // - Persistent weights/optimizer (`scope_depth == 0`) pack strictly to the LOWEST offset
     //   via First-Fit over `free_by_offset` after draining any deferred transient frees, so
     //   permanent states stay contiguous at `[0 .. P]` and never bisect the central wilderness.
@@ -378,9 +1068,14 @@ struct DeviceSlab {
     //   upward from the LOW end via O(log N) Best-Fit, confining fine-grained microbatch churn
     //   strictly below the central wilderness.
     // - Large transient buffers (`scope_depth > 0 && aligned_size >= 64 MiB`: FSDP2 AllGather /
-    //   ReduceScatter slabs, CPU-offload weight buffers, large-vocab logits) carve downward from
-    //   the HIGH end so small interleaved activations never splinter giant contiguous allocations.
-    void* dual_ended_alloc_locked(size_t aligned_size, cudaStream_t stream) {
+    //   ReduceScatter slabs, CPU-offload weight buffers, large-vocab logits) scan downward from
+    //   the HIGH end (`free_by_offset.rbegin()`) so small interleaved activations never splinter
+    //   giant contiguous allocations.
+    void* dual_ended_alloc_locked(
+        size_t aligned_size,
+        cudaStream_t stream,
+        bool allow_cross_stream_wait = false
+    ) {
         if (free_by_size.empty()) {
             return nullptr;
         }
@@ -389,12 +1084,22 @@ struct DeviceSlab {
             (!is_persistent) && (aligned_size >= kLargeTransientThresholdBytes);
         size_t block_off = 0;
         size_t block_len = 0;
+        bool blk_has_owner = false;
+        cudaStream_t blk_owner = nullptr;
+        uint64_t blk_epoch = 0;
+
+        auto accept_interval = [&](const FreeInterval& fi) -> bool {
+            return allow_cross_stream_wait || is_interval_clean_for_stream_locked(fi, stream);
+        };
 
         if (is_persistent) {
             for (auto it = free_by_offset.begin(); it != free_by_offset.end(); ++it) {
-                if (it->second >= aligned_size) {
+                if (it->second.size >= aligned_size && accept_interval(it->second)) {
                     block_off = it->first;
-                    block_len = it->second;
+                    block_len = it->second.size;
+                    blk_has_owner = it->second.has_owner;
+                    blk_owner = it->second.owner_stream;
+                    blk_epoch = it->second.ready_epoch;
                     remove_free_interval_locked(it);
                     break;
                 }
@@ -402,24 +1107,50 @@ struct DeviceSlab {
             if (block_len == 0) {
                 return nullptr;
             }
-        } else if (place_high && !free_by_offset.empty()) {
-            auto top_it = std::prev(free_by_offset.end());
-            if (top_it->second >= aligned_size) {
-                block_off = top_it->first;
-                block_len = top_it->second;
-                remove_free_interval_locked(top_it);
+        } else if (place_high) {
+            for (auto rit = free_by_offset.rbegin(); rit != free_by_offset.rend(); ++rit) {
+                if (rit->second.size >= aligned_size && accept_interval(rit->second)) {
+                    auto it = std::prev(rit.base());
+                    block_off = it->first;
+                    block_len = it->second.size;
+                    blk_has_owner = it->second.has_owner;
+                    blk_owner = it->second.owner_stream;
+                    blk_epoch = it->second.ready_epoch;
+                    remove_free_interval_locked(it);
+                    break;
+                }
             }
-        }
-        if (block_len == 0) {
-            auto best_sz_it = free_by_size.lower_bound({aligned_size, 0});
-            if (best_sz_it == free_by_size.end()) {
+            if (block_len == 0) {
                 return nullptr;
             }
-            block_len = best_sz_it->first;
-            block_off = best_sz_it->second;
-            free_by_size.erase(best_sz_it);
-            free_by_offset.erase(block_off);
-            total_free_bytes -= block_len;
+        } else {
+            for (auto sz_it = free_by_size.lower_bound({aligned_size, 0});
+                 sz_it != free_by_size.end();
+                 ++sz_it) {
+                auto off_it = free_by_offset.find(sz_it->second);
+                if (off_it != free_by_offset.end() && accept_interval(off_it->second)) {
+                    block_off = off_it->first;
+                    block_len = off_it->second.size;
+                    blk_has_owner = off_it->second.has_owner;
+                    blk_owner = off_it->second.owner_stream;
+                    blk_epoch = off_it->second.ready_epoch;
+                    remove_free_interval_locked(off_it);
+                    break;
+                }
+            }
+            if (block_len == 0) {
+                return nullptr;
+            }
+        }
+
+        // If reusing a block owned by a different stream whose epoch is still in flight,
+        // order `stream` strictly after `blk_owner` on the GPU with zero host stall.
+        normalize_owner_locked(blk_has_owner, blk_owner, blk_epoch);
+        if (blk_has_owner && blk_owner != stream) {
+            cudaEvent_t dep_ev = find_epoch_event_locked(blk_has_owner, blk_owner, blk_epoch);
+            if (dep_ev != nullptr) {
+                cudaStreamWaitEvent(stream, dep_ev, 0);
+            }
         }
 
         size_t alloc_off = block_off;
@@ -427,11 +1158,13 @@ struct DeviceSlab {
         if (place_high) {
             alloc_off = block_off + rem;
             if (rem > 0) {
-                add_free_interval_locked(block_off, rem);
+                add_free_interval_locked(block_off, rem, blk_has_owner, blk_owner, blk_epoch);
             }
         } else {
             if (rem > 0) {
-                add_free_interval_locked(block_off + aligned_size, rem);
+                add_free_interval_locked(
+                    block_off + aligned_size, rem, blk_has_owner, blk_owner, blk_epoch
+                );
             }
         }
 
@@ -490,8 +1223,7 @@ int ep_pool_init(size_t pool_bytes, size_t planned_reserve_bytes, int device) {
         if (!slab->live_blocks.empty()) {
             return -2;
         }
-        cudaFree(slab->base);
-        slab->base = nullptr;
+        slab->release_slab_memory_locked();
         slab->initialized = false;
     }
 
@@ -502,26 +1234,37 @@ int ep_pool_init(size_t pool_bytes, size_t planned_reserve_bytes, int device) {
     }
 
     size_t aligned_total = align_up(pool_bytes);
-    void* raw = nullptr;
-    cudaError_t err = cudaMalloc(&raw, aligned_total);
+    size_t actual_slab_bytes = 0;
+    if (!slab->try_alloc_vmm_slab_locked(
+            device, aligned_total, /*allow_shrink=*/false, aligned_total, actual_slab_bytes
+        )) {
+        void* raw = nullptr;
+        cudaError_t err = cudaMalloc(&raw, aligned_total);
+        if (err != cudaSuccess || raw == nullptr) {
+            if (prev_dev >= 0 && prev_dev != device) {
+                cudaSetDevice(prev_dev);
+            }
+            return -4;
+        }
+        slab->base = static_cast<uint8_t*>(raw);
+        slab->vmm_enabled = false;
+        actual_slab_bytes = aligned_total;
+    }
     if (prev_dev >= 0 && prev_dev != device) {
         cudaSetDevice(prev_dev);
     }
-    if (err != cudaSuccess || raw == nullptr) {
-        return -4;
-    }
 
     slab->device = device;
-    slab->base = static_cast<uint8_t*>(raw);
-    slab->slab_bytes = aligned_total;
-    slab->planned_reserve_bytes = std::min(align_up(planned_reserve_bytes), aligned_total);
+    slab->slab_bytes = actual_slab_bytes;
+    slab->planned_reserve_bytes = std::min(align_up(planned_reserve_bytes), actual_slab_bytes);
     slab->clear_free_lists_locked();
     slab->live_blocks.clear();
     slab->staging_frees.clear();
     slab->staging_free_bytes = 0;
     slab->deferred_batches.clear();
     slab->deferred_block_count = 0;
-    slab->add_free_interval_locked(0, aligned_total);
+    slab->clear_stream_epochs_locked();
+    slab->add_free_interval_locked(0, actual_slab_bytes, false, nullptr, 0);
     slab->active_bytes = 0;
     slab->peak_active_bytes = 0;
     slab->escaped_bytes = 0;
@@ -565,36 +1308,51 @@ void* ep_unified_malloc(ssize_t size, int device, cudaStream_t stream) {
 
     slab->track_stream_locked(stream);
     const size_t aligned = align_up(static_cast<size_t>(size));
-    // For persistent allocations (`scope_depth == 0`, e.g. Step-0 AdamW state setup), drain
-    // finished transient activations first so permanent states pack contiguously at offset 0
-    // rather than landing above deferred frees and bisecting the slab for all future steps.
-    if (slab->scope_depth == 0 &&
-        (!slab->staging_frees.empty() || !slab->deferred_batches.empty())) {
-        cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
-        bool capturing =
-            (stream != nullptr && cudaStreamIsCapturing(stream, &cap_status) == cudaSuccess &&
-             cap_status != cudaStreamCaptureStatusNone);
-        slab->poll_deferred_locked(/*block_all=*/!capturing);
-    } else {
-        slab->poll_deferred_locked(/*block_all=*/false);
-    }
+    const bool capturing = DeviceSlab::is_stream_capturing(stream);
+    // Always poll non-blockingly on the allocation hot path: calling `cudaEventSynchronize`
+    // here (even when `scope_depth == 0`, which occurs between every layer op and during
+    // background autograd execution) would drain the GPU pipeline and serialize async
+    // FSDP2 AllGather/ReduceScatter overlap. Blocking reclaim is strictly last-resort OOM recovery.
+    slab->poll_deferred_locked(/*block_all=*/false);
 
-    void* ptr = slab->dual_ended_alloc_locked(aligned, stream);
+    // Fast path: zero-wait allocation from globally clean or same-stream FIFO-safe extents.
+    void* ptr = slab->dual_ended_alloc_locked(aligned, stream, /*allow_cross_stream_wait=*/false);
     if (ptr != nullptr) {
         return ptr;
     }
 
-    // Never call cudaEventSynchronize while capturing a CUDA Graph.
-    cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
-    if (stream != nullptr && cudaStreamIsCapturing(stream, &cap_status) == cudaSuccess &&
-        cap_status != cudaStreamCaptureStatusNone) {
+    // Never record or synchronize CUDA events while capturing a CUDA Graph.
+    if (capturing) {
         return nullptr;
     }
 
-    // Reclaim remaining deferred frees synchronously once before signaling OOM.
-    if (!slab->staging_frees.empty() || !slab->deferred_batches.empty()) {
+    // Non-blocking reclaim: flush staged frees, advance completed stream epochs, and coalesce
+    // any adjacent intervals before attempting GPU-side cross-stream ordering.
+    slab->flush_staging_fence_locked();
+    slab->poll_deferred_locked(/*block_all=*/false);
+    slab->coalesce_adjacent_clean_locked();
+    ptr = slab->dual_ended_alloc_locked(aligned, stream, /*allow_cross_stream_wait=*/false);
+    if (ptr != nullptr) {
+        return ptr;
+    }
+
+    // Non-blocking cross-stream reuse via GPU-side `cudaStreamWaitEvent` (zero host stall).
+    ptr = slab->dual_ended_alloc_locked(aligned, stream, /*allow_cross_stream_wait=*/true);
+    if (ptr != nullptr) {
+        return ptr;
+    }
+
+    // Reclaim remaining deferred frees synchronously once before hardware VMM defrag / OOM.
+    if (!slab->staging_frees.empty() || !slab->deferred_batches.empty() ||
+        !slab->stream_epochs.empty()) {
         slab->poll_deferred_locked(/*block_all=*/true);
-        ptr = slab->dual_ended_alloc_locked(aligned, stream);
+        slab->coalesce_adjacent_clean_locked();
+        ptr = slab->dual_ended_alloc_locked(aligned, stream, /*allow_cross_stream_wait=*/false);
+    }
+    // Zero-copy hardware MMU defragmentation: if sufficient free physical HBM exists across
+    // fragmented holes, remap free VMM chunks into a contiguous virtual span and retry.
+    if (ptr == nullptr && slab->defragment_via_vmm_locked(aligned)) {
+        ptr = slab->dual_ended_alloc_locked(aligned, stream, /*allow_cross_stream_wait=*/false);
     }
     if (ptr == nullptr) {
         const size_t total_free = slab->total_free_bytes;
@@ -658,7 +1416,7 @@ void ep_unified_free(void* ptr, ssize_t /*size*/, int device, cudaStream_t strea
     // Stage freed extent into the current multi-stream event fence batch; flush once the
     // batch hits size/count threshold (or on scope exit / OOM) to amortize cudaEventRecord
     // overhead while guaranteeing strict cross-stream write-after-read safety.
-    slab->staging_frees.push_back(FreedExtent{lb.offset, lb.size});
+    slab->staging_frees.push_back(FreedExtent{lb.offset, lb.size, stream});
     slab->staging_free_bytes += lb.size;
     if (slab->staging_frees.size() >= kFenceBatchMaxBlocks ||
         slab->staging_free_bytes >= kFenceBatchMaxBytes) {
@@ -772,6 +1530,7 @@ int ep_pool_get_stats(int device, EpPoolStats* out_stats) {
     }
     slab->flush_staging_fence_locked();
     slab->poll_deferred_locked(/*block_all=*/false);
+    slab->coalesce_adjacent_clean_locked();
 
     const uint64_t total_free = slab->total_free_bytes;
     const uint64_t largest_free =
@@ -807,12 +1566,15 @@ void ep_pool_destroy(int device) {
         return;
     }
     for (auto& batch : slab->deferred_batches) {
-        slab->release_events_locked(batch.events);
+        slab->release_events_locked(batch.wait_events);
+        slab->release_event_locked(batch.common_event);
+        batch.common_event = nullptr;
     }
     slab->deferred_batches.clear();
     slab->deferred_block_count = 0;
     slab->staging_frees.clear();
     slab->staging_free_bytes = 0;
+    slab->clear_stream_epochs_locked();
     for (cudaEvent_t ev : slab->event_pool) {
         if (ev != nullptr) {
             cudaEventDestroy(ev);
@@ -820,10 +1582,7 @@ void ep_pool_destroy(int device) {
     }
     slab->event_pool.clear();
     slab->observed_streams.clear();
-    if (slab->base != nullptr) {
-        cudaFree(slab->base);
-        slab->base = nullptr;
-    }
+    slab->release_slab_memory_locked();
     slab->clear_free_lists_locked();
     slab->live_blocks.clear();
     slab->initialized = false;

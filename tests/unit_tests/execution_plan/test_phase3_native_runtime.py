@@ -368,6 +368,70 @@ print("GLOBAL_STATIC_POOL_OK")
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_unified_memory_pool_vmm_zero_copy_defragmentation(tmp_path: Path) -> None:
+    """Verify CUDA Driver VMM zero-copy physical chunk remapping eliminates external fragmentation."""
+    script = f"""
+import gc, torch
+from pathlib import Path
+from torchtitan.distributed.execution_plan.runtime.memory_pool import (
+    UnifiedMemoryPool,
+    install_global_unified_pool,
+)
+
+install_global_unified_pool(hbm_fraction=0.10, cache_dir=Path({str(tmp_path)!r}))
+device = torch.device("cuda:0")
+pool = UnifiedMemoryPool.for_device(device=device, cache_dir=Path({str(tmp_path)!r}))
+assert pool is not None
+slab_bytes = pool.stats().slab_bytes
+# Fill ~90% of the static slab with 64 MiB chunks, then free every other chunk so the largest
+# contiguous free hole is 64 MiB while total free memory is >40% of the slab.
+chunk_bytes = 64 * 1024 * 1024
+n_chunks = max(6, int((slab_bytes * 0.90) // chunk_bytes))
+if n_chunks % 2 == 1:
+    n_chunks -= 1
+live = []
+for i in range(n_chunks):
+    t = torch.full((chunk_bytes // 4,), float(i + 1), dtype=torch.float32, device=device)
+    live.append(t)
+
+# Free even-indexed chunks to create strictly fragmented 16 MiB holes separated by live 16 MiB blocks.
+kept = []
+kept_vals = []
+for i, t in enumerate(live):
+    if i % 2 == 1:
+        kept.append(t)
+        kept_vals.append(float(i + 1))
+live.clear()
+gc.collect()
+torch.cuda.synchronize(device)
+pool.reclaim_ready()
+
+# Request a contiguous tensor larger than any single 16 MiB hole (~35% of slab).
+big_bytes = max(3 * chunk_bytes, int((n_chunks // 2 - 2) * chunk_bytes))
+big = torch.full((big_bytes // 4,), 42.5, dtype=torch.float32, device=device)
+torch.cuda.synchronize(device)
+
+# Verify zero data corruption on all pinned live tensors and the newly mapped large tensor.
+assert torch.all(big == 42.5).item()
+for t, expected in zip(kept, kept_vals, strict=True):
+    assert float(t[0].item()) == expected and float(t[-1].item()) == expected
+
+del big, kept
+gc.collect()
+pool.close()
+print("VMM_ZERO_COPY_DEFRAG_OK")
+"""
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"Subprocess failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    assert "VMM_ZERO_COPY_DEFRAG_OK" in proc.stdout
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 @pytest.mark.parametrize(
     "case_name,lifecycle,cpu_offload",
     [

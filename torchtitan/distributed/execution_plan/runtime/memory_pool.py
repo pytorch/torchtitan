@@ -178,6 +178,18 @@ def peak_memory_bytes(device: int | torch.device) -> int:
     return int(torch.cuda.max_memory_allocated(device))
 
 
+def unified_pool_slab_bytes(device: int | torch.device) -> int:
+    """Return total pre-allocated single-slab capacity in bytes on `device`, or 0 if inactive."""
+    if _GLOBAL_POOL_INSTALLED and _GLOBAL_POOL_LIB is not None:
+        raw = _CEpPoolStats()
+        rc = _GLOBAL_POOL_LIB.ep_pool_get_stats(
+            ctypes.c_int(_resolve_device_index(device)),
+            ctypes.byref(raw),
+        )
+        return int(raw.slab_bytes) if rc == 0 else 0
+    return 0
+
+
 def install_global_unified_pool(
     *,
     hbm_fraction: float = 0.90,
