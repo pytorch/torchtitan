@@ -1181,26 +1181,32 @@ pub fn simulate_flow_timeline(
                                     ExecUnitKind::BackwardInput | ExecUnitKind::BackwardCombined
                                 )));
                     let tp_n = (binding.parallel.tp.max(1) as u64).max(1);
-                    let intra_shard = tp_n.saturating_mul(binding.parallel.ep.max(1) as u64);
-                    let ag_bytes = if res.is_sharded_collective() {
-                        state.param_bytes.div_ceil(intra_shard)
-                    } else {
-                        state
-                            .param_bytes
-                            .saturating_sub(state.expert_param_bytes)
-                            .div_ceil(tp_n)
-                    };
-                    if need_unshard && ag_bytes > 0 {
-                        let alg = CollectiveAlgorithm::Auto;
-                        let (shard_devs, ag_group_size): (Vec<DeviceId>, u32) =
-                            if res.is_sharded_collective() {
+                    let ep_n = (binding.parallel.ep.max(1) as u64).max(1);
+                    let intra_shard = tp_n.saturating_mul(ep_n);
+                    let mut ag_comms: Vec<(Vec<DeviceId>, u32, u64)> = Vec::new();
+                    if need_unshard {
+                        if res.is_sharded_collective() && ep_n > 1 && state.expert_param_bytes > 0 {
+                            // 2D EP (`dp_shard > 1, ep > 1`): matches `materialize.py`, where
+                            // non-expert weights AllGather across all stage devices and local
+                            // expert shards AllGather across strided `dp_shard` peers.
+                            let dense_ag = state
+                                .param_bytes
+                                .saturating_sub(state.expert_param_bytes)
+                                .div_ceil(tp_n);
+                            if dense_ag > 0 {
+                                ag_comms.push((
+                                    res.devices.clone(),
+                                    res.devices.len() as u32,
+                                    dense_ag,
+                                ));
+                            }
+                            let expert_ag = state.expert_param_bytes.div_ceil(intra_shard);
+                            if expert_ag > 0 {
                                 let shard_len =
                                     (res.shard_group_size as usize).clamp(1, res.devices.len());
-                                let devs = if intra_shard > 1
-                                    && shard_len * (intra_shard as usize) <= res.devices.len()
+                                let devs = if shard_len * (intra_shard as usize)
+                                    <= res.devices.len()
                                 {
-                                    // On 2D `(dp_shard, tp/ep)` meshes, intra-block `tp/ep` occupies the
-                                    // contiguous inner ranks and `dp_shard` spans strided ranks.
                                     res.devices
                                         .iter()
                                         .copied()
@@ -1210,12 +1216,45 @@ pub fn simulate_flow_timeline(
                                 } else {
                                     res.devices[..shard_len].to_vec()
                                 };
-                                (devs, res.shard_group_size)
-                            } else {
-                                // Pure EP (`dp_for_moe == 1`): dense non-expert weights shard via
-                                // FSDP2 across all stage devices.
-                                (res.devices.clone(), res.devices.len() as u32)
-                            };
+                                ag_comms.push((devs, res.shard_group_size, expert_ag));
+                            }
+                        } else if res.is_sharded_collective() {
+                            let ag_bytes = state.param_bytes.div_ceil(intra_shard);
+                            if ag_bytes > 0 {
+                                let shard_len =
+                                    (res.shard_group_size as usize).clamp(1, res.devices.len());
+                                let devs = if intra_shard > 1
+                                    && shard_len * (intra_shard as usize) <= res.devices.len()
+                                {
+                                    res.devices
+                                        .iter()
+                                        .copied()
+                                        .step_by(intra_shard as usize)
+                                        .take(shard_len)
+                                        .collect()
+                                } else {
+                                    res.devices[..shard_len].to_vec()
+                                };
+                                ag_comms.push((devs, res.shard_group_size, ag_bytes));
+                            }
+                        } else {
+                            // Pure EP (`dp_for_moe == 1`): dense non-expert weights shard via
+                            // FSDP across all stage devices; experts stay local (`dp_shard == 1`).
+                            let dense_ag = state
+                                .param_bytes
+                                .saturating_sub(state.expert_param_bytes)
+                                .div_ceil(tp_n);
+                            if dense_ag > 0 {
+                                ag_comms.push((
+                                    res.devices.clone(),
+                                    res.devices.len() as u32,
+                                    dense_ag,
+                                ));
+                            }
+                        }
+                    }
+                    for (shard_devs, ag_group_size, ag_bytes) in ag_comms {
+                        let alg = CollectiveAlgorithm::Auto;
                         let links = topology.collective_links(&shard_devs, alg);
                         let dom = topology.group_lca_domain(&shard_devs).unwrap_or(0);
                         let key = ProbeKey::CommTransfer {
@@ -1733,30 +1772,44 @@ pub fn simulate_flow_timeline(
                             per_mb_end_us[mb as usize] = per_mb_end_us[mb as usize].max(e);
                         }
                     }
-                    let mut post_comms: Vec<(CommKind, u32, bool)> = Vec::new();
+                    let mut post_comms: Vec<(CommKind, u32, u8)> = Vec::new();
                     if !res.cpu_offload
                         && res.has_fsdp_collective()
                         && (!res.defer_grad_sync || mb + 1 == sim_mbs)
                     {
-                        if res.is_sharded_collective() {
-                            post_comms.push((CommKind::ReduceScatter, res.shard_group_size, false));
+                        if res.is_sharded_collective()
+                            && binding.parallel.ep > 1
+                            && state.expert_param_bytes > 0
+                        {
+                            // 2D EP (`dp_shard > 1, ep > 1`): ReduceScatter dense non-expert
+                            // grads across all stage devices AND expert grads across `dp_shard`.
+                            post_comms.push((CommKind::ReduceScatter, res.devices.len() as u32, 1));
+                            post_comms.push((CommKind::ReduceScatter, res.shard_group_size, 2));
+                        } else if res.is_sharded_collective() {
+                            post_comms.push((CommKind::ReduceScatter, res.shard_group_size, 0));
                         } else {
-                            post_comms.push((CommKind::ReduceScatter, res.devices.len() as u32, true));
+                            post_comms.push((CommKind::ReduceScatter, res.devices.len() as u32, 1));
                         }
                     }
                     if res.has_replica_groups() && mb + 1 == sim_mbs {
                         let rep_grp = (res.devices.len() as u32) / res.shard_group_size.max(1);
-                        post_comms.push((CommKind::AllReduce, rep_grp.max(2), false));
+                        post_comms.push((CommKind::AllReduce, rep_grp.max(2), 0));
                     }
-                    for (ckind, grp_sz, is_dense_only_ep) in post_comms {
+                    for (ckind, grp_sz, ep_grad_mode) in post_comms {
                         let alg = CollectiveAlgorithm::Auto;
                         let tp_n = (binding.parallel.tp.max(1) as u64).max(1);
                         let intra_shard = tp_n.saturating_mul(binding.parallel.ep.max(1) as u64);
-                        let comm_grad_bytes = if is_dense_only_ep {
+                        let comm_grad_bytes = if ep_grad_mode == 1 {
                             let dense_p = state.param_bytes.saturating_sub(state.expert_param_bytes);
                             let dense_g = ((state.grad_bytes as u128) * (dense_p as u128)
                                 / (state.param_bytes.max(1) as u128)) as u64;
                             dense_g.div_ceil(tp_n)
+                        } else if ep_grad_mode == 2 {
+                            let expert_g = ((state.grad_bytes as u128)
+                                * (state.expert_param_bytes as u128)
+                                / (state.param_bytes.max(1) as u128))
+                                as u64;
+                            expert_g.div_ceil(intra_shard.max(1))
                         } else {
                             state.grad_bytes.div_ceil(intra_shard.max(1))
                         };
@@ -1764,7 +1817,7 @@ pub fn simulate_flow_timeline(
                             continue;
                         }
                         let shard_len = (res.shard_group_size as usize).clamp(1, res.devices.len());
-                        let sub_devs: Vec<DeviceId> = if is_dense_only_ep {
+                        let sub_devs: Vec<DeviceId> = if ep_grad_mode == 1 {
                             res.devices.clone()
                         } else if ckind == CommKind::AllReduce
                             && res.has_replica_groups()
@@ -1799,11 +1852,13 @@ pub fn simulate_flow_timeline(
                         if emp.is_none() {
                             missing_probes.insert(key);
                         }
-                        // Post-backward ReduceScatter / AllReduce runs on its own collective
-                        // stream (engine slot 7), overlapping full-duplex with AllGather (slot 3).
+                        // ReduceScatter shares `channel="default"` with AllGather (slot 3) on
+                        // intra-node NVLink switches so heavy per-mb ReduceScatter accurately
+                        // reflects communicator contention; HSDP AllReduce uses slot 7.
+                        let comm_slot: u8 = if ckind == CommKind::ReduceScatter { 3 } else { 7 };
                         let mut start_t = compute_end;
                         for &d in &res.devices {
-                            start_t = start_t.max(*engine_free.get(&(d, 7)).unwrap_or(&0.0));
+                            start_t = start_t.max(*engine_free.get(&(d, comm_slot)).unwrap_or(&0.0));
                         }
                         let (s, mut e) = schedule_on_links(
                             topology,
@@ -1837,7 +1892,7 @@ pub fn simulate_flow_timeline(
                             }
                         }
                         for &d in &res.devices {
-                            engine_free.insert((d, 7), e);
+                            engine_free.insert((d, comm_slot), e);
                             per_device_comm_us[d as usize] += e - s;
                             last_comm_interval.insert(d, (s, e, ckind, dom));
                         }
