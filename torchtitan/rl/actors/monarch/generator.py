@@ -50,6 +50,7 @@ class _GeneratorActorEndpoints:
         output_dir: str,
         vision_processor: VisionProcessor.Config | None = None,
         mooncake_master_address: str | None = None,
+        stall_timeout_s: float | None,
     ) -> None:
         super().__init__(
             config,
@@ -63,6 +64,7 @@ class _GeneratorActorEndpoints:
             open_result_channel=Channel.open,
             vision_processor=vision_processor,
             mooncake_master_address=mooncake_master_address,
+            stall_timeout_s=stall_timeout_s,
         )
 
     @concurrent_endpoint
