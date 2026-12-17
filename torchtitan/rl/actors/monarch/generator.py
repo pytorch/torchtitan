@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable
 from typing import Any
 
@@ -19,6 +20,7 @@ from monarch.actor import (
     default_bootstrap_cmd,
     Future,
     HostMesh,
+    MeshFailure,
     ProcMesh,
 )
 
@@ -36,6 +38,8 @@ from torchtitan.rl.transport.model_state_dict import (
     TensorShard,
     TrainerSource,
 )
+
+logger = logging.getLogger(__name__)
 
 
 class _GeneratorActorEndpoints:
@@ -160,6 +164,8 @@ class GeneratorOwnerActor(Actor):
             bootstrap_command=default_bootstrap_cmd().with_env(env),
         )
         self._stop: Future[None] | None = None
+        # Rank 0's hostname, for failure reports that arrive after the procs they name are gone.
+        self._rank0_host: str | None = None
 
     @concurrent_endpoint
     async def spawn_generator(
@@ -170,6 +176,7 @@ class GeneratorOwnerActor(Actor):
         procs = self._procs
         assert procs is not None, "spawn the generator before stopping its procs"
         rank0_host = await setup_torch_elastic_env(procs)
+        self._rank0_host = rank0_host
         if self._procs is not procs:
             raise RuntimeError(f"{name} was stopped while it spawned")
         generator = procs.spawn(name, GeneratorActor, config, **kwargs)
@@ -188,3 +195,10 @@ class GeneratorOwnerActor(Actor):
         assert self._stop is not None
         # A Monarch future gives every await its one outcome.
         await self._stop
+
+    def __supervise__(self, failure: MeshFailure) -> bool:
+        """Monarch calls this with any report that the generator's procs or an actor on them failed. It logs the failure and
+        returns True so the report stops at the owner, while the router records the failures its calls or a turn observe."""
+        host = "" if self._rank0_host is None else f" (rank 0 on {self._rank0_host})"
+        logger.warning("Generator failed%s: %s", host, failure.report())
+        return True
