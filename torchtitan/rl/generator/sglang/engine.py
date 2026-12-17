@@ -16,7 +16,7 @@ import os
 import time
 from array import array
 from collections import deque
-from collections.abc import Callable, Iterable
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
@@ -781,7 +781,7 @@ class SGLangEngine(GenerationEngine):
         return finished
 
     def load_model_state_dict(
-        self, fetch: Callable[[dict[str, torch.Tensor]], Iterable[str]]
+        self, fetch: Callable[[dict[str, torch.Tensor]], None]
     ) -> None:
         """Fetch the model state dict into the model's weights one FSDP group at a time,
         and reset the KV cache when configured."""

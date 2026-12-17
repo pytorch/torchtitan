@@ -112,9 +112,8 @@ if not all(
     sys.exit(f"Expected {sys.argv[1]} nightlies of torch and torchvision, got {wheels}")
 PY
 
-# Not on PyPI; --no-deps keeps them from replacing the nightly torch.
+# Not on PyPI; --no-deps keeps it from replacing the nightly torch.
 uv pip install --no-deps \
-  "git+https://github.com/meta-pytorch/torchstore.git@main" \
   "git+https://github.com/thinking-machines-lab/batch_invariant_ops.git@main"
 
 # Mooncake and NIXL backends of torch.distributed._transport, for
