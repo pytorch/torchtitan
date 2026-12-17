@@ -45,6 +45,8 @@ def _graph_manager(
         lambda: SimpleNamespace(is_first_rank=True, is_last_rank=True),
     )
     max_num_seqs = config.scheduler_config.max_num_seqs
+    # vLLM's manager drops capture sizes above max_num_seqs * max_model_len.
+    config.model_config = SimpleNamespace(max_model_len=16)
     manager = TorchTitanCudaGraphManager(
         config, torch.device("cpu"), graph_mode, decode_query_lens={1: max_num_seqs}
     )
@@ -128,7 +130,7 @@ def test_full_metadata_and_native_dispatch_variants(monkeypatch):
         max_num_batched_tokens=8,
         is_encoder_decoder=False,
     )
-    config.cache_config.mamba_cache_mode = "align"
+    config.cache_config.enable_prefix_caching = True
     manager = _graph_manager(monkeypatch, config, CUDAGraphMode.FULL)
     decode = manager.dispatch(2, 2, 1, num_active_loras=0)
     packed = manager.dispatch(2, 2, None, num_active_loras=0)
@@ -255,12 +257,12 @@ def test_full_metadata_and_native_dispatch_variants(monkeypatch):
         builder.build_for_cudagraph_capture(oversized_common)
 
 
-@pytest.mark.parametrize("mode", ["align", "none"])
+@pytest.mark.parametrize("enable_prefix_caching", [True, False])
 @pytest.mark.parametrize(
     "step",
     ["packed", "single_token", "padded_single_token", "packed_graph_single_token"],
 )
-def test_update_block_table_matches_build(step, mode):
+def test_update_block_table_matches_build(step, enable_prefix_caching):
     """vLLM reuses one GDN group's metadata for the next; only the state slots differ."""
     config = VllmConfig()
     config.compilation_config = CompilationConfig(
@@ -277,7 +279,7 @@ def test_update_block_table_matches_build(step, mode):
         max_num_batched_tokens=8,
         is_encoder_decoder=False,
     )
-    config.cache_config.mamba_cache_mode = mode
+    config.cache_config.enable_prefix_caching = enable_prefix_caching
     spec = MambaSpec(
         block_size=8,
         shapes=((3, 512), (2, 128, 128)),
@@ -297,7 +299,7 @@ def test_update_block_table_matches_build(step, mode):
     common = CommonAttentionMetadata(
         query_start_loc=offsets,
         query_start_loc_cpu=offsets,
-        # "align": running states in block-table columns 1 and 0; "none": column 0.
+        # Prefix caching: running states in block-table columns 1 and 0; without it: column 0.
         seq_lens=torch.tensor([16, 2], dtype=torch.int32),
         num_reqs=2,
         num_actual_tokens=num_tokens,
@@ -329,7 +331,7 @@ def test_update_block_table_matches_build(step, mode):
 
     expected = reference.build(0, replace(common, block_table_tensor=other_table))
     assert expected.non_spec_state_indices_tensor.tolist()[:2] == (
-        [7, 4] if mode == "align" else [3, 4]
+        [7, 4] if enable_prefix_caching else [3, 4]
     )
     for field in fields(expected):
         want, got = getattr(expected, field.name), getattr(updated, field.name)
@@ -512,7 +514,7 @@ def _packed_metadata(
     max_num_seqs: int,
     device: str = "cpu",
 ) -> TorchTitanLinearAttentionMetadata:
-    """Real "none"-mode builder metadata for a packed batch, one state slot per request."""
+    """Real builder metadata without prefix caching for a packed batch, one state slot per request."""
     config = VllmConfig()
     config.scheduler_config = SchedulerConfig(
         max_model_len=128,
@@ -520,7 +522,7 @@ def _packed_metadata(
         max_num_batched_tokens=128,
         is_encoder_decoder=False,
     )
-    config.cache_config.mamba_cache_mode = "none"
+    config.cache_config.enable_prefix_caching = False
     spec = MambaSpec(
         block_size=8,
         shapes=((3, 512), (2, 128, 128)),
