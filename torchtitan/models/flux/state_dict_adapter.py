@@ -37,7 +37,7 @@ class FluxStateDictAdapter(StateDictAdapter):
         if hf_assets_path:
             # If directory is multimodal ensure that hf_assets_path is to the folder containing transformer's safetensors
             if os.path.exists(os.path.join(hf_assets_path, "model_index.json")):
-                hf_assets_path = os.path.join(hf_assets_path, "transformers")
+                hf_assets_path = os.path.join(hf_assets_path, "transformer")
 
             # Check if safetensors index file exists
             index_files = [
@@ -63,7 +63,7 @@ class FluxStateDictAdapter(StateDictAdapter):
                 for hf_key, raw_indx in hf_safetensors_indx["weight_map"].items():
                     # pyrefly: ignore [missing-attribute]
                     indx = re.search(r"\d+", raw_indx).group(0)
-                    self.fqn_to_index_mapping[hf_key] = indx
+                    self.fqn_to_index_mapping[hf_key] = int(indx)
             else:
                 self.fqn_to_index_mapping = None
 
