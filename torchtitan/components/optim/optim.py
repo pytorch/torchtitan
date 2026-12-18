@@ -158,13 +158,13 @@ class Optim(Configurable):
         """Clear gradients owned by the optimizers."""
         self.optimizers.zero_grad(set_to_none=set_to_none)
 
-    def step(self, loss: torch.Tensor, *, current_step: int) -> torch.Tensor:
-        """Validate loss and gradients, update parameters, then advance eager state."""
+    def _release_cached_device_memory(self) -> None:
+        """Free cached device memory so collectives (e.g. NCCL NVLS) can allocate workspaces."""
         # TODO(https://github.com/intel/torch-xpu-ops/issues/6125): skip on XPU
         # until XCCL lets the driver reclaim memory that empty_cache() releases
         # after XCCL collectives. Today that memory stays allocated, and later
         # steps run out of device memory.
-        if self._is_first_step_call and device_type != "xpu":
+        if device_type != "xpu":
             # Finish GPU work before freeing cached memory for NCCL buffers.
             # https://github.com/pytorch/torchtitan/issues/5019
             # The sync is skipped while a lazily initialized device (CUDA)
@@ -176,7 +176,21 @@ class Optim(Configurable):
             ):
                 device_module.synchronize()
             device_module.empty_cache()
-        self._is_first_step_call = False
+
+    def clip_grad_norm(self) -> torch.Tensor:
+        """Clip gradients once (flushing cached device memory without consuming the first-step flush)."""
+        self._release_cached_device_memory()
+        return self.gradient_clipper.clip_grad_norm_(
+            self.parameters,
+            self.config.max_norm,
+            parallelism_context=self.parallelism_context,
+        )
+
+    def step(self, loss: torch.Tensor, *, current_step: int) -> torch.Tensor:
+        """Validate loss and gradients, update parameters, then advance eager state."""
+        if self._is_first_step_call:
+            self._release_cached_device_memory()
+            self._is_first_step_call = False
         grad_norm = self._run_update(loss)
         self.lr_schedulers.step()
         if self.ema is not None:

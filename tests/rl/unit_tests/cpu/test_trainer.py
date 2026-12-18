@@ -16,6 +16,7 @@ from torchstore import RankRole
 from torchtitan.config import PrecisionConfig, TrainingConfig
 from torchtitan.config.transform import LoRATransform
 from torchtitan.models.base.module import Module
+from torchtitan.models.common.decoder import Decoder
 from torchtitan.models.common.linear import Linear
 from torchtitan.models.common.nn_modules import RMSNorm
 from torchtitan.rl.trainer.trainer import MirroredState, Trainer
@@ -628,5 +629,123 @@ def test_optim_step_advances_profiler_and_reports_aux_loss_metrics() -> None:
         )
         device_memory_monitor.get_peak_stats.assert_called_once_with()
         device_memory_monitor.reset_peak_stats.assert_called_once_with()
+
+    asyncio.run(run())
+
+
+def test_trainer_warmup_preserves_weights_buffers_and_respects_max_num_documents() -> (
+    None
+):
+    """Warmup compiles forward/backward/clip without mutating parameters, buffers, optimizer
+    state, or ntokens_seen, and pads documents past max_num_documents."""
+
+    class _BufferMutatingModule(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.weight = torch.nn.Parameter(torch.randn(8, 8))
+            self.register_buffer("expert_counts", torch.tensor([1.0, 2.0, 3.0, 4.0]))
+
+        def forward(self, microbatch: TrainingMicrobatch) -> torch.Tensor:
+            with torch.no_grad():
+                self.expert_counts.add_(1.0)
+            return self.weight.sum() * (microbatch.input.float().mean() * 0.0 + 1.0)
+
+    async def run() -> None:
+        module = _BufferMutatingModule()
+        initial_weight = module.weight.detach().clone()
+        initial_counts = module.expert_counts.clone()
+        optimizer = torch.optim.AdamW(module.parameters(), lr=1e-3, foreach=True)
+        clip_calls: list[int] = []
+        seen_groups: list = []
+
+        def fake_fwd_bwd(
+            *,
+            microbatch_groups,
+            global_loss_token_counts,
+            global_routing_token_counts,
+        ):
+            engine.ntokens_seen += 128
+            for group in microbatch_groups:
+                for microbatch in group:
+                    loss = module(microbatch)
+                    loss.backward()
+            seen_groups.append(
+                (
+                    microbatch_groups,
+                    global_loss_token_counts,
+                    global_routing_token_counts,
+                )
+            )
+
+        def fake_clip_grad_norm() -> torch.Tensor:
+            clip_calls.append(1)
+            return torch.nn.utils.clip_grad_norm_(module.parameters(), 1.0)
+
+        device_memory_monitor = MagicMock()
+        engine = SimpleNamespace(
+            parallelism_context=SimpleNamespace(pp_enabled=False, pp=1),
+            model_parts=[module],
+            max_num_documents=2,
+            ntokens_seen=42,
+            forward_backward=fake_fwd_bwd,
+            optim=SimpleNamespace(
+                clip_grad_norm=fake_clip_grad_norm,
+                zero_grad=optimizer.zero_grad,
+                optimizers=[optimizer],
+            ),
+            device_memory_monitor=device_memory_monitor,
+        )
+        trainer = object.__new__(Trainer)
+        trainer.engine = engine
+        model_config = object.__new__(Decoder.Config)
+        object.__setattr__(model_config, "vocab_size", 256)
+        object.__setattr__(model_config, "max_context_length", 32)
+        trainer.config = SimpleNamespace(
+            training=SimpleNamespace(
+                num_tokens_per_microbatch_per_dp_rank=128,
+            ),
+            parallelism=SimpleNamespace(num_pp_microbatches=4),
+            model=model_config,
+        )
+        trainer.dp_rank = 0
+        trainer.dp_size = 2
+
+        await Trainer.warmup(trainer)
+
+        # Weights, mutated forward buffers, grads, and ntokens_seen preserved; optimizer
+        # state is materialized at step=0 with zero moments (bitwise identical to cold).
+        assert torch.equal(module.weight, initial_weight)
+        assert torch.equal(module.expert_counts, initial_counts)
+        assert module.weight.grad is None
+        state = optimizer.state[module.weight]
+        assert state["step"].item() == 0
+        assert torch.equal(state["exp_avg"], torch.zeros_like(module.weight))
+        assert torch.equal(state["exp_avg_sq"], torch.zeros_like(module.weight))
+        assert engine.ntokens_seen == 42
+        assert len(clip_calls) == 1
+        device_memory_monitor.reset_peak_stats.assert_called_once_with()
+
+        # max_num_documents=2 with max_context_length=32 => 64 valid tokens + 64 padded tokens,
+        # sent across 2 warmup microbatches (non-PP) to compile gradient accumulation too.
+        groups, global_loss, global_routing = seen_groups[0]
+        assert len(groups) == 1 and len(groups[0]) == 2
+        microbatch = groups[0][0]
+        assert microbatch.input.shape == (128,)
+        assert microbatch.positions.dtype == torch.int64
+        assert not bool(microbatch.padding_mask[:64].any())
+        assert bool(microbatch.padding_mask[64:].all())
+        assert not bool(microbatch.loss_mask[64:].any())
+        assert bool(microbatch.loss_mask[:64].any())
+        assert int(global_routing.item()) == 64 * 2 * 2
+        assert int(global_loss.item()) == int(microbatch.loss_mask.sum().item()) * 2 * 2
+
+        # PP > 1 sends one pipeline step of num_pp_microbatches synthetic microbatches.
+        engine.parallelism_context = SimpleNamespace(pp_enabled=True, pp=2)
+        await Trainer.warmup(trainer)
+        pp_groups, _, pp_routing = seen_groups[1]
+        assert len(pp_groups) == 1 and len(pp_groups[0]) == 4
+        assert int(pp_routing.item()) == 64 * 2 * 4
+        assert torch.equal(module.expert_counts, initial_counts)
+        assert module.weight.grad is None
 
     asyncio.run(run())
