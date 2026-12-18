@@ -12,8 +12,11 @@ import torch.nn.functional as F
 
 from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.models.common.attention import materialize_mla_kv
+from torchtitan.models.common.attention.sparse_indexer import (
+    InnerIndexer,
+    SparseIndexerLoss,
+)
 from torchtitan.models.common.aux_loss import AuxLoss
-from torchtitan.models.deepseek_v4.compressor import InnerIndexer, SparseIndexerLoss
 from torchtitan.models.kimi_k3.dsa import AbsorbedKVProjection, KimiSparseAttention
 from torchtitan.models.kimi_k3_1 import build_model_config
 
@@ -84,7 +87,6 @@ def test_sparse_attention_and_indexer_loss_match_oracle() -> None:
                 reduce_mesh="loss",
                 softmax_scale=0.173,
                 num_heads=2,
-                compress_ratio=1,
             ),
         )
         attention = config.build().train()
