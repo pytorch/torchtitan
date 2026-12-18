@@ -251,6 +251,14 @@ class RolloutStatus(StrEnum):
     """A later prompt reached `max_rollout_tokens`, e.g. after a long tool result: it leaves no
     room for one output token."""
 
+    def is_overlong(self) -> bool:
+        """True when the rollout exhausted the context token budget (`TRUNCATED_LENGTH` or
+        `TRUNCATED_PROMPT_TOO_LONG`), as opposed to hitting the turn cap (`TRUNCATED_MAX_TURNS`)."""
+        return self in (
+            RolloutStatus.TRUNCATED_LENGTH,
+            RolloutStatus.TRUNCATED_PROMPT_TOO_LONG,
+        )
+
     def is_truncated(self) -> bool:
         return self in (
             RolloutStatus.TRUNCATED_LENGTH,
