@@ -41,12 +41,10 @@ MXFP8 differs from standard Float8 training in its scaling approach:
   can either retain the high-precision input and quantize it columnwise in
   backward, or retain a columnwise MXFP8 operands produced in forward.
   Neither choice affects causal forward outputs.
-- **FSDP-managed dense weights**: After FSDP all-gathers a dense Linear weight
-  in BF16, TorchTitan's post-all-gather hook quantizes it with square 32x32
-  scale tiles to create FPROP and DGRAD operands. FSDP owns those
-  buffers, so their lifetime follows the normal reshard-after-forward and
-  reshard-after-backward policies. The temporary BF16 all-gather output is
-  released after the independent MXFP8 operands is constructed.
+- **FSDP-managed dense weights**: FSDP2 gathers quantized weights and
+  scales when each shard contains whole 32x32 tiles. Otherwise it gathers
+  the BF16 weight and quantizes it on each rank. FSDP owns the buffers in
+  both cases.
 
 Dense MXFP8 linear layers combine 32x32 square scale tiles for weights with
 1x32 tiles for activations. Square weight tiles still introduce quantization
@@ -57,15 +55,27 @@ orientations.
 
 #### FSDP-Managed Dense Weights
 
-The FSDP post-all-gather hook quantizes each unsharded BF16 weight and returns
-independent MXFP8 qdata and scale tensors for FSDP to manage. There is no
-separate module-level or autograd-level weight cache. The unsharded tensor
-therefore follows the normal FSDP lifecycle:
+With a BF16 compute policy and more than one rank in the shard group,
+FSDP2 uses MXFP8 when the split is even, the last dimension is intact,
+and both local matrix dimensions are nonzero multiples of 32. This includes
+a stacked `w13` weight split along its rows with `Shard(1)`.
+
+For example, two ranks split a `[2, 128, 128]` weight into two
+`[2, 64, 128]` shards. Each rank contributes 16,384 E4M3 values and 16
+E8M0 scales, or 16,400 bytes instead of 32,768 bytes in BF16. This reduces
+the weight payload by 49.95%. The gathered values back both matrix
+multiplications directly. The hook expands each scale into the layouts
+needed for the forward pass and input gradient.
+
+A single rank, a column split, uneven shards, or a split through a tile
+(such as 96 rows split into two sets of 48) uses the BF16 path. It releases
+the temporary gather buffer as soon as the quantized operands are ready.
+The unsharded tensor therefore follows the normal FSDP lifecycle:
 
 | `reshard_after_forward` | Behavior |
 | --- | --- |
 | `False` | Quantize on the first unshard and reuse the MXFP8 operands until FSDP releases them after backward. Pipeline parallelism can reuse them across microbatches. |
-| `True` | Reshard after forward. Backward performs another BF16 all-gather and post-all-gather quantization. |
+| `True` | Reshard after forward. Backward performs another all-gather (in MXFP8 for eligible shards, BF16 otherwise) and refills scales in place. |
 
 FSDP keeps the storage-free logical tensor stable and allocates, releases, or
 refills its inner qdata and scale tensors. The module keeps an ordinary
@@ -80,6 +90,17 @@ because the operands are constructed once and reused. With
 `reshard_after_forward=True`, phase-specific construction would require FSDP to
 expose whether an unshard is serving forward, backward, or checkpoint
 recomputation.
+
+Run the following command from the repository root with two B300 GPUs,
+Python 3.11, PyTorch 2.17.0.dev20261213+cu132, TorchAO
+0.19.0.dev20261119+cu132 and the development dependencies installed.
+The tests launch their own workers. They compare dense `[256, 256]` and
+stacked `[2, 256, 256]` weights against BF16 all-gather under both reshard
+policies. They also cover CUDA graph replay and BF16 buffer release.
+
+```bash
+python -m pytest -vv --strict-markers tests/unit_tests/gpu/quantization/test_mxfp8_{linear,fsdp}.py
+```
 
 ### MXFP8 for Linear Modules
 
@@ -320,8 +341,6 @@ For distributed training, MXFP8 is compatible with:
 - `torch.compile`
 - FSDP2/TP/EP/PP
 - Full activation checkpointing
-
-All distributed communication for MXFP8 training is currently done in high precision.
 
 ### Known Limitations
 - Currently in prototype stage - no BC guarantees.
