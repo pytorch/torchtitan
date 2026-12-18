@@ -631,15 +631,14 @@ def _ep_combine_bwd_start(
     slot_id = int(slot_token[0].item())
     saved = _EP_OP_REGISTRY.pop_bwd_saved(slot_id)
 
-    grad_returned, grad_sorted_w = fused_combine_bwd_prep(
+    grad_returned, grad_flat_w = fused_combine_bwd_prep(
         grad_out,
         saved.sorted_token_ids,
         saved.sorted_weights,
         saved.returned_unweighted,
         topk_weights.dtype,
+        send_order=saved.send_order,
     )
-    grad_flat_w = torch.empty_like(grad_sorted_w)
-    grad_flat_w.index_copy_(0, saved.send_order, grad_sorted_w)
     grad_topk_weights = grad_flat_w.view_as(topk_weights)
 
     if grad_returned.is_cuda and saved.ep_size > 1:

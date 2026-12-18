@@ -125,6 +125,17 @@ def test_fused_gather_combine_and_bwd_prep_parity() -> None:
     grad_fw.index_copy_(0, send_order, grad_sw_got)
     grad_tw_got = grad_fw.view_as(topk_weights)
 
+    grad_ret_fused, grad_fw_fused = fused_combine_bwd_prep(
+        grad_out,
+        sorted_token_ids,
+        sorted_weights.detach(),
+        returned.detach(),
+        topk_weights.dtype,
+        send_order=send_order,
+    )
+    assert torch.allclose(grad_ret_fused, grad_ret_got, atol=atol, rtol=atol)
+    assert torch.allclose(grad_fw_fused.view_as(topk_weights), grad_tw_got, atol=1e-5, rtol=1e-5)
+
     assert returned.grad is not None and topk_weights.grad is not None
     assert torch.allclose(grad_ret_got, returned.grad, atol=atol, rtol=atol)
     # `fused_combine_bwd_prep` accumulates the D-dim dot product in FP32 (more accurate

@@ -225,12 +225,14 @@ if _HAS_TRITON:
         tok_ids_ptr,
         weights_ptr,
         returned_ptr,
+        send_order_ptr,
         grad_ret_ptr,
         grad_w_ptr,
         D,
         stride_go_m,
         stride_ret_m,
         stride_gret_m,
+        HAS_SEND_ORDER: tl.constexpr,
         BLOCK_D: tl.constexpr,
     ):
         row = tl.program_id(0).to(tl.int64)
@@ -245,7 +247,11 @@ if _HAS_TRITON:
             ret = tl.load(returned_ptr + row * stride_ret_m + offs, mask=mask, other=0.0).to(tl.float32)
             tl.store(grad_ret_ptr + row * stride_gret_m + offs, go * w, mask=mask)
             acc = acc + tl.sum(go * ret, axis=0)
-        tl.store(grad_w_ptr + row, acc)
+        if HAS_SEND_ORDER:
+            out_pos = tl.load(send_order_ptr + row).to(tl.int64)
+            tl.store(grad_w_ptr + out_pos, acc)
+        else:
+            tl.store(grad_w_ptr + row, acc)
 
     @triton.jit
     def _gather_weighted_combine_kernel(
@@ -648,8 +654,10 @@ def fused_combine_bwd_prep(
     sorted_weights: torch.Tensor,
     returned_unweighted: torch.Tensor,
     weight_dtype: torch.dtype,
+    *,
+    send_order: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Single-pass gather + scale + dot-product for EP combine backward."""
+    """Single-pass gather + scale + dot-product (+ optional scatter) for EP combine backward."""
     num_routed = int(sorted_token_ids.shape[0])
     D = int(grad_out.shape[-1])
     if num_routed == 0:
@@ -662,27 +670,35 @@ def fused_combine_bwd_prep(
         ret_c = returned_unweighted.contiguous()
         tok_c = sorted_token_ids.contiguous()
         w_c = sorted_weights.contiguous()
+        has_so = send_order is not None
+        so_c = send_order.contiguous() if has_so else tok_c
         grad_ret = torch.empty((num_routed, D), dtype=go_c.dtype, device=go_c.device)
-        grad_w_fp32 = torch.empty((num_routed,), dtype=torch.float32, device=go_c.device)
+        grad_w = torch.empty((num_routed,), dtype=weight_dtype, device=go_c.device)
         block_d = 1024 if D >= 1024 else 512
         _combine_bwd_prep_kernel[(num_routed,)](
             go_c,
             tok_c,
             w_c,
             ret_c,
+            so_c,
             grad_ret,
-            grad_w_fp32,
+            grad_w,
             D,
             go_c.stride(0),
             ret_c.stride(0),
             grad_ret.stride(0),
+            HAS_SEND_ORDER=has_so,
             BLOCK_D=block_d,
         )
-        return grad_ret, grad_w_fp32.to(dtype=weight_dtype)
+        return grad_ret, grad_w
 
     grad_weighted = grad_out.index_select(0, sorted_token_ids)
     grad_ret = grad_weighted * sorted_weights.to(dtype=grad_weighted.dtype).unsqueeze(-1)
     grad_sorted_w = (grad_weighted * returned_unweighted).sum(dim=-1).to(dtype=weight_dtype)
+    if send_order is not None:
+        grad_flat_w = torch.empty_like(grad_sorted_w)
+        grad_flat_w.index_copy_(0, send_order, grad_sorted_w)
+        return grad_ret, grad_flat_w
     return grad_ret, grad_sorted_w
 
 
