@@ -11,7 +11,7 @@ import itertools
 import logging
 import math
 from abc import ABC, abstractmethod
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field, replace
 from typing import Any, TYPE_CHECKING
 
@@ -374,11 +374,14 @@ class BaseRolloutWorker(Configurable, ABC):
             default_factory=AdvantageEstimator.Config
         )
         """Post-scoring advantage estimator. Default = Dr.GRPO (mean-baseline only);
-        set `AdvantageEstimator.Config(should_std_normalize=True)` for standard GRPO."""
+        set `AdvantageEstimator.Config(should_std_normalize=True)` for standard GRPO, or
+        `LeaveOneOutAdvantageEstimator.Config()` for RLOO (leave-one-out mean baseline)."""
 
     def __init__(self, config: Config) -> None:
         self.rubric: Rubric = config.rubric.build()
-        self.advantage_estimator: AdvantageEstimator = config.advantage.build()
+        self.advantage_estimator: Callable[
+            [RolloutGroup], list[float]
+        ] = config.advantage.build()
         # Created in start_process_metrics, so setup isn't counted as lag.
         self._event_loop_lag: m.EventLoopLag
         self._thread_pool_lag: m.ThreadPoolLag
