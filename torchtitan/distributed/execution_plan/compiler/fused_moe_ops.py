@@ -376,6 +376,90 @@ if _HAS_TRITON:
             tl.store(q_ptr + row * stride_q_r + offs, q, mask=mask)
 
     @triton.jit
+    def _quantize_fp8_blockwise_1x128_kernel(
+        x_ptr,
+        q_ptr,
+        scale_ptr,
+        R,
+        K,
+        stride_x_r,
+        stride_q_r,
+        stride_s_r,
+        FP8_MAX: tl.constexpr,
+        BLOCK_R: tl.constexpr,
+        BLOCK_K: tl.constexpr,
+    ):
+        pid_r = tl.program_id(0).to(tl.int64)
+        pid_k = tl.program_id(1).to(tl.int64)
+        offs_r = pid_r * BLOCK_R + tl.arange(0, BLOCK_R)
+        offs_k = pid_k * BLOCK_K + tl.arange(0, BLOCK_K)
+        mask = (offs_r[:, None] < R) & (offs_k[None, :] < K)
+        x = tl.load(
+            x_ptr + offs_r[:, None] * stride_x_r + offs_k[None, :],
+            mask=mask,
+            other=0.0,
+        ).to(tl.float32)
+        amax = tl.max(tl.abs(x), axis=1)
+        scale = tl.maximum(amax, 1e-12) / FP8_MAX
+        inv_scale = 1.0 / scale
+        q = tl.minimum(tl.maximum(x * inv_scale[:, None], -FP8_MAX), FP8_MAX)
+        tl.store(scale_ptr + offs_r * stride_s_r + pid_k, scale, mask=offs_r < R)
+        tl.store(q_ptr + offs_r[:, None] * stride_q_r + offs_k[None, :], q, mask=mask)
+
+    @triton.jit
+    def _quantize_fp8_blockwise_128x128_kernel(
+        w_ptr,
+        q_ptr,
+        scale_ptr,
+        N,
+        K,
+        stride_w_b,
+        stride_w_n,
+        stride_q_b,
+        stride_q_n,
+        stride_s_b,
+        stride_s_n,
+        FP8_MAX: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+        BLOCK_K: tl.constexpr,
+        SUB_N: tl.constexpr,
+    ):
+        pid_b = tl.program_id(0).to(tl.int64)
+        pid_n = tl.program_id(1).to(tl.int64)
+        pid_k = tl.program_id(2).to(tl.int64)
+        base_n = pid_n * BLOCK_N
+        base_k = pid_k * BLOCK_K
+        offs_k = base_k + tl.arange(0, BLOCK_K)
+        w_base = w_ptr + pid_b * stride_w_b
+        q_base = q_ptr + pid_b * stride_q_b
+
+        amax = tl.zeros((), dtype=tl.float32)
+        for sub in tl.static_range(0, BLOCK_N, SUB_N):
+            offs_n = base_n + sub + tl.arange(0, SUB_N)
+            mask = (offs_n[:, None] < N) & (offs_k[None, :] < K)
+            vals = tl.load(
+                w_base + offs_n[:, None] * stride_w_n + offs_k[None, :],
+                mask=mask,
+                other=0.0,
+            ).to(tl.float32)
+            amax = tl.maximum(amax, tl.max(tl.abs(vals)))
+
+        scale = tl.maximum(amax, 1e-12) / FP8_MAX
+        inv_scale = 1.0 / scale
+        tl.store(scale_ptr + pid_b * stride_s_b + pid_n * stride_s_n + pid_k, scale)
+
+        for sub in tl.static_range(0, BLOCK_N, SUB_N):
+            offs_n = base_n + sub + tl.arange(0, SUB_N)
+            mask = (offs_n[:, None] < N) & (offs_k[None, :] < K)
+            vals = tl.load(
+                w_base + offs_n[:, None] * stride_w_n + offs_k[None, :],
+                mask=mask,
+                other=0.0,
+            ).to(tl.float32)
+            q = tl.minimum(tl.maximum(vals * inv_scale, -FP8_MAX), FP8_MAX)
+            tl.store(q_base + offs_n[:, None] * stride_q_n + offs_k[None, :], q, mask=mask)
+
+    @triton.jit
     def _ce_chunk_loss_kernel(
         logits_ptr,
         targets_ptr,
@@ -1070,3 +1154,130 @@ def fused_quantize_fp8_rowwise(
     scales_1d = amax / float(fp8_max)
     q_2d = (x_f / scales_1d.unsqueeze(-1)).clamp(-float(fp8_max), float(fp8_max)).to(fp8_dtype)
     return q_2d.view(orig_shape), scales_1d.view(scale_shape)
+
+
+def fused_quantize_fp8_blockwise_1x128(
+    x: torch.Tensor,
+    *,
+    block_size: int = 128,
+    fp8_dtype: torch.dtype = torch.float8_e4m3fn,
+    fp8_max: float = 448.0,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Single-pass Triton ``1 x 128`` blockwise FP8 quantizer for DeepSeek-V3 style activations.
+
+    Quantizes trailing-dim chunks of ``block_size`` (128) elements independently per row,
+    returning ``(q_fp8, scales_fp32)`` where ``scales_fp32`` has shape ``(*x.shape[:-1], K // 128)``.
+    """
+    orig_shape = x.shape
+    if x.ndim < 2:
+        raise ValueError(
+            f"fused_quantize_fp8_blockwise_1x128 expects >=2D tensor, got shape {orig_shape}."
+        )
+    K = int(orig_shape[-1])
+    if K % block_size != 0:
+        raise ValueError(f"Last dim K={K} must be divisible by block_size={block_size}.")
+    x_2d = x.reshape(-1, K).contiguous()
+    R = int(x_2d.shape[0])
+    num_k_blocks = K // block_size
+    scale_shape = (*orig_shape[:-1], num_k_blocks)
+    if R == 0 or K == 0:
+        return (
+            torch.empty(orig_shape, dtype=fp8_dtype, device=x.device),
+            torch.ones(scale_shape, dtype=torch.float32, device=x.device),
+        )
+    if _HAS_TRITON and x_2d.is_cuda and block_size == 128:
+        q_2d = torch.empty((R, K), dtype=fp8_dtype, device=x_2d.device)
+        scales_2d = torch.empty((R, num_k_blocks), dtype=torch.float32, device=x_2d.device)
+        block_r = 8
+        grid = (triton.cdiv(R, block_r), num_k_blocks)
+        _quantize_fp8_blockwise_1x128_kernel[grid](
+            x_2d,
+            q_2d,
+            scales_2d,
+            R,
+            K,
+            x_2d.stride(0),
+            q_2d.stride(0),
+            scales_2d.stride(0),
+            FP8_MAX=float(fp8_max),
+            BLOCK_R=block_r,
+            BLOCK_K=128,
+        )
+        return q_2d.view(orig_shape), scales_2d.view(scale_shape)
+
+    x_blk = x_2d.float().view(R, num_k_blocks, block_size)
+    amax = x_blk.abs().amax(dim=-1).clamp_min(1e-12)
+    scales_2d = amax / float(fp8_max)
+    q_blk = (x_blk / scales_2d.unsqueeze(-1)).clamp(-float(fp8_max), float(fp8_max)).to(fp8_dtype)
+    return q_blk.view(orig_shape), scales_2d.view(scale_shape)
+
+
+def fused_quantize_fp8_blockwise_128x128(
+    w: torch.Tensor,
+    *,
+    block_size: int = 128,
+    fp8_dtype: torch.dtype = torch.float8_e4m3fn,
+    fp8_max: float = 448.0,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Fused Triton ``128 x 128`` 2D-blockwise FP8 quantizer for 2D ``[N, K]`` or 3D ``[E, N, K]`` weights."""
+    orig_shape = w.shape
+    if w.ndim not in (2, 3):
+        raise ValueError(
+            f"fused_quantize_fp8_blockwise_128x128 expects 2D or 3D tensor, got shape {orig_shape}."
+        )
+    N = int(orig_shape[-2])
+    K = int(orig_shape[-1])
+    if N % block_size != 0 or K % block_size != 0:
+        raise ValueError(
+            f"Weight shape {orig_shape} must have last two dims divisible by {block_size}."
+        )
+    B_mat = 1 if w.ndim == 2 else int(orig_shape[0])
+    w_3d = w.reshape(B_mat, N, K).contiguous()
+    num_n_blocks = N // block_size
+    num_k_blocks = K // block_size
+    scale_shape = (
+        (num_n_blocks, num_k_blocks)
+        if w.ndim == 2
+        else (B_mat, num_n_blocks, num_k_blocks)
+    )
+    if B_mat == 0 or N == 0 or K == 0:
+        return (
+            torch.empty(orig_shape, dtype=fp8_dtype, device=w.device),
+            torch.ones(scale_shape, dtype=torch.float32, device=w.device),
+        )
+    if _HAS_TRITON and w_3d.is_cuda and block_size == 128:
+        q_3d = torch.empty((B_mat, N, K), dtype=fp8_dtype, device=w_3d.device)
+        scales_3d = torch.empty(
+            (B_mat, num_n_blocks, num_k_blocks),
+            dtype=torch.float32,
+            device=w_3d.device,
+        )
+        grid = (B_mat, num_n_blocks, num_k_blocks)
+        _quantize_fp8_blockwise_128x128_kernel[grid](
+            w_3d,
+            q_3d,
+            scales_3d,
+            N,
+            K,
+            w_3d.stride(0),
+            w_3d.stride(1),
+            q_3d.stride(0),
+            q_3d.stride(1),
+            scales_3d.stride(0),
+            scales_3d.stride(1),
+            FP8_MAX=float(fp8_max),
+            BLOCK_N=128,
+            BLOCK_K=128,
+            SUB_N=32,
+        )
+        return q_3d.view(orig_shape), scales_3d.view(scale_shape)
+
+    w_blk = w_3d.float().view(B_mat, num_n_blocks, block_size, num_k_blocks, block_size)
+    amax = w_blk.abs().amax(dim=(2, 4)).clamp_min(1e-12)
+    scales_3d = amax / float(fp8_max)
+    q_blk = (
+        (w_blk / scales_3d.unsqueeze(2).unsqueeze(4))
+        .clamp(-float(fp8_max), float(fp8_max))
+        .to(fp8_dtype)
+    )
+    return q_blk.reshape(orig_shape), scales_3d.view(scale_shape)

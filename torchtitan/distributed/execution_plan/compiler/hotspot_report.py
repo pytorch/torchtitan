@@ -56,9 +56,13 @@ from dataclasses import dataclass
 from typing import Any
 
 from torchtitan.distributed.execution_plan.annotations import get_component_spec
+from torchtitan.distributed.execution_plan.compiler.kernel_backends import (
+    KernelBackendStatus,
+)
 from torchtitan.distributed.execution_plan.compiler.kernel_registry import (
     KernelBenchmarkResult,
 )
+from torchtitan.distributed.execution_plan.precision import PrecisionPolicyReport
 
 
 @dataclass(frozen=True, slots=True)
@@ -88,6 +92,10 @@ class OptimizationReport:
     predicted_exposed_comm_pct: float
     kernel_benchmarks: tuple[KernelBenchmarkResult, ...]
     hotspots: tuple[HotspotEntry, ...]
+    external_kernel_backends: tuple[KernelBackendStatus, ...] = ()
+    precision_report: PrecisionPolicyReport | None = None
+    selected_num_microbatches: int | None = None
+    selected_microbatch_size: int | None = None
 
     def format_text(self, *, top_k: int = 8) -> str:
         """Render a concise plain-text report suitable for terminals and logs."""
@@ -100,6 +108,27 @@ class OptimizationReport:
                 f"exposed_comm={self.predicted_exposed_comm_pct:.2f}%"
             ),
         ]
+        if self.selected_num_microbatches is not None and self.selected_microbatch_size is not None:
+            lines.append(
+                f"  Microbatch Config: M={self.selected_num_microbatches}, "
+                f"mb_bsz={self.selected_microbatch_size}"
+            )
+        if self.precision_report is not None:
+            pr = self.precision_report
+            lines.append(
+                f"  PrecisionPolicy ({pr.policy_name}, default={pr.default_mode}): "
+                f"fp8={len(pr.fp8_modules)} modules, "
+                f"fp32_protected={len(pr.fp32_modules)} modules, "
+                f"bf16_protected={len(pr.protected_bf16_modules)} modules"
+            )
+        if self.external_kernel_backends:
+            avail_parts = [
+                f"{st.name}({'active' if st.active else 'available'}: {st.detail})"
+                for st in self.external_kernel_backends
+                if st.available
+            ]
+            if avail_parts:
+                lines.append("  External Kernel Backends: " + ", ".join(avail_parts))
         if self.kernel_benchmarks:
             lines.append("  Stage-2 Kernel Benchmarks:")
             for b in self.kernel_benchmarks:
@@ -302,4 +331,8 @@ def build_optimization_report(
         predicted_exposed_comm_pct=exposed_comm_pct,
         kernel_benchmarks=tuple(kernel_benchmarks),
         hotspots=tuple(hotspots),
+        external_kernel_backends=tuple(getattr(planned, "external_kernel_statuses", ())),
+        precision_report=getattr(planned, "precision_report", None),
+        selected_num_microbatches=getattr(planned, "selected_num_microbatches", None),
+        selected_microbatch_size=getattr(planned, "selected_microbatch_size", None),
     )

@@ -35,6 +35,10 @@ import torch
 import torch.fx as fx
 import torch.nn.functional as F
 
+from torchtitan.distributed.execution_plan.compiler.kernel_backends import (
+    try_external_causal_conv1d,
+)
+
 try:
     import triton
     import triton.language as tl
@@ -566,6 +570,10 @@ def fused_causal_conv1d(
         use_silu = True
     else:
         raise ValueError(f"Unsupported fused_causal_conv1d activation: {activation!r}")
+    if not torch.compiler.is_compiling() and x.is_cuda:
+        ext_out = try_external_causal_conv1d(x, w_2d, bias=bias, activation=activation)
+        if ext_out is not None:
+            return ext_out
     return torch.ops.torchtitan_ep.causal_conv1d_fwd(x, w_2d, bias, use_silu)
 
 

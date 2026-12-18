@@ -58,7 +58,7 @@ from torchtitan.distributed.execution_plan.annotations import (
 )
 
 ExecutionPlanMode = Literal["auto", "plan_only", "load_only"]
-ExpertCommBackendKind = Literal["nccl_all_to_all", "deepep"]
+ExpertCommBackendKind = Literal["nccl_all_to_all", "deepep", "auto"]
 NumericEquivKind = Literal["StrictLossless", "ReassocEquiv", "ExplicitLowPrecision"]
 BlockCompilePolicyKind = Literal["aot_inductor_cudagraph", "aot_inductor_eager"]
 
@@ -162,6 +162,8 @@ class SearchConfig:
     use_seeds: bool = True
     empirical_top_k_eval: int = 1
     probe_corun_interference: bool = True
+    auto_tune_microbatch: bool = False
+    microbatch_size_candidates: tuple[int, ...] = ()
 
     def __post_init__(self) -> None:
         if self.num_iterations < 0:
@@ -180,6 +182,8 @@ class SearchConfig:
             raise ValueError("explicit_per_mb_limit must be > 0.")
         if self.empirical_top_k_eval <= 0:
             raise ValueError("empirical_top_k_eval must be > 0.")
+        if any(int(c) <= 0 for c in self.microbatch_size_candidates):
+            raise ValueError("All microbatch_size_candidates must be > 0.")
 
 
 @dataclass(frozen=True, slots=True)
@@ -287,6 +291,10 @@ class ExecutionPlannerConfig(Configurable.Config):
     search: SearchConfig = field(default_factory=SearchConfig)
     constraints: PlanConstraints | None = None
     kernel_registry: Any | None = None
+    precision_policy: Any | None = None
+    enable_external_kernels: bool = True
+    external_kernel_module_overrides: bool = False
+    kernel_hub: Any | None = None
 
     def __post_init__(self) -> None:
         if self.mode not in ("auto", "plan_only", "load_only"):
@@ -295,7 +303,7 @@ class ExecutionPlannerConfig(Configurable.Config):
             raise ValueError(
                 f"execution_plan.mode={self.mode!r} requires plan_cache_dir to be set."
             )
-        if self.expert_comm_backend not in ("nccl_all_to_all", "deepep"):
+        if self.expert_comm_backend not in ("nccl_all_to_all", "deepep", "auto"):
             raise ValueError(
                 f"Unsupported expert_comm_backend {self.expert_comm_backend!r}."
             )

@@ -39,6 +39,9 @@ Example
 import importlib
 from dataclasses import dataclass
 
+from torchtitan.distributed.execution_plan.compiler.kernel_backends import (
+    DeepEpLibraryAdapter,
+)
 from torchtitan.distributed.execution_plan.config import ExpertCommBackendKind
 from torchtitan.distributed.execution_plan.ir import BlockParallelSpec
 from torchtitan.distributed.execution_plan.parallel.ep import (
@@ -64,7 +67,17 @@ class CompositeUnitSpec:
 
 
 def select_expert_comm_backend(kind: ExpertCommBackendKind) -> ExpertCommBackend:
-    """Explicitly instantiate the requested `ExpertCommBackend` without silent fallback."""
+    """Instantiate the requested ``ExpertCommBackend`` (or auto-select DeepEP when installed)."""
+    if kind == "auto":
+        if DeepEpLibraryAdapter().is_available():
+            try:
+                mod = importlib.import_module(
+                    "torchtitan.distributed.execution_plan.parallel.ep_deepep"
+                )
+                return mod.DeepEpBackend()
+            except Exception:
+                return NcclAllToAllBackend()
+        return NcclAllToAllBackend()
     if kind == "nccl_all_to_all":
         return NcclAllToAllBackend()
     if kind == "deepep":
@@ -73,7 +86,7 @@ def select_expert_comm_backend(kind: ExpertCommBackendKind) -> ExpertCommBackend
         )
         return mod.DeepEpBackend()
     raise ValueError(
-        f"Unsupported expert_comm_backend {kind!r}; expected 'nccl_all_to_all' or 'deepep'."
+        f"Unsupported expert_comm_backend {kind!r}; expected 'nccl_all_to_all', 'deepep', or 'auto'."
     )
 
 

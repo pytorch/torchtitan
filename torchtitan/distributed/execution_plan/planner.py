@@ -66,13 +66,22 @@ from torchtitan.distributed.execution_plan.capture import (
     build_task_graph,
     capture_model_graph,
 )
+from torchtitan.distributed.execution_plan.compiler.kernel_backends import (
+    KernelBackendHub,
+    KernelBackendStatus,
+    get_default_kernel_hub,
+)
 from torchtitan.distributed.execution_plan.compiler.kernel_registry import (
     ChunkedCrossEntropyLoss,
     KernelBenchmarkResult,
     KernelRegistry,
     get_default_kernel_registry,
 )
-from torchtitan.distributed.execution_plan.config import ExecutionPlannerConfig
+from torchtitan.distributed.execution_plan.config import ExecutionPlannerConfig, SearchConfig
+from torchtitan.distributed.execution_plan.precision import (
+    PrecisionPolicy,
+    PrecisionPolicyReport,
+)
 from torchtitan.distributed.execution_plan.ir import (
     ClusterTopology,
     OracleTable,
@@ -123,6 +132,106 @@ class PlannedExecution:
     oracle_table_pb: bytes | None = None
     oracle_table: OracleTable | None = None
     kernel_benchmarks: tuple[KernelBenchmarkResult, ...] = ()
+    external_kernel_statuses: tuple[KernelBackendStatus, ...] = ()
+    precision_report: PrecisionPolicyReport | None = None
+    selected_num_microbatches: int = 1
+    selected_microbatch_size: int = 1
+    microbatch_search_trials: tuple[dict[str, Any], ...] = ()
+
+
+def _infer_sample_batch_size(sample_args: tuple[torch.Tensor, ...]) -> int:
+    for arg in sample_args:
+        if isinstance(arg, torch.Tensor) and arg.ndim >= 1:
+            return max(1, int(arg.shape[0]))
+    return 1
+
+
+def _resize_sample_args(
+    sample_args: tuple[torch.Tensor, ...],
+    orig_bsz: int,
+    target_bsz: int,
+) -> tuple[torch.Tensor, ...]:
+    """Resize batch-leading sample input tensors cleanly for global-batch-invariant microbatch search."""
+    if target_bsz == orig_bsz:
+        return sample_args
+    resized: list[torch.Tensor] = []
+    for arg in sample_args:
+        if isinstance(arg, torch.Tensor) and arg.ndim >= 1 and int(arg.shape[0]) == orig_bsz:
+            if target_bsz < orig_bsz:
+                resized.append(arg[:target_bsz].contiguous())
+            else:
+                reps = (target_bsz + orig_bsz - 1) // orig_bsz
+                rep_shape = (reps, *([1] * (arg.ndim - 1)))
+                resized.append(arg.repeat(*rep_shape)[:target_bsz].contiguous())
+        else:
+            resized.append(arg)
+    return tuple(resized)
+
+
+def _enumerate_microbatch_candidates(
+    orig_mb_bsz: int,
+    orig_num_mbs: int,
+    search_cfg: SearchConfig,
+) -> list[tuple[int, int]]:
+    """Enumerate global-batch-invariant ``(mb_bsz, num_microbatches)`` pairs."""
+    if not search_cfg.auto_tune_microbatch and not search_cfg.microbatch_size_candidates:
+        return [(orig_mb_bsz, orig_num_mbs)]
+    total_local_bsz = max(1, orig_mb_bsz * orig_num_mbs)
+    cands: list[tuple[int, int]] = []
+    seen: set[int] = set()
+
+    if search_cfg.microbatch_size_candidates:
+        raw_bsz = list(search_cfg.microbatch_size_candidates)
+        if orig_mb_bsz not in raw_bsz:
+            raw_bsz.insert(0, orig_mb_bsz)
+        for b in raw_bsz:
+            bi = int(b)
+            if bi > 0 and bi not in seen and total_local_bsz % bi == 0:
+                seen.add(bi)
+                cands.append((bi, total_local_bsz // bi))
+    else:
+        b = 1
+        while b <= total_local_bsz:
+            if total_local_bsz % b == 0 and b not in seen:
+                seen.add(b)
+                cands.append((b, total_local_bsz // b))
+            b *= 2
+        if orig_mb_bsz not in seen and total_local_bsz % orig_mb_bsz == 0:
+            cands.append((orig_mb_bsz, orig_num_mbs))
+
+    cands.sort(key=lambda pair: pair[0])
+    return cands or [(orig_mb_bsz, orig_num_mbs)]
+
+
+def _mark_fused_chunked_loss_on_graph(
+    captured: CapturedModelGraph,
+    graph: TaskGraph,
+    loss_fn: Any,
+) -> tuple[int | None, int]:
+    """Zero out terminal LM-head logit materialization bytes when ChunkedCrossEntropyLoss is active."""
+    if not isinstance(loss_fn, ChunkedCrossEntropyLoss):
+        return None, 1024
+    chunk_size = int(loss_fn.chunk_size)
+    fwd_consumed_vids = {
+        int(vid)
+        for u in graph.units
+        if u.kind == "Forward"
+        for vid in u.inputs
+    }
+    val_by_id = {int(v.id): v for v in graph.values}
+    for u in reversed(graph.units):
+        if u.kind != "Forward" or not u.outputs:
+            continue
+        if any(int(v) in fwd_consumed_vids for v in u.outputs):
+            continue
+        mod_u = captured.fqn_to_module.get(u.fqn)
+        if isinstance(mod_u, nn.Linear):
+            for vid in u.outputs:
+                vspec = val_by_id.get(int(vid))
+                if vspec is not None:
+                    vspec.nbytes = 0
+            return int(u.archetype_id), chunk_size
+    return None, chunk_size
 
 
 class ExecutionPlanner:
@@ -339,31 +448,69 @@ class ExecutionPlanner:
         rank = dist.get_rank() if dist.is_initialized() else 0
         opt_spec = optimizer_spec or OptimizerSpec(kind="AdamW")
 
-        # Stage-2 Kernel Registry: apply any registered custom kernel overrides BEFORE FX
-        # capture and oracle probing so distributed planning automatically re-optimizes
-        # around the measured latencies and memory footprints of custom kernels.
-        kreg: KernelRegistry = (
+        # Stage-1 External Kernel Library Hub (FA3/cuDNN SDPA, DeepGEMM, causal_conv1d,
+        # FLA, QuACK, Liger) + Stage-2 User KernelRegistry (user overrides always outrank
+        # built-in adapters).
+        base_kreg: KernelRegistry = (
             self.config.kernel_registry
             if self.config.kernel_registry is not None
             else get_default_kernel_registry()
         )
+        effective_kreg = KernelRegistry()
+        for ov in base_kreg.list_overrides():
+            effective_kreg.register(ov)
+
+        external_kernel_statuses: tuple[KernelBackendStatus, ...] = ()
+        if self.config.enable_external_kernels:
+            hub: KernelBackendHub = (
+                self.config.kernel_hub
+                if isinstance(self.config.kernel_hub, KernelBackendHub)
+                else get_default_kernel_hub()
+            )
+            external_kernel_statuses = hub.activate_and_register(
+                model,
+                effective_kreg,
+                device=device,
+                register_module_overrides=bool(self.config.external_kernel_module_overrides),
+            )
+
+        # Declarative Component-Aware PrecisionPolicy (opt-in FP8 / FP32-protected router).
+        precision_report: PrecisionPolicyReport | None = None
+        eff_numeric_equiv = self.config.numeric_equiv
+        if self.config.precision_policy is not None:
+            policy = self.config.precision_policy
+            if not isinstance(policy, PrecisionPolicy):
+                raise TypeError(
+                    f"config.precision_policy must be a PrecisionPolicy, got {type(policy)}."
+                )
+            precision_report = policy.apply(model)
+            if precision_report.has_low_precision:
+                eff_numeric_equiv = "ExplicitLowPrecision"
+
         kernel_benchmarks: tuple[KernelBenchmarkResult, ...] = ()
-        if kreg.list_overrides():
+        if effective_kreg.list_overrides():
             forced_kernels = (
                 self.config.constraints.forced_kernels_by_fqn(model)
                 if self.config.constraints is not None
                 else None
             )
-            kernel_benchmarks = tuple(kreg.apply(model, forced_by_fqn=forced_kernels))
+            kernel_benchmarks = tuple(effective_kreg.apply(model, forced_by_fqn=forced_kernels))
 
-        # Steps 1-2: Zero-GPU FX capture + StaticPlanCacheKey.
+        orig_mb_bsz = _infer_sample_batch_size(sample_args)
+        mb_candidates = _enumerate_microbatch_candidates(
+            orig_mb_bsz,
+            num_microbatches,
+            self.config.search,
+        )
+
+        # Steps 1-2: Zero-GPU FX capture + StaticPlanCacheKey (for baseline candidate first).
         captured = capture_model_graph(
             model,
             sample_args,
             atomic_type_names=self.config.atomic_module_types,
             optimizer_spec=opt_spec,
             non_exportable_fqns=self.config.compile_policy.non_exportable_module_fqns,
-            numeric_equiv=self.config.numeric_equiv,
+            numeric_equiv=eff_numeric_equiv,
         )
         graph = build_task_graph(
             captured,
@@ -371,35 +518,11 @@ class ExecutionPlanner:
             explicit_per_mb_limit=self.config.search.explicit_per_mb_limit,
             split_bw=True,
         )
-        # Planner-aware ChunkedCrossEntropyLoss: when the caller supplies a
-        # ChunkedCrossEntropyLoss at compile time, the terminal nn.Linear LM-head never
-        # materializes full [B, S, V] logits in HBM. Reflect this in both TaskGraph value
-        # sizes and empirical BlockExec probing so memory verification unlocks zero-remat /
-        # ZeRO-2 plans across large-vocabulary models automatically.
-        fused_lm_head_arch_id: int | None = None
-        fused_lm_head_chunk_size: int = 1024
-        if isinstance(loss_fn, ChunkedCrossEntropyLoss):
-            fused_lm_head_chunk_size = int(loss_fn.chunk_size)
-            fwd_consumed_vids = {
-                int(vid)
-                for u in graph.units
-                if u.kind == "Forward"
-                for vid in u.inputs
-            }
-            val_by_id = {int(v.id): v for v in graph.values}
-            for u in reversed(graph.units):
-                if u.kind != "Forward" or not u.outputs:
-                    continue
-                if any(int(v) in fwd_consumed_vids for v in u.outputs):
-                    continue
-                mod_u = captured.fqn_to_module.get(u.fqn)
-                if isinstance(mod_u, nn.Linear):
-                    fused_lm_head_arch_id = int(u.archetype_id)
-                    for vid in u.outputs:
-                        vspec = val_by_id.get(int(vid))
-                        if vspec is not None:
-                            vspec.nbytes = 0
-                    break
+        fused_lm_head_arch_id, fused_lm_head_chunk_size = _mark_fused_chunked_loss_on_graph(
+            captured,
+            graph,
+            loss_fn,
+        )
         topo = topology or discover_cluster_topology(world_size=world_size)
         hw_id = static_hardware_identity(device, world_size)
 
@@ -412,6 +535,12 @@ class ExecutionPlanner:
                 "memory_pool": asdict(self.config.memory_pool),
                 "compile_policy": asdict(self.config.compile_policy),
                 "expert_comm_backend": self.config.expert_comm_backend,
+                "enable_external_kernels": self.config.enable_external_kernels,
+                "precision_policy": (
+                    precision_report.cache_key_payload()
+                    if precision_report is not None
+                    else None
+                ),
                 "fused_chunked_loss": (
                     (fused_lm_head_arch_id, fused_lm_head_chunk_size)
                     if fused_lm_head_arch_id is not None
@@ -442,6 +571,25 @@ class ExecutionPlanner:
             cached = json.loads(self._broadcast_json(cached_json))
             if cached is not None:
                 compiled_plan = cached["compiled_plan"]
+                cached_m = int(compiled_plan.get("selected_num_microbatches", num_microbatches))
+                cached_bsz = int(compiled_plan.get("selected_microbatch_size", orig_mb_bsz))
+                if cached_bsz != orig_mb_bsz or cached_m != num_microbatches:
+                    cand_args = _resize_sample_args(sample_args, orig_mb_bsz, cached_bsz)
+                    captured = capture_model_graph(
+                        model,
+                        cand_args,
+                        atomic_type_names=self.config.atomic_module_types,
+                        optimizer_spec=opt_spec,
+                        non_exportable_fqns=self.config.compile_policy.non_exportable_module_fqns,
+                        numeric_equiv=eff_numeric_equiv,
+                    )
+                    graph = build_task_graph(
+                        captured,
+                        num_microbatches=cached_m,
+                        explicit_per_mb_limit=self.config.search.explicit_per_mb_limit,
+                        split_bw=True,
+                    )
+                    _mark_fused_chunked_loss_on_graph(captured, graph, loss_fn)
                 runtime = ExecutionRuntime.from_compiled_plan(
                     captured=captured,
                     graph=graph,
@@ -463,55 +611,174 @@ class ExecutionPlanner:
                     search_summary={
                         "source": "static_cache",
                         "seed_name": compiled_plan["plan"]["seed_name"],
+                        "selected_num_microbatches": cached_m,
+                        "selected_microbatch_size": cached_bsz,
                     },
                     kernel_benchmarks=kernel_benchmarks,
+                    external_kernel_statuses=external_kernel_statuses,
+                    precision_report=precision_report,
+                    selected_num_microbatches=cached_m,
+                    selected_microbatch_size=cached_bsz,
                 )
             if self.config.mode == "load_only":
                 raise RuntimeError(
                     f"execution_plan.mode='load_only' cache miss for static key {static_key.digest()}."
                 )
 
-        # Steps 4-5: Multi-fidelity Batch-Lazy search + Tier-3 unfused OOM verification with retry.
+        # Steps 4-5: Multi-fidelity Batch-Lazy search (optionally joint over global-batch-invariant
+        # `(mb_bsz, M)` splits) + Tier-3 unfused OOM verification with retry.
         mem_scale = 1.0
         max_retries = self.config.memory_pool.max_oom_retries
         shrink = self.config.memory_pool.oom_budget_shrink_factor
 
         for attempt in range(max_retries + 1):
-            opt_result, oracle = self._run_batch_lazy_rust_search(
-                captured=captured,
-                graph=graph,
-                topology=topo,
-                sample_args=sample_args,
-                device=device,
-                static_hw_id=hw_id,
-                mem_scale=mem_scale,
-                enable_gpu_probing=enable_gpu_probing,
-                fused_chunked_loss_archetype_id=fused_lm_head_arch_id,
-                fused_chunked_loss_chunk_size=fused_lm_head_chunk_size,
-            )
-            top_plans = opt_result.get("top_plans", [])
-            if self.config.constraints is not None and top_plans:
-                filtered = [
-                    p
-                    for p in top_plans
-                    if self.config.constraints.allows_seed(str(p["plan"]["seed_name"]))
-                ]
-                if not filtered:
-                    raise RuntimeError(
-                        "PlanConstraints excluded all feasible candidate plans "
-                        f"(allowed={self.config.constraints.allowed_seeds}, "
-                        f"forbidden={self.config.constraints.forbidden_seeds})."
+            best_bundle: tuple[
+                float,
+                int,
+                int,
+                tuple[torch.Tensor, ...],
+                CapturedModelGraph,
+                TaskGraph,
+                dict[str, Any],
+                list[dict[str, Any]],
+                MeasurementOracle,
+            ] | None = None
+            mb_trials: list[dict[str, Any]] = []
+
+            for cand_mb_bsz, cand_m in mb_candidates:
+                if cand_mb_bsz == orig_mb_bsz and cand_m == num_microbatches:
+                    cand_args = sample_args
+                    cand_captured = captured
+                    cand_graph = graph
+                    cand_fused_arch = fused_lm_head_arch_id
+                    cand_fused_chunk = fused_lm_head_chunk_size
+                else:
+                    cand_args = _resize_sample_args(sample_args, orig_mb_bsz, cand_mb_bsz)
+                    cand_captured = capture_model_graph(
+                        model,
+                        cand_args,
+                        atomic_type_names=self.config.atomic_module_types,
+                        optimizer_spec=opt_spec,
+                        non_exportable_fqns=self.config.compile_policy.non_exportable_module_fqns,
+                        numeric_equiv=eff_numeric_equiv,
                     )
-                top_plans = filtered
-            if not top_plans:
+                    cand_graph = build_task_graph(
+                        cand_captured,
+                        num_microbatches=cand_m,
+                        explicit_per_mb_limit=self.config.search.explicit_per_mb_limit,
+                        split_bw=True,
+                    )
+                    cand_fused_arch, cand_fused_chunk = _mark_fused_chunked_loss_on_graph(
+                        cand_captured,
+                        cand_graph,
+                        loss_fn,
+                    )
+
+                try:
+                    opt_result, oracle = self._run_batch_lazy_rust_search(
+                        captured=cand_captured,
+                        graph=cand_graph,
+                        topology=topo,
+                        sample_args=cand_args,
+                        device=device,
+                        static_hw_id=hw_id,
+                        mem_scale=mem_scale,
+                        enable_gpu_probing=enable_gpu_probing,
+                        fused_chunked_loss_archetype_id=cand_fused_arch,
+                        fused_chunked_loss_chunk_size=cand_fused_chunk,
+                    )
+                except (RuntimeError, torch.cuda.OutOfMemoryError) as exc:
+                    if len(mb_candidates) == 1:
+                        raise
+                    mb_trials.append(
+                        {
+                            "mb_bsz": cand_mb_bsz,
+                            "num_microbatches": cand_m,
+                            "feasible": False,
+                            "error": str(exc)[:160],
+                        }
+                    )
+                    continue
+
+                cand_top_plans = opt_result.get("top_plans", [])
+                if self.config.constraints is not None and cand_top_plans:
+                    cand_top_plans = [
+                        p
+                        for p in cand_top_plans
+                        if self.config.constraints.allows_seed(str(p["plan"]["seed_name"]))
+                    ]
+                    if not cand_top_plans and len(mb_candidates) == 1:
+                        raise RuntimeError(
+                            "PlanConstraints excluded all feasible candidate plans "
+                            f"(allowed={self.config.constraints.allowed_seeds}, "
+                            f"forbidden={self.config.constraints.forbidden_seeds})."
+                        )
+
+                if not cand_top_plans:
+                    mb_trials.append(
+                        {
+                            "mb_bsz": cand_mb_bsz,
+                            "num_microbatches": cand_m,
+                            "feasible": False,
+                        }
+                    )
+                    continue
+
+                cand_winner = cand_top_plans[0]
+                cand_obj = float(cand_winner["metrics"]["objective_us"])
+                mb_trials.append(
+                    {
+                        "mb_bsz": cand_mb_bsz,
+                        "num_microbatches": cand_m,
+                        "feasible": True,
+                        "seed_name": str(cand_winner["plan"]["seed_name"]),
+                        "objective_us": cand_obj,
+                        "expected_step_us": float(cand_winner["metrics"]["expected_step_us"]),
+                        "peak_hbm_gb": float(
+                            cand_winner["metrics"].get("bottleneck", {}).get("memory_peak_bytes", 0.0)
+                        )
+                        / 1e9,
+                    }
+                )
+                if best_bundle is None or cand_obj < best_bundle[0]:
+                    best_bundle = (
+                        cand_obj,
+                        cand_mb_bsz,
+                        cand_m,
+                        cand_args,
+                        cand_captured,
+                        cand_graph,
+                        opt_result,
+                        cand_top_plans,
+                        oracle,
+                    )
+
+            if best_bundle is None:
                 raise RuntimeError(
                     f"ExecutionPlanner found zero feasible execution plans (attempt {attempt})."
                 )
+
+            (
+                _best_obj,
+                selected_mb_bsz,
+                selected_m,
+                selected_sample_args,
+                selected_captured,
+                selected_graph,
+                opt_result,
+                top_plans,
+                oracle,
+            ) = best_bundle
             winner = top_plans[0]
+            winner["selected_num_microbatches"] = selected_m
+            winner["selected_microbatch_size"] = selected_mb_bsz
             summary: dict[str, Any] = {
                 "source": "batch_lazy_search",
                 "attempt": attempt,
                 "seed_name": winner["plan"]["seed_name"],
+                "selected_num_microbatches": selected_m,
+                "selected_microbatch_size": selected_mb_bsz,
+                "microbatch_search_trials": mb_trials,
                 "objective_us": winner["metrics"]["objective_us"],
                 "expected_step_us": winner["metrics"]["expected_step_us"],
                 "cvar95_step_us": winner["metrics"]["cvar95_step_us"],
@@ -526,13 +793,18 @@ class ExecutionPlanner:
                 return PlannedExecution(
                     compiled_plan=winner,
                     runtime=None,
-                    captured=captured,
-                    graph=graph,
+                    captured=selected_captured,
+                    graph=selected_graph,
                     topology=topo,
                     cache_hit=False,
                     search_summary=summary,
                     oracle_table=oracle.to_oracle_table(),
                     kernel_benchmarks=kernel_benchmarks,
+                    external_kernel_statuses=external_kernel_statuses,
+                    precision_report=precision_report,
+                    selected_num_microbatches=selected_m,
+                    selected_microbatch_size=selected_mb_bsz,
+                    microbatch_search_trials=tuple(mb_trials),
                 )
 
             try:
@@ -552,13 +824,13 @@ class ExecutionPlanner:
                         warmup_steps=min(1, self.config.oracle.tier3_warmup_steps),
                         timed_steps=min(3, self.config.oracle.tier3_timed_steps),
                     )
-                    winner, runtime, captured, trials = selector.select_best_plan(
+                    winner, runtime, selected_captured, trials = selector.select_best_plan(
                         candidates=top_plans,
                         max_candidates=self.config.search.empirical_top_k_eval,
                         model_factory=model_factory,
-                        sample_args=sample_args,
-                        num_microbatches=num_microbatches,
-                        graph=graph,
+                        sample_args=selected_sample_args,
+                        num_microbatches=selected_m,
+                        graph=selected_graph,
                         topology=topo,
                         device=device,
                         config=self.config,
@@ -567,6 +839,8 @@ class ExecutionPlanner:
                         state_registry=self.state_registry,
                         parallel_registry=self.parallel_registry,
                     )
+                    winner["selected_num_microbatches"] = selected_m
+                    winner["selected_microbatch_size"] = selected_mb_bsz
                     summary["seed_name"] = winner["plan"]["seed_name"]
                     summary["empirical_tournament"] = [
                         {
@@ -598,8 +872,8 @@ class ExecutionPlanner:
                         calibrated_oracle_json = cal_oracle.to_json()
                 else:
                     runtime = ExecutionRuntime.from_compiled_plan(
-                        captured=captured,
-                        graph=graph,
+                        captured=selected_captured,
+                        graph=selected_graph,
                         topology=topo,
                         compiled_plan_dict=winner,
                         device=device,
@@ -609,7 +883,7 @@ class ExecutionPlanner:
                         parallel_registry=self.parallel_registry,
                     )
                     if loss_fn is not None and not isinstance(loss_fn, ChunkedCrossEntropyLoss):
-                        probe_mbs = [sample_args for _ in range(num_microbatches)]
+                        probe_mbs = [selected_sample_args for _ in range(selected_m)]
                         step_res = runtime.probe_step_with_oom_gate(probe_mbs, loss_fn)
                         cal_samples_pb = codec.encode_calibration_samples(
                             [
@@ -640,8 +914,8 @@ class ExecutionPlanner:
                 return PlannedExecution(
                     compiled_plan=winner,
                     runtime=runtime,
-                    captured=captured,
-                    graph=graph,
+                    captured=selected_captured,
+                    graph=selected_graph,
                     topology=topo,
                     cache_hit=False,
                     search_summary=summary,
@@ -649,6 +923,11 @@ class ExecutionPlanner:
                     oracle_table_pb=calibrated_oracle_pb,
                     oracle_table=oracle_table,
                     kernel_benchmarks=kernel_benchmarks,
+                    external_kernel_statuses=external_kernel_statuses,
+                    precision_report=precision_report,
+                    selected_num_microbatches=selected_m,
+                    selected_microbatch_size=selected_mb_bsz,
+                    microbatch_search_trials=tuple(mb_trials),
                 )
             except ClusterOomError:
                 if attempt >= max_retries:

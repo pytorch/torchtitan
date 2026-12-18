@@ -67,7 +67,9 @@ from torchtitan.distributed.execution_plan.compiler.fused_moe_ops import (
     fused_gated_act_fwd,
     fused_gather_sum_bwd,
     fused_gather_weighted_combine_fwd,
-    fused_quantize_fp8_rowwise,
+)
+from torchtitan.distributed.execution_plan.compiler.kernel_backends import (
+    dispatch_fp8_grouped_linear,
 )
 from torchtitan.distributed.execution_plan.parallel.ep_nccl import (
     _enqueue_a2a_on_comm_stream,
@@ -98,34 +100,23 @@ def _grouped_linear_op(
     tokens_per_expert: torch.Tensor,
     offs: torch.Tensor | None = None,
     use_fp8: bool = False,
+    fp8_blockwise: bool = False,
 ) -> torch.Tensor:
-    """Execute 3D grouped GEMM via Hopper FP8 ``_scaled_grouped_mm`` or BF16 ``_grouped_mm``."""
+    """Execute 3D grouped GEMM via Hopper FP8 ``dispatch_fp8_grouped_linear`` or BF16 ``_grouped_mm``."""
     if x.shape[0] == 0:
         return x.new_empty((0, weight_3d.shape[1]))
-    scaled_grouped_mm = getattr(torch, "_scaled_grouped_mm", None)
-    if (
-        use_fp8
-        and scaled_grouped_mm is not None
-        and x.is_cuda
-        and x.dtype == torch.bfloat16
-        and weight_3d.dtype == torch.bfloat16
-        and x.shape[-1] % 16 == 0
-        and weight_3d.shape[1] % 16 == 0
-        and _is_sm90_or_newer(x.device)
-    ):
-        if offs is None:
-            offs = torch.cumsum(tokens_per_expert, dim=0, dtype=torch.int32)
-        xq, sx = fused_quantize_fp8_rowwise(x)
-        wq, sw = fused_quantize_fp8_rowwise(weight_3d)
-        return scaled_grouped_mm(
-            xq,
-            wq.transpose(-1, -2),
-            scale_a=sx,
-            scale_b=sw,
-            offs=offs,
+    if use_fp8 and x.is_cuda and x.dtype == torch.bfloat16 and weight_3d.dtype == torch.bfloat16:
+        eff_offs = offs if offs is not None else torch.cumsum(tokens_per_expert, dim=0, dtype=torch.int32)
+        fp8_out = dispatch_fp8_grouped_linear(
+            x,
+            weight_3d,
+            eff_offs,
+            blockwise=fp8_blockwise,
             out_dtype=torch.bfloat16,
             use_fast_accum=True,
         )
+        if fp8_out is not None:
+            return fp8_out
     grouped_mm = getattr(torch, "_grouped_mm", None)
     if (
         grouped_mm is not None
@@ -155,34 +146,28 @@ def _grouped_linear_bwd_input(
     tokens_per_expert: torch.Tensor,
     offs: torch.Tensor | None = None,
     use_fp8: bool = False,
+    fp8_blockwise: bool = False,
 ) -> torch.Tensor:
     """Exact input gradient ``grad_x`` for ``_grouped_linear_op`` (FP8 or BF16)."""
     if grad_out.shape[0] == 0:
         return grad_out.new_zeros((0, weight_3d.shape[2]))
-    scaled_grouped_mm = getattr(torch, "_scaled_grouped_mm", None)
     if (
         use_fp8
-        and scaled_grouped_mm is not None
         and grad_out.is_cuda
         and grad_out.dtype == torch.bfloat16
         and weight_3d.dtype == torch.bfloat16
-        and grad_out.shape[-1] % 16 == 0
-        and weight_3d.shape[2] % 16 == 0
-        and _is_sm90_or_newer(grad_out.device)
     ):
-        if offs is None:
-            offs = torch.cumsum(tokens_per_expert, dim=0, dtype=torch.int32)
-        go_q, s_go = fused_quantize_fp8_rowwise(grad_out)
-        wt_q, s_wt = fused_quantize_fp8_rowwise(weight_3d.transpose(-1, -2).contiguous())
-        return scaled_grouped_mm(
-            go_q,
-            wt_q.transpose(-1, -2),
-            scale_a=s_go,
-            scale_b=s_wt,
-            offs=offs,
+        eff_offs = offs if offs is not None else torch.cumsum(tokens_per_expert, dim=0, dtype=torch.int32)
+        fp8_out = dispatch_fp8_grouped_linear(
+            grad_out,
+            weight_3d.transpose(-1, -2).contiguous(),
+            eff_offs,
+            blockwise=fp8_blockwise,
             out_dtype=torch.bfloat16,
             use_fast_accum=True,
         )
+        if fp8_out is not None:
+            return fp8_out
     grouped_mm = getattr(torch, "_grouped_mm", None)
     if (
         grouped_mm is not None
@@ -268,6 +253,7 @@ class EpOpContext:
     act_fn: Callable[[torch.Tensor], torch.Tensor]
     local_experts: int = 0
     use_fp8: bool = False
+    fp8_blockwise: bool = False
 
 
 @dataclass(slots=True)
@@ -343,6 +329,7 @@ class EpAsyncContextRegistry:
         act_fn: Callable[[torch.Tensor], torch.Tensor],
         local_experts: int = 0,
         use_fp8: bool = False,
+        fp8_blockwise: bool = False,
     ) -> int:
         """Register ``owner`` and automatically reclaim its ``ctx_id`` when garbage-collected."""
         with self._lock:
@@ -356,6 +343,7 @@ class EpAsyncContextRegistry:
                 act_fn=act_fn,
                 local_experts=int(local_experts),
                 use_fp8=bool(use_fp8),
+                fp8_blockwise=bool(fp8_blockwise),
             )
 
         def _cleanup(cid: int = ctx_id) -> None:
@@ -365,8 +353,14 @@ class EpAsyncContextRegistry:
         weakref.finalize(owner, _cleanup)
         return ctx_id
 
-    def set_context_fp8(self, ctx_id: int, enabled: bool) -> None:
-        """Update opt-in FP8 execution flag on an already-registered EP context."""
+    def set_context_fp8(
+        self,
+        ctx_id: int,
+        enabled: bool,
+        *,
+        blockwise: bool = False,
+    ) -> None:
+        """Update opt-in FP8 execution flags on an already-registered EP context."""
         with self._lock:
             old = self._contexts.get(ctx_id)
             if old is None:
@@ -379,6 +373,7 @@ class EpAsyncContextRegistry:
                 act_fn=old.act_fn,
                 local_experts=old.local_experts,
                 use_fp8=bool(enabled),
+                fp8_blockwise=bool(blockwise),
             )
 
     def get_context(self, ctx_id: int) -> EpOpContext:
@@ -439,6 +434,7 @@ def register_ep_op_context(
     act_fn: Callable[[torch.Tensor], torch.Tensor],
     local_experts: int = 0,
     use_fp8: bool = False,
+    fp8_blockwise: bool = False,
 ) -> int:
     """Register an EP-sharded or local 3D expert module with the global custom-op registry."""
     return _EP_OP_REGISTRY.register_context(
@@ -449,6 +445,7 @@ def register_ep_op_context(
         act_fn=act_fn,
         local_experts=local_experts,
         use_fp8=use_fp8,
+        fp8_blockwise=fp8_blockwise,
     )
 
 
@@ -644,11 +641,21 @@ def _ep_experts_and_combine(
             else None
         )
     gate_up = _grouped_linear_op(
-        routed_tokens, gate_up_proj, tokens_per_local, offs=offs, use_fp8=ctx.use_fp8
+        routed_tokens,
+        gate_up_proj,
+        tokens_per_local,
+        offs=offs,
+        use_fp8=ctx.use_fp8,
+        fp8_blockwise=ctx.fp8_blockwise,
     )
     act = fused_gated_act_fwd(gate_up, ctx.act_fn)
     expert_out = _grouped_linear_op(
-        act, down_proj, tokens_per_local, offs=offs, use_fp8=ctx.use_fp8
+        act,
+        down_proj,
+        tokens_per_local,
+        offs=offs,
+        use_fp8=ctx.use_fp8,
+        fp8_blockwise=ctx.fp8_blockwise,
     )
 
     if src_starts is not None and dst_starts is not None and flat_counts is not None:
@@ -841,6 +848,7 @@ def _ep_experts_bwd_finish(
             saved.tokens_per_local,
             offs=saved.offs,
             use_fp8=ctx.use_fp8,
+            fp8_blockwise=ctx.fp8_blockwise,
         )
         grad_gate_up, act = fused_gated_act_bwd_with_act(
             saved.gate_up,
@@ -854,6 +862,7 @@ def _ep_experts_bwd_finish(
             saved.tokens_per_local,
             offs=saved.offs,
             use_fp8=ctx.use_fp8,
+            fp8_blockwise=ctx.fp8_blockwise,
         )
     else:
         grad_gate_up = None

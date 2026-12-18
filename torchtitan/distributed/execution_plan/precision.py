@@ -4,65 +4,61 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-"""Explicit user opt-in selective low-precision (FP8 E4M3 via `torch._scaled_mm`).
+"""Declarative component-aware mixed-precision policy and opt-in Hopper/Blackwell FP8.
 
 Purpose and Design Rationale
 ----------------------------
-Enforces TorchTitan's lossless-by-default contract: the compiler NEVER silently lowers
-precision on its own. When a user explicitly requests FP8 computation on selected modules
-(e.g. MoE expert GEMMs or FFN projections) via ``apply_selective_low_precision``, this
-module replaces targeted ``nn.Linear`` layers with ``Fp8Linear`` (backed by native
-Hopper/Blackwell ``torch._scaled_mm`` with per-tensor dynamic scaling and exact BF16/FP32
-master weights) and stamps ``_execution_plan_low_precision = True`` on those modules so:
-1. Phase 2 ``capture.py`` records ``PrecisionSpec.is_user_opt_in_low_precision = True``.
-2. Rust `verify/semantics.rs` validates that `TaskGraph.numeric_equiv` explicitly allows
-   ``ExplicitLowPrecision``.
-3. Materialization across FSDP2 / TP / EP preserves the FP8 linear modules seamlessly.
+Enforces TorchTitan's lossless-by-default contract while providing an expressive,
+component-aware declarative ``PrecisionPolicy`` matching frontier LLM training recipes
+(DeepSeek-V3 / V4, Qwen, Mistral, Kimi):
 
-Academic Background and Formal Definitions
-------------------------------------------
-- **Dynamic Delayed/Online Per-Tensor FP8 GEMM (Micikevicius et al. / DeepSeek-V3)**:
-  For activation `X` and weight `W`, compute dynamic scales `s_x = max(|X|) / 448.0`,
-  `s_w = max(|W|) / 448.0`, cast `X_q = cast_fp8_e4m3(X / s_x)`,
-  `W_q = cast_fp8_e4m3(W / s_w)`, and execute hardware Tensor-Core
-  `Y = torch._scaled_mm(X_q, W_q^T, scale_a=s_x, scale_b=s_w, out_dtype=bf16)`.
-  Backward computes `dX` and `dW` using FP8 `_scaled_mm` on `E5M2` gradients and `E4M3`
-  activations/weights, accumulating into lossless BF16/FP32 master parameter `.grad`.
+- **Lossless by Default**: The compiler NEVER silently lowers precision. Low-precision
+  execution activates ONLY when the user explicitly supplies a ``PrecisionPolicy`` (e.g.
+  ``PrecisionPolicy.deepseek_v3_fp8()`` or ``PrecisionPolicy.moe_experts_fp8()``) or calls
+  ``apply_selective_low_precision(...)``.
+- **Component-Aware Rules**: Rules target semantic ``ComponentRole``s (resolved via
+  ``ComponentMatcherRegistry`` -- honoring user ``@component`` / ``mark_component``
+  annotations as well as structural auto-detection on unmodified HF/TorchTitan models),
+  FQN glob patterns, or custom predicates:
+  - ``PrecisionMode.FP32``: Protects numerically sensitive components such as MoE routers
+    (``ComponentRole.MOE_ROUTER``) by promoting direct router weights to FP32 and upcasting
+    router inputs via a zero-FQN-mutation pre-hook so logits, softmax, and top-k execute in
+    exact FP32 without altering ``state_dict`` keys or DCP checkpoints.
+  - ``PrecisionMode.FP8_ROWWISE``: Hopper/Blackwell SM90 dynamic per-row FP8 E4M3 via
+    ``torch._scaled_mm`` / ``torch._scaled_grouped_mm`` with single-pass Triton quantization.
+  - ``PrecisionMode.FP8_BLOCKWISE``: DeepSeek-V3 style ``BlockWise1x128`` activation x
+    ``BlockWise128x128`` weight FP8 E4M3 routed through ``DeepGEMM`` (when installed) or
+    PyTorch 2.14 native ``F.scaled_mm`` / ``F.scaled_grouped_mm``.
+  - ``PrecisionMode.BF16``: Protects attention, embeddings, and LM-head in lossless BF16.
 
 Public API Overview
 -------------------
-- ``LowPrecisionSpec``: Configuration selecting target FQNs/predicate and FP8 format.
-- ``Fp8Linear``: Drop-in ``nn.Module`` wrapping ``nn.Linear`` weights with FP8
-  ``torch._scaled_mm`` forward and backward.
-- ``apply_selective_low_precision(model, predicate_or_fqns, ...)``: Convert matching
-  linear modules in-place and return the list of converted FQNs.
-
-Example
--------
->>> import torch.nn as nn
->>> from torchtitan.distributed.execution_plan.precision import apply_selective_low_precision
->>> m = nn.Sequential(nn.Linear(16, 16), nn.Linear(16, 16))
->>> converted = apply_selective_low_precision(m, lambda fqn, _: fqn == "1")
->>> converted
-['1']
-
-References
-----------
-- Micikevicius et al., "FP8 Formats for Deep Learning," arXiv:2209.05433, 2022.
-- DeepSeek-AI, "DeepSeek-V3 Technical Report" (FP8 Mixed Precision Training),
-  arXiv:2412.19437, 2024.
+- ``PrecisionMode``: ``BF16``, ``FP32``, ``FP8_ROWWISE``, ``FP8_BLOCKWISE``.
+- ``PrecisionRule``: Immutable rule binding a role/glob/predicate to a ``PrecisionMode``.
+- ``PrecisionPolicy``: Declarative policy with built-in industry presets
+  (``bf16()``, ``moe_experts_fp8()``, ``deepseek_v3_fp8()``) and ``apply(model)``.
+- ``PrecisionPolicyReport``: Summary of modules converted to FP8 / promoted to FP32 /
+  kept in BF16.
+- ``LowPrecisionSpec`` / ``Fp8Linear`` / ``apply_selective_low_precision``.
 """
 
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
+from enum import Enum
+from fnmatch import fnmatchcase
 from typing import Any
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from torchtitan.distributed.execution_plan.compiler.fused_moe_ops import (
-    fused_quantize_fp8_rowwise,
+from torchtitan.distributed.execution_plan.annotations import (
+    ComponentMatcherRegistry,
+    ComponentRole,
+    build_default_component_registry,
+)
+from torchtitan.distributed.execution_plan.compiler.kernel_backends import (
+    dispatch_fp8_linear,
 )
 from torchtitan.distributed.execution_plan.parallel.ep import (
     LocalGrouped3dExpertsShard,
@@ -73,20 +69,78 @@ from torchtitan.distributed.execution_plan.parallel.ep_ops import get_ep_op_regi
 
 _FP8_E4M3_MAX = 448.0
 _FP8_E5M2_MAX = 57344.0
-_SM90_CAP_CACHE: dict[int, bool] = {}
 
 
-def _is_sm90_or_newer(device: torch.device) -> bool:
-    if device.type != "cuda":
-        return False
-    idx = int(device.index if device.index is not None else torch.cuda.current_device())
-    cached = _SM90_CAP_CACHE.get(idx)
-    if cached is not None:
-        return cached
-    major, _ = torch.cuda.get_device_capability(idx)
-    res = major >= 9
-    _SM90_CAP_CACHE[idx] = res
-    return res
+class PrecisionMode(str, Enum):
+    """Canonical per-component compute precision modes."""
+
+    BF16 = "bf16"
+    FP32 = "fp32"
+    FP8_ROWWISE = "fp8_e4m3_rowwise"
+    FP8_BLOCKWISE = "fp8_e4m3_blockwise"
+
+    @property
+    def is_fp8(self) -> bool:
+        return self in (PrecisionMode.FP8_ROWWISE, PrecisionMode.FP8_BLOCKWISE)
+
+    @property
+    def is_blockwise(self) -> bool:
+        return self == PrecisionMode.FP8_BLOCKWISE
+
+
+@dataclass(frozen=True, slots=True)
+class PrecisionRule:
+    """Declarative rule mapping matching components/submodules to a ``PrecisionMode``."""
+
+    mode: PrecisionMode
+    role: ComponentRole | None = None
+    fqn_pattern: str | None = None
+    predicate: Callable[[str, nn.Module], bool] | None = None
+
+    def __post_init__(self) -> None:
+        if self.role is None and self.fqn_pattern is None and self.predicate is None:
+            raise ValueError(
+                "PrecisionRule requires at least one of `role`, `fqn_pattern`, or `predicate`."
+            )
+
+    def matches(
+        self,
+        fqn: str,
+        module: nn.Module,
+        resolved_role: ComponentRole | None,
+    ) -> bool:
+        if self.role is not None and resolved_role != self.role:
+            return False
+        if self.fqn_pattern is not None and not fnmatchcase(fqn, self.fqn_pattern):
+            return False
+        if self.predicate is not None and not bool(self.predicate(fqn, module)):
+            return False
+        return True
+
+
+@dataclass(frozen=True, slots=True)
+class PrecisionPolicyReport:
+    """Audit record returned by ``PrecisionPolicy.apply(...)``."""
+
+    policy_name: str
+    default_mode: str
+    fp8_modules: tuple[str, ...]
+    fp32_modules: tuple[str, ...]
+    protected_bf16_modules: tuple[str, ...]
+
+    @property
+    def has_low_precision(self) -> bool:
+        return bool(self.fp8_modules)
+
+    def cache_key_payload(self) -> dict[str, Any]:
+        return {
+            "policy_name": self.policy_name,
+            "default_mode": self.default_mode,
+            "fp8_count": len(self.fp8_modules),
+            "fp32_count": len(self.fp32_modules),
+            "fp8_sample": list(self.fp8_modules[:16]),
+            "fp32_sample": list(self.fp32_modules[:16]),
+        }
 
 
 @dataclass(frozen=True, slots=True)
@@ -96,6 +150,7 @@ class LowPrecisionSpec:
     fwd_dtype: torch.dtype = torch.float8_e4m3fn
     bwd_dtype: torch.dtype = torch.float8_e5m2
     min_dim_multiple: int = 16
+    blockwise: bool = False
 
 
 def _to_fp8_dynamic(
@@ -111,7 +166,7 @@ def _to_fp8_dynamic(
 
 
 class _Fp8ScaledLinearFn(torch.autograd.Function):
-    """Differentiable rowwise FP8 E4M3 linear using Hopper/Blackwell `torch._scaled_mm`."""
+    """Differentiable Hopper/Blackwell FP8 E4M3 linear (RowWise or BlockWise 1x128x128)."""
 
     @staticmethod
     def forward(
@@ -119,30 +174,20 @@ class _Fp8ScaledLinearFn(torch.autograd.Function):
         x: torch.Tensor,
         weight: torch.Tensor,
         bias: torch.Tensor | None,
+        blockwise: bool,
     ) -> torch.Tensor:
         orig_shape = x.shape
         x_2d = x.reshape(-1, orig_shape[-1]).contiguous()
         out_dtype = x.dtype if x.dtype in (torch.bfloat16, torch.float16) else torch.bfloat16
 
-        if (
-            x_2d.is_cuda
-            and x_2d.shape[0] % 16 == 0
-            and x_2d.shape[1] % 16 == 0
-            and weight.shape[0] % 16 == 0
-            and _is_sm90_or_newer(x_2d.device)
-        ):
-            xq, sx = fused_quantize_fp8_rowwise(x_2d)
-            wq, sw = fused_quantize_fp8_rowwise(weight)
-            # Rowwise SM90 _scaled_mm requires row-major A [M, K], col-major B [K, N],
-            # scale_a [M, 1], and scale_b [1, N] (both E4M3).
-            y_2d = torch._scaled_mm(
-                xq,
-                wq.t(),
-                scale_a=sx.unsqueeze(1),
-                scale_b=sw.unsqueeze(0),
-                out_dtype=out_dtype,
-                use_fast_accum=True,
-            )
+        y_2d = dispatch_fp8_linear(
+            x_2d,
+            weight,
+            blockwise=blockwise,
+            out_dtype=out_dtype,
+            use_fast_accum=True,
+        )
+        if y_2d is not None:
             if y_2d.dtype != x.dtype:
                 y_2d = y_2d.to(dtype=x.dtype)
         else:
@@ -153,67 +198,104 @@ class _Fp8ScaledLinearFn(torch.autograd.Function):
         ctx.save_for_backward(x_2d, weight)
         ctx.has_bias = bias is not None
         ctx.orig_shape = orig_shape
+        ctx.blockwise = bool(blockwise)
         return y_2d.reshape(*orig_shape[:-1], weight.shape[0])
 
     @staticmethod
     def backward(
         ctx: Any,
         grad_out: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, None]:
         x_2d, weight = ctx.saved_tensors
         go_2d = grad_out.reshape(-1, weight.shape[0]).contiguous()
         out_dtype = go_2d.dtype if go_2d.dtype in (torch.bfloat16, torch.float16) else torch.bfloat16
+        bw = bool(ctx.blockwise)
 
-        use_fp8 = (
-            go_2d.is_cuda
-            and go_2d.shape[0] % 16 == 0
-            and go_2d.shape[1] % 16 == 0
-            and weight.shape[1] % 16 == 0
-            and _is_sm90_or_newer(go_2d.device)
+        grad_x_2d = dispatch_fp8_linear(
+            go_2d,
+            weight.t().contiguous(),
+            blockwise=bw,
+            out_dtype=out_dtype,
+            use_fast_accum=True,
         )
-        if use_fp8:
-            go_q, s_go = fused_quantize_fp8_rowwise(go_2d)
-            wt_q, s_wt = fused_quantize_fp8_rowwise(weight.t().contiguous())
-            grad_x_2d = torch._scaled_mm(
-                go_q,
-                wt_q.t(),
-                scale_a=s_go.unsqueeze(1),
-                scale_b=s_wt.unsqueeze(0),
-                out_dtype=out_dtype,
-                use_fast_accum=True,
-            ).to(dtype=x_2d.dtype)
-            got_q, s_got = fused_quantize_fp8_rowwise(go_2d.t().contiguous())
-            xt_q, s_xt = fused_quantize_fp8_rowwise(x_2d.t().contiguous())
-            grad_w = torch._scaled_mm(
-                got_q,
-                xt_q.t(),
-                scale_a=s_got.unsqueeze(1),
-                scale_b=s_xt.unsqueeze(0),
-                out_dtype=out_dtype,
-                use_fast_accum=True,
-            )
+        if grad_x_2d is not None:
+            grad_x_2d = grad_x_2d.to(dtype=x_2d.dtype)
         else:
             grad_x_2d = go_2d @ weight
+
+        grad_w = dispatch_fp8_linear(
+            go_2d.t().contiguous(),
+            x_2d.t().contiguous(),
+            blockwise=bw,
+            out_dtype=out_dtype,
+            use_fast_accum=True,
+        )
+        if grad_w is None:
             grad_w = go_2d.t() @ x_2d
 
         grad_b = go_2d.sum(dim=0) if ctx.has_bias else None
-        return grad_x_2d.reshape(ctx.orig_shape), grad_w.to(dtype=weight.dtype), grad_b
+        return grad_x_2d.reshape(ctx.orig_shape), grad_w.to(dtype=weight.dtype), grad_b, None
 
 
 class Fp8Linear(nn.Module):
-    """Drop-in replacement for `nn.Linear` executing explicit opt-in FP8 `_scaled_mm`."""
+    """Drop-in replacement for ``nn.Linear`` executing explicit opt-in FP8 GEMMs."""
 
     _execution_plan_low_precision: bool = True
 
-    def __init__(self, linear: nn.Linear) -> None:
+    def __init__(self, linear: nn.Linear, *, blockwise: bool = False) -> None:
         super().__init__()
         self.in_features = linear.in_features
         self.out_features = linear.out_features
         self.weight = linear.weight
         self.bias = linear.bias
+        self.blockwise = bool(blockwise)
+        self._execution_plan_fp8_blockwise = bool(blockwise)
+        self._ep_kernel_backend = "fp8_blockwise" if blockwise else "fp8_rowwise"
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return _Fp8ScaledLinearFn.apply(x, self.weight, self.bias)
+        return _Fp8ScaledLinearFn.apply(x, self.weight, self.bias, self.blockwise)
+
+
+def _cast_floating_tensors_fp32(obj: Any) -> Any:
+    if isinstance(obj, torch.Tensor):
+        if obj.is_floating_point() and obj.dtype != torch.float32:
+            return obj.to(dtype=torch.float32)
+        return obj
+    if isinstance(obj, tuple):
+        return tuple(_cast_floating_tensors_fp32(v) for v in obj)
+    if isinstance(obj, list):
+        return [_cast_floating_tensors_fp32(v) for v in obj]
+    if isinstance(obj, dict):
+        return {k: _cast_floating_tensors_fp32(v) for k, v in obj.items()}
+    return obj
+
+
+def _fp32_promote_pre_hook(
+    _module: nn.Module,
+    args: tuple[Any, ...],
+    kwargs: dict[str, Any],
+) -> tuple[tuple[Any, ...], dict[str, Any]]:
+    return _cast_floating_tensors_fp32(args), _cast_floating_tensors_fp32(kwargs)
+
+
+def _promote_module_to_fp32_(module: nn.Module) -> None:
+    """Promote direct weights to FP32 and attach an idempotent FP32 input pre-hook.
+
+    Preserves exact module class, attributes, return tuple structure (e.g. HuggingFace
+    ``TopkRouter`` returning ``(logits, weights, indices)``), and logical ``state_dict`` FQNs.
+    Works identically on both live tensors and zero-memory meta tensors.
+    """
+    with torch.no_grad():
+        for p in module.parameters(recurse=False):
+            if p.is_floating_point() and p.dtype != torch.float32:
+                p.data = p.data.to(dtype=torch.float32)
+        for b in module.buffers(recurse=False):
+            if b.is_floating_point() and b.dtype != torch.float32:
+                b.data = b.data.to(dtype=torch.float32)
+    if not getattr(module, "_ep_fp32_promoted", False):
+        module.register_forward_pre_hook(_fp32_promote_pre_hook, with_kwargs=True)
+        setattr(module, "_ep_fp32_promoted", True)
+        setattr(module, "_ep_precision_mode", PrecisionMode.FP32.value)
 
 
 def _set_submodule_by_fqn(root: nn.Module, fqn: str, new_mod: nn.Module) -> None:
@@ -224,6 +306,198 @@ def _set_submodule_by_fqn(root: nn.Module, fqn: str, new_mod: nn.Module) -> None
     setattr(parent, parts[-1], new_mod)
 
 
+@dataclass(frozen=True, slots=True)
+class PrecisionPolicy:
+    """Declarative component-aware mixed-precision policy applied prior to FX capture."""
+
+    name: str
+    default_mode: PrecisionMode = PrecisionMode.BF16
+    rules: tuple[PrecisionRule, ...] = ()
+
+    @property
+    def has_low_precision(self) -> bool:
+        return self.default_mode.is_fp8 or any(r.mode.is_fp8 for r in self.rules)
+
+    @classmethod
+    def bf16(cls) -> "PrecisionPolicy":
+        """Lossless BF16 everywhere (framework default)."""
+        return cls(name="bf16", default_mode=PrecisionMode.BF16, rules=())
+
+    @classmethod
+    def moe_experts_fp8(cls, *, blockwise: bool = False) -> "PrecisionPolicy":
+        """Industry MoE recipe: FP32 router, FP8 routed/shared experts, BF16 attention/head."""
+        fp8_mode = PrecisionMode.FP8_BLOCKWISE if blockwise else PrecisionMode.FP8_ROWWISE
+        return cls(
+            name="moe_experts_fp8_blockwise" if blockwise else "moe_experts_fp8_rowwise",
+            default_mode=PrecisionMode.BF16,
+            rules=(
+                PrecisionRule(mode=PrecisionMode.FP32, role=ComponentRole.MOE_ROUTER),
+                PrecisionRule(mode=PrecisionMode.BF16, role=ComponentRole.EMBEDDING),
+                PrecisionRule(mode=PrecisionMode.BF16, role=ComponentRole.LM_HEAD),
+                PrecisionRule(mode=PrecisionMode.BF16, role=ComponentRole.ATTENTION),
+                PrecisionRule(mode=PrecisionMode.BF16, role=ComponentRole.LINEAR_ATTENTION),
+                PrecisionRule(mode=fp8_mode, role=ComponentRole.MOE_EXPERTS),
+                PrecisionRule(mode=fp8_mode, role=ComponentRole.SHARED_EXPERT),
+            ),
+        )
+
+    @classmethod
+    def deepseek_v3_fp8(cls, *, blockwise: bool = True) -> "PrecisionPolicy":
+        """DeepSeek-V3/V4 recipe: FP32 router, BF16 embed/head/attn/norm, FP8 experts + dense FFNs."""
+        fp8_mode = PrecisionMode.FP8_BLOCKWISE if blockwise else PrecisionMode.FP8_ROWWISE
+        return cls(
+            name="deepseek_v3_fp8_blockwise" if blockwise else "deepseek_v3_fp8_rowwise",
+            default_mode=PrecisionMode.BF16,
+            rules=(
+                PrecisionRule(mode=PrecisionMode.FP32, role=ComponentRole.MOE_ROUTER),
+                PrecisionRule(mode=PrecisionMode.BF16, role=ComponentRole.NORM),
+                PrecisionRule(mode=PrecisionMode.BF16, role=ComponentRole.EMBEDDING),
+                PrecisionRule(mode=PrecisionMode.BF16, role=ComponentRole.LM_HEAD),
+                PrecisionRule(mode=PrecisionMode.BF16, role=ComponentRole.ATTENTION),
+                PrecisionRule(mode=PrecisionMode.BF16, role=ComponentRole.LINEAR_ATTENTION),
+                PrecisionRule(mode=fp8_mode, role=ComponentRole.MOE_EXPERTS),
+                PrecisionRule(mode=fp8_mode, role=ComponentRole.SHARED_EXPERT),
+                PrecisionRule(
+                    mode=fp8_mode,
+                    predicate=lambda _fqn, mod: isinstance(mod, nn.Linear),
+                ),
+            ),
+        )
+
+    def _resolve_direct_mode(
+        self,
+        fqn: str,
+        module: nn.Module,
+        role: ComponentRole | None,
+    ) -> PrecisionMode | None:
+        for rule in self.rules:
+            if rule.matches(fqn, module, role):
+                return rule.mode
+        return None
+
+    def apply(
+        self,
+        model: nn.Module,
+        *,
+        component_registry: ComponentMatcherRegistry | None = None,
+    ) -> PrecisionPolicyReport:
+        """Apply this declarative policy to ``model`` in-place, respecting component hierarchy."""
+        registry = component_registry or build_default_component_registry()
+
+        # Pass 1: Resolve semantic roles and explicit rule assignments top-down so container
+        # protections (e.g. ATTENTION -> BF16, MOE_ROUTER -> FP32, SHARED_EXPERT -> FP8)
+        # propagate cleanly to descendant leaves without overriding more specific rules.
+        container_mode: dict[str, PrecisionMode] = {}
+        fp32_targets: list[tuple[str, nn.Module]] = []
+        fp8_linear_targets: list[tuple[str, nn.Linear, bool]] = []
+        fp8_expert_targets: list[tuple[str, nn.Module, bool]] = []
+        protected_bf16: list[str] = []
+
+        for fqn, sub in model.named_modules():
+            if not fqn:
+                continue
+            spec = registry.resolve(fqn, sub, root_model=model)
+            role = spec.role if spec is not None else None
+
+            # Check inherited container mode from nearest matching ancestor.
+            inherited: PrecisionMode | None = None
+            parts = fqn.split(".")
+            for depth in range(len(parts) - 1, 0, -1):
+                anc = ".".join(parts[:depth])
+                if anc in container_mode:
+                    inherited = container_mode[anc]
+                    break
+
+            direct = self._resolve_direct_mode(fqn, sub, role)
+
+            # High-priority ancestor protection (BF16/FP32 on ATTENTION, LM_HEAD, EMBEDDING,
+            # MOE_ROUTER) beats a generic leaf predicate (e.g. `isinstance(mod, nn.Linear)`),
+            # while explicit role-specific rules always apply.
+            if inherited is not None and not inherited.is_fp8 and role is None:
+                eff_mode = inherited
+            elif direct is not None:
+                eff_mode = direct
+            elif inherited is not None:
+                eff_mode = inherited
+            else:
+                eff_mode = self.default_mode
+
+            # Record container-level assignments (non-leaf roles or explicit glob containers)
+            # so descendants inherit them cleanly.
+            if direct is not None and role in (
+                ComponentRole.ATTENTION,
+                ComponentRole.LINEAR_ATTENTION,
+                ComponentRole.MOE_ROUTER,
+                ComponentRole.MOE_EXPERTS,
+                ComponentRole.SHARED_EXPERT,
+                ComponentRole.EMBEDDING,
+                ComponentRole.LM_HEAD,
+                ComponentRole.NORM,
+            ):
+                container_mode[fqn] = eff_mode
+
+            if eff_mode == PrecisionMode.FP32 and (
+                role == ComponentRole.MOE_ROUTER
+                or isinstance(sub, nn.Linear)
+                or (direct == PrecisionMode.FP32 and any(True for _ in sub.parameters(recurse=False)))
+            ):
+                fp32_targets.append((fqn, sub))
+            elif eff_mode.is_fp8:
+                if isinstance(sub, nn.Linear):
+                    fp8_linear_targets.append((fqn, sub, eff_mode.is_blockwise))
+                elif (
+                    isinstance(sub, (ShardedGrouped3dExperts, LocalGrouped3dExpertsShard))
+                    or is_3d_gated_experts_module(sub)
+                ):
+                    fp8_expert_targets.append((fqn, sub, eff_mode.is_blockwise))
+            elif direct == PrecisionMode.BF16 and role in (
+                ComponentRole.ATTENTION,
+                ComponentRole.LINEAR_ATTENTION,
+                ComponentRole.EMBEDDING,
+                ComponentRole.LM_HEAD,
+            ):
+                protected_bf16.append(fqn)
+
+        # Pass 2: Mutate collected targets cleanly (never mutating during tree traversal).
+        fp32_fqns: list[str] = []
+        for fqn, mod in fp32_targets:
+            _promote_module_to_fp32_(mod)
+            fp32_fqns.append(fqn)
+
+        fp8_fqns: list[str] = []
+        for fqn, lin, is_bw in fp8_linear_targets:
+            _set_submodule_by_fqn(model, fqn, Fp8Linear(lin, blockwise=is_bw))
+            fp8_fqns.append(fqn)
+
+        reg = get_ep_op_registry()
+        for fqn, exp_mod, is_bw in fp8_expert_targets:
+            setattr(exp_mod, "_execution_plan_low_precision", True)
+            setattr(exp_mod, "_execution_plan_fp8_blockwise", bool(is_bw))
+            setattr(
+                exp_mod,
+                "_ep_kernel_backend",
+                "fp8_blockwise_grouped_mm" if is_bw else "fp8_rowwise_grouped_mm",
+            )
+            ctx_id = getattr(exp_mod, "_ep_ctx_id", None)
+            if isinstance(ctx_id, int):
+                reg.set_context_fp8(ctx_id, True, blockwise=is_bw)
+            fp8_fqns.append(fqn)
+
+        if fp8_fqns:
+            fp8_set = set(fp8_fqns)
+            for fqn, sub in model.named_modules():
+                if fqn in fp8_set or any(c.startswith(f"{fqn}.") for c in fp8_fqns):
+                    setattr(sub, "_execution_plan_low_precision", True)
+
+        return PrecisionPolicyReport(
+            policy_name=self.name,
+            default_mode=self.default_mode.value,
+            fp8_modules=tuple(sorted(fp8_fqns)),
+            fp32_modules=tuple(sorted(fp32_fqns)),
+            protected_bf16_modules=tuple(sorted(protected_bf16)),
+        )
+
+
 def apply_selective_low_precision(
     model: nn.Module,
     target: Callable[[str, nn.Module], bool] | Iterable[str],
@@ -231,20 +505,8 @@ def apply_selective_low_precision(
     spec: LowPrecisionSpec | None = None,
     include_experts: bool = True,
 ) -> list[str]:
-    """Explicitly convert matching ``nn.Linear`` and 3D MoE expert modules to opt-in FP8.
-
-    Args:
-        model: Target PyTorch module hierarchy.
-        target: Either a predicate ``(fqn, module) -> bool`` or an iterable of exact FQNs
-            or FQN substrings to convert.
-        spec: Optional ``LowPrecisionSpec`` controlling FP8 dtype alignment.
-        include_experts: Also enable Hopper rowwise FP8 ``_scaled_grouped_mm`` on matching
-            3D gated MoE expert containers.
-
-    Returns:
-        Sorted list of converted module FQNs.
-    """
-    _ = spec or LowPrecisionSpec()
+    """Explicitly convert matching ``nn.Linear`` and 3D MoE expert modules to opt-in FP8."""
+    eff_spec = spec or LowPrecisionSpec()
     if callable(target):
         predicate = target
     else:
@@ -268,19 +530,19 @@ def apply_selective_low_precision(
 
     converted_fqns: list[str] = []
     for fqn, lin in to_convert:
-        fp8_mod = Fp8Linear(lin)
+        fp8_mod = Fp8Linear(lin, blockwise=eff_spec.blockwise)
         _set_submodule_by_fqn(model, fqn, fp8_mod)
         converted_fqns.append(fqn)
 
     reg = get_ep_op_registry()
     for fqn, exp_mod in expert_targets:
         setattr(exp_mod, "_execution_plan_low_precision", True)
+        setattr(exp_mod, "_execution_plan_fp8_blockwise", bool(eff_spec.blockwise))
         ctx_id = getattr(exp_mod, "_ep_ctx_id", None)
         if isinstance(ctx_id, int):
-            reg.set_context_fp8(ctx_id, True)
+            reg.set_context_fp8(ctx_id, True, blockwise=eff_spec.blockwise)
         converted_fqns.append(fqn)
 
-    # Mark ancestor atomic modules carrying converted FP8 leaves for TaskGraph capture.
     if converted_fqns:
         for fqn, sub in model.named_modules():
             if any(c == fqn or c.startswith(f"{fqn}.") for c in converted_fqns):

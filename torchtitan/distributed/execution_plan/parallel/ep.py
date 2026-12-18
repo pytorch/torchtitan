@@ -317,6 +317,7 @@ class ShardedGrouped3dExperts(nn.Module):
         backend: ExpertCommBackend,
         ep_meta_group: dist.ProcessGroup | None = None,
         use_fp8: bool = False,
+        fp8_blockwise: bool = False,
     ) -> None:
         super().__init__()
         self.num_experts = int(num_experts)
@@ -330,6 +331,7 @@ class ShardedGrouped3dExperts(nn.Module):
         self._ep_sharded_experts = True
         self._ep_size = dist.get_world_size(group=ep_group)
         self._execution_plan_low_precision = bool(use_fp8)
+        self._execution_plan_fp8_blockwise = bool(fp8_blockwise)
         self._ep_ctx_id: int | None = (
             register_ep_op_context(
                 owner=self,
@@ -338,6 +340,7 @@ class ShardedGrouped3dExperts(nn.Module):
                 ep_meta_group=self._ep_meta_group,
                 act_fn=act_fn,
                 use_fp8=bool(use_fp8),
+                fp8_blockwise=bool(fp8_blockwise),
             )
             if getattr(backend, "name", None) == "nccl_all_to_all"
             else None
@@ -422,6 +425,7 @@ class ShardedGrouped3dExperts(nn.Module):
             backend=backend,
             ep_meta_group=ep_meta_group,
             use_fp8=bool(getattr(src_mod, "_execution_plan_low_precision", False)),
+            fp8_blockwise=bool(getattr(src_mod, "_execution_plan_fp8_blockwise", False)),
         )
 
     def _run_local_experts(
@@ -511,6 +515,7 @@ class LocalGrouped3dExpertsShard(nn.Module):
         down_proj: nn.Parameter,
         act_fn: Any,
         use_fp8: bool = False,
+        fp8_blockwise: bool = False,
     ) -> None:
         super().__init__()
         self.local_experts = int(local_experts)
@@ -519,6 +524,7 @@ class LocalGrouped3dExpertsShard(nn.Module):
         self.down_proj = down_proj
         self.act_fn = act_fn
         self._execution_plan_low_precision = bool(use_fp8)
+        self._execution_plan_fp8_blockwise = bool(fp8_blockwise)
         ctx_id = register_ep_op_context(
             owner=self,
             num_experts=self.num_experts,
@@ -527,6 +533,7 @@ class LocalGrouped3dExpertsShard(nn.Module):
             act_fn=act_fn,
             local_experts=self.local_experts,
             use_fp8=bool(use_fp8),
+            fp8_blockwise=bool(fp8_blockwise),
         )
         self._ep_ctx_id: int = ctx_id
         self.register_buffer(
@@ -561,6 +568,7 @@ class LocalGrouped3dExpertsShard(nn.Module):
         ep = max(1, int(ep_size))
         per_rank = max(1, num_experts // ep)
         use_fp8 = bool(getattr(src_mod, "_execution_plan_low_precision", False))
+        fp8_blockwise = bool(getattr(src_mod, "_execution_plan_fp8_blockwise", False))
         if ep == 1 and preserve_params:
             return cls(
                 local_experts=num_experts,
@@ -569,6 +577,7 @@ class LocalGrouped3dExpertsShard(nn.Module):
                 down_proj=down,
                 act_fn=act_fn,
                 use_fp8=use_fp8,
+                fp8_blockwise=fp8_blockwise,
             )
         target_dev = device if device is not None else gate_up.device
         with torch.no_grad():
@@ -606,6 +615,7 @@ class LocalGrouped3dExpertsShard(nn.Module):
             down_proj=local_down,
             act_fn=act_fn,
             use_fp8=use_fp8,
+            fp8_blockwise=fp8_blockwise,
         )
 
     def forward(

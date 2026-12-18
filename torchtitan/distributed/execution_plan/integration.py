@@ -136,7 +136,7 @@ class ExecutionPlanEngineBridge:
         self,
         batch: Any,
         *,
-        num_microbatches: int,
+        num_microbatches: int | None = None,
         loss_fn: Callable[[torch.Tensor, Any], torch.Tensor] | None = None,
         optimizer: torch.optim.Optimizer | None = None,
         enable_cuda_graphs: bool = True,
@@ -148,7 +148,17 @@ class ExecutionPlanEngineBridge:
         eff_loss_fn = loss_fn if loss_fn is not None else self.default_loss_fn
         if eff_loss_fn is None:
             raise ValueError("loss_fn must be supplied to either auto_plan_and_compile or train_step.")
-        mbs, targets = self.batch_adapter.split_microbatches(batch, num_microbatches)
+        planned_m = max(1, int(self.planned.selected_num_microbatches))
+        eff_num_mbs = planned_m if num_microbatches is None else int(num_microbatches)
+        if (
+            num_microbatches is not None
+            and self.planned.microbatch_search_trials
+            and eff_num_mbs != planned_m
+        ):
+            # When global-batch-invariant microbatch auto-search chose a faster (mb_bsz*, M*)
+            # split for the same total batch, slice along M* transparently.
+            eff_num_mbs = planned_m
+        mbs, targets = self.batch_adapter.split_microbatches(batch, eff_num_mbs)
 
         def _mb_loss(outs: tuple[torch.Tensor, ...], mb_idx: int) -> torch.Tensor:
             return eff_loss_fn(outs[0], targets[mb_idx])

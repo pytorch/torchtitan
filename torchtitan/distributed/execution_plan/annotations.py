@@ -256,7 +256,9 @@ class StructuralComponentMatcher(ComponentMatcher):
         module: nn.Module,
         root_model: nn.Module | None = None,
     ) -> ComponentSpec | None:
-        del root_model
+        leaf = fqn.rsplit(".", 1)[-1] if fqn else ""
+        cls_name = type(module).__name__
+
         if isinstance(module, nn.Embedding):
             return ComponentSpec(
                 role=ComponentRole.EMBEDDING,
@@ -269,6 +271,55 @@ class StructuralComponentMatcher(ComponentMatcher):
             return ComponentSpec(
                 role=ComponentRole.NORM,
                 parallel_axes=("dp_shard",),
+            )
+        if (
+            "rmsnorm" in cls_name.lower()
+            and (hasattr(module, "eps") or hasattr(module, "variance_epsilon"))
+        ):
+            return ComponentSpec(
+                role=ComponentRole.NORM,
+                parallel_axes=("dp_shard",),
+            )
+        # Recognize MoE routers / gates structurally (both `nn.Linear` and custom `*TopkRouter` modules).
+        is_router_name = (
+            leaf in ("gate", "router", "moe_router")
+            or "router" in cls_name.lower()
+            or cls_name.lower().endswith("moegate")
+        )
+        if is_router_name and (isinstance(module, nn.Linear) or hasattr(module, "weight")):
+            parent_fqn = fqn.rsplit(".", 1)[0] if "." in fqn else ""
+            if root_model is not None and parent_fqn:
+                try:
+                    parent = root_model.get_submodule(parent_fqn)
+                except AttributeError:
+                    parent = None
+                if parent is not None and (
+                    hasattr(parent, "experts")
+                    or hasattr(parent, "routed_experts")
+                    or "moe" in type(parent).__name__.lower()
+                ):
+                    return ComponentSpec(
+                        role=ComponentRole.MOE_ROUTER,
+                        parallel_axes=("dp_shard",),
+                    )
+            elif "moe" in fqn.lower() or "router" in cls_name.lower() or leaf in ("router", "moe_router"):
+                return ComponentSpec(
+                    role=ComponentRole.MOE_ROUTER,
+                    parallel_axes=("dp_shard",),
+                )
+        # Recognize top-level language model head.
+        if isinstance(module, nn.Linear) and leaf in ("lm_head", "embed_out"):
+            return ComponentSpec(
+                role=ComponentRole.LM_HEAD,
+                parallel_axes=("dp_shard", "tp"),
+                atomic_boundary=True,
+            )
+        # Recognize shared expert containers inside MoE blocks.
+        if leaf in ("shared_experts", "shared_expert", "shared_mlp"):
+            return ComponentSpec(
+                role=ComponentRole.SHARED_EXPERT,
+                parallel_axes=("dp_shard", "tp"),
+                remat_group="ffn",
             )
         # Recognize 3D batched routed-expert containers (`[E, ...]` direct parameters).
         direct_3d = [
@@ -297,6 +348,33 @@ class StructuralComponentMatcher(ComponentMatcher):
                     remat_group="ffn",
                     expert_dim=0,
                 )
+        # Recognize linear-attention / state-space / DeltaNet / KDA / Mamba blocks.
+        has_short_conv = (
+            hasattr(module, "conv1d")
+            or hasattr(module, "q_conv1d")
+            or hasattr(module, "short_conv")
+            or hasattr(module, "conv")
+        )
+        cls_low = cls_name.lower()
+        if has_short_conv and any(
+            tok in cls_low for tok in ("linear", "delta", "kda", "mamba", "ssm", "gla", "gdn")
+        ):
+            return ComponentSpec(
+                role=ComponentRole.LINEAR_ATTENTION,
+                parallel_axes=("dp_shard", "tp"),
+                remat_group="attn",
+            )
+        # Recognize standard softmax attention & MLA blocks.
+        if (
+            (hasattr(module, "q_proj") and hasattr(module, "k_proj") and hasattr(module, "v_proj"))
+            or (hasattr(module, "q_a_proj") and hasattr(module, "kv_a_proj_with_mqa"))
+            or (hasattr(module, "qkv_proj") and hasattr(module, "o_proj"))
+        ):
+            return ComponentSpec(
+                role=ComponentRole.ATTENTION,
+                parallel_axes=("dp_shard", "tp", "cp"),
+                remat_group="attn",
+            )
         return None
 
 
