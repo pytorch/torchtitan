@@ -543,7 +543,7 @@ class Generator(Configurable):
             trainer_sources: Every trainer rank's staging buffer.
             generator_index: Index of this generator.
         """
-        self._model_state_dict_transport = config.build()
+        self._model_state_dict_transport = config.build(is_trainer=False)
         if self.config.model_state_dict_load_mode == "gpu_fetch":
             self._model_state_dict_transport.connect_generator_gpu(
                 self._model_state_dict_load_groups,
