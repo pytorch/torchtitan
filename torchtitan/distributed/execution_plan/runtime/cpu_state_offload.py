@@ -291,12 +291,16 @@ class CpuStateOffloadManager:
     ) -> None:
         """Return a transient GPU weight buffer to the dtype double-buffer arena."""
         pool = self._gpu_buf_pool.setdefault(buf.dtype, [])
-        if len(pool) >= 4:
-            buf.record_stream(stream)
-            return
         ev = torch.cuda.Event()
         ev.record(stream)
-        pool.append((buf, ev))
+        if len(pool) < 4:
+            pool.append((buf, ev))
+            return
+        smallest_idx = min(range(len(pool)), key=lambda i: int(pool[i][0].numel()))
+        if int(buf.numel()) > int(pool[smallest_idx][0].numel()):
+            pool[smallest_idx] = (buf, ev)
+            return
+        buf.record_stream(stream)
 
     def _acquire_host_buf(self, dtype: torch.dtype, numel: int) -> torch.Tensor:
         """Acquire a reusable 1D host staging buffer of at least `numel` elements."""
@@ -305,10 +309,9 @@ class CpuStateOffloadManager:
             if pool:
                 best_idx = -1
                 best_cap = 0
-                max_cap = max(numel * 2, numel + 4096)
                 for i, buf in enumerate(pool):
                     cap = int(buf.numel())
-                    if numel <= cap <= max_cap and (best_idx < 0 or cap < best_cap):
+                    if cap >= numel and (best_idx < 0 or cap < best_cap):
                         best_idx = i
                         best_cap = cap
                 if best_idx >= 0:
@@ -329,6 +332,15 @@ class CpuStateOffloadManager:
             if len(pool) < 4:
                 pool.append(buf)
                 return
+            # Retain the largest buffers so heterogeneous models (small dense/embed + large MoE)
+            # converge to 100% arena reuse with zero repeated `cudaHostAlloc` thrashing.
+            smallest_idx = min(range(len(pool)), key=lambda i: int(pool[i].numel()))
+            if int(buf.numel()) > int(pool[smallest_idx].numel()):
+                evicted = pool[smallest_idx]
+                pool[smallest_idx] = buf
+                if evicted.is_pinned():
+                    self._pinned_bytes = max(0, self._pinned_bytes - int(evicted.nbytes))
+                return
             if buf.is_pinned():
                 self._pinned_bytes = max(0, self._pinned_bytes - int(buf.nbytes))
 
@@ -340,10 +352,9 @@ class CpuStateOffloadManager:
             if pool:
                 best_idx = -1
                 best_cap = 0
-                max_cap = max(numel * 2, numel + 4096)
                 for i, (buf, _ev) in enumerate(pool):
                     cap = int(buf.numel())
-                    if numel <= cap <= max_cap and (best_idx < 0 or cap < best_cap):
+                    if cap >= numel and (best_idx < 0 or cap < best_cap):
                         best_idx = i
                         best_cap = cap
                 if best_idx >= 0:
@@ -369,11 +380,24 @@ class CpuStateOffloadManager:
         """Return an H2D pinned host staging buffer once `stream` finishes reading it."""
         ev = torch.cuda.Event()
         ev.record(stream)
+        evicted: tuple[torch.Tensor, torch.cuda.Event | None] | None = None
         with self._host_buf_lock:
             pool = self._h2d_stage_pool.setdefault(buf.dtype, [])
             if len(pool) < 4:
                 pool.append((buf, ev))
                 return
+            smallest_idx = min(range(len(pool)), key=lambda i: int(pool[i][0].numel()))
+            if int(buf.numel()) > int(pool[smallest_idx][0].numel()):
+                evicted = pool[smallest_idx]
+                pool[smallest_idx] = (buf, ev)
+        if evicted is not None:
+            ev_buf, ev_ev = evicted
+            if ev_ev is not None:
+                ev_ev.synchronize()
+            if ev_buf.is_pinned():
+                with self._host_buf_lock:
+                    self._pinned_bytes = max(0, self._pinned_bytes - int(ev_buf.nbytes))
+            return
         ev.synchronize()
         if buf.is_pinned():
             with self._host_buf_lock:
