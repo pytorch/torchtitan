@@ -690,12 +690,25 @@ def clear_fp8_weight_cache() -> None:
     _FP8_WEIGHT_CACHE.clear()
 
 
+def _quantize_fp8_weight_uncached(
+    weight: torch.Tensor,
+    *,
+    blockwise: bool,
+    transpose_weight: bool,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    src = weight.transpose(-1, -2).contiguous() if transpose_weight else weight
+    if blockwise:
+        return fused_quantize_fp8_blockwise_128x128(src)
+    return fused_quantize_fp8_rowwise(src)
+
+
 def dispatch_fp8_linear(
     x_2d: torch.Tensor,
     weight: torch.Tensor,
     *,
     blockwise: bool = False,
     transpose_weight: bool = False,
+    cache_weight: bool = True,
     out_dtype: torch.dtype = torch.bfloat16,
     use_fast_accum: bool = True,
 ) -> torch.Tensor | None:
@@ -703,6 +716,8 @@ def dispatch_fp8_linear(
 
     When ``transpose_weight=True``, ``eff_weight = weight.t()`` (used for backward ``dX``)
     while still keying the version-safe FP8 weight cache on the original ``weight`` parameter.
+    Set ``cache_weight=False`` when ``weight`` is an ephemeral activation tensor (e.g. backward
+    ``dW``) so temporary activations never evict cached model parameters.
     """
     if (
         not x_2d.is_cuda
@@ -718,15 +733,22 @@ def dispatch_fp8_linear(
     if M == 0 or K == 0 or N == 0:
         return None
 
+    def _get_wq(is_blockwise: bool) -> tuple[torch.Tensor, torch.Tensor]:
+        if cache_weight:
+            return _FP8_WEIGHT_CACHE.get_or_quantize(
+                weight, blockwise=is_blockwise, transpose_weight=transpose_weight
+            )
+        return _quantize_fp8_weight_uncached(
+            weight, blockwise=is_blockwise, transpose_weight=transpose_weight
+        )
+
     if blockwise and M % 16 == 0 and K % 128 == 0 and N % 128 == 0:
         dg = _safe_import("deep_gemm")
         dg_fn = getattr(dg, "fp8_gemm_nt", None) if dg is not None else None
         if callable(dg_fn):
             try:
                 xq, sx = fused_quantize_fp8_blockwise_1x128(x_2d)
-                wq, sw = _FP8_WEIGHT_CACHE.get_or_quantize(
-                    weight, blockwise=True, transpose_weight=transpose_weight
-                )
+                wq, sw = _get_wq(True)
                 out = torch.empty((M, N), dtype=out_dtype, device=x_2d.device)
                 dg_fn((xq, sx), (wq, sw), out)
                 return out
@@ -739,9 +761,7 @@ def dispatch_fp8_linear(
         if callable(scaled_mm_fn) and s_1x128 is not None and s_128x128 is not None:
             try:
                 xq, sx = fused_quantize_fp8_blockwise_1x128(x_2d)
-                wq, sw = _FP8_WEIGHT_CACHE.get_or_quantize(
-                    weight, blockwise=True, transpose_weight=transpose_weight
-                )
+                wq, sw = _get_wq(True)
                 return scaled_mm_fn(
                     xq,
                     wq.t(),
@@ -757,9 +777,7 @@ def dispatch_fp8_linear(
 
     if M % 16 == 0 and K % 16 == 0 and N % 16 == 0:
         xq, sx = fused_quantize_fp8_rowwise(x_2d)
-        wq, sw = _FP8_WEIGHT_CACHE.get_or_quantize(
-            weight, blockwise=False, transpose_weight=transpose_weight
-        )
+        wq, sw = _get_wq(False)
         return torch._scaled_mm(
             xq,
             wq.t(),

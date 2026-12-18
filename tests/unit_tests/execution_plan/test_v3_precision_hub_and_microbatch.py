@@ -484,3 +484,19 @@ def test_fp8_linear_custom_op_fake_tensor_and_autograd() -> None:
     torch.testing.assert_close(x.grad, x_ref.grad, rtol=1e-5, atol=1e-6)
     torch.testing.assert_close(fp8.weight.grad, ref_lin.weight.grad, rtol=1e-5, atol=1e-6)
     torch.testing.assert_close(fp8.bias.grad, ref_lin.bias.grad, rtol=1e-5, atol=1e-6)
+
+
+def test_precision_policy_deepseek_v3_fp8_attention_projections() -> None:
+    model = _MockHybridModel().to(dtype=torch.bfloat16)
+    orig_keys = sorted(model.state_dict().keys())
+
+    policy = PrecisionPolicy.deepseek_v3_fp8(blockwise=False, fp8_attention_projections=True)
+    report = policy.apply(model)
+
+    assert sorted(model.state_dict().keys()) == orig_keys
+    assert "layers.0.mlp.gate" in report.fp32_modules
+    assert model.layers[0].mlp.gate.weight.dtype == torch.float32
+    assert isinstance(model.layers[0].self_attn.q_proj, Fp8Linear)
+    assert isinstance(model.layers[0].self_attn.o_proj, Fp8Linear)
+    assert isinstance(model.layers[0].dense_proj, Fp8Linear)
+    assert not isinstance(model.lm_head, Fp8Linear)

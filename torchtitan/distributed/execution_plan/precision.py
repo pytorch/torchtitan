@@ -244,6 +244,7 @@ def _fp8_linear_bwd_op(
             go_2d.t().contiguous(),
             x_2d.t().contiguous(),
             blockwise=bw,
+            cache_weight=False,
             out_dtype=out_dtype,
             use_fast_accum=True,
         )
@@ -430,26 +431,49 @@ class PrecisionPolicy:
         )
 
     @classmethod
-    def deepseek_v3_fp8(cls, *, blockwise: bool = True) -> "PrecisionPolicy":
-        """DeepSeek-V3/V4 recipe: FP32 router, BF16 embed/head/attn/norm, FP8 experts + dense FFNs."""
+    def deepseek_v3_fp8(
+        cls,
+        *,
+        blockwise: bool = True,
+        fp8_attention_projections: bool = False,
+    ) -> "PrecisionPolicy":
+        """DeepSeek-V3/V4 recipe: FP32 router, BF16 embed/head/norm, FP8 experts + dense FFNs.
+
+        When ``fp8_attention_projections=True``, Q/K/V/O ``nn.Linear`` projections inside
+        attention blocks also execute in FP8 (while SDPA / softmax / linear-attention
+        recurrences remain in BF16/FP32).
+        """
         fp8_mode = PrecisionMode.FP8_BLOCKWISE if blockwise else PrecisionMode.FP8_ROWWISE
-        return cls(
-            name="deepseek_v3_fp8_blockwise" if blockwise else "deepseek_v3_fp8_rowwise",
-            default_mode=PrecisionMode.BF16,
-            rules=(
-                PrecisionRule(mode=PrecisionMode.FP32, role=ComponentRole.MOE_ROUTER),
-                PrecisionRule(mode=PrecisionMode.BF16, role=ComponentRole.NORM),
-                PrecisionRule(mode=PrecisionMode.BF16, role=ComponentRole.EMBEDDING),
-                PrecisionRule(mode=PrecisionMode.BF16, role=ComponentRole.LM_HEAD),
-                PrecisionRule(mode=PrecisionMode.BF16, role=ComponentRole.ATTENTION),
-                PrecisionRule(mode=PrecisionMode.BF16, role=ComponentRole.LINEAR_ATTENTION),
+        rules: list[PrecisionRule] = [
+            PrecisionRule(mode=PrecisionMode.FP32, role=ComponentRole.MOE_ROUTER),
+            PrecisionRule(mode=PrecisionMode.BF16, role=ComponentRole.NORM),
+            PrecisionRule(mode=PrecisionMode.BF16, role=ComponentRole.EMBEDDING),
+            PrecisionRule(mode=PrecisionMode.BF16, role=ComponentRole.LM_HEAD),
+        ]
+        if not fp8_attention_projections:
+            rules.extend(
+                (
+                    PrecisionRule(mode=PrecisionMode.BF16, role=ComponentRole.ATTENTION),
+                    PrecisionRule(mode=PrecisionMode.BF16, role=ComponentRole.LINEAR_ATTENTION),
+                )
+            )
+        rules.extend(
+            (
                 PrecisionRule(mode=fp8_mode, role=ComponentRole.MOE_EXPERTS),
                 PrecisionRule(mode=fp8_mode, role=ComponentRole.SHARED_EXPERT),
                 PrecisionRule(
                     mode=fp8_mode,
                     predicate=lambda _fqn, mod: isinstance(mod, nn.Linear),
                 ),
-            ),
+            )
+        )
+        suffix = "blockwise" if blockwise else "rowwise"
+        if fp8_attention_projections:
+            suffix = f"{suffix}_all_linear"
+        return cls(
+            name=f"deepseek_v3_fp8_{suffix}",
+            default_mode=PrecisionMode.BF16,
+            rules=tuple(rules),
         )
 
     def _resolve_direct_mode(
