@@ -242,13 +242,11 @@ class FullyShardConfig(StorageShardingConfig):
                 params_by_mesh[mesh].append(p)
 
         norms = []
-        # An empty list yields tensor(0.), e.g. on a PP rank without gradients.
-        for params in params_by_mesh.values() or [[]]:
+        for params in params_by_mesh.values():
             norm = torch.nn.utils.get_total_norm(
                 [p.grad for p in params if p.grad is not None],
                 norm_type,
-                error_if_nonfinite,
-                foreach,
+                foreach=foreach,
             )
             # If norm is a DTensor, the placements must be
             # `torch.distributed._tensor.ops.math_ops._NormPartial`. We can simply
@@ -270,6 +268,7 @@ class FullyShardConfig(StorageShardingConfig):
             norms,
             max_norm=max_norm,
             norm_type=norm_type,
+            error_if_nonfinite=error_if_nonfinite,
             foreach=foreach,
             pp_mesh=pp_mesh,
         )

@@ -178,8 +178,9 @@ class StorageShardingConfig(ABC):
         """Clip the grads of ``parameters`` by their total ``norm_type`` norm
         (L2 by default, ``inf`` for the infinity norm), reduced over every rank
         that holds part of them and over ``pp_mesh``, the PP mesh if there is one,
-        and return that norm. With ``error_if_nonfinite``, raise if the norm is
-        ``nan`` or infinite.
+        and return that norm. With PP, the cross-stage reduction and its result
+        use float64 even on stages without gradients. With ``error_if_nonfinite``,
+        raise if the norm is ``nan`` or infinite.
 
         ``edp_mesh`` is the mesh ``apply_to_decoder`` sharded the routed experts
         over (``resolve_sparse_fsdp_mesh``), ``None`` without expert parallelism,
@@ -228,13 +229,14 @@ class StorageShardingConfig(ABC):
                         layouts[param] = state_shardings[name]
         return layouts
 
-    @staticmethod
     def _clip_grads_with_mesh_norms_(
+        self,
         param_groups: list[list[torch.Tensor]],
         norms: list[torch.Tensor],
         *,
         max_norm: float,
         norm_type: float,
+        error_if_nonfinite: bool,
         foreach: bool | None,
         pp_mesh: DeviceMesh | None,
     ) -> torch.Tensor:
@@ -242,10 +244,16 @@ class StorageShardingConfig(ABC):
         total norm, reduce it across PP stages, clip every group's grads by it, and
         return it.
 
-        ``norms`` holds each group's norm, already reduced over its own mesh, or a
-        single norm of nothing (``tensor(0.)``) when there are no groups.
+        ``norms`` holds each group's norm, already reduced over its own mesh.
         """
-        if len(norms) == 1:
+        if not norms:
+            if pp_mesh is None:
+                return torch.nn.utils.get_total_norm([], norm_type, foreach=foreach)
+            # The empty stage still participates in the PP collective. Match
+            # the device used by its peers, including the CPU offload path.
+            device = "cpu" if self.enable_cpu_offloading else pp_mesh.device_type
+            total_norm = torch.zeros((), device=device, dtype=torch.float64)
+        elif len(norms) == 1:
             total_norm = norms[0]
         elif math.isinf(norm_type):
             total_norm = torch.stack(norms).amax()
@@ -253,7 +261,13 @@ class StorageShardingConfig(ABC):
             total_norm = sum(norm**norm_type for norm in norms) ** (1.0 / norm_type)
 
         if pp_mesh is not None:
+            # A stage cannot infer its peers' dtypes. Use one double scalar
+            # everywhere so that raising a double norm to p never narrows it.
+            total_norm = total_norm.double()
             if math.isinf(norm_type):
+                if error_if_nonfinite:
+                    # MAX need not propagate NaNs across stages.
+                    total_norm.masked_fill_(total_norm.isnan(), math.inf)
                 dist.all_reduce(
                     total_norm, op=dist.ReduceOp.MAX, group=pp_mesh.get_group()
                 )
@@ -263,6 +277,15 @@ class StorageShardingConfig(ABC):
                     total_norm, op=dist.ReduceOp.SUM, group=pp_mesh.get_group()
                 )
                 total_norm **= 1.0 / norm_type
+
+        # Raising on a local norm could strand other stages in the collective.
+        if error_if_nonfinite and not torch.isfinite(total_norm):
+            raise RuntimeError(
+                f"The total norm of order {norm_type} for gradients from `parameters` "
+                "is non-finite, so it cannot be clipped. To disable this error and "
+                "scale the gradients by the non-finite norm anyway, set "
+                "`error_if_nonfinite=False`"
+            )
 
         for params in param_groups:
             torch.nn.utils.clip_grads_with_norm_(params, max_norm, total_norm, foreach)
