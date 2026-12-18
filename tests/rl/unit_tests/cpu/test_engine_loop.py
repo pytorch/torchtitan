@@ -18,6 +18,7 @@ import concurrent.futures
 import contextvars
 import gc
 import logging
+import queue
 import threading
 import weakref
 from collections.abc import Callable, Iterable
@@ -1466,29 +1467,45 @@ def test_follower_applies_broadcast_decisions_on_the_engine_thread(
 
 
 @pytest.mark.parametrize("peer_result", ["finished", "rejected", "unknown"])
-def test_drain_task_handles_peer_results_on_the_engine_thread(
+def test_peer_results_resolve_on_the_engine_thread(
     engine_thread, monkeypatch, caplog, peer_result
 ) -> None:
-    peer_results: asyncio.Queue = asyncio.Queue()
-    recv_threads: list[threading.Thread] = []
+    peer_results: queue.Queue = queue.Queue()
+    resolve_threads: list[threading.Thread] = []
 
-    class ResultReceiver:
-        async def recv(self):
-            recv_threads.append(threading.current_thread())
-            return await peer_results.get()
+    class _QueuePort:
+        def send(self, msg: Any) -> None:
+            peer_results.put(msg)
 
     async def run() -> None:
         engine = _FakeEngine()
+        monkeypatch.setattr("cloudpickle.dumps", lambda obj: obj)
         dispatcher = _dispatcher(
-            dp_size=2, open_result_channel=lambda: ("port", ResultReceiver())
+            dp_size=2, open_result_channel=lambda: (_QueuePort(), peer_results.get)
         )
+
+        def track_thread(resolve: Callable[..., None]) -> Callable[..., None]:
+            def tracked(*args: Any) -> None:
+                resolve_threads.append(threading.current_thread())
+                resolve(*args)
+
+            return tracked
+
+        # Peer results resolve (finished) or fail (rejected) their replies.
+        for name in ("_rank0_resolve_generations", "_rank0_fail_generations"):
+            monkeypatch.setattr(
+                dispatcher, name, track_thread(getattr(dispatcher, name))
+            )
         # Load DP rank 0, so the request goes to the peer, DP rank 1.
         dispatcher._rank0_dp_router.reserve("busy", routing_session_id="busy")
         engine_loop = engine_thread(engine, request_dispatcher=dispatcher)
+        reader_thread_holder: list[threading.Thread] = []
         peer_requests: list[str] = []
         broadcast_actions: list[LoopAction] = []
 
         def broadcast_object_list(container, **kwargs):
+            if not reader_thread_holder and dispatcher._rank0_reader_thread is not None:
+                reader_thread_holder.append(dispatcher._rank0_reader_thread)
             # Stand-in for DP rank 1, which meets rank 0 at every decision broadcast: it sends
             # back the finished (or rejected) requests it took at the previous one,
             # then takes its share of this one.
@@ -1512,9 +1529,7 @@ def test_drain_task_handles_peer_results_on_the_engine_thread(
                         policy_version=5,
                     )
                 peer_requests.clear()
-                engine_loop._event_loop.call_soon_threadsafe(
-                    peer_results.put_nowait, results
-                )
+                peer_results.put(results)
             decision = container[0]
             if isinstance(decision, LoopDecision):
                 broadcast_actions.append(decision.action)
@@ -1557,16 +1572,17 @@ def test_drain_task_handles_peer_results_on_the_engine_thread(
                 3,
                 5,
             )
-        # A valid peer result frees its DP rank: only the "busy" reservation is left. Read it on
-        # the engine loop: the reply resolves before the release, in the same loop callback.
+        # A valid peer result frees its DP rank: only the "busy" reservation is left.
         if peer_result != "unknown":
             reservations = await _on_engine_loop(
                 engine_loop, lambda: dict(dispatcher._rank0_dp_router._reservations)
             )
             assert reservations == {"busy": 0}
         assert engine.threads == set()  # rank 0's own DP replica served nothing
-        assert set(recv_threads) == {engine_loop.engine_thread.thread}
+        # The reader thread only buffers peer results; the engine loop thread resolves them.
+        assert set(resolve_threads) == {engine_loop.engine_thread.thread}
 
         await asyncio.wait_for(engine_loop.close(), _TIMEOUT_S)
+        assert reader_thread_holder and not reader_thread_holder[0].is_alive()
 
     asyncio.run(run())

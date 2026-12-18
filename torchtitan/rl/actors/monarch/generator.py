@@ -8,6 +8,9 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+from typing import Any
+
 from monarch.actor import Channel, concurrent_endpoint, context, current_rank
 
 from torchtitan.components.data.multimodal.vision_processor import VisionProcessor
@@ -22,6 +25,12 @@ from torchtitan.rl.transport.model_state_dict import (
     TensorShard,
     TrainerSource,
 )
+
+
+def _open_monarch_result_channel() -> tuple[Any, Callable[[], Any]]:
+    """Open a Monarch channel and adapt it to RequestDispatcher's blocking receive contract."""
+    port, receiver = Channel.open()
+    return port, lambda: receiver.recv().get()
 
 
 class _GeneratorActorEndpoints:
@@ -46,7 +55,7 @@ class _GeneratorActorEndpoints:
             output_dir=output_dir,
             rank=current_rank().rank,
             generator_name=context().actor_instance.actor_id.actor_name,
-            open_result_channel=Channel.open,
+            open_result_channel=_open_monarch_result_channel,
             vision_processor=vision_processor,
             mooncake_master_address=mooncake_master_address,
         )

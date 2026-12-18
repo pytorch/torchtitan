@@ -91,12 +91,12 @@ class Generator(Configurable):
         max_num_topk_logprobs: The engine's upper bound on a request's
             ``RequestSampling.num_topk_logprobs``.
         output_dir: Structured-logger output directory.
-        open_result_channel: Opens the asynchronous channel used to fan in
-            completions from nonzero data-parallel replicas to rank 0. It must
-            return the sending port and receiving endpoint. The Monarch actor
-            adapter supplies ``Channel.open``; standalone runtimes can supply
-            an equivalent transport. It is unused when data parallelism is
-            disabled.
+        open_result_channel: Opens the channel used to fan in completions from
+            nonzero data-parallel replicas to rank 0. It must return
+            ``(port, receive)``, where ``port`` is picklable and supports
+            ``port.send(msg)``, and ``receive()`` blocks on rank 0's reader
+            thread until the next message arrives. Unused when data parallelism
+            is disabled.
         vision_processor: How the model turns an image into vision tokens; the engine
             preprocesses image prompts' files with it. None: text only.
         mooncake_master_address: ``host:port`` of the Mooncake Store master the controller
@@ -279,7 +279,9 @@ class Generator(Configurable):
         output_dir: str,
         rank: int | None = None,
         generator_name: str = "generator",
-        open_result_channel: Callable[[], tuple[Any, Any]] | None = None,
+        open_result_channel: (
+            Callable[[], tuple[Any, Callable[[], Any]]] | None
+        ) = None,
         vision_processor: VisionProcessor.Config | None = None,
         mooncake_master_address: str | None = None,
     ):

@@ -9,8 +9,10 @@
 from __future__ import annotations
 
 import asyncio
+import collections
 import concurrent.futures
 import logging
+import threading
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
@@ -30,6 +32,10 @@ from torchtitan.rl.routing.intra_generator import IntraGeneratorRouter
 
 logger = logging.getLogger(__name__)
 
+# Shutdown bound for rank 0's result-reader thread after sending _StopDrain;
+# bounds teardown if Monarch's local port delivery fails during actor crash cleanup.
+_READER_JOIN_TIMEOUT_S = 2.0
+
 
 class RequestDispatcher:
     """Handles the generator's DP/TP request dispatch.
@@ -37,8 +43,10 @@ class RequestDispatcher:
     Every rank holds one dispatcher; methods act according to the rank's role:
     - Rank 0 is the coordinator (and DP0's tp_rank=0): it holds the outstanding
       generations, routes requests, opens the fan-in port, and resolves every
-      completion -- its own replica's locally, peers' via the drain task. State
-      and methods only ever used on rank 0 are prefixed ``rank0_``.
+      completion -- its own replica's locally, peers' from a reader thread's
+      buffer that the engine-loop thread drains after each step and before
+      each decision. State and methods only ever used on rank 0 are prefixed
+      ``rank0_``.
     - Other DP's tp_rank=0 send their finished requests to rank 0 over the port.
     - tp_rank!=0 hold no outputs; their dispatcher only carries the layout.
 
@@ -65,7 +73,8 @@ class RequestDispatcher:
           engine.step()                             engine.step()
           resolve own replies locally   <--port--   send finished requests to rank 0
                                                     (tp_rank!=0: hold no outputs)
-        rank 0 background drain task: recv from port -> resolve those replies
+        rank 0 reader thread: receive() -> buffer; the engine-loop thread drains it
+        after each step and before each decision
     """
 
     def __init__(
@@ -77,7 +86,7 @@ class RequestDispatcher:
         dp_degree: int,
         broadcast_group: dist.ProcessGroup,
         intra_generator_router: IntraGeneratorRouter.Config,
-        open_result_channel: Callable[[], tuple[Any, Any]] | None,
+        open_result_channel: Callable[[], tuple[Any, Callable[[], Any]]] | None,
     ):
         self._rank = rank
         self._dp_degree = dp_degree
@@ -92,15 +101,19 @@ class RequestDispatcher:
         self._rank0_outstanding_generations: dict[str, OutstandingGeneration] = {}
 
         # --- Result fan-in (only when DP>1) ---
-        # rank 0 opens the channel, keeps the receiving end, and its drain task
-        # resolves whatever peer tp_rank=0 send. ``_result_port`` is the sending
-        # end, held only by peer tp_rank=0; it stays None on rank 0 (resolves
-        # locally) and on tp_rank!=0 (no outputs). All None for DP=1 since there
-        # is no peer DP to send from.
+        # rank 0 opens the channel, reads peer messages on a dedicated thread
+        # concurrently with blocking engine.step() bursts, and resolves buffered
+        # replies on the engine-loop thread. ``_result_port`` is the sending
+        # end, held only by peer tp_rank=0. All None for DP=1.
         self._open_result_channel = open_result_channel
         self._result_port: Any | None = None
-        self._rank0_result_receiver: Any | None = None
-        self._rank0_drain_task: asyncio.Task | None = None
+        self._rank0_receive_result: Callable[[], Any] | None = None
+        self._rank0_stop_port: Any | None = None
+        self._rank0_ready_results: collections.deque[
+            _FinishedRequests | _RejectedRequests
+        ] = collections.deque()
+        self._rank0_reader_thread: threading.Thread | None = None
+        self._rank0_on_result_drain_failure: Callable[[Exception], None] | None = None
 
         # --- DP routing ---
         # RANK-0 DP routing: pick a DP rank per request, reserving its load until
@@ -175,7 +188,7 @@ class RequestDispatcher:
 
     def setup(self, on_result_drain_failure: Callable[[Exception], None]) -> None:
         """One-time setup before the engine loop starts (DP>1): distribute rank 0's
-        result-fan-in port and start rank 0's drain task.
+        result-fan-in port and start rank 0's reader thread.
 
         All ranks call this so the broadcast over the all-ranks ``_broadcast_group``
         completes; only TP rank 0 keep the port.
@@ -183,14 +196,14 @@ class RequestDispatcher:
         if self._dp_degree == 1:
             return
 
-        # rank 0 opens the channel and keeps the receiving end; it broadcasts only
-        # the sending port to the peers.
+        # rank 0 opens the channel and keeps the receiving callback; it broadcasts
+        # only the sending port to the peers.
         if self._rank == 0:
             if self._open_result_channel is None:
                 raise RuntimeError(
                     "data-parallel generation requires a result-channel factory"
                 )
-            port, self._rank0_result_receiver = self._open_result_channel()
+            port, self._rank0_receive_result = self._open_result_channel()
             # Monarch Port objects need cloudpickle, so we cloudpickle it into bytes
             # first. Otherwise, broadcast_object_list will attempt to pickle the
             # port object with stdlib pickle and result in error.
@@ -207,17 +220,22 @@ class RequestDispatcher:
         if self._rank != 0 and self._tp_rank == 0:
             self._result_port = cloudpickle.loads(container[0])
         if self._rank == 0:
-            self._rank0_drain_task = asyncio.create_task(
-                self._rank0_drain_results(on_result_drain_failure)
+            self._rank0_stop_port = port
+            self._rank0_on_result_drain_failure = on_result_drain_failure
+            self._rank0_reader_thread = threading.Thread(
+                target=self._rank0_read_results_loop,
+                name="dp-result-reader",
+                daemon=True,
             )
+            self._rank0_reader_thread.start()
 
     def process_finished_requests(
         self, finished_requests: list[FinishedRequest], policy_version: int
     ) -> None:
-        """TP rank 0s send finished requests to global rank 0 after each engine step:
-          - Global Rank 0 resolves its own DP replica's requests locally;
-          - every other TP rank 0 sends them over the port to global rank 0's drain
-            task.
+        """TP rank 0s report finished requests after each engine step:
+          - Global rank 0 resolves its own replica's requests locally and drains
+            peer results buffered by the reader thread;
+          - every other TP rank 0 sends them over the port to rank 0.
           - Other ranks hold no finished outputs and do nothing.
 
         ``policy_version`` is the version installed when they finished.
@@ -227,6 +245,7 @@ class RequestDispatcher:
 
         if self._rank == 0:
             self._rank0_resolve_generations(finished_requests, policy_version)
+            self.rank0_drain_ready_results()
         elif finished_requests:
             self._result_port.send(
                 _FinishedRequests(
@@ -239,7 +258,7 @@ class RequestDispatcher:
     ) -> None:
         """TP rank 0s report the requests their DP replica's engine rejected at admission:
         - global rank 0 fails its own replica's replies locally;
-        - every other TP rank 0 sends them over the port to global rank 0's drain task;
+        - every other TP rank 0 sends them over the port to global rank 0;
         - other ranks rejected the same requests and do nothing.
         """
         if self._tp_rank != 0:
@@ -301,15 +320,16 @@ class RequestDispatcher:
             if self._rank0_dp_router is not None:
                 self._rank0_dp_router.release(request_id)
 
-    async def _rank0_drain_results(
-        self, on_result_drain_failure: Callable[[Exception], None]
-    ) -> None:
-        """RANK 0 background task which receives and resolves finished (or rejected) requests
-        pushed by peer TP rank 0s.
+    def rank0_drain_ready_results(self) -> None:
+        """RANK 0: resolve every peer completion already buffered by the reader thread.
+
+        Resolution errors route through ``on_result_drain_failure`` so the next
+        decision broadcasts CLOSE to peers instead of leaving them stuck in a
+        collective.
         """
         try:
-            while True:
-                results = await self._rank0_result_receiver.recv()
+            while self._rank0_ready_results:
+                results = self._rank0_ready_results.popleft()
                 if isinstance(results, _RejectedRequests):
                     self._rank0_fail_generations(results.requests)
                 else:
@@ -317,27 +337,48 @@ class RequestDispatcher:
                         results.requests, results.policy_version
                     )
         except Exception as exc:
-            logger.exception("rank 0 result drain task failed")
-            on_result_drain_failure(exc)
-            raise
+            logger.exception("rank 0 result drain failed")
+            assert self._rank0_on_result_drain_failure is not None
+            self._rank0_on_result_drain_failure(exc)
+
+    def _rank0_read_results_loop(self) -> None:
+        """Read peer completions in parallel with blocking GPU engine.step() bursts."""
+        assert self._rank0_receive_result is not None
+        assert self._rank0_on_result_drain_failure is not None
+        try:
+            while not isinstance(results := self._rank0_receive_result(), _StopDrain):
+                self._rank0_ready_results.append(results)
+        except Exception as exc:
+            logger.exception("rank 0 result reader thread failed")
+            # EngineLoopQueue.close is thread-safe and a no-op once closed.
+            self._rank0_on_result_drain_failure(exc)
 
     def fail_outstanding_generations(self, exc: BaseException) -> None:
         """RANK 0: fail the reply of every outstanding generation after an exception or
-        teardown (no-op elsewhere, where the map is empty)."""
+        teardown, and drop the peer results buffered for them (no-op elsewhere, where
+        both are empty)."""
         for generation in self._rank0_outstanding_generations.values():
             if not generation.reply.done():
                 generation.reply.set_exception(exc)
         self._rank0_outstanding_generations.clear()
+        self._rank0_ready_results.clear()
 
     async def shutdown(self) -> None:
-        """Stop rank 0's drain task, if any (no-op elsewhere)."""
-        if self._rank0_drain_task is not None:
-            self._rank0_drain_task.cancel()
-            try:
-                await self._rank0_drain_task
-            except (asyncio.CancelledError, Exception):
-                pass
-            self._rank0_drain_task = None
+        """Stop rank 0's reader thread, if any (no-op elsewhere)."""
+        reader_thread = self._rank0_reader_thread
+        if reader_thread is None:
+            return
+        self._rank0_reader_thread = None
+        try:
+            self._rank0_stop_port.send(_StopDrain())
+        except Exception:
+            logger.exception("could not send stop message to the result reader")
+        await asyncio.to_thread(reader_thread.join, _READER_JOIN_TIMEOUT_S)
+        if reader_thread.is_alive():
+            logger.warning(
+                "result reader thread still running after %.0f s",
+                _READER_JOIN_TIMEOUT_S,
+            )
 
 
 @dataclass(kw_only=True, slots=True)
@@ -364,6 +405,11 @@ class _RejectedRequests:
     """Requests a peer DP replica's engine rejected at admission, sent to rank 0 with each error."""
 
     requests: list[tuple[str, Exception]]
+
+
+@dataclass(frozen=True, slots=True)
+class _StopDrain:
+    """Sentinel sent by rank 0 to stop its result-reader thread cleanly on shutdown."""
 
 
 def _prepare_generation_request_metrics(inputs: RequestMetricsInputs) -> list[m.Metric]:
