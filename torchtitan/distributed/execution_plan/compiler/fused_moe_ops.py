@@ -586,7 +586,7 @@ def compute_ep_block_permute_table(
     Tokens received from ``all_to_all_single`` arrive in contiguous ``(rank, local_expert)``
     blocks of sizes ``recv_counts_per_rank[r, e]``. Transposing those blocks into
     ``(local_expert, rank)`` order for ``torch._grouped_mm`` is purely deterministic from
-    the ``[P, E_local]`` count table—eliminating ``repeat_interleave`` and CUB radix
+    the ``[P, E_local]`` count table -- eliminating ``repeat_interleave`` and CUB radix
     ``argsort`` completely.
     """
     ep_size, experts_per_rank = int(recv_counts_per_rank.shape[0]), int(recv_counts_per_rank.shape[1])
