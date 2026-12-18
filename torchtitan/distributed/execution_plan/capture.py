@@ -504,7 +504,11 @@ def _build_glue_module(
     out_node = sub_graph.node_copy(node, lambda n: env[n])
     sub_graph.output(out_node)
     sub_gm = fx.GraphModule(root_gm, sub_graph)
-    return GlueRegionModule(sub_gm, region_name)
+    return GlueRegionModule(
+        sub_gm,
+        region_name,
+        traced_input_shapes=traced_input_shapes,
+    )
 
 
 def _build_coalesced_glue_module(
@@ -514,6 +518,8 @@ def _build_coalesced_glue_module(
     output_nodes: list[fx.Node],
     dev_node: fx.Node,
     region_name: str,
+    *,
+    traced_input_shapes: tuple[tuple[int, ...], ...] = (),
 ) -> GlueRegionModule:
     """Pack a contiguous run of inter-block FX nodes into a single `GlueRegionModule`."""
     sub_graph = fx.Graph()
@@ -546,7 +552,11 @@ def _build_coalesced_glue_module(
         sub_graph.output(tuple(env[o] for o in output_nodes))
 
     sub_gm = fx.GraphModule(root_gm, sub_graph)
-    return GlueRegionModule(sub_gm, region_name)
+    return GlueRegionModule(
+        sub_gm,
+        region_name,
+        traced_input_shapes=traced_input_shapes,
+    )
 
 
 def _compute_shape_bucket_key(sample_args: tuple[Any, ...], sample_kwargs: dict[str, Any]) -> str:
@@ -1085,10 +1095,17 @@ def _capture_via_atomic_dispatch(
 
         step_idx = len(steps)
         fqn = f"__glue_{step_idx}"
-        glue_mod = _build_coalesced_glue_module(
-            gm, run_nodes, ext_in_nodes, ext_out_nodes, dev_node, fqn
-        )
         input_vids = [node_to_val_id[n] for n in ext_in_nodes]
+        traced_in_shapes = tuple(tuple(int(d) for d in values[v].shape) for v in input_vids)
+        glue_mod = _build_coalesced_glue_module(
+            gm,
+            run_nodes,
+            ext_in_nodes,
+            ext_out_nodes,
+            dev_node,
+            fqn,
+            traced_input_shapes=traced_in_shapes,
+        )
         has_diff_input = any(v in differentiable_value_ids for v in input_vids)
         out_vids = []
         for slot, on in enumerate(ext_out_nodes):

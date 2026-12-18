@@ -213,13 +213,137 @@ class StepCallAdapter:
         return tuple(flat_out)
 
 
-class GlueRegionModule(nn.Module):
-    """Executable FX GraphModule wrapping one or more coalesced inter-block glue operators."""
+_SHAPE_ARG_OPS = frozenset(
+    {
+        "view",
+        "_unsafe_view",
+        "reshape",
+        "expand",
+        "new_empty",
+        "empty",
+        "zeros",
+        "ones",
+        "full",
+    }
+)
 
-    def __init__(self, graph_module: fx.GraphModule, region_name: str) -> None:
+
+def _op_base_name(target: Any) -> str:
+    name = getattr(target, "__name__", str(target))
+    # Handle OpOverload names like "aten.view.default" -> "view".
+    parts = str(name).replace("aten::", "").split(".")
+    if len(parts) >= 2 and parts[0] == "aten":
+        return parts[1]
+    return parts[0]
+
+
+def _rescale_shape_arg(
+    dims: Any,
+    *,
+    b_traced: int,
+    b_cur: int,
+    s_traced: int,
+    s_cur: int,
+    s_ref_max: int,
+) -> Any:
+    if not isinstance(dims, (list, tuple)) or not dims or not all(isinstance(d, int) for d in dims):
+        return dims
+    out = list(dims)
+    bs_traced = b_traced * s_traced
+    bs_cur = b_cur * s_cur
+    if len(out) == 2 and bs_traced > 0 and out[0] > 0 and (
+        out[0] == bs_traced or (out[0] == b_traced * s_ref_max)
+    ):
+        # Flattened [B * S, D] projection input before aten.mm.
+        if (out[0] * bs_cur) % bs_traced == 0:
+            out[0] = (out[0] * bs_cur) // bs_traced
+    elif len(out) == 1 and bs_traced > 0 and out[0] == bs_traced:
+        out[0] = bs_cur
+    elif len(out) >= 2 and b_traced > 0 and out[0] == b_traced:
+        out[0] = b_cur
+        d1 = out[1]
+        if (
+            s_traced > 0
+            and d1 > 0
+            and (d1 * s_cur) % s_traced == 0
+            and (
+                d1 == s_traced
+                or d1 == s_ref_max
+                or (s_ref_max > 0 and (s_ref_max % d1 == 0 or d1 % s_ref_max == 0))
+            )
+        ):
+            out[1] = (d1 * s_cur) // s_traced
+    return tuple(out) if isinstance(dims, tuple) else out
+
+
+class GlueRegionModule(nn.Module):
+    """Executable FX GraphModule wrapping one or more coalesced inter-block glue operators.
+
+    Automatically rescales traced static batch/sequence literals inside shape-bearing ATen ops
+    (``view``, ``_unsafe_view``, ``reshape``, ``expand``) when live inputs arrive with a
+    CP-sharded sequence length (``S / cp``) or auto-tuned microbatch size (``B'``).
+    """
+
+    def __init__(
+        self,
+        graph_module: fx.GraphModule,
+        region_name: str,
+        *,
+        traced_input_shapes: tuple[tuple[int, ...], ...] = (),
+    ) -> None:
         super().__init__()
         self.graph_module = graph_module
         self.region_name = region_name
+        self._traced_input_shapes = tuple(traced_input_shapes)
+        self._rescaled_gms: dict[tuple[int, int], fx.GraphModule] = {}
+
+    def _get_graph_for_inputs(self, args: tuple[Any, ...]) -> fx.GraphModule:
+        if not self._traced_input_shapes:
+            return self.graph_module
+        # Find the first >=2D tensor input matching a traced input shape to derive (B, S) ratios.
+        b_traced = 0
+        s_traced = 0
+        b_cur = 0
+        s_cur = 0
+        s_ref_max = max(
+            (int(sh[1]) for sh in self._traced_input_shapes if len(sh) >= 2),
+            default=0,
+        )
+        for arg, tr_sh in zip(args, self._traced_input_shapes):
+            if isinstance(arg, torch.Tensor) and arg.ndim >= 2 and len(tr_sh) >= 2:
+                b_traced, s_traced = int(tr_sh[0]), int(tr_sh[1])
+                b_cur, s_cur = int(arg.shape[0]), int(arg.shape[1])
+                break
+        if b_traced <= 0 or s_traced <= 0 or (b_cur == b_traced and s_cur == s_traced):
+            return self.graph_module
+
+        cache_key = (b_cur, s_cur)
+        cached = self._rescaled_gms.get(cache_key)
+        if cached is not None:
+            return cached
+
+        new_graph = fx.Graph()
+        env: dict[fx.Node, fx.Node] = {}
+        for node in self.graph_module.graph.nodes:
+            new_node = new_graph.node_copy(node, lambda orig: env[orig])
+            if new_node.op == "call_function" and _op_base_name(new_node.target) in _SHAPE_ARG_OPS:
+                new_args = list(new_node.args)
+                for idx, a in enumerate(new_args):
+                    if isinstance(a, (list, tuple)) and a and all(isinstance(x, int) for x in a):
+                        new_args[idx] = _rescale_shape_arg(
+                            a,
+                            b_traced=b_traced,
+                            b_cur=b_cur,
+                            s_traced=s_traced,
+                            s_cur=s_cur,
+                            s_ref_max=s_ref_max,
+                        )
+                new_node.args = tuple(new_args)
+            env[node] = new_node
+        rescaled = fx.GraphModule(self.graph_module, new_graph)
+        self._rescaled_gms[cache_key] = rescaled
+        return rescaled
 
     def forward(self, *args: Any) -> Any:
-        return self.graph_module(*args)
+        gm = self._get_graph_for_inputs(args)
+        return gm(*args)

@@ -87,6 +87,18 @@ class SparseTableRegistry:
         self._lock = threading.Lock()
         self._next_id = 1
         self._contexts: dict[int, SparseTableContext] = {}
+        self._saved_stacks: dict[int, list[dict[str, Any]]] = {}
+
+    def push_saved(self, ctx_id: int, saved: dict[str, Any]) -> None:
+        with self._lock:
+            self._saved_stacks.setdefault(int(ctx_id), []).append(saved)
+
+    def pop_saved(self, ctx_id: int) -> dict[str, Any] | None:
+        with self._lock:
+            stk = self._saved_stacks.get(int(ctx_id))
+            if stk:
+                return stk.pop()
+            return None
 
     def register(
         self,
@@ -115,6 +127,7 @@ class SparseTableRegistry:
         def _cleanup(ctx_id: int = cid) -> None:
             with self._lock:
                 self._contexts.pop(ctx_id, None)
+                self._saved_stacks.pop(ctx_id, None)
 
         weakref.finalize(owner, _cleanup)
         return cid
@@ -302,7 +315,9 @@ def _sparse_table_lookup_op(
         if out_dtype_code == 1
         else (torch.float16 if out_dtype_code == 2 else torch.float32)
     )
-    out, _ = _owner_routed_lookup_fwd(weight, ids, table_ctx, out_dtype)
+    out, saved = _owner_routed_lookup_fwd(weight, ids, table_ctx, out_dtype)
+    if weight.requires_grad and not weight.is_meta:
+        _SPARSE_TABLE_REGISTRY.push_saved(int(ctx_id), saved)
     return out
 
 
@@ -320,6 +335,68 @@ def _sparse_table_lookup_fake(
         else (torch.float16 if out_dtype_code == 2 else torch.float32)
     )
     return weight.new_empty((*ids.shape, int(weight.shape[1])), dtype=out_dtype)
+
+
+@torch.library.custom_op("torchtitan_ep::sparse_table_lookup_bwd", mutates_args=())
+def _sparse_table_lookup_bwd_op(
+    grad_out: torch.Tensor,
+    weight: torch.Tensor,
+    ids: torch.Tensor,
+    ctx_id: int,
+) -> torch.Tensor:
+    table_ctx = _SPARSE_TABLE_REGISTRY.get(int(ctx_id))
+    saved = _SPARSE_TABLE_REGISTRY.pop_saved(int(ctx_id))
+    if saved is None:
+        _, saved = _owner_routed_lookup_fwd(weight, ids, table_ctx, grad_out.dtype)
+    return _owner_routed_lookup_bwd(
+        grad_out,
+        (int(weight.shape[0]), int(weight.shape[1])),
+        weight.dtype,
+        saved,
+        table_ctx.padding_idx,
+    )
+
+
+@_sparse_table_lookup_bwd_op.register_fake
+def _sparse_table_lookup_bwd_fake(
+    grad_out: torch.Tensor,
+    weight: torch.Tensor,
+    ids: torch.Tensor,
+    ctx_id: int,
+) -> torch.Tensor:
+    del grad_out, ids, ctx_id
+    return torch.empty_like(weight)
+
+
+def _sparse_table_setup_context(
+    ctx: Any,
+    inputs: tuple[Any, ...],
+    output: torch.Tensor,
+) -> None:
+    del output
+    weight, ids, ctx_id, _ = inputs
+    ctx.save_for_backward(weight, ids)
+    ctx.ctx_id = int(ctx_id)
+
+
+def _sparse_table_autograd_backward(
+    ctx: Any,
+    grad_out: torch.Tensor,
+) -> tuple[torch.Tensor, None, None, None]:
+    weight, ids = ctx.saved_tensors
+    grad_w = torch.ops.torchtitan_ep.sparse_table_lookup_bwd(
+        grad_out,
+        weight,
+        ids,
+        int(ctx.ctx_id),
+    )
+    return grad_w, None, None, None
+
+
+_sparse_table_lookup_op.register_autograd(
+    _sparse_table_autograd_backward,
+    setup_context=_sparse_table_setup_context,
+)
 
 
 def _dtype_to_code(dtype: torch.dtype) -> int:
