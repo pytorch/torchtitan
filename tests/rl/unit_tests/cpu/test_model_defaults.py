@@ -43,6 +43,9 @@ _OPTIONAL_PACKAGE_RECIPES = {
 _BF16_HEAD_RECIPES = {
     "rl_grpo_muse_glimmer_30b_search_r1",
     "rl_grpo_muse_glimmer_30b_terminal_bench",
+    "rl_grpo_muse_glimmer1_5_30b_search_r1",
+    "rl_grpo_muse_glimmer1_5_30b_terminal_bench",
+    "rl_grpo_muse_glimmer1_5_30b_mm_geometry3k",
 }
 
 
