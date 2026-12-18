@@ -294,11 +294,7 @@ class TestParallelismContextValidation(unittest.TestCase):
         self.assertEqual(parallelism_context.seq_len_divisor, 16)
 
 
-class TestSpmdLayout(DTensorTestBase):
-    @property
-    def world_size(self):
-        return 4
-
+class TestSpmdLayout(unittest.TestCase):
     def test_seq_parallel_activation_per_axis_spmd_types(self):
         """PartitionSpec can map multiple mesh axes to one tensor dim."""
         layout = SpmdType(
@@ -348,69 +344,6 @@ class TestSpmdLayout(DTensorTestBase):
             ["dp_replicate", "dp_shard", "cp", "tp"],
         )
 
-    @with_comms
-    def test_resolve_placements_ignores_extra_untranslatable_axes(self):
-        """Extra layout axes are ignored before converting to DTensor placements."""
-        mesh = init_device_mesh(
-            self.device_type, (self.world_size,), mesh_dim_names=("tp",)
-        )
-        layout = SpmdType(
-            {
-                MeshAxisName.DP: spmd.V,
-                MeshAxisName.TP: spmd.I,
-            }
-        )
-
-        self.assertEqual(resolve_placements(layout, mesh), (Replicate(),))
-
-    @with_comms
-    def test_partition_spec_order_controls_state_shard(self):
-        """Test spmd_distribute_tensor follows PartitionSpec order.
-
-        ``(DP, CP)`` and ``(CP, DP)`` both shard dim 0 across the same 2x2
-        mesh, but assign different global slices to ranks. This verifies local
-        state sharding preserves that ordering instead of relying on unordered
-        per-axis shard types.
-        """
-        mesh = init_device_mesh(self.device_type, (2, 2), mesh_dim_names=("dp", "cp"))
-        global_weight = torch.arange(
-            8, dtype=torch.float32, device=self.device_type
-        ).reshape(8, 1)
-
-        for axis_order in (
-            (MeshAxisName.DP, MeshAxisName.CP),
-            (MeshAxisName.CP, MeshAxisName.DP),
-        ):
-            with self.subTest(axis_order=axis_order):
-                layout = SpmdType(
-                    {
-                        MeshAxisName.DP: spmd.V,
-                        MeshAxisName.CP: spmd.V,
-                    },
-                    partition_spec=spmd.PartitionSpec(axis_order, None),
-                )
-
-                local_weight = spmd_distribute_tensor(
-                    global_weight.clone(), mesh, layout
-                )
-
-                axis_ranks = {
-                    MeshAxisName.DP: mesh.get_local_rank("dp"),
-                    MeshAxisName.CP: mesh.get_local_rank("cp"),
-                }
-                axis_sizes = {
-                    MeshAxisName.DP: mesh.size(0),
-                    MeshAxisName.CP: mesh.size(1),
-                }
-                shard_idx = 0
-                for axis_name in axis_order:
-                    shard_idx = (
-                        shard_idx * axis_sizes[axis_name] + axis_ranks[axis_name]
-                    )
-                local_rows = global_weight.shape[0] // self.world_size
-                expected = global_weight.narrow(0, shard_idx * local_rows, local_rows)
-                torch.testing.assert_close(local_weight, expected)
-
 
 class TestParallelismContextMeshOperations(unittest.TestCase):
     """Test ParallelismContext mesh operations with single-rank distributed environment."""
@@ -419,10 +352,7 @@ class TestParallelismContextMeshOperations(unittest.TestCase):
         """Initialize distributed environment for CPU testing."""
         if not dist.is_initialized():
             dist.init_process_group(
-                backend="gloo",
-                init_method="tcp://localhost:12356",
-                world_size=1,
-                rank=0,
+                "gloo", store=dist.HashStore(), rank=0, world_size=1
             )
 
     def tearDown(self):
@@ -740,14 +670,91 @@ class TestBuildOptimizerMeshes(unittest.TestCase):
             parallelism_context.build_optimizer_meshes([("dp_shard", "ep")])
 
 
-class TestDenseStorageAxes(DTensorTestBase):
-    """Dense storage mesh axes exposed by ParallelismContext."""
+class TestParallelismContextWorld8(DTensorTestBase):
+    """Mesh and SPMD layout checks on eight ranks.
+
+    The checks run in one test so the eight processes are spawned once.
+    """
 
     @property
     def world_size(self):
         return 8
 
-    def _build(self) -> ParallelismContext:
+    @with_comms
+    def test_meshes_and_layouts(self):
+        with patch(
+            "torchtitan.distributed.parallelism_context.device_type", self.device_type
+        ):
+            self._check_resolve_placements_ignores_extra_untranslatable_axes()
+            self._check_partition_spec_order_controls_state_shard()
+            self._check_keeps_dp_shard_separate()
+            self._check_edp_shard_excluded_when_ep_disabled()
+            self._check_edp_shard_reported_when_ep_enabled()
+            self._check_size_one_shard_axes_are_fake_but_available()
+            self._check_world_size_8_mesh_operations()
+
+    def _check_resolve_placements_ignores_extra_untranslatable_axes(self):
+        """Extra layout axes are ignored before converting to DTensor placements."""
+        mesh = init_device_mesh(
+            self.device_type, (self.world_size,), mesh_dim_names=("tp",)
+        )
+        layout = SpmdType(
+            {
+                MeshAxisName.DP: spmd.V,
+                MeshAxisName.TP: spmd.I,
+            }
+        )
+
+        self.assertEqual(resolve_placements(layout, mesh), (Replicate(),))
+
+    def _check_partition_spec_order_controls_state_shard(self):
+        """Test spmd_distribute_tensor follows PartitionSpec order.
+
+        ``(DP, CP)`` and ``(CP, DP)`` both shard dim 0 across the same 2x4
+        mesh, but assign different global slices to ranks. This verifies local
+        state sharding preserves that ordering instead of relying on unordered
+        per-axis shard types.
+        """
+        mesh = init_device_mesh(self.device_type, (2, 4), mesh_dim_names=("dp", "cp"))
+        global_weight = torch.arange(
+            16, dtype=torch.float32, device=self.device_type
+        ).reshape(16, 1)
+
+        for axis_order in (
+            (MeshAxisName.DP, MeshAxisName.CP),
+            (MeshAxisName.CP, MeshAxisName.DP),
+        ):
+            with self.subTest(axis_order=axis_order):
+                layout = SpmdType(
+                    {
+                        MeshAxisName.DP: spmd.V,
+                        MeshAxisName.CP: spmd.V,
+                    },
+                    partition_spec=spmd.PartitionSpec(axis_order, None),
+                )
+
+                local_weight = spmd_distribute_tensor(
+                    global_weight.clone(), mesh, layout
+                )
+
+                axis_ranks = {
+                    MeshAxisName.DP: mesh.get_local_rank("dp"),
+                    MeshAxisName.CP: mesh.get_local_rank("cp"),
+                }
+                axis_sizes = {
+                    MeshAxisName.DP: mesh.size(0),
+                    MeshAxisName.CP: mesh.size(1),
+                }
+                shard_idx = 0
+                for axis_name in axis_order:
+                    shard_idx = (
+                        shard_idx * axis_sizes[axis_name] + axis_ranks[axis_name]
+                    )
+                local_rows = global_weight.shape[0] // self.world_size
+                expected = global_weight.narrow(0, shard_idx * local_rows, local_rows)
+                torch.testing.assert_close(local_weight, expected)
+
+    def _check_keeps_dp_shard_separate(self):
         pd = ParallelismContext(
             dp_replicate=2,
             dp_shard=2,
@@ -759,260 +766,214 @@ class TestDenseStorageAxes(DTensorTestBase):
             enable_sequence_parallel=False,
         )
         pd.build_mesh()
-        return pd
+        axes = pd.get_all_one_dimensional_meshes()
+        self.assertNotIn("fsdp", axes)
+        self.assertIn("dp", axes)
+        self.assertIn("dp_shard", axes)
 
-    @with_comms
-    def test_keeps_dp_shard_separate(self):
-        with patch(
-            "torchtitan.distributed.parallelism_context.device_type", self.device_type
-        ):
-            axes = self._build().get_all_one_dimensional_meshes()
-            self.assertNotIn("fsdp", axes)
-            self.assertIn("dp", axes)
-            self.assertIn("dp_shard", axes)
-
-
-class TestOneDimensionalMeshesSkipFakeAxes(DTensorTestBase):
-    """get_all_one_dimensional_meshes() must not report fake-backed axes."""
-
-    @property
-    def world_size(self):
-        return 8
-
-    @with_comms
-    def test_edp_shard_excluded_when_ep_disabled(self):
+    def _check_edp_shard_excluded_when_ep_disabled(self):
         """With ep=1, edp_shard is fake-backed even though its size is > 1."""
-        with patch(
-            "torchtitan.distributed.parallelism_context.device_type", self.device_type
-        ):
-            pd = ParallelismContext(
-                dp_replicate=1,
-                dp_shard=4,
-                cp=1,
-                tp=2,
-                pp=1,
-                ep=1,
-                world_size=8,
-                enable_sequence_parallel=False,
+        pd = ParallelismContext(
+            dp_replicate=1,
+            dp_shard=4,
+            cp=1,
+            tp=2,
+            pp=1,
+            ep=1,
+            world_size=8,
+            enable_sequence_parallel=False,
+        )
+        pd.build_mesh()
+
+        # edp_shard = dp_shard * cp * tp / ep = 4 * 1 * 2 / 1 = 8, so the
+        # size > 1 filter alone would let this fake-backed axis through.
+        self.assertEqual(pd._single_axis_meshes["edp_shard"].size(), 8)
+        self.assertIsNone(pd.get_optional_mesh("edp_shard"))
+
+        one_d_meshes = pd.get_all_one_dimensional_meshes()
+        self.assertNotIn("edp_shard", one_d_meshes)
+        self.assertIn("dp", one_d_meshes)
+        self.assertIn("dp_shard", one_d_meshes)
+        self.assertIn("tp", one_d_meshes)
+        # Every reported axis must own a usable process group.
+        for name, mesh in one_d_meshes.items():
+            self.assertNotEqual(
+                dist.get_backend(mesh.get_group()), "fake", f"axis {name}"
             )
-            pd.build_mesh()
 
-            # edp_shard = dp_shard * cp * tp / ep = 4 * 1 * 2 / 1 = 8, so the
-            # size > 1 filter alone would let this fake-backed axis through.
-            self.assertEqual(pd._single_axis_meshes["edp_shard"].size(), 8)
-            self.assertIsNone(pd.get_optional_mesh("edp_shard"))
-
-            one_d_meshes = pd.get_all_one_dimensional_meshes()
-            self.assertNotIn("edp_shard", one_d_meshes)
-            self.assertIn("dp", one_d_meshes)
-            self.assertIn("dp_shard", one_d_meshes)
-            self.assertIn("tp", one_d_meshes)
-            # Every reported axis must own a usable process group.
-            for name, mesh in one_d_meshes.items():
-                self.assertNotEqual(
-                    dist.get_backend(mesh.get_group()), "fake", f"axis {name}"
-                )
-
-    @with_comms
-    def test_edp_shard_reported_when_ep_enabled(self):
+    def _check_edp_shard_reported_when_ep_enabled(self):
         """With ep>1, edp_shard is real and must still be reported."""
-        with patch(
-            "torchtitan.distributed.parallelism_context.device_type", self.device_type
-        ):
-            pd = ParallelismContext(
-                dp_replicate=1,
-                dp_shard=4,
-                cp=1,
-                tp=2,
-                pp=1,
-                ep=2,
-                world_size=8,
-                enable_sequence_parallel=False,
+        pd = ParallelismContext(
+            dp_replicate=1,
+            dp_shard=4,
+            cp=1,
+            tp=2,
+            pp=1,
+            ep=2,
+            world_size=8,
+            enable_sequence_parallel=False,
+        )
+        pd.build_mesh()
+
+        one_d_meshes = pd.get_all_one_dimensional_meshes()
+        self.assertIn("edp_shard", one_d_meshes)
+        self.assertIn("ep", one_d_meshes)
+        for name, mesh in one_d_meshes.items():
+            self.assertNotEqual(
+                dist.get_backend(mesh.get_group()), "fake", f"axis {name}"
             )
-            pd.build_mesh()
 
-            one_d_meshes = pd.get_all_one_dimensional_meshes()
-            self.assertIn("edp_shard", one_d_meshes)
-            self.assertIn("ep", one_d_meshes)
-            for name, mesh in one_d_meshes.items():
-                self.assertNotEqual(
-                    dist.get_backend(mesh.get_group()), "fake", f"axis {name}"
-                )
-
-    @with_comms
-    def test_size_one_shard_axes_are_fake_but_available(self):
+    def _check_size_one_shard_axes_are_fake_but_available(self):
         """Size-1 dp_shard and edp_shard are fake-backed but kept for FSDP."""
-        with patch(
-            "torchtitan.distributed.parallelism_context.device_type", self.device_type
-        ):
-            pd = ParallelismContext(
-                dp_replicate=1,
-                dp_shard=1,
-                cp=1,
-                tp=8,
-                pp=1,
-                ep=8,
-                world_size=8,
-                enable_sequence_parallel=False,
-            )
-            pd.build_mesh()
+        pd = ParallelismContext(
+            dp_replicate=1,
+            dp_shard=1,
+            cp=1,
+            tp=8,
+            pp=1,
+            ep=8,
+            world_size=8,
+            enable_sequence_parallel=False,
+        )
+        pd.build_mesh()
 
-            # dp_shard = 1 and edp_shard = dp_shard * cp * tp / ep = 8 / 8 = 1.
-            # FSDP still shards on both axes, but one rank needs no communicator.
-            one_d_meshes = pd.get_all_one_dimensional_meshes()
-            for axis in ("dp_shard", "edp_shard"):
-                mesh = pd.get_optional_mesh(axis)
-                self.assertIsNotNone(mesh, axis)
-                self.assertEqual(mesh.size(), 1, axis)
-                self.assertEqual(dist.get_backend(mesh.get_group()), "fake", axis)
-                self.assertNotIn(axis, one_d_meshes)
+        # dp_shard = 1 and edp_shard = dp_shard * cp * tp / ep = 8 / 8 = 1.
+        # FSDP still shards on both axes, but one rank needs no communicator.
+        one_d_meshes = pd.get_all_one_dimensional_meshes()
+        for axis in ("dp_shard", "edp_shard"):
+            mesh = pd.get_optional_mesh(axis)
+            self.assertIsNotNone(mesh, axis)
+            self.assertEqual(mesh.size(), 1, axis)
+            self.assertEqual(dist.get_backend(mesh.get_group()), "fake", axis)
+            self.assertNotIn(axis, one_d_meshes)
 
-
-class TestParallelismContextWorld8MeshOperations(DTensorTestBase):
-    """Test ParallelismContext mesh operations with 8-rank distributed environment."""
-
-    @property
-    def world_size(self):
-        return 8
-
-    @with_comms
-    def test_world_size_8_mesh_operations(self):
+    def _check_world_size_8_mesh_operations(self):
         """Comprehensive test for world_size=8 mesh operations.
 
         This test validates mesh building, mesh retrieval, mesh sizes, and properties
         for a world_size=8 configuration with multiple parallelism dimensions enabled.
         Configuration: dp_replicate=2, dp_shard=2, cp=1, tp=2, pp=1 (2*2*1*2*1 = 8)
         """
-        with patch(
-            "torchtitan.distributed.parallelism_context.device_type", self.device_type
-        ):
-            parallelism_context = ParallelismContext(
-                dp_replicate=2,
-                dp_shard=2,
-                cp=1,
-                tp=2,
-                pp=1,
-                ep=1,
-                world_size=8,
-                enable_sequence_parallel=False,
-            )
+        parallelism_context = ParallelismContext(
+            dp_replicate=2,
+            dp_shard=2,
+            cp=1,
+            tp=2,
+            pp=1,
+            ep=1,
+            world_size=8,
+            enable_sequence_parallel=False,
+        )
 
-            # Test mesh building
-            world_mesh = parallelism_context.build_mesh()
-            self.assertIsNotNone(world_mesh)
-            self.assertEqual(world_mesh.size(), 8)
+        # Test mesh building
+        world_mesh = parallelism_context.build_mesh()
+        self.assertIsNotNone(world_mesh)
+        self.assertEqual(world_mesh.size(), 8)
 
-            # Verify all expected meshes are created
-            self.assertIsNotNone(parallelism_context._single_axis_meshes)
-            self.assertIn("pp", parallelism_context._single_axis_meshes)
-            self.assertIn("loss", parallelism_context._single_axis_meshes)
-            self.assertIn("dp_replicate", parallelism_context._single_axis_meshes)
-            self.assertIn("dp", parallelism_context._single_axis_meshes)
-            self.assertIn("dp_shard", parallelism_context._single_axis_meshes)
-            self.assertIn("cp", parallelism_context._single_axis_meshes)
-            self.assertIn("tp", parallelism_context._single_axis_meshes)
-            self.assertIn("ep", parallelism_context._single_axis_meshes)
-            self.assertIn("edp_shard", parallelism_context._single_axis_meshes)
+        # Verify all expected meshes are created
+        self.assertIsNotNone(parallelism_context._single_axis_meshes)
+        self.assertIn("pp", parallelism_context._single_axis_meshes)
+        self.assertIn("loss", parallelism_context._single_axis_meshes)
+        self.assertIn("dp_replicate", parallelism_context._single_axis_meshes)
+        self.assertIn("dp", parallelism_context._single_axis_meshes)
+        self.assertIn("dp_shard", parallelism_context._single_axis_meshes)
+        self.assertIn("cp", parallelism_context._single_axis_meshes)
+        self.assertIn("tp", parallelism_context._single_axis_meshes)
+        self.assertIn("ep", parallelism_context._single_axis_meshes)
+        self.assertIn("edp_shard", parallelism_context._single_axis_meshes)
 
-            # Validate 1D mesh sizes match parallelism configuration
-            self.assertEqual(parallelism_context._single_axis_meshes["pp"].size(), 1)
-            self.assertEqual(
-                parallelism_context._single_axis_meshes["loss"].size(), 4
-            )  # dp_replicate * dp_shard * cp = 2 * 2 * 1
-            self.assertEqual(
-                parallelism_context._single_axis_meshes["dp_replicate"].size(), 2
-            )
-            self.assertEqual(parallelism_context._single_axis_meshes["dp"].size(), 4)
-            self.assertEqual(
-                parallelism_context._single_axis_meshes["dp_shard"].size(), 2
-            )
-            self.assertEqual(parallelism_context._single_axis_meshes["cp"].size(), 1)
-            self.assertEqual(parallelism_context._single_axis_meshes["tp"].size(), 2)
-            self.assertEqual(parallelism_context._single_axis_meshes["ep"].size(), 1)
-            self.assertEqual(
-                parallelism_context._single_axis_meshes["edp_shard"].size(), 4
-            )  # fsdp * tp / ep = 2 * 2 / 1 = 4
+        # Validate 1D mesh sizes match parallelism configuration
+        self.assertEqual(parallelism_context._single_axis_meshes["pp"].size(), 1)
+        self.assertEqual(
+            parallelism_context._single_axis_meshes["loss"].size(), 4
+        )  # dp_replicate * dp_shard * cp = 2 * 2 * 1
+        self.assertEqual(
+            parallelism_context._single_axis_meshes["dp_replicate"].size(), 2
+        )
+        self.assertEqual(parallelism_context._single_axis_meshes["dp"].size(), 4)
+        self.assertEqual(parallelism_context._single_axis_meshes["dp_shard"].size(), 2)
+        self.assertEqual(parallelism_context._single_axis_meshes["cp"].size(), 1)
+        self.assertEqual(parallelism_context._single_axis_meshes["tp"].size(), 2)
+        self.assertEqual(parallelism_context._single_axis_meshes["ep"].size(), 1)
+        self.assertEqual(
+            parallelism_context._single_axis_meshes["edp_shard"].size(), 4
+        )  # fsdp * tp / ep = 2 * 2 / 1 = 4
 
-            # Validate 2D mesh shapes
-            dp_replicate_fsdp_mesh = parallelism_context.get_mesh(
-                ["dp_replicate", "dp_shard"]
-            )
-            self.assertIsNotNone(dp_replicate_fsdp_mesh)
-            self.assertEqual(
-                dp_replicate_fsdp_mesh.shape, (2, 2)
-            )  # (dp_replicate, dp_shard)
-            # edp_shard mesh only exists when ep > 1, so dp_replicate_edp_shard should be None when ep=1
-            dp_replicate_edp_shard_mesh = parallelism_context.get_optional_mesh(
-                ["dp_replicate", "edp_shard"]
-            )
-            self.assertIsNone(
-                dp_replicate_edp_shard_mesh
-            )  # edp_shard disabled when ep=1
-            # Test get_mesh returns valid meshes for enabled dimensions (size > 1)
-            self.assertIsNotNone(parallelism_context.get_mesh("tp"))
-            self.assertIsNotNone(parallelism_context.get_mesh("dp_replicate"))
-            self.assertIsNotNone(parallelism_context.get_mesh("dp"))
-            self.assertIsNotNone(parallelism_context.get_mesh("dp_shard"))
-            self.assertIsNotNone(parallelism_context.get_mesh("loss"))
+        # Validate 2D mesh shapes
+        dp_replicate_fsdp_mesh = parallelism_context.get_mesh(
+            ["dp_replicate", "dp_shard"]
+        )
+        self.assertIsNotNone(dp_replicate_fsdp_mesh)
+        self.assertEqual(
+            dp_replicate_fsdp_mesh.shape, (2, 2)
+        )  # (dp_replicate, dp_shard)
+        # edp_shard mesh only exists when ep > 1, so dp_replicate_edp_shard
+        # should be None when ep=1
+        dp_replicate_edp_shard_mesh = parallelism_context.get_optional_mesh(
+            ["dp_replicate", "edp_shard"]
+        )
+        self.assertIsNone(dp_replicate_edp_shard_mesh)  # edp_shard disabled when ep=1
+        # Test get_mesh returns valid meshes for enabled dimensions (size > 1)
+        self.assertIsNotNone(parallelism_context.get_mesh("tp"))
+        self.assertIsNotNone(parallelism_context.get_mesh("dp_replicate"))
+        self.assertIsNotNone(parallelism_context.get_mesh("dp"))
+        self.assertIsNotNone(parallelism_context.get_mesh("dp_shard"))
+        self.assertIsNotNone(parallelism_context.get_mesh("loss"))
 
-            # Test get_optional_mesh returns None for disabled dimensions (size = 1)
-            self.assertIsNone(parallelism_context.get_optional_mesh("pp"))
-            self.assertIsNone(parallelism_context.get_optional_mesh("cp"))
-            self.assertIsNone(parallelism_context.get_optional_mesh("ep"))
+        # Test get_optional_mesh returns None for disabled dimensions (size = 1)
+        self.assertIsNone(parallelism_context.get_optional_mesh("pp"))
+        self.assertIsNone(parallelism_context.get_optional_mesh("cp"))
+        self.assertIsNone(parallelism_context.get_optional_mesh("ep"))
 
-            # Test get_mesh with 2D mesh names
-            self.assertIsNotNone(
-                parallelism_context.get_mesh(["dp_replicate", "dp_shard"])
-            )
-            hsdp_mesh = parallelism_context.get_mesh(["dp_replicate", "dp_shard"])
-            self.assertEqual(hsdp_mesh.shape, (2, 2))
+        # Test get_mesh with 2D mesh names
+        self.assertIsNotNone(parallelism_context.get_mesh(["dp_replicate", "dp_shard"]))
+        hsdp_mesh = parallelism_context.get_mesh(["dp_replicate", "dp_shard"])
+        self.assertEqual(hsdp_mesh.shape, (2, 2))
 
-            # Test get_all_one_dimensional_meshes returns only enabled meshes
-            one_d_meshes = parallelism_context.get_all_one_dimensional_meshes()
-            self.assertGreater(len(one_d_meshes), 0)
-            # Includes the enabled data- and tensor-parallel axes.
-            self.assertIn("dp_replicate", one_d_meshes)
-            self.assertIn("dp", one_d_meshes)
-            self.assertIn("dp_shard", one_d_meshes)
-            self.assertIn("tp", one_d_meshes)
-            self.assertIn("loss", one_d_meshes)
-            # Should not include: pp, cp, ep (all with size = 1)
-            self.assertNotIn("pp", one_d_meshes)
-            self.assertNotIn("cp", one_d_meshes)
-            self.assertNotIn("ep", one_d_meshes)
-            # Should not include edp_shard: with ep=1 it does not exist, so it was
-            # unflattened with the fake backend even though its size is 4.
-            self.assertNotIn("edp_shard", one_d_meshes)
+        # Test get_all_one_dimensional_meshes returns only enabled meshes
+        one_d_meshes = parallelism_context.get_all_one_dimensional_meshes()
+        self.assertGreater(len(one_d_meshes), 0)
+        # Includes the enabled data- and tensor-parallel axes.
+        self.assertIn("dp_replicate", one_d_meshes)
+        self.assertIn("dp", one_d_meshes)
+        self.assertIn("dp_shard", one_d_meshes)
+        self.assertIn("tp", one_d_meshes)
+        self.assertIn("loss", one_d_meshes)
+        # Should not include: pp, cp, ep (all with size = 1)
+        self.assertNotIn("pp", one_d_meshes)
+        self.assertNotIn("cp", one_d_meshes)
+        self.assertNotIn("ep", one_d_meshes)
+        # Should not include edp_shard: with ep=1 it does not exist, so it was
+        # unflattened with the fake backend even though its size is 4.
+        self.assertNotIn("edp_shard", one_d_meshes)
 
-            # Test that we can get 2D meshes via get_mesh() instead
-            dp_replicate_fsdp = parallelism_context.get_mesh(
-                ["dp_replicate", "dp_shard"]
-            )
-            self.assertIsNotNone(dp_replicate_fsdp)
-            self.assertEqual(dp_replicate_fsdp.ndim, 2)
+        # Test that we can get 2D meshes via get_mesh() instead
+        dp_replicate_fsdp = parallelism_context.get_mesh(["dp_replicate", "dp_shard"])
+        self.assertIsNotNone(dp_replicate_fsdp)
+        self.assertEqual(dp_replicate_fsdp.ndim, 2)
 
-            # Test world_mesh property
-            world_mesh_property = parallelism_context.world_mesh
-            self.assertIsNotNone(world_mesh_property)
-            self.assertEqual(world_mesh_property.size(), 8)
+        # Test world_mesh property
+        world_mesh_property = parallelism_context.world_mesh
+        self.assertIsNotNone(world_mesh_property)
+        self.assertEqual(world_mesh_property.size(), 8)
 
-            # Validate enabled properties
-            self.assertTrue(parallelism_context.dp_enabled)
-            self.assertTrue(parallelism_context.dp_replicate_enabled)
-            self.assertTrue(parallelism_context.dp_shard_enabled)
-            self.assertTrue(parallelism_context.fsdp_enabled)
-            self.assertTrue(parallelism_context.tp_enabled)
-            self.assertFalse(parallelism_context.cp_enabled)
-            self.assertFalse(parallelism_context.pp_enabled)
-            self.assertFalse(parallelism_context.ep_enabled)
+        # Validate enabled properties
+        self.assertTrue(parallelism_context.dp_enabled)
+        self.assertTrue(parallelism_context.dp_replicate_enabled)
+        self.assertTrue(parallelism_context.dp_shard_enabled)
+        self.assertTrue(parallelism_context.fsdp_enabled)
+        self.assertTrue(parallelism_context.tp_enabled)
+        self.assertFalse(parallelism_context.cp_enabled)
+        self.assertFalse(parallelism_context.pp_enabled)
+        self.assertFalse(parallelism_context.ep_enabled)
 
-            # Validate calculated properties
-            self.assertEqual(
-                parallelism_context.non_data_parallel_size, 2
-            )  # cp * tp * pp = 1 * 2 * 1
-            self.assertEqual(
-                parallelism_context.seq_len_divisor, 4
-            )  # tp * (cp * 2) = 2 * (1 * 2) = 2 * 2
+        # Validate calculated properties
+        self.assertEqual(
+            parallelism_context.non_data_parallel_size, 2
+        )  # cp * tp * pp = 1 * 2 * 1
+        self.assertEqual(
+            parallelism_context.seq_len_divisor, 4
+        )  # tp * (cp * 2) = 2 * (1 * 2) = 2 * 2
 
 
 class _CausalAttentionReference(InnerAttention):
@@ -1038,7 +999,7 @@ class _CausalAttentionReference(InnerAttention):
         return torch.einsum("hts,shv->thv", probs_HTT, v_THV)
 
 
-class TestSingleGPUMixedPrecisionFSDP(DTensorTestBase):
+class TestSingleGPUMixedPrecisionFSDP(unittest.TestCase):
     """Verify apply_fsdp on Llama3 debugmodel matches single-device reference.
 
     Tests that torchtitan's apply_fsdp with MixedPrecisionPolicy at degree 1
@@ -1049,11 +1010,15 @@ class TestSingleGPUMixedPrecisionFSDP(DTensorTestBase):
     See https://github.com/pytorch/torchtitan/issues/2886
     """
 
-    @property
-    def world_size(self):
-        return 1
+    device_type = "cpu"
 
-    @with_comms
+    def setUp(self):
+        dist.init_process_group("gloo", store=dist.HashStore(), rank=0, world_size=1)
+
+    def tearDown(self):
+        if dist.is_initialized():
+            dist.destroy_process_group()
+
     def test_apply_fsdp_mixed_precision_single_gpu(self):
         """apply_fsdp with bf16 on Llama3 debugmodel matches manual bf16 reference on a single GPU."""
         torch.manual_seed(42)
