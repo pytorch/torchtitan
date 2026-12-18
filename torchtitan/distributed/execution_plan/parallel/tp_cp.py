@@ -199,27 +199,32 @@ def zigzag_unshard_sequence(
 
 
 def resolve_effective_cp_mode(
-    model: nn.Module,
+    model: nn.Module | Any,
     *,
     cp_size: int,
     requested_mode: str = "auto",
 ) -> str:
     """Resolve ``requested_mode`` deterministically from ``model`` head geometry and ``cp_size``.
 
-    Guarantees that input sequence sharding (ZigZag vs contiguous) and attention interception
-    inside ``_ContextParallelSdpaMode`` always agree 100% on token layout.
+    Accepts either a single ``nn.Module`` or an iterable of ``nn.Module``s (e.g.
+    ``captured.fqn_to_module.values()``) so input sequence sharding and attention
+    interception always agree 100% on token layout.
     """
     if requested_mode != "auto" or cp_size <= 1:
         return requested_mode
+    roots = [model] if isinstance(model, nn.Module) else list(model)
     min_h_q: int | None = None
     max_gqa_ratio = 1
-    for sub in model.modules():
-        h_q = getattr(sub, "num_heads", getattr(sub, "num_attention_heads", None))
-        h_kv = getattr(sub, "num_kv_heads", getattr(sub, "num_key_value_heads", h_q))
-        if isinstance(h_q, int) and h_q > 0:
-            min_h_q = h_q if min_h_q is None else min(min_h_q, h_q)
-            if isinstance(h_kv, int) and h_kv > 0:
-                max_gqa_ratio = max(max_gqa_ratio, h_q // h_kv)
+    for root in roots:
+        if not isinstance(root, nn.Module):
+            continue
+        for sub in root.modules():
+            h_q = getattr(sub, "num_heads", getattr(sub, "num_attention_heads", None))
+            h_kv = getattr(sub, "num_kv_heads", getattr(sub, "num_key_value_heads", h_q))
+            if isinstance(h_q, int) and h_q > 0:
+                min_h_q = h_q if min_h_q is None else min(min_h_q, h_q)
+                if isinstance(h_kv, int) and h_kv > 0:
+                    max_gqa_ratio = max(max_gqa_ratio, h_q // h_kv)
     if min_h_q is not None and (cp_size > min_h_q or (max_gqa_ratio >= 4 and cp_size >= 4)):
         return "zigzag_ring"
     if cp_size > 8 and cp_size % 8 == 0:

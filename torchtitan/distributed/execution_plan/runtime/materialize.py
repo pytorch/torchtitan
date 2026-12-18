@@ -864,7 +864,9 @@ def materialize_plan(
             None,
         )
         if cp_adapter is not None and hasattr(cp_adapter, "resolve_mode"):
-            plan_cp_mode = str(cp_adapter.resolve_mode(captured.model, plan_cp_size))
+            plan_cp_mode = str(
+                cp_adapter.resolve_mode(captured.fqn_to_module.values(), plan_cp_size)
+            )
         elif cp_adapter is not None:
             plan_cp_mode = str(getattr(cp_adapter, "mode", "auto"))
 
