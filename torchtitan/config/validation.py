@@ -229,6 +229,22 @@ def validate_model_training_config(
                     f"{fqn} uses {type(dispatcher).__qualname__}, which requires "
                     "expert_parallel_degree greater than 1."
                 )
+            if (
+                isinstance(dispatcher, HybridEPTokenDispatcher.Config)
+                and dispatcher.non_blocking_capacity_factor is not None
+            ):
+                # Balanced routing sends each EP rank top_k rows per input token,
+                # out of the ep * min(num_experts / ep, top_k) rows that factor 1.0
+                # allocates. Less than that drops tokens whatever the router does.
+                balanced_factor = max(1 / ep, dispatcher.top_k / dispatcher.num_experts)
+                if dispatcher.non_blocking_capacity_factor < balanced_factor:
+                    raise ValueError(
+                        f"{fqn}: HybridEP non_blocking_capacity_factor "
+                        f"({dispatcher.non_blocking_capacity_factor}) is below "
+                        f"{balanced_factor}, the capacity balanced routing needs at "
+                        f"expert_parallel_degree={ep}, so every step would drop "
+                        "tokens. Raise it, with headroom for imbalanced routing."
+                    )
 
         mtp_layers = getattr(model, "mtp_layers", None)
         if mtp_layers and parallelism.pipeline_parallel_degree > 1:
