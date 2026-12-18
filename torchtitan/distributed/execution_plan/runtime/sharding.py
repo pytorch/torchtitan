@@ -509,6 +509,15 @@ class ParameterShardGroup:
         reshard_now: bool,
     ) -> None:
         """Collect parameter gradients, launch async reduction/accumulation, and optionally reshard."""
+        if not is_last_mb and (
+            self.shard_size == 1 or (self.defer_grad_sync and not reshard_now)
+        ):
+            # Parameters remain resident in-place across microbatches `0..M-2`; let
+            # autograd / `_accumulate_param_grad` accumulate directly onto `s.param.grad`
+            # and pack into the flat shard buffer once on `is_last_mb`, saving `(M - 1)`
+            # full-layer gradient copies/adds and temporary allocations per step.
+            return
+
         with torch.no_grad():
             if self.shard_size == 1 and self._sharded_grad is not None:
                 self._drain_pending_ar()
@@ -651,6 +660,12 @@ class ParameterShardGroup:
 
     def finalize_step_grads(self) -> None:
         """Drain pending collectives, run outer HSDP AllReduce, publish ``local_shard.grad``, and reshard."""
+        if any(s.param.grad is not None for s in self.slices):
+            self.post_backward_grad_sync(
+                is_last_mb=True,
+                reshard_now=self.shard_size > 1,
+            )
+
         if self._ag_done_event is not None:
             torch.cuda.current_stream(self.device).wait_event(self._ag_done_event)
             self._ag_done_event = None
