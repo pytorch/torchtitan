@@ -40,7 +40,14 @@ class TestRowShardedEmbedding(DTensorTestBase):
         return {"foreach": False}
 
     @with_comms
-    def test_lookup_and_adamw_match_dense(self):
+    def test_row_sharded_embedding(self):
+        # The checks share one test so the four processes are spawned once.
+        # The routing check runs before the lookup check turns on deterministic
+        # algorithms, as it did in its own process.
+        self._check_invalid_routing_fails_on_entire_row_group()
+        self._check_lookup_and_adamw_match_dense()
+
+    def _check_lookup_and_adamw_match_dense(self):
         torch.manual_seed(42)
         torch.use_deterministic_algorithms(True)
         mesh = init_device_mesh(
@@ -195,8 +202,7 @@ class TestRowShardedEmbedding(DTensorTestBase):
                             rtol=0,
                         )
 
-    @with_comms
-    def test_invalid_routing_fails_on_entire_row_group(self):
+    def _check_invalid_routing_fails_on_entire_row_group(self):
         mesh = init_device_mesh(
             self.device_type,
             (self.world_size // 2, 2),

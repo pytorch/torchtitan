@@ -151,7 +151,12 @@ class TestEmbedding(DTensorTestBase):
         return 4
 
     @with_comms
-    def test_vocab_parallel_padding_forward_backward(self):
+    def test_vocab_parallel(self):
+        # The checks share one test so the four processes are spawned once.
+        self._check_vocab_parallel_padding_forward_backward()
+        self._check_vocab_parallel_embedding_parity()
+
+    def _check_vocab_parallel_padding_forward_backward(self):
         """Preserve HF padding semantics through conversion and vocab sharding."""
         from torchtitan.experiments.transformers_modeling_backend.module_conversion import (
             convert_hf_to_module,
@@ -227,8 +232,7 @@ class TestEmbedding(DTensorTestBase):
                 self.assertEqual(embedding.weight, expected_weight, atol=0, rtol=0)
                 self.assertEqual(embedding.weight.grad, expected_grad, atol=0, rtol=0)
 
-    @with_comms
-    def test_vocab_parallel_embedding_parity(self):
+    def _check_vocab_parallel_embedding_parity(self):
         """Match DTensor's vocab-parallel embedding and the unsharded embedding."""
         mesh = init_device_mesh(
             self.device_type, (1, 1, 4), mesh_dim_names=("dp", "cp", "tp")

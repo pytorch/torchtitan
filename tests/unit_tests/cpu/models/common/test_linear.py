@@ -349,13 +349,20 @@ class TestTensorParallelLinearSpmdTypes(unittest.TestCase):
         assert self._row_reduction_dst(linear.build()) == spmd.I
 
 
-class TestColumnParallelLinearWithDenseSPDisabled(DTensorTestBase):
+class TestTensorParallelLinearDistributed(DTensorTestBase):
     @property
     def world_size(self):
         return 2
 
     @with_comms
-    def test_invariant_input_matches_unsharded_with_and_without_sp(self):
+    def test_tensor_parallel_linear(self):
+        # The checks share one test so the two processes are spawned once. The
+        # row check runs first: it needs no registered SPMD meshes, and the
+        # column check registers them.
+        self._check_biased_row_parallel_forward_and_bias_gradient_match_unsharded()
+        self._check_column_invariant_input_matches_unsharded_with_and_without_sp()
+
+    def _check_column_invariant_input_matches_unsharded_with_and_without_sp(self):
         """Under ``disable_dense_sp`` (vision encoders), a column projection of a
         TP-invariant input does ``I -> R`` even when decoder SP is on.
 
@@ -419,14 +426,7 @@ class TestColumnParallelLinearWithDenseSPDisabled(DTensorTestBase):
                     linear.bias.grad, local_shard(expected_bias.grad, 0)
                 )
 
-
-class TestBiasedRowParallelLinearDistributed(DTensorTestBase):
-    @property
-    def world_size(self):
-        return 2
-
-    @with_comms
-    def test_tp_forward_and_bias_gradient_match_unsharded(self):
+    def _check_biased_row_parallel_forward_and_bias_gradient_match_unsharded(self):
         mesh = init_device_mesh(self.device_type, (2,), mesh_dim_names=("tp",))
         tp_group = mesh.get_group("tp")
         torch.manual_seed(42)
