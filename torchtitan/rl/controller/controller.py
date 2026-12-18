@@ -153,6 +153,23 @@ logger = logging.getLogger(__name__)
 
 
 @dataclass(kw_only=True, slots=True)
+class PenultimateStopTarget:
+    """Validate step ``N - 1`` before step ``N`` after training ends, stopping early on pass.
+
+    Timeline (with ``validate_after_training=True``):
+        step N finishes  -> skip final weight pull (generators still hold step N - 1)
+        post-training    -> validate step N - 1; stop early if ``metric >= threshold``
+        otherwise        -> pull step N weights and validate step N
+    """
+
+    metric: str
+    """Aggregated validation key, e.g. ``"validation_reward/best_of_4/mean"``."""
+
+    threshold: float
+    """Skip step ``N`` pull and validation when ``metric >= threshold`` at step ``N - 1``."""
+
+
+@dataclass(kw_only=True, slots=True)
 class ValidationConfig:
     """Held-out validation: how many prompts each validation has (`steps`) and when validations run.
 
@@ -195,6 +212,10 @@ class ValidationConfig:
     idle until it ends. A validation that ends at the last step is also logged at that step, just before
     this one."""
 
+    penultimate_stop_target: PenultimateStopTarget | None = None
+    """Optional early-stop target checked on step ``N - 1`` before pulling and validating
+    step ``N``. Requires ``validate_after_training=True``; None disables."""
+
     defer_new_if_not_finished: bool = True
     """True: a due validation waits for the running one to end, then starts; steps that come due while
     it waits add no extra validation. False: every due validation starts at once, so validations can
@@ -218,6 +239,13 @@ class ValidationConfig:
             raise ValueError(
                 "greedy validation (temperature=0) repeats the same rollout; set "
                 f"num_samples_per_prompt=1, got {self.num_samples_per_prompt}"
+            )
+        if (
+            self.penultimate_stop_target is not None
+            and not self.validate_after_training
+        ):
+            raise ValueError(
+                "penultimate_stop_target requires validate_after_training=True"
             )
 
 
@@ -708,6 +736,9 @@ class Controller(Configurable):
         # A validation that came due but hasn't started: it waits for the running one
         # (`defer_new_if_not_finished`).
         self._has_pending_validation = False
+        # Step whose final weight pull was skipped so post-training validation evaluates
+        # step N - 1 first; None if training ended early or no pull was skipped.
+        self._skipped_final_pull_step: int | None = None
         # Count down from -1, since training group ids count up from 0. A shared id would give two requests
         # the same id (`group=5/rollout=0/turn=0`), which crashes the generator's engine loop, and would give
         # two groups one pinned policy version (their prefix-cache salt). Negative ids also get vLLM priority
@@ -1311,13 +1342,43 @@ class Controller(Configurable):
             self._has_pending_validation = False
 
     async def _maybe_validate_after_training(self, *, step: int) -> None:
-        """Log the validations that ended, then run one more on the final policy if
-        `validate_after_training`, and log it. run() calls it after cancelling the running ones.
+        """Log ended validations, then run post-training validation(s) if configured.
+
+        ``run()`` calls this after cancelling in-flight validations:
+            skipped final pull -> validate step N - 1; stop early if target passes, else pull & validate N
+            otherwise          -> validate final policy at ``step``
         """
         self._log_ended_validations(step=step)
-        if self.config.async_loop.validation.validate_after_training:
-            metrics = await self.validate(step=step)
-            self.metrics_processor.log(step=step, metrics=metrics, is_validation=True)
+        validation = self.config.async_loop.validation
+        if not validation.validate_after_training:
+            return
+        if self._skipped_final_pull_step is not None:
+            penultimate_step = self._skipped_final_pull_step - 1
+            penultimate_metrics = await self.validate(step=penultimate_step)
+            self.metrics_processor.log(
+                step=penultimate_step, metrics=penultimate_metrics, is_validation=True
+            )
+            target = validation.penultimate_stop_target
+            assert target is not None
+            aggregated = m.MetricsProcessor.aggregate_metrics(penultimate_metrics)
+            if target.metric not in aggregated:
+                raise ValueError(
+                    f"penultimate_stop_target.metric {target.metric!r} not in "
+                    f"validation metrics: {sorted(aggregated)}"
+                )
+            metric_val = aggregated[target.metric]
+            if metric_val >= target.threshold:
+                logger.info(
+                    f"Penultimate step {penultimate_step} met "
+                    f"{target.metric}={metric_val:.4f} >= {target.threshold}; "
+                    f"skipping step {step} validation."
+                )
+                return
+            await self.generator_router.pull_model_state_dict.call_one(
+                self._trainer_policy_version
+            )
+        metrics = await self.validate(step=step)
+        self.metrics_processor.log(step=step, metrics=metrics, is_validation=True)
 
     async def _data_input_loop(self, group_buffer: RolloutGroupWorkBuffer) -> None:
         """produces a RolloutGroupWork into group_buffer.
@@ -1605,13 +1666,25 @@ class Controller(Configurable):
                     push_s = time.perf_counter() - push_start
 
                 # Overlap this step's pull -> group release with the next step's fwd/bwd.
-                pull_task = asyncio.create_task(
-                    self._pull_model_state_dict_and_release_groups(
-                        optimizer_result.policy_version,
-                        training_batch_queue=training_batch_queue,
+                # When penultimate_stop_target is set, skip the final pull so generators
+                # keep step N - 1 weights until post-training eval checks that target.
+                validation = self.config.async_loop.validation
+                if (
+                    step == num_training_steps
+                    and validation.validate_after_training
+                    and validation.penultimate_stop_target is not None
+                ):
+                    self._skipped_final_pull_step = step
+                    pull_task = None
+                    self._model_state_dict_pull_tasks = []
+                else:
+                    pull_task = asyncio.create_task(
+                        self._pull_model_state_dict_and_release_groups(
+                            optimizer_result.policy_version,
+                            training_batch_queue=training_batch_queue,
+                        )
                     )
-                )
-                self._model_state_dict_pull_tasks = [pull_task]
+                    self._model_state_dict_pull_tasks = [pull_task]
 
             # TODO(metrics): See if metrics are being computed at the right place. E.g. should we put all
             # rollout related metrics here, or move all of them to the rollouter.
@@ -1655,8 +1728,8 @@ class Controller(Configurable):
 
             self._maybe_start_validation(step=step)
 
-        # Finish the last pull so generators hold the final weights for the validation after training
-        # (`validate_after_training`).
+        # Finish the last pull so generators hold the step's weights for post-training
+        # validation (skipped when `penultimate_stop_target` holds step N - 1).
         if pull_task is not None:
             await pull_task
 
