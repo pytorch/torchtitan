@@ -49,7 +49,8 @@ if TYPE_CHECKING:
         causal_conv1d_decode,
         paged_causal_conv1d,
     )
-    from attn_gym.linear.short_conv.cute import _ConfiguredShortConv, _ShortConv
+    from attn_gym.linear.short_conv.cute import _ShortConv
+    from attn_gym.linear.short_conv.ops import TritonShortConv
     from attn_gym.mla import paged_mla_decode
     from attn_gym.sparse import (
         lightning_indexer,
@@ -63,12 +64,12 @@ __all__ = [
     "AuxRequest",
     "_ChunkGDN",
     "_ChunkKDA",
-    "_ConfiguredShortConv",
     "_ContextParallelChunk",
     "_FusedGate",
     "_L2Norm",
     "_MaskRows",
     "_ShortConv",
+    "TritonShortConv",
     "bound_gate",
     "causal_conv1d",
     "causal_conv1d_decode",
@@ -106,12 +107,12 @@ _EXPORTS = {
     "AuxRequest": "attn_gym.sparse.gather_attn",
     "_ChunkGDN": "attn_gym.linear.gdn.ops",
     "_ChunkKDA": "attn_gym.linear.kda.impl.fused",
-    "_ConfiguredShortConv": "attn_gym.linear.short_conv.cute",
     "_ContextParallelChunk": "attn_gym.linear.context_parallel",
     "_FusedGate": "attn_gym.linear._delta_rule.gate",
     "_L2Norm": "attn_gym.linear.kda.fwd.triton.l2norm_fwd",
     "_MaskRows": "attn_gym.linear.kda.masking",
     "_ShortConv": "attn_gym.linear.short_conv.cute",
+    "TritonShortConv": "attn_gym.linear.short_conv.ops",
     "bound_gate": "attn_gym.linear.kda",
     "causal_conv1d": "attn_gym.linear.short_conv",
     "causal_conv1d_decode": "attn_gym.linear.short_conv",
