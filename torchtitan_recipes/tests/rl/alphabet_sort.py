@@ -62,8 +62,10 @@ from torchtitan.rl.trainer.losses import (
     DPPOLoss,
     GRPOLoss,
     IcePopLoss,
+    OnPolicyDistillation,
     ScoreCentering,
 )
+from torchtitan.rl.trainer.teacher import Teacher
 from torchtitan.rl.trainer.trainer import Trainer
 from torchtitan.rl.trainer.training_batch_builder import TrainingBatchBuilder
 from torchtitan.rl.trainer.training_sample_builder import TrainingSampleBuilder
@@ -88,6 +90,48 @@ def rl_grpo_qwen3_0_6b_varlen_checkpoint_test(
     config.trainer.checkpointer.interval = 2
     config.trainer.optim.lr_scheduler.total_steps = 4
     return config
+
+
+def _with_teacher(
+    trainer: Trainer.Config,
+    teacher: Teacher.Config,
+    distillation: OnPolicyDistillation.Config,
+) -> Trainer.Config:
+    loss = trainer.loss
+    return dataclasses.replace(
+        trainer,
+        teacher=teacher,
+        loss=dataclasses.replace(
+            loss, loss_fn=dataclasses.replace(loss.loss_fn, distillation=distillation)
+        ),
+    )
+
+
+def rl_opd_qwen3_0_6b_varlen(*, seq_len: int = 2048) -> Controller.Config:
+    """``rl_grpo_qwen3_0_6b_varlen`` with on-policy distillation from a frozen Qwen3-1.7B
+    teacher on the trainer GPUs (6 GPUs: 4 gen + 2 train)."""
+    config = rl_grpo_qwen3_0_6b_varlen(seq_len=seq_len)
+    teacher_model, _ = build_rl_model_configs(
+        build_model_config,
+        "1.7B",
+        seq_len=seq_len,
+        attn_backend="varlen",
+        trainer_parallelism=config.trainer.parallelism,
+        generator_parallelism=config.generator.parallelism,
+    )
+    config.async_loop.training_batch_builder.training_sample_builder.drop_zero_std_reward_groups = (
+        False
+    )
+    return dataclasses.replace(
+        config,
+        trainer=_with_teacher(
+            config.trainer,
+            Teacher.Config(
+                model=teacher_model, hf_assets_path="./assets/hf/Qwen3-1.7B"
+            ),
+            OnPolicyDistillation.Config(kl_coef=1.0, reward_advantage_coef=0.0),
+        ),
+    )
 
 
 def rl_dppo_qwen3_0_6b_varlen(*, seq_len: int = 2048) -> Controller.Config:
@@ -994,13 +1038,23 @@ def rl_grpo_cp2_fsdp2_gen_tp2() -> Controller.Config:
             )
         ],
     )
-    return _configure_ci(
+    config = _configure_ci(
         config,
         steps=5,
         num_tokens_per_microbatch=2048,
         max_generated_tokens=256,
         use_hf_assets_from_env=True,
     )
+    # Self-distillation: the teacher is the student's initial checkpoint, so step 1's
+    # distillation/reverse_kl/mean is ~0.
+    config.trainer = _with_teacher(
+        config.trainer,
+        Teacher.Config(
+            model=config.trainer.model, hf_assets_path=config.hf_assets_path
+        ),
+        OnPolicyDistillation.Config(kl_coef=1.0, reward_advantage_coef=1.0),
+    )
+    return config
 
 
 def rl_grpo_fsdp2_gen_tp2_compile() -> Controller.Config:

@@ -53,7 +53,7 @@ def build_rl_test_list() -> list[IntegrationTestDefinition]:
         ),
         _rl_test(
             configs=[rl_grpo_cp2_fsdp2_gen_tp2],
-            test_descr="RL GRPO trainer FSDP=2 + Ulysses varlen CP=2 + gen TP=2",
+            test_descr="RL GRPO + self-distillation FSDP=2 + Ulysses CP=2 + gen TP=2",
             test_name="rl_grpo_cp2_fsdp2_gen_tp2",
             ngpu=8,
         ),

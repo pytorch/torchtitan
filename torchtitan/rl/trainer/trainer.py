@@ -19,6 +19,7 @@ from torch.distributed.checkpoint.stateful import Stateful
 from torchstore import RankRole
 
 from torchtitan.components.checkpointer.utils import canonical_fqn
+from torchtitan.components.loss import ChunkedLossWrapper
 from torchtitan.config import Configurable, PrecisionConfig, TORCH_DTYPE_MAP
 from torchtitan.config.validation import validate_model_training_config
 from torchtitan.distributed import utils as dist_utils
@@ -28,6 +29,8 @@ from torchtitan.observability import structured_logger as sl
 from torchtitan.observability.logging import init_logger
 from torchtitan.observability.metrics import compute_training_performance_metrics
 from torchtitan.rl.controller.metrics import combine_microbatch_metrics
+from torchtitan.rl.trainer.losses import PolicyGradientLoss
+from torchtitan.rl.trainer.teacher import DistillationTrainingEngine, Teacher
 from torchtitan.rl.trainer.training_batch_builder import TrainingMicrobatch
 from torchtitan.rl.transport.model_state_dict import (
     ModelStateDictTransport,
@@ -94,6 +97,32 @@ class Trainer(Configurable):
         model: BaseModel.Config
         """Trainer model config, built for ``parallelism``."""
 
+        teacher: Teacher.Config | None = None
+        """Frozen teacher for on-policy distillation; None disables it."""
+
+        def __post_init__(self) -> None:
+            super(Trainer.Config, self).__post_init__()
+            loss = self.loss
+            if isinstance(loss, ChunkedLossWrapper.Config):
+                loss = loss.loss_fn
+            distillation = (
+                loss.distillation
+                if isinstance(loss, PolicyGradientLoss.Config)
+                else None
+            )
+            if (self.teacher is None) != (distillation is None):
+                raise ValueError(
+                    "On-policy distillation needs both trainer.teacher and the policy "
+                    "loss's distillation config: set both or neither."
+                )
+            if self.teacher is not None:
+                self.teacher.validate_student(
+                    self.model,
+                    loss=self.loss,
+                    parallelism=self.parallelism,
+                    training=self.training,
+                )
+
     def __init__(
         self,
         config: Config,
@@ -115,16 +144,24 @@ class Trainer(Configurable):
         sl.log_trace_instant("structured_logger_started")
 
         self.config = config
-        validate_model_training_config(
-            config.model,
-            parallelism=config.parallelism,
-            training=config.training,
-            debug=config.debug,
-            activation_remat=config.activation_remat,
-            max_num_documents=max_num_documents,
-        )
+        # The teacher is built without activation remat (it never runs backward).
+        for model_config, activation_remat in (
+            (config.model, config.activation_remat),
+            *([(config.teacher.model, None)] if config.teacher else []),
+        ):
+            validate_model_training_config(
+                model_config,
+                parallelism=config.parallelism,
+                training=config.training,
+                debug=config.debug,
+                activation_remat=activation_remat,
+                max_num_documents=max_num_documents,
+            )
 
-        self.engine = TrainingEngine(
+        engine_cls = (
+            TrainingEngine if config.teacher is None else DistillationTrainingEngine
+        )
+        self.engine = engine_cls(
             config,
             model_config=config.model,
             precision=precision,
