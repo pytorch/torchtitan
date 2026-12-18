@@ -13,6 +13,7 @@ import pytest
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torch._subclasses.fake_tensor import FakeTensorMode
 
 from torchtitan.distributed.execution_plan import (
     ComponentRole,
@@ -452,3 +453,34 @@ def test_fp8_weight_cache_version_invalidation_and_bounds() -> None:
     q2, s2 = cache.get_or_quantize(w, blockwise=False, transpose_weight=True)
     assert q2.shape == (32, 32) and s2.shape == (32,)
     cache.clear()
+
+
+def test_fp8_linear_custom_op_fake_tensor_and_autograd() -> None:
+    lin = nn.Linear(32, 16, bias=True)
+    fp8 = Fp8Linear(lin, blockwise=False)
+    x = torch.randn(4, 8, 32, requires_grad=True)
+
+    # Zero-GPU FakeTensorMode tracing must succeed without touching data_ptr() or Triton.
+    x_det = x.detach()
+    w_det = fp8.weight.detach()
+    b_det = fp8.bias.detach()
+    with FakeTensorMode() as mode:
+        fx = mode.from_tensor(x_det)
+        fw = mode.from_tensor(w_det)
+        fb = mode.from_tensor(b_det)
+        fy = torch.ops.torchtitan_ep.fp8_linear_fwd(fx, fw, fb, False)
+        assert tuple(fy.shape) == (4, 8, 16)
+
+    # Live forward/backward exact parity on CPU fallback.
+    ref_lin = nn.Linear(32, 16, bias=True)
+    ref_lin.load_state_dict(lin.state_dict())
+    x_ref = x.detach().clone().requires_grad_(True)
+    y_fp8 = fp8(x)
+    y_ref = ref_lin(x_ref)
+    torch.testing.assert_close(y_fp8, y_ref, rtol=1e-5, atol=1e-6)
+    g = torch.randn_like(y_fp8)
+    y_fp8.backward(g)
+    y_ref.backward(g)
+    torch.testing.assert_close(x.grad, x_ref.grad, rtol=1e-5, atol=1e-6)
+    torch.testing.assert_close(fp8.weight.grad, ref_lin.weight.grad, rtol=1e-5, atol=1e-6)
+    torch.testing.assert_close(fp8.bias.grad, ref_lin.bias.grad, rtol=1e-5, atol=1e-6)

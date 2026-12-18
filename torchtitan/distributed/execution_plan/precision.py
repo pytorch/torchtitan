@@ -280,7 +280,8 @@ def _fp8_linear_bwd_fake(
     )
 
 
-def _fp8_linear_setup_context(ctx: Any, inputs: tuple[Any, ...], _output: torch.Tensor) -> None:
+def _fp8_linear_setup_context(ctx: Any, inputs: tuple[Any, ...], output: torch.Tensor) -> None:
+    del output
     x, weight, bias, blockwise = inputs
     ctx.save_for_backward(x, weight)
     ctx.has_bias = bias is not None
