@@ -289,12 +289,23 @@ pub fn verify_and_pack_unified_memory(
     };
     for state in &graph.states {
         let res = &plan.state_residencies[state.id as usize];
+        let is_owner_sparse_table = state.expert_param_bytes == state.param_bytes
+            && state.param_bytes >= 2_000_000_000
+            && res.devices.len() > 1;
         let (tp_n, ep_n) = state_parallel(state.id);
-        let intra_shard = tp_n.saturating_mul(ep_n).max(1);
+        let intra_shard = if is_owner_sparse_table {
+            res.devices.len() as u64
+        } else {
+            tp_n.saturating_mul(ep_n).max(1)
+        };
         let local_param_bytes = state.param_bytes.div_ceil(intra_shard);
         let local_grad_bytes = state.grad_bytes.div_ceil(intra_shard);
         let local_opt_bytes = state.opt_bytes.div_ceil(intra_shard);
-        let shard_n = res.shard_group_size.max(1) as u64;
+        let shard_n = if is_owner_sparse_table {
+            1
+        } else {
+            res.shard_group_size.max(1) as u64
+        };
         let has_split_moe_dense = ep_n > 1
             && state.expert_param_bytes > 0
             && state.expert_param_bytes < state.param_bytes;
@@ -522,6 +533,10 @@ pub fn verify_and_pack_unified_memory(
                 // For Forward/Glue ops, steady_mem_delta_bytes is already tracked in the long-lived
                 // activation interval starting at `pos`; only the excess transient scratch above
                 // steady retention belongs in the scoped per-op dynamic workspace.
+                let act_shard_div = (binding.parallel.tp.max(1) as u64)
+                    .saturating_mul(binding.parallel.sp.max(1) as u64)
+                    .saturating_mul(binding.parallel.cp.max(1) as u64)
+                    .max(1);
                 let raw_ws = lookup_block_probe_ok(
                     oracle,
                     u.archetype_id,
@@ -542,7 +557,7 @@ pub fn verify_and_pack_unified_memory(
                 .unwrap_or_else(|| {
                     u.outputs
                         .iter()
-                        .map(|&vid| graph.values[vid as usize].nbytes)
+                        .map(|&vid| graph.values[vid as usize].nbytes.div_ceil(act_shard_div))
                         .sum::<u64>()
                 });
                 let mut ws_bytes = if arch.is_moe {
@@ -552,7 +567,7 @@ pub fn verify_and_pack_unified_memory(
                 };
                 // Account for terminal loss workspace executed immediately after terminal Forward
                 // units (e.g. FP32 logits upcast + cross-entropy buffer + grad_logits outside
-                // `model.forward()`).
+                // `model.forward()`), sharded by `(tp * sp * cp)`.
                 if is_fwd_like {
                     for &vid in &u.outputs {
                         let v = &graph.values[vid as usize];
@@ -560,20 +575,28 @@ pub fn verify_and_pack_unified_memory(
                             && v.kind == crate::ir::ValueKind::Transient
                             && v.dtype_bytes > 0
                         {
+                            let sharded_nbytes = v.nbytes.div_ceil(act_shard_div);
                             let fp32_bytes =
-                                (v.nbytes / (v.dtype_bytes as u64)).saturating_mul(4);
+                                (sharded_nbytes / (v.dtype_bytes as u64)).saturating_mul(4);
                             ws_bytes =
                                 ws_bytes.saturating_add(align_up(fp32_bytes.saturating_mul(3)));
                         }
                     }
                 }
                 // Account for O(1) active-layer GPU parameter (+ gradient) staging during CPU offload
-                // or ZeRO-3 unshard/reduce-scatter.
+                // or ZeRO-3 unshard/reduce-scatter (skipping owner-routed sparse tables, which never AllGather).
                 if let Some(sid) = u.state_id {
                     let res = &plan.state_residencies[sid as usize];
                     let st = &graph.states[sid as usize];
+                    let is_owner_sparse_table = st.expert_param_bytes == st.param_bytes
+                        && st.param_bytes >= 2_000_000_000
+                        && res.devices.len() > 1;
                     let (tp_n, ep_n) = state_parallel(sid);
-                    let intra_shard = tp_n.saturating_mul(ep_n).max(1);
+                    let intra_shard = if is_owner_sparse_table {
+                        res.devices.len() as u64
+                    } else {
+                        tp_n.saturating_mul(ep_n).max(1)
+                    };
                     let local_param_bytes = st.param_bytes.div_ceil(intra_shard);
                     let local_grad_bytes = st.grad_bytes.div_ceil(intra_shard);
                     let is_bwd = matches!(
@@ -583,7 +606,10 @@ pub fn verify_and_pack_unified_memory(
                             | crate::ir::ExecUnitKind::BackwardCombined
                     );
                     let prefetch_slots = 1u64.saturating_add(res.prefetch_distance.min(2) as u64);
-                    if res.cpu_offload {
+                    if is_owner_sparse_table {
+                        // Owner-routed sparse lookup tables keep 1/W local rows permanently and
+                        // exchange only active token IDs via All-to-All (zero full-table AllGather).
+                    } else if res.cpu_offload {
                         ws_bytes = ws_bytes.saturating_add(
                             align_up(local_param_bytes).saturating_mul(prefetch_slots),
                         );

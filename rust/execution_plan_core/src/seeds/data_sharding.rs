@@ -186,10 +186,20 @@ impl SeedGenerator for HsdpCpHybridSeed {
                 }
             }
         }
-        for cp in [2u32, 4u32] {
+        for cp in [2u32, 4u32, 8u32, 16u32, 32u32, 64u32] {
             if w >= cp && w % cp == 0 {
                 let dp_shard = w / cp;
-                if let Some(p) = build_data_parallel_plan(
+                // Under FSDP + CP, all `w` ranks share the same weights and shard parameters
+                // across the full `w`-GPU world while sharding activations across `cp`.
+                let patch_full_fsdp = |p: &mut PlanState| {
+                    for s in &mut p.state_residencies {
+                        if s.devices.len() as u32 == w {
+                            s.shard_group_size = w;
+                            s.shard_axes = vec!["dp_shard".to_string(), "cp".to_string()];
+                        }
+                    }
+                };
+                if let Some(mut p) = build_data_parallel_plan(
                     &format!("fsdp_cp{cp}"),
                     graph,
                     topology,
@@ -198,6 +208,33 @@ impl SeedGenerator for HsdpCpHybridSeed {
                     false,
                     ValueLifecycle::Keep,
                 ) {
+                    patch_full_fsdp(&mut p);
+                    out.push(p);
+                }
+                if let Some(mut p) = build_data_parallel_plan(
+                    &format!("fsdp_cp{cp}_remat"),
+                    graph,
+                    topology,
+                    BlockParallelSpec::new(dp_shard, 1, 1, 1, cp, 1),
+                    true,
+                    false,
+                    ValueLifecycle::Recompute,
+                ) {
+                    patch_full_fsdp(&mut p);
+                    out.push(p);
+                }
+                if let Some(mut p) = build_data_parallel_plan(
+                    &format!("fsdp_cp{cp}_attn_remat"),
+                    graph,
+                    topology,
+                    BlockParallelSpec::new(dp_shard, 1, 1, 1, cp, 1),
+                    true,
+                    false,
+                    ValueLifecycle::SelectiveRemat {
+                        mode: "attn_only".to_string(),
+                    },
+                ) {
+                    patch_full_fsdp(&mut p);
                     out.push(p);
                 }
             }

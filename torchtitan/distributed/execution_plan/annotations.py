@@ -437,7 +437,7 @@ class ComponentMatcherRegistry:
         for rel_fqn, submod in module.named_modules():
             full_fqn = f"{base_fqn}.{rel_fqn}".strip(".") if rel_fqn else base_fqn
             spec = self.resolve(full_fqn, submod, root_model=root_model)
-            if spec is not None and spec.is_moe_experts:
+            if spec is not None and (spec.is_moe_experts or spec.role == ComponentRole.SPARSE_TABLE):
                 direct_3d = [
                     p
                     for _, p in submod.named_parameters(recurse=False)
