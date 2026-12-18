@@ -73,6 +73,7 @@ References
 """
 
 import hashlib
+import inspect
 import operator
 from collections.abc import Iterator, MutableMapping
 from dataclasses import dataclass, field
@@ -743,7 +744,16 @@ def _capture_via_atomic_dispatch(
 
             fake_kwargs = dict(kwargs)
             if hasattr(model, "config") and "use_cache" not in fake_kwargs:
-                fake_kwargs["use_cache"] = False
+                try:
+                    sig = inspect.signature(model.forward)
+                    accepts_use_cache = "use_cache" in sig.parameters or any(
+                        p.kind == inspect.Parameter.VAR_KEYWORD
+                        for p in sig.parameters.values()
+                    )
+                except (TypeError, ValueError):
+                    accepts_use_cache = False
+                if accepts_use_cache:
+                    fake_kwargs["use_cache"] = False
 
             with tracer, torch.enable_grad():
                 out = model(*fake_args_list, **fake_kwargs)
