@@ -38,10 +38,12 @@ Example
 
 from collections.abc import Callable
 from dataclasses import dataclass
+import time
 from typing import Any
 
 import torch
 import torch.nn as nn
+from torch.profiler import ProfilerActivity, profile
 
 from torchtitan.distributed.execution_plan.capture import OptimizerSpec
 from torchtitan.distributed.execution_plan.compiler.hotspot_report import (
@@ -125,6 +127,35 @@ class BatchAdapter:
             return in_chunks, tgt_chunks
 
         raise TypeError(f"Unsupported batch type {type(batch)} for BatchAdapter.")
+
+
+@dataclass(frozen=True, slots=True)
+class StepProfileSummary:
+    """Empirical CUPTI single-step GPU compute vs. exposed communication breakdown."""
+
+    wall_ms: float
+    pure_comp_pct: float
+    comm_total_pct: float
+    exposed_comm_pct: float
+    comp_excl_comm_pct: float
+    idle_pct: float
+
+
+def _merge_time_intervals(intervals: list[tuple[float, float]]) -> float:
+    if not intervals:
+        return 0.0
+    intervals.sort()
+    cur_s, cur_e = intervals[0]
+    total = 0.0
+    for s, e in intervals[1:]:
+        if s <= cur_e:
+            if e > cur_e:
+                cur_e = e
+        else:
+            total += cur_e - cur_s
+            cur_s, cur_e = s, e
+    total += cur_e - cur_s
+    return total
 
 
 @dataclass(slots=True)
@@ -334,6 +365,81 @@ class ExecutionPlanEngineBridge:
         return build_optimization_report(
             self.planned,
             kernel_benchmarks=self.planned.kernel_benchmarks,
+        )
+
+    def profile_step(
+        self,
+        batch: Any,
+        *,
+        num_microbatches: int | None = None,
+        loss_fn: Callable[[torch.Tensor, Any], torch.Tensor] | None = None,
+        optimizer: torch.optim.Optimizer | None = None,
+        enable_cuda_graphs: bool = False,
+    ) -> StepProfileSummary:
+        """Profile one step with CUPTI and report pure compute vs. exposed comm time."""
+        if self.planned.runtime is None:
+            raise RuntimeError("ExecutionPlanEngineBridge has no live runtime (plan_only mode).")
+        dev = self.planned.runtime.materialized.device
+        if dev.type != "cuda":
+            t0 = time.perf_counter()
+            self.train_step(
+                batch,
+                num_microbatches=num_microbatches,
+                loss_fn=loss_fn,
+                optimizer=optimizer,
+                enable_cuda_graphs=enable_cuda_graphs,
+            )
+            return StepProfileSummary(
+                wall_ms=(time.perf_counter() - t0) * 1e3,
+                pure_comp_pct=100.0,
+                comm_total_pct=0.0,
+                exposed_comm_pct=0.0,
+                comp_excl_comm_pct=100.0,
+                idle_pct=0.0,
+            )
+        torch.cuda.synchronize(dev)
+        t0 = time.perf_counter()
+        with profile(activities=[ProfilerActivity.CUDA]) as prof:
+            self.train_step(
+                batch,
+                num_microbatches=num_microbatches,
+                loss_fn=loss_fn,
+                optimizer=optimizer,
+                enable_cuda_graphs=enable_cuda_graphs,
+            )
+            torch.cuda.synchronize(dev)
+        wall_us = max(1.0, (time.perf_counter() - t0) * 1e6)
+        comp_iv: list[tuple[float, float]] = []
+        comm_iv: list[tuple[float, float]] = []
+        all_iv: list[tuple[float, float]] = []
+        for ev in prof.events():
+            if getattr(ev, "device_type", None) != torch.autograd.DeviceType.CUDA:
+                continue
+            tr = getattr(ev, "time_range", None)
+            if tr is None or tr.end <= tr.start:
+                continue
+            iv = (float(tr.start), float(tr.end))
+            name = (ev.name or "").lower()
+            all_iv.append(iv)
+            if any(
+                tok in name
+                for tok in ("nccl", "allreduce", "allgather", "reducescatter", "alltoall", "sendrecv")
+            ):
+                comm_iv.append(iv)
+            else:
+                comp_iv.append(iv)
+        comp_us = _merge_time_intervals(comp_iv)
+        comm_us = _merge_time_intervals(comm_iv)
+        busy_us = _merge_time_intervals(all_iv)
+        exposed_comm_us = max(0.0, busy_us - comp_us)
+        non_comm_wall_us = max(1.0, wall_us - exposed_comm_us)
+        return StepProfileSummary(
+            wall_ms=round(wall_us / 1e3, 2),
+            pure_comp_pct=round(100.0 * comp_us / wall_us, 2),
+            comm_total_pct=round(100.0 * comm_us / wall_us, 2),
+            exposed_comm_pct=round(100.0 * exposed_comm_us / wall_us, 2),
+            comp_excl_comm_pct=round(100.0 * comp_us / non_comm_wall_us, 2),
+            idle_pct=round(100.0 * max(0.0, wall_us - busy_us) / wall_us, 2),
         )
 
     def close(self) -> None:

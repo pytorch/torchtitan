@@ -287,20 +287,39 @@ def _build_comm_callable(
             return _run_p2p_only
         return lambda: buf.clone()
 
-    if comm_kind == "P2pSendRecv" and peer_rank is not None:
+    if comm_kind == "P2pSendRecv":
         recv_buf = torch.empty(nelems, dtype=torch.bfloat16, device=ctx.device)
+        ws_grp = dist.get_world_size(group)
+        if ws_grp > 2:
+            # Multi-rank ring P2P (ZigZag Ring Attention / multi-node pipeline ring).
+            grp_ranks = dist.get_process_group_ranks(group)
+            my_pos = dist.get_rank(group)
+            send_dst = grp_ranks[(my_pos + 1) % ws_grp]
+            recv_src = grp_ranks[(my_pos - 1 + ws_grp) % ws_grp]
 
-        def _run_p2p() -> None:
-            works = dist.batch_isend_irecv(
-                [
-                    dist.P2POp(dist.isend, buf, peer_rank),
-                    dist.P2POp(dist.irecv, recv_buf, peer_rank),
-                ]
-            )
-            for w in works:
-                w.wait()
+            def _run_ring_p2p() -> None:
+                works = dist.batch_isend_irecv(
+                    [
+                        dist.P2POp(dist.isend, buf, send_dst, group=group),
+                        dist.P2POp(dist.irecv, recv_buf, recv_src, group=group),
+                    ]
+                )
+                for w in works:
+                    w.wait()
 
-        return _run_p2p
+            return _run_ring_p2p
+        if peer_rank is not None:
+            def _run_p2p() -> None:
+                works = dist.batch_isend_irecv(
+                    [
+                        dist.P2POp(dist.isend, buf, peer_rank),
+                        dist.P2POp(dist.irecv, recv_buf, peer_rank),
+                    ]
+                )
+                for w in works:
+                    w.wait()
+
+            return _run_p2p
 
     if comm_kind == "AllToAll":
         return _build_variable_all_to_all_callable(

@@ -82,6 +82,30 @@ class HotspotEntry:
 
 
 @dataclass(frozen=True, slots=True)
+class CommProbeEntry:
+    """One empirical intra-node or multi-node collective/P2P probe from ``OracleTable``."""
+
+    comm_kind: str
+    domain_id: int
+    group_size: int
+    nbytes: int
+    mean_us: float
+    algbw_gbs: float
+
+
+@dataclass(frozen=True, slots=True)
+class CoRunEntry:
+    """One empirical compute-communication co-execution interference measurement."""
+
+    comm_kind: str
+    domain_id: int
+    group_size: int
+    phase: str
+    compute_slowdown: float
+    comm_slowdown: float
+
+
+@dataclass(frozen=True, slots=True)
 class OptimizationReport:
     """Structured Stage-1 diagnostic report guiding optional Stage-2 manual kernel work."""
 
@@ -96,6 +120,8 @@ class OptimizationReport:
     precision_report: PrecisionPolicyReport | None = None
     selected_num_microbatches: int | None = None
     selected_microbatch_size: int | None = None
+    comm_probes: tuple[CommProbeEntry, ...] = ()
+    corun_interference: tuple[CoRunEntry, ...] = ()
 
     def format_text(self, *, top_k: int = 8) -> str:
         """Render a concise plain-text report suitable for terminals and logs."""
@@ -148,6 +174,23 @@ class OptimizationReport:
                 f"backend={h.active_kernel_backend}, {h.parallel_summary}, remat={h.remat_mode}) "
                 f"-> @register_kernel({h.recommended_override_target})"
             )
+        if self.comm_probes:
+            lines.append("  Empirical Cluster Communication Probes (MeasurementOracle):")
+            for cp in self.comm_probes[:16]:
+                dom_label = "cross-node" if cp.domain_id == 0 else f"domain{cp.domain_id}"
+                lines.append(
+                    f"    {cp.comm_kind:13s} ({dom_label}, g={cp.group_size:2d}, "
+                    f"{cp.nbytes / 1e6:7.2f} MB): {cp.mean_us / 1e3:7.3f} ms | "
+                    f"algbw={cp.algbw_gbs:6.2f} GB/s"
+                )
+        if self.corun_interference:
+            lines.append("  Empirical Compute-Comm Co-Run Interference:")
+            for cr in self.corun_interference[:8]:
+                dom_label = "cross-node" if cr.domain_id == 0 else f"domain{cr.domain_id}"
+                lines.append(
+                    f"    {cr.comm_kind:13s} ({dom_label}, g={cr.group_size:2d}, {cr.phase}): "
+                    f"comp_slowdown={cr.compute_slowdown:.3f}x, comm_slowdown={cr.comm_slowdown:.3f}x"
+                )
         return "\n".join(lines)
 
 
@@ -323,6 +366,42 @@ def build_optimization_report(
             )
         )
 
+    comm_probes: list[CommProbeEntry] = []
+    corun_entries: list[CoRunEntry] = []
+    for rec in oracle_records:
+        raw_key = rec.key
+        if not isinstance(raw_key, dict):
+            continue
+        ct = raw_key.get("CommTransfer")
+        if isinstance(ct, dict):
+            mean_us = float(getattr(rec.latency, "mean_us", 0.0))
+            nbytes = int(ct.get("nbytes_bucket", 0))
+            if mean_us > 0.0 and nbytes > 0:
+                algbw = (float(nbytes) / (mean_us * 1e-6)) / 1e9
+                comm_probes.append(
+                    CommProbeEntry(
+                        comm_kind=str(ct.get("comm_kind", "?")),
+                        domain_id=int(ct.get("domain_id", 0)),
+                        group_size=int(ct.get("group_size", 1)),
+                        nbytes=nbytes,
+                        mean_us=mean_us,
+                        algbw_gbs=round(algbw, 2),
+                    )
+                )
+        cr = raw_key.get("CoRunInterference")
+        if isinstance(cr, dict):
+            corun_entries.append(
+                CoRunEntry(
+                    comm_kind=str(cr.get("comm_kind", "?")),
+                    domain_id=int(cr.get("domain_id", 0)),
+                    group_size=int(cr.get("group_size", 1)),
+                    phase=str(cr.get("phase", "?")),
+                    compute_slowdown=float(getattr(rec, "compute_slowdown", 1.0)),
+                    comm_slowdown=float(getattr(rec, "comm_slowdown", 1.0)),
+                )
+            )
+    comm_probes.sort(key=lambda e: (e.domain_id, -e.group_size, -e.nbytes, e.comm_kind))
+
     return OptimizationReport(
         winner_seed=str(plan.get("seed_name", "unknown")),
         expected_step_us=expected_step_us,
@@ -335,4 +414,6 @@ def build_optimization_report(
         precision_report=getattr(planned, "precision_report", None),
         selected_num_microbatches=getattr(planned, "selected_num_microbatches", None),
         selected_microbatch_size=getattr(planned, "selected_microbatch_size", None),
+        comm_probes=tuple(comm_probes),
+        corun_interference=tuple(corun_entries),
     )
