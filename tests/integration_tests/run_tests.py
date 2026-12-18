@@ -485,21 +485,14 @@ def run_tests(
         # physical GPUs. Fake PG tests consume one physical GPU while retaining
         # test_flavor.ngpu as the simulated world size.
         pool = GPUPool(args.ngpu)
-        # Submit largest-first so the very first wave packs efficiently and
-        # avoids head-of-line blocking by an oversized test arriving late.
-        # NOTE: this only deterministically orders the *first* batch; once
-        # workers start finishing at different times, subsequent acquisition
-        # order is driven by completion times, not by ``ngpu``.
+        # Acquire GPUs in the main thread, largest test first, and submit a
+        # test only once it holds its GPUs, so no worker blocks on the pool.
+        # Strict order leaves no GPU idle while every ngpu is a power of two
+        # dividing the pool: all running tests are at least as large as the
+        # waiting one, so it waits only when no GPU is free.
         scheduled = sorted(runnable, key=lambda t: -physical_ngpu(t))
-        # Worst case: every test wants 1 GPU and runs in parallel.
-        max_workers = max(1, min(len(scheduled), args.ngpu))
 
-        def _runner(test_flavor: IntegrationTestDefinition) -> None:
-            gpus = pool.acquire(physical_ngpu(test_flavor))
-            logger.info(
-                f"[parallel] {test_flavor.test_name}: acquired GPUs {gpus} "
-                f"(ngpu={test_flavor.ngpu})"
-            )
+        def _runner(test_flavor: IntegrationTestDefinition, gpus: list[int]) -> None:
             try:
                 run_single_test(
                     test_flavor,
@@ -515,10 +508,16 @@ def run_tests(
                 pool.release(gpus)
                 logger.info(f"[parallel] {test_flavor.test_name}: released GPUs {gpus}")
 
-        with ThreadPoolExecutor(max_workers=max_workers) as ex:
-            futures: dict[Future, IntegrationTestDefinition] = {
-                ex.submit(_runner, t): t for t in scheduled
-            }
+        # Each running test holds at least one GPU, so ngpu workers suffice.
+        with ThreadPoolExecutor(max_workers=args.ngpu) as ex:
+            futures: dict[Future, IntegrationTestDefinition] = {}
+            for test_flavor in scheduled:
+                gpus = pool.acquire(physical_ngpu(test_flavor))
+                logger.info(
+                    f"[parallel] {test_flavor.test_name}: acquired GPUs {gpus} "
+                    f"(ngpu={test_flavor.ngpu})"
+                )
+                futures[ex.submit(_runner, test_flavor, gpus)] = test_flavor
             for fut in futures:
                 test_flavor = futures[fut]
                 try:
