@@ -150,6 +150,7 @@ class VerifiersRolloutWorker(BaseRolloutWorker):
         tokenizer_config: HuggingFaceTokenizer.Config,
         renderer_config: RendererConfig,
         hf_assets_path: str,
+        max_context_length: int,
         vision_processor_config: VisionProcessor.Config | None = None,
     ) -> None:
         """Start the local servers this worker's episodes use:
@@ -190,7 +191,7 @@ class VerifiersRolloutWorker(BaseRolloutWorker):
 
         # Verifiers' train client runs in this process, so it calls this server on the loopback
         # address.
-        await self._generation_server.start()
+        await self._generation_server.start(max_context_length=max_context_length)
         await self._serving.enter_async_context(self._verifiers_env.serving())
         self._train_client_config = vf.TrainClientConfig(
             base_url=self._generation_server.base_url,
@@ -476,12 +477,12 @@ class VerifiersRolloutWorker(BaseRolloutWorker):
         ERROR_TIMEOUT              missed a deadline after the policy's first answer (agent, finalize, scoring)
         ERROR_UNKNOWN              was truncated for a reason not mapped here, e.g. the RLM harness's
                                    `compaction_failed`
-        FIRST_PROMPT_TOO_LONG      got a 400 on its first model call (the prompt reached `max_rollout_tokens`)
+        FIRST_PROMPT_TOO_LONG      got a 400 on its first model call (the prompt reached the context length)
         TRUNCATED_LENGTH           ended after a completion hit `max_tokens`, or used up a Verifiers token
                                    budget (`max_input_tokens`, `max_output_tokens`, `max_total_tokens`,
                                    `max_turn_tokens`)
         TRUNCATED_MAX_TURNS        hit max_turns
-        TRUNCATED_PROMPT_TOO_LONG  ended on a 400 on a later model call (the prompt reached `max_rollout_tokens`)
+        TRUNCATED_PROMPT_TOO_LONG  ended on a 400 on a later model call (the prompt reached the context length)
         """
         # Check `is not None`: an empty drop reason ("") still means the grader dropped it.
         if trace.dropped is not None:

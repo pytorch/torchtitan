@@ -234,8 +234,8 @@ class RolloutStatus(StrEnum):
     wrong guess can't train."""
 
     FIRST_PROMPT_TOO_LONG = "first_prompt_too_long"
-    """The first prompt alone reached `max_rollout_tokens`, so the policy never answered. A data
-    problem."""
+    """The first prompt alone reached the generator's context length, so the policy never
+    answered. A data problem."""
 
     ONGOING = "ongoing"
     """Still running."""
@@ -248,8 +248,8 @@ class RolloutStatus(StrEnum):
     """The turn limit was reached."""
 
     TRUNCATED_PROMPT_TOO_LONG = "truncated_prompt_too_long"
-    """A later prompt reached `max_rollout_tokens`, e.g. after a long tool result: it leaves no
-    room for one output token."""
+    """A later prompt reached the generator's context length, e.g. after a long tool result: it
+    leaves no room for one output token."""
 
     def is_truncated(self) -> bool:
         return self in (

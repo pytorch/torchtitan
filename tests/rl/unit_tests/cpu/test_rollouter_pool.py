@@ -87,6 +87,7 @@ def test_rollout_worker_actor_inits_its_logger_and_builds_its_worker_at_setup(
             tokenizer_config=_NO_OP_CONFIG,
             renderer_config=_NO_OP_CONFIG,
             hf_assets_path="",
+            max_context_length=4096,
         )
         assert actor._worker is worker
         worker._event_loop_lag.close()
@@ -151,6 +152,7 @@ def test_rollout_worker_reports_its_metrics() -> None:
             tokenizer_config=_NO_OP_CONFIG,
             renderer_config=_NO_OP_CONFIG,
             hf_assets_path="",
+            max_context_length=4096,
         )
         # Setup moved the objects built so far out of garbage collection.
         assert gc.get_freeze_count() > freeze_count_before_setup
@@ -274,6 +276,7 @@ async def _setup(
         tokenizer_config="tokenizer_config",
         renderer_config="renderer_config",
         hf_assets_path="hf_assets_path",
+        max_context_length=4096,
     )
     return worker_mesh
 
@@ -296,6 +299,7 @@ def test_setup_spawns_worker_pool_on_controller_host(monkeypatch) -> None:
             tokenizer_config="tokenizer_config",
             renderer_config="renderer_config",
             hf_assets_path="hf_assets_path",
+            max_context_length=4096,
         )
 
         assert host.spawn_kwargs == {"per_host": {"cpus": 3}}
@@ -313,6 +317,7 @@ def test_setup_spawns_worker_pool_on_controller_host(monkeypatch) -> None:
                 "tokenizer_config": "tokenizer_config",
                 "renderer_config": "renderer_config",
                 "hf_assets_path": "hf_assets_path",
+                "max_context_length": 4096,
                 "vision_processor_config": None,
             }
         ]
