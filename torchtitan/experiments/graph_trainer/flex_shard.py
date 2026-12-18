@@ -8,7 +8,7 @@
 
 import functools
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import partial
 from typing import TYPE_CHECKING
 
@@ -18,7 +18,9 @@ import torch.distributed as dist
 from flex_shard import (
     BucketSpec,
     flex_shard,
+    get_placements,
     MixedPrecisionPolicy,
+    PlacementFn,
     set_state_dict_global_layouts,
 )
 from flex_shard.custom_placements import Shard
@@ -144,6 +146,9 @@ class GraphTrainerFlexShardConfig(FlexShardConfig):
     It uses GraphTrainer's manual scheduling buckets and supports EP and PP.
     Initialization and clipping are inherited from ``FlexShardConfig``.
     """
+
+    # Hashed per parameter through the placement signature, not the config repr.
+    placement_fn: PlacementFn | None = field(default=None, repr=False)
 
     def validate_model(
         self,
@@ -282,7 +287,9 @@ class GraphTrainerFlexShardConfig(FlexShardConfig):
             param_dtype=TORCH_DTYPE_MAP[precision.param_dtype],
             reduce_dtype=TORCH_DTYPE_MAP[precision.reduce_dtype],
         )
-        placement_fn = partial(_shard_placements_fn, shard_placements)
+        placement_fn = self.placement_fn or partial(
+            _shard_placements_fn, shard_placements
+        )
         *module_buckets, final_bucket = get_default_transformer_block_buckets(
             len(model.config.layers),
             moe_layer_ids=frozenset(
@@ -345,6 +352,9 @@ class FlexShardStrategy(FsdpGraphStrategy):
             model, parallelism_context=parallelism_context, precision=precision
         )
         return model
+
+    def parameter_placements(self, parameter):
+        return get_placements(parameter)
 
     @property
     def deduplicate_unshards_pass(self):

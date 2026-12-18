@@ -83,6 +83,7 @@ def _get_default_save_ops() -> set:
         torch._higher_order_ops.flex_attention,
         torch.ops.aten.linear.default,
         torch.ops.aten.mm.dtype,
+        torch.ops.aten._scaled_mm_v2.default,  # MXFP8 GEMMs
         torch.ops.aten.topk.default,
         (torch._higher_order_ops, "inductor_compiled_code"),
         (torch.ops, "torch_attn._varlen_attn.default"),
