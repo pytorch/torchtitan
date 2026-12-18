@@ -1507,6 +1507,7 @@ pub fn simulate_flow_timeline(
                     });
                 dur_us += 2.0 * cp_us;
             }
+            let mut ep_comm_info: Option<(f64, u64, Vec<DeviceId>, bool)> = None;
             if binding.parallel.ep > 1 {
                 let arch = &graph.archetypes[unit.archetype_id as usize];
                 let ep_bytes = act_bytes.saturating_mul(arch.top_k.max(1) as u64);
@@ -1547,12 +1548,18 @@ pub fn simulate_flow_timeline(
                 // large payloads overlap dispatch(c1)/combine(c0) with local expert compute;
                 // latency-bound small payloads run single-chunk dispatch + combine sequentially.
                 const TWO_CHUNK_MIN_EP_BYTES: u64 = 16 * 1024 * 1024;
-                if ep_bytes >= TWO_CHUNK_MIN_EP_BYTES && ep_us >= 200.0 {
-                    let exposed_ep_us = ep_us + (ep_us - 0.5 * dur_us).max(0.0);
-                    dur_us += exposed_ep_us;
+                let exposed_ep_us = if ep_bytes >= TWO_CHUNK_MIN_EP_BYTES && ep_us >= 200.0 {
+                    ep_us + (ep_us - 0.5 * dur_us).max(0.0)
                 } else {
-                    dur_us += 2.0 * ep_us;
-                }
+                    2.0 * ep_us
+                };
+                dur_us += exposed_ep_us;
+                ep_comm_info = Some((
+                    exposed_ep_us,
+                    ep_bytes,
+                    ep_devs.to_vec(),
+                    ep_len >= binding.devices.len(),
+                ));
             }
 
             // Apply empirical joint MoE skew ratio when replaying a real step snapshot.
@@ -1598,7 +1605,41 @@ pub fn simulate_flow_timeline(
                     }
                 }
             }
-            let compute_end = compute_start + dur_us;
+            let mut compute_end = compute_start + dur_us;
+            if let Some((ep_comm_us, ep_bytes, ep_devs, ep_shares_default_comm)) = ep_comm_info {
+                if ep_comm_us > 0.0 {
+                    let ep_links = topology
+                        .collective_links(&ep_devs, CollectiveAlgorithm::TwoDimHierAllToAll);
+                    let mut ep_start = compute_start;
+                    if ep_shares_default_comm {
+                        // Matches `ep.py` + `materialize.py`: pure EP (`ep == stage_size`) shares
+                        // `channel="default"` (slot 3) with FSDP AllGather/ReduceScatter.
+                        for &d in &binding.devices {
+                            ep_start = ep_start.max(*engine_free.get(&(d, 3)).unwrap_or(&0.0));
+                        }
+                    }
+                    let (_es, ee) = schedule_on_links(
+                        topology,
+                        &ep_links,
+                        ep_bytes.saturating_mul(2),
+                        ep_start,
+                        Some(ep_comm_us),
+                        &mut rng,
+                        &mut link_flows,
+                        &mut congested_links,
+                    );
+                    if ep_shares_default_comm {
+                        for &d in &binding.devices {
+                            let prev = *engine_free.get(&(d, 3)).unwrap_or(&0.0);
+                            engine_free.insert((d, 3), prev.max(ee));
+                        }
+                    }
+                    if ee > compute_end {
+                        exposed_comm_us += ee - compute_end;
+                        compute_end = ee;
+                    }
+                }
+            }
             for &d in &binding.devices {
                 engine_free.insert((d, 0), compute_end);
                 per_device_compute_us[d as usize] += dur_us;
