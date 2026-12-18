@@ -205,6 +205,24 @@ class StorageShardingConfig(ABC):
         return order
 
     @staticmethod
+    def _declared_param_layouts(
+        modules: list[torch.nn.Module],
+    ) -> dict[torch.nn.Parameter, SpmdType]:
+        """Return each parameter of ``modules`` that has a declared SPMD layout,
+        with that layout."""
+        from torchtitan.models.base.module import Module
+
+        layouts = {}
+        for unit_module in modules:
+            for module in unit_module.modules():
+                if not isinstance(module, Module) or module._sharding_config is None:
+                    continue
+                state_shardings = module._sharding_config.state_shardings
+                for name, param in module.named_parameters(recurse=False):
+                    layouts[param] = state_shardings[name]
+        return layouts
+
+    @staticmethod
     def _expert_param_layouts(
         modules: list[torch.nn.Module],
     ) -> dict[torch.nn.Parameter, SpmdType]:
@@ -215,18 +233,14 @@ class StorageShardingConfig(ABC):
         (``resolve_sparse_fsdp_mesh``), and the other parameters over ``dp_mesh``.
         """
         from torchtitan.distributed.parallelism_context import MeshAxisName
-        from torchtitan.models.base.module import Module
 
-        layouts = {}
-        for unit_module in modules:
-            for module in unit_module.modules():
-                if not isinstance(module, Module) or module._sharding_config is None:
-                    continue
-                state_shardings = module._sharding_config.state_shardings
-                for name, param in module.named_parameters(recurse=False):
-                    if MeshAxisName.EP in state_shardings[name].local_type:
-                        layouts[param] = state_shardings[name]
-        return layouts
+        return {
+            param: layout
+            for param, layout in StorageShardingConfig._declared_param_layouts(
+                modules
+            ).items()
+            if MeshAxisName.EP in layout.local_type
+        }
 
     @staticmethod
     def _clip_grads_with_mesh_norms_(
