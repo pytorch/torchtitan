@@ -167,28 +167,6 @@ def deepseek_v3_debugmodel_fsdp8_ep8() -> Trainer.Config:
     return _configure_fsdp_numerics(config)
 
 
-def deepseek_v3_debugmodel_fsdp2_tp2_cp2_ep8() -> Trainer.Config:
-    config = deepseek_v3_debugmodel(
-        attn_backend="flex",
-        seq_len=512,
-        parallelism=ParallelismConfig(expert_parallel_degree=8),
-    )
-    config.parallelism.data_parallel_shard_degree = 2
-    config.parallelism.tensor_parallel_degree = 2
-    config.parallelism.context_parallel_degree = 2
-    config.training.num_tokens_per_microbatch_per_dp_rank = 512
-    config.training.steps = 10
-    config.training.disable_accelerator_graphs = True
-    return apply_transforms(
-        config,
-        [
-            ContextParallelTransform(
-                inner_attention_map={MLAAttention: AllGatherKVMLAFlexAttention}
-            )
-        ],
-    )
-
-
 def deepseek_v3_debugmodel_fsdp2_cp2_pp2_ep4() -> Trainer.Config:
     config = deepseek_v3_debugmodel(
         attn_backend="flex",
@@ -492,15 +470,6 @@ def kimi_k2_5_debugmodel_muon_fsdp8_ep8() -> Trainer.Config:
     return config
 
 
-def kimi_k2_5_debugmodel_seed_checkpoint() -> Trainer.Config:
-    """Use the same Kimi model with an optimizer safe for unsharded setup."""
-    config = kimi_k2_5_debugmodel_muon_fsdp8_ep8()
-    config.optim.optimizer = OptimizersContainer.Config(
-        optimizers=[AdamW.Config(pattern=r".*", fused=False)]
-    )
-    return config
-
-
 def muse_glimmer_debugmodel_fsdp8() -> Trainer.Config:
     from torchtitan_recipes.tests.models.muse_glimmer import muse_glimmer_debugmodel
 
@@ -508,33 +477,6 @@ def muse_glimmer_debugmodel_fsdp8() -> Trainer.Config:
     config.model.local_compile.regions = []
     config.dataloader.max_num_documents = None
     return _configure_fsdp_numerics(config)
-
-
-def muse_glimmer_debugmodel_fsdp2_tp2_cp2() -> Trainer.Config:
-    from torchtitan_recipes.tests.models.muse_glimmer import muse_glimmer_debugmodel
-
-    config = muse_glimmer_debugmodel(attn_backend="flex", seq_len=512)
-    config.parallelism.data_parallel_shard_degree = 2
-    config.parallelism.tensor_parallel_degree = 2
-    config.parallelism.context_parallel_degree = 2
-    config.training.num_tokens_per_microbatch_per_dp_rank = (
-        config.model.max_context_length
-    )
-    config.training.steps = 10
-    config.training.disable_accelerator_graphs = True
-    return apply_transforms(
-        config,
-        [
-            ContextParallelTransform(
-                inner_attention_map={
-                    FlexInnerAttention: AllGatherKVFlexInnerAttention,
-                    SlidingWindowFlexInnerAttention: (
-                        AllGatherKVSlidingWindowFlexInnerAttention
-                    ),
-                }
-            )
-        ],
-    )
 
 
 def muse_glimmer_debugmodel_mm_fsdp2_tp2() -> Trainer.Config:
