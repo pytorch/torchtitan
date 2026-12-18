@@ -343,6 +343,51 @@ class TorchCheckpointingManagerTest(unittest.TestCase):
                 loader.close()
             torch.testing.assert_close(restored.weight, saved.weight)
 
+    def _build_real_manager(self, manager_class, folder: str):
+        return manager_class.Config(
+            folder=folder,
+            interval=1,
+            keep_latest_k=0,
+            last_save_model_only=False,
+            initial_load_model_only=False,
+        ).build(
+            model_parts=[nn.Linear(2, 2)],
+            optimizers=_Stateful("optimizer"),
+            lr_schedulers=_Stateful("scheduler"),
+            ema=None,
+            extra_states={"train_state": _Stateful("train")},
+            sd_adapter=None,
+        )
+
+    def test_load_raises_on_the_other_managers_checkpoints(self) -> None:
+        for writer_class, reader_class in (
+            (CheckpointManager, TorchCheckpointingManager),
+            (TorchCheckpointingManager, CheckpointManager),
+        ):
+            with (
+                self.subTest(writer=writer_class.__name__),
+                tempfile.TemporaryDirectory() as folder,
+            ):
+                writer = self._build_real_manager(writer_class, folder)
+                writer.save(curr_step=2)
+                writer.close()
+                step_2_files = sorted(os.listdir(os.path.join(folder, "step-2")))
+                expected_error = rf"step-2 \(.*: {writer_class.__name__}\)"
+
+                reader = self._build_real_manager(reader_class, folder)
+                with self.assertRaisesRegex(ValueError, expected_error):
+                    reader.load()
+
+                # A folder that also holds the reader's own checkpoint is refused too.
+                reader.save(curr_step=1)
+                with self.assertRaisesRegex(ValueError, expected_error):
+                    reader.load()
+                reader.close()
+
+                self.assertEqual(
+                    step_2_files, sorted(os.listdir(os.path.join(folder, "step-2")))
+                )
+
     def _memory_bucket(self) -> str:
         memory_fs = fsspec.filesystem("memory")
         bucket = f"/bucket-{uuid.uuid4().hex}"
