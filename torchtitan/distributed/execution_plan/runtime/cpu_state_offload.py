@@ -186,10 +186,22 @@ class CpuStateOffloadManager:
         self.slots: dict[int, OffloadedStateSlot] = {}
         self._pinned_bytes: int = 0
         self._pin_budget_bytes: int = self._compute_pin_budget_bytes()
+        # Reserve dedicated pinned headroom for O(1) H2D/D2H DMA staging arenas so large
+        # 300B-700B offloaded models that fill the parameter-pin budget never starve DMA
+        # staging into synchronous pageable copies.
+        self._staging_pin_reserve_bytes: int = min(
+            8 * (1 << 30), self._pin_budget_bytes // 4
+        )
+        self._param_pin_budget_bytes: int = max(
+            0, self._pin_budget_bytes - self._staging_pin_reserve_bytes
+        )
         # Reusable double-buffered GPU and Host staging arenas per dtype so repeated
         # `O(1 GiB)` offload transfers never churn GPU HBM or bloat host DRAM to `O(L)`.
         self._gpu_buf_pool: dict[torch.dtype, list[tuple[torch.Tensor, torch.cuda.Event | None]]] = {}
         self._host_buf_pool: dict[torch.dtype, list[torch.Tensor]] = {}
+        self._h2d_stage_pool: dict[
+            torch.dtype, list[tuple[torch.Tensor, torch.cuda.Event | None]]
+        ] = {}
         self._host_buf_lock = threading.Lock()
         self._worker_queue: queue.Queue[tuple[OffloadedStateSlot, bool] | None] = queue.Queue()
         self._worker_error: BaseException | None = None
@@ -311,11 +323,60 @@ class CpuStateOffloadManager:
     def _release_host_buf(self, buf: torch.Tensor) -> None:
         """Return a transient host D2H staging/gradient buffer to the O(1) host arena."""
         with self._host_buf_lock:
+            if self.is_cuda and not buf.is_pinned():
+                return
             pool = self._host_buf_pool.setdefault(buf.dtype, [])
             if len(pool) < 4:
                 pool.append(buf)
                 return
             if buf.is_pinned():
+                self._pinned_bytes = max(0, self._pinned_bytes - int(buf.nbytes))
+
+    def _acquire_h2d_stage_buf(self, dtype: torch.dtype, numel: int) -> torch.Tensor:
+        """Acquire a reusable event-gated pinned host staging buffer for async H2D DMA."""
+        reused: tuple[torch.Tensor, torch.cuda.Event | None] | None = None
+        with self._host_buf_lock:
+            pool = self._h2d_stage_pool.get(dtype)
+            if pool:
+                best_idx = -1
+                best_cap = 0
+                max_cap = max(numel * 2, numel + 4096)
+                for i, (buf, _ev) in enumerate(pool):
+                    cap = int(buf.numel())
+                    if numel <= cap <= max_cap and (best_idx < 0 or cap < best_cap):
+                        best_idx = i
+                        best_cap = cap
+                if best_idx >= 0:
+                    reused = pool.pop(best_idx)
+            if reused is None:
+                elem_bytes = int(torch.empty(0, dtype=dtype).element_size())
+                nbytes = int(numel) * elem_bytes
+                use_pin = self._can_pin(nbytes)
+                if use_pin:
+                    self._pinned_bytes += nbytes
+        if reused is not None:
+            buf, ev = reused
+            if ev is not None:
+                ev.synchronize()
+            return buf
+        return torch.empty(numel, dtype=dtype, device="cpu", pin_memory=use_pin)
+
+    def _release_h2d_stage_buf(
+        self,
+        buf: torch.Tensor,
+        stream: torch.cuda.Stream,
+    ) -> None:
+        """Return an H2D pinned host staging buffer once `stream` finishes reading it."""
+        ev = torch.cuda.Event()
+        ev.record(stream)
+        with self._host_buf_lock:
+            pool = self._h2d_stage_pool.setdefault(buf.dtype, [])
+            if len(pool) < 4:
+                pool.append((buf, ev))
+                return
+        ev.synchronize()
+        if buf.is_pinned():
+            with self._host_buf_lock:
                 self._pinned_bytes = max(0, self._pinned_bytes - int(buf.nbytes))
 
     def _release_slot_grad_bufs(self, slot: OffloadedStateSlot) -> None:
@@ -324,7 +385,8 @@ class CpuStateOffloadManager:
             if bucket.cpu_grad_buf is not None:
                 buf = bucket.cpu_grad_buf
                 bucket.cpu_grad_buf = None
-                self._release_host_buf(buf)
+                if not self.is_cuda or buf.is_pinned():
+                    self._release_host_buf(buf)
 
     def close(self) -> None:
         """Cleanly terminate the background CPU optimizer worker thread and free staging pools."""
@@ -336,6 +398,7 @@ class CpuStateOffloadManager:
         self._gpu_buf_pool.clear()
         with self._host_buf_lock:
             self._host_buf_pool.clear()
+            self._h2d_stage_pool.clear()
 
     def _compute_pin_budget_bytes(self) -> int:
         if not self.is_cuda:
@@ -345,14 +408,21 @@ class CpuStateOffloadManager:
             1,
             int(os.environ.get("LOCAL_WORLD_SIZE", str(max(1, torch.cuda.device_count())))),
         )
-        return min(64 * (1 << 30), max(256 * (1 << 20), total_host // (4 * local_ws)))
+        return min(64 * (1 << 30), max(256 * (1 << 20), total_host // (3 * local_ws)))
 
     def _can_pin(self, nbytes: int) -> bool:
         return self.is_cuda and nbytes > 0 and (self._pinned_bytes + nbytes <= self._pin_budget_bytes)
 
+    def _can_pin_param(self, nbytes: int) -> bool:
+        return (
+            self.is_cuda
+            and nbytes > 0
+            and (self._pinned_bytes + nbytes <= self._param_pin_budget_bytes)
+        )
+
     def _maybe_pin(self, tensor: torch.Tensor) -> torch.Tensor:
         nbytes = int(tensor.nbytes)
-        if self._can_pin(nbytes):
+        if self._can_pin_param(nbytes):
             pinned = tensor.pin_memory()
             self._pinned_bytes += nbytes
             return pinned
@@ -582,7 +652,11 @@ class CpuStateOffloadManager:
                     or bucket.cpu_grad_buf.numel() < bucket.shard_numel
                     or bucket.cpu_grad_buf.dtype != cpu_p.dtype
                 ):
-                    bucket.cpu_grad_buf = self._acquire_host_buf(cpu_p.dtype, bucket.shard_numel)
+                    # Persistent per-layer accumulated gradients live in regular pageable host RAM
+                    # so `O(L)` accumulated gradients never exhaust the `O(1)` pinned DMA pool.
+                    bucket.cpu_grad_buf = torch.empty(
+                        bucket.shard_numel, dtype=cpu_p.dtype, device="cpu"
+                    )
                 dst_grad = bucket.cpu_grad_buf[: bucket.shard_numel]
                 dst_grad.copy_(g_typed)
                 cpu_p.grad = dst_grad
@@ -672,15 +746,26 @@ class CpuStateOffloadManager:
             for bucket in slot.buckets:
                 if bucket.total_numel == 0:
                     continue
+                staged_buf: torch.Tensor | None = None
+                if bucket.cpu_shard.data.is_pinned():
+                    src_host = bucket.cpu_shard.data
+                else:
+                    # Stage pageable host shards (beyond `_param_pin_budget_bytes` on 300B+ models)
+                    # through the O(1) pinned H2D staging arena so PCIe DMA stays 100% async.
+                    staged_buf = self._acquire_h2d_stage_buf(bucket.dtype, bucket.shard_numel)
+                    src_host = staged_buf[: bucket.shard_numel]
+                    src_host.copy_(bucket.cpu_shard.data)
                 if slot.shard_group is not None:
                     gpu_shard = self._acquire_gpu_buf(
                         bucket.dtype, bucket.shard_numel, self.h2d_stream
                     )
                     gpu_shard_view = gpu_shard[: bucket.shard_numel]
                     gpu_shard_view.copy_(
-                        bucket.cpu_shard.data,
-                        non_blocking=bucket.cpu_shard.data.is_pinned(),
+                        src_host,
+                        non_blocking=src_host.is_pinned(),
                     )
+                    if staged_buf is not None:
+                        self._release_h2d_stage_buf(staged_buf, self.h2d_stream)
                     gpu_full = self._acquire_gpu_buf(
                         bucket.dtype, bucket.padded_total, self.h2d_stream
                     )
@@ -695,9 +780,11 @@ class CpuStateOffloadManager:
                         bucket.dtype, bucket.shard_numel, self.h2d_stream
                     )
                     gpu_full[: bucket.shard_numel].copy_(
-                        bucket.cpu_shard.data,
-                        non_blocking=bucket.cpu_shard.data.is_pinned(),
+                        src_host,
+                        non_blocking=src_host.is_pinned(),
                     )
+                    if staged_buf is not None:
+                        self._release_h2d_stage_buf(staged_buf, self.h2d_stream)
                 self._bind_bucket_views(params, bucket, gpu_full)
             ev = torch.cuda.Event()
             ev.record(self.h2d_stream)
@@ -843,12 +930,16 @@ class CpuStateOffloadManager:
                         self._release_gpu_buf(reuse_buf, prod_stream)
                     continue
 
-                direct_into_grad = bucket.cpu_shard.grad is None
+                # Only keep a pinned DMA staging buffer as `bucket.cpu_grad_buf` when the
+                # layer steps immediately (`step_layer_now=True`), so multi-microbatch
+                # accumulation across 60+ layers never pins `O(L)` gradient buffers.
+                direct_into_grad = bool(step_layer_now and bucket.cpu_shard.grad is None)
                 if (
                     direct_into_grad
                     and bucket.cpu_grad_buf is not None
                     and bucket.cpu_grad_buf.numel() >= bucket.shard_numel
                     and bucket.cpu_grad_buf.dtype == bucket.dtype
+                    and bucket.cpu_grad_buf.is_pinned()
                 ):
                     raw_host = bucket.cpu_grad_buf
                 else:

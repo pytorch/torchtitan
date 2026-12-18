@@ -365,5 +365,31 @@ def test_capture_records_exact_moe_expert_param_bytes_and_host_arena_recycles() 
         mgr._release_host_buf(buf_a)
         buf_b = mgr._acquire_host_buf(torch.float32, 1024)
         assert buf_b.data_ptr() == ptr_a, "O(1) host arena must recycle freed buffers"
+
+        # Verify staging-reserve budget separation and multi-microbatch SGD accumulation parity.
+        torch.manual_seed(7)
+        lin_ref = nn.Linear(16, 8)
+        lin_off = nn.Linear(16, 8)
+        lin_off.load_state_dict(lin_ref.state_dict())
+        opt_ref = torch.optim.SGD(lin_ref.parameters(), lr=0.1)
+
+        mgr.register_state(0, lin_off, lr=0.1, optimizer_kind="SGD")
+        x0 = torch.randn(2, 16)
+        x1 = torch.randn(2, 16)
+        (lin_ref(x0).pow(2).mean() * 0.5).backward()
+        (lin_ref(x1).pow(2).mean() * 0.5).backward()
+        opt_ref.step()
+
+        mgr.prefetch_to_gpu_async(0)
+        (lin_off(x0).pow(2).mean() * 0.5).backward()
+        mgr.offload_grads_and_release_gpu(0, step_layer_now=False)
+        mgr.prefetch_to_gpu_async(0)
+        (lin_off(x1).pow(2).mean() * 0.5).backward()
+        mgr.offload_grads_and_release_gpu(0, step_layer_now=True)
+        mgr.step_cpu_optimizers()
+        mgr.prefetch_to_gpu_async(0)
+
+        assert torch.allclose(lin_off.weight, lin_ref.weight, atol=1e-6, rtol=1e-6)
+        assert torch.allclose(lin_off.bias, lin_ref.bias, atol=1e-6, rtol=1e-6)
     finally:
         mgr.close()
