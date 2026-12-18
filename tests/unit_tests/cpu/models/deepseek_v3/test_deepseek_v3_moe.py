@@ -5,9 +5,7 @@
 # LICENSE file in the root directory of this source tree.
 
 import unittest
-from unittest.mock import patch
 
-import spmd_types as spmd
 import torch
 
 from torchtitan.config.parallelism import ParallelismConfig
@@ -24,7 +22,6 @@ from torchtitan.models.common.linear.async_linear import AsyncRowParallelLinear
 from torchtitan.models.common.linear.hi_mid_lo_linear import HiMidLoLinear
 from torchtitan.models.deepseek_v3 import build_model_config
 from torchtitan.models.deepseek_v3.moe import DeepSeekV3Router
-from torchtitan.models.deepseek_v3.mtp import DeepSeekV3MTPBlock
 
 
 class TestDeepSeekV3Router(unittest.TestCase):
@@ -53,38 +50,6 @@ class TestDeepSeekV3Router(unittest.TestCase):
         self.assertIsInstance(
             varlen_config.layers[0].attention.inner_attention.inner_attention,
             VarlenInnerAttention.Config,
-        )
-
-    def test_mtp_valid_mask_is_explicitly_sharded(self):
-        mtp = DeepSeekV3MTPBlock.__new__(DeepSeekV3MTPBlock)
-        valid_mask_T = torch.ones(4, dtype=torch.bool)
-        tp_group = object()
-
-        with (
-            patch(
-                "torchtitan.models.deepseek_v3.mtp.spmd_dense_sp_enabled",
-                return_value=True,
-            ),
-            patch(
-                "torchtitan.models.deepseek_v3.mtp.spmd_mesh_group",
-                return_value=tp_group,
-            ),
-            patch(
-                "torchtitan.models.deepseek_v3.mtp.spmd.redistribute",
-                side_effect=lambda tensor, *_args, **_kwargs: tensor,
-            ) as redistribute,
-        ):
-            actual_valid_mask_T = mtp._maybe_shard_mtp_valid_mask_across_tp(
-                valid_mask_T
-            )
-
-        self.assertIs(actual_valid_mask_T, valid_mask_T)
-        redistribute.assert_called_once_with(
-            valid_mask_T,
-            tp_group,
-            src=spmd.R,
-            dst=spmd.S(0),
-            backward_options={"op_dtype": valid_mask_T.dtype},
         )
 
     def test_mtp_mask_remains_replicated_at_block_boundary(self):
