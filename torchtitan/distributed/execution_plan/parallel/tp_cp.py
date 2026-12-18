@@ -1008,9 +1008,49 @@ class TensorParallelAdapter:
             and len(matched_linears) == len(all_linear_names)
         )
 
+        _ATTN_PROJS = frozenset({"q_proj", "k_proj", "v_proj", "o_proj", "wq", "wk", "wv", "wo"})
+
+        # Identify attention/mixer submodules whose Q/K/V/O projections can safely be TP-sharded:
+        # skip hybrid Conv1d/SSM/KDA mixers (depthwise Conv1d channels must match projection dim)
+        # and GQA modules where `num_kv_heads < tp` or head counts are not divisible by `tp`.
+        unsafe_tp_prefixes: set[str] = set()
+        sharded_attn_owners: list[tuple[nn.Module, str, str]] = []
+        for sub_name, sub_mod in module.named_modules():
+            has_conv = any(isinstance(c, nn.Conv1d) for c in sub_mod.modules())
+            has_qkv = any(
+                hasattr(sub_mod, p) and isinstance(getattr(sub_mod, p), nn.Linear)
+                for p in ("q_proj", "k_proj", "v_proj", "wq", "wk", "wv")
+            )
+            if not has_qkv:
+                continue
+            if has_conv:
+                unsafe_tp_prefixes.add(sub_name)
+                continue
+            hq_attr = "num_heads" if hasattr(sub_mod, "num_heads") else ("num_attention_heads" if hasattr(sub_mod, "num_attention_heads") else "")
+            hkv_attr = "num_kv_heads" if hasattr(sub_mod, "num_kv_heads") else ("num_key_value_heads" if hasattr(sub_mod, "num_key_value_heads") else hq_attr)
+            hq = getattr(sub_mod, hq_attr, None) if hq_attr else None
+            hkv = getattr(sub_mod, hkv_attr, None) if hkv_attr else None
+            if (
+                not isinstance(hq, int)
+                or not isinstance(hkv, int)
+                or hq % tp != 0
+                or hkv % tp != 0
+            ):
+                unsafe_tp_prefixes.add(sub_name)
+            else:
+                sharded_attn_owners.append((sub_mod, hq_attr, hkv_attr))
+
+        def _is_under_unsafe(name: str) -> bool:
+            return any(
+                (pref == "" and name.rsplit(".", 1)[-1] in _ATTN_PROJS)
+                or name == pref
+                or name.startswith(pref + ".")
+                for pref in unsafe_tp_prefixes
+            )
+
         plan: dict[str, Any] = {}
         for sub_name, sub_mod in module.named_modules():
-            if not sub_name:
+            if not sub_name or _is_under_unsafe(sub_name):
                 continue
             leaf = sub_name.rsplit(".", 1)[-1]
             if isinstance(sub_mod, nn.Linear):
@@ -1037,6 +1077,11 @@ class TensorParallelAdapter:
             else:
                 module.to(device=device)
             parallelize_module(module, local_mesh, plan)
+            for attn_mod, hq_attr, hkv_attr in sharded_attn_owners:
+                if hq_attr and hasattr(attn_mod, hq_attr):
+                    setattr(attn_mod, hq_attr, int(getattr(attn_mod, hq_attr)) // tp)
+                if hkv_attr and hkv_attr != hq_attr and hasattr(attn_mod, hkv_attr):
+                    setattr(attn_mod, hkv_attr, int(getattr(attn_mod, hkv_attr)) // tp)
             if self.enable_async_tp:
                 torch._inductor.config._micro_pipeline_tp = True
 
