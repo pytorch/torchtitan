@@ -315,6 +315,9 @@ class EpAsyncContextRegistry:
     def put_bwd_saved(self, slot_id: int, slot: _BwdSavedSlot) -> None:
         self._bwd_saved[slot_id] = slot
 
+    def get_bwd_saved(self, slot_id: int) -> _BwdSavedSlot:
+        return self._bwd_saved[slot_id]
+
     def pop_bwd_saved(self, slot_id: int) -> _BwdSavedSlot:
         return self._bwd_saved.pop(slot_id)
 
@@ -629,7 +632,11 @@ def _ep_combine_bwd_start(
     ctx_id = int(ctx_id_buf[0].item())
     ctx = _EP_OP_REGISTRY.get_context(ctx_id)
     slot_id = int(slot_token[0].item())
-    saved = _EP_OP_REGISTRY.pop_bwd_saved(slot_id)
+    # Non-destructive lookup so split `B_x` (`retain_graph=True`) followed by `B_w`
+    # (`retain_graph=False`) can both access the saved dispatch metadata; deterministic
+    # release happens immediately via `slot_token`'s `weakref.finalize` once the autograd
+    # graph drops `saved_tensors`.
+    saved = _EP_OP_REGISTRY.get_bwd_saved(slot_id)
 
     grad_returned, grad_flat_w = fused_combine_bwd_prep(
         grad_out,
