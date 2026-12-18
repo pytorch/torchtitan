@@ -163,11 +163,18 @@ class TorchFTOptim(Optim):
             ft_manager.manager if ft_manager.use_async_quorum else None
         )
 
-    def step(self, loss: torch.Tensor, *, current_step: int) -> torch.Tensor:
+    def step(
+        self, loss: torch.Tensor, *, current_step: int | Callable[[], int]
+    ) -> torch.Tensor:
         """Optim.step, except that a step TorchFT votes out leaves the LR
-        schedule and the EMA as they are, for its retry."""
+        schedule and the EMA as they are, for its retry.
+
+        ``current_step`` may be a callable so the caller can read the step
+        after a recovery in ``should_commit()`` replaces the train state.
+        """
         if self._quorum_manager is None:
-            return super().step(loss, current_step=current_step)
+            step = current_step() if callable(current_step) else current_step
+            return super().step(loss, current_step=step)
         # Matches Optim.step's first-step block.
         # TODO(https://github.com/intel/torch-xpu-ops/issues/6125): skip on XPU
         # until XCCL lets the driver reclaim memory that empty_cache() releases
@@ -187,7 +194,8 @@ class TorchFTOptim(Optim):
         if self.optimizers.step_committed:
             self.lr_schedulers.step()
             if self.ema is not None:
-                self.ema.step(current_step)
+                step = current_step() if callable(current_step) else current_step
+                self.ema.step(step)
         return grad_norm
 
     def _update(self, loss: torch.Tensor) -> torch.Tensor:

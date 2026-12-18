@@ -4,9 +4,9 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
+import copy
 from contextlib import nullcontext
 from datetime import timedelta
-from functools import partial
 from importlib import import_module
 from types import SimpleNamespace
 from typing import Any, cast
@@ -17,7 +17,7 @@ import torch
 
 import torchtitan.experiments.torchft.trainer as ft
 from torchtitan.components.loss import CrossEntropyLoss
-from torchtitan.components.optim import AdamW, LRSchedulersContainer
+from torchtitan.components.optim import AdamW, EMA, LRSchedulersContainer
 from torchtitan.components.validator import Validator
 from torchtitan.config import override
 from torchtitan.config.parallelism import ParallelismConfig
@@ -485,6 +485,12 @@ def _replica_group_logs(
     ft_pg = Mock(size=lambda: 3)
     loss_mesh = SimpleNamespace(size=lambda: 2)
     meshes = {"dp": None, "cp": None, "loss": loss_mesh}
+    optim = object.__new__(TorchFTOptim)
+    optim.optimizers = optimizers
+    optim.lr_schedulers = lr_schedulers
+    optim.ema = None
+    optim._quorum_manager = manager
+    optim._is_first_step_call = False
     engine = Mock(
         spec=ft.FaultTolerantTrainingEngine,
         config=Mock(training=Mock(disable_accelerator_graphs=True)),
@@ -507,13 +513,7 @@ def _replica_group_logs(
             loss_sync_pg=ft_pg,
             group_size=4,
         ),
-        optim=SimpleNamespace(
-            optimizers=optimizers,
-            lr_schedulers=lr_schedulers,
-            ema=None,
-            _quorum_manager=manager,
-            _is_first_step_call=False,
-        ),
+        optim=optim,
         num_completed_steps=0,
         ntokens_seen=4,
         loss=torch.tensor(2.0),
@@ -529,8 +529,7 @@ def _replica_group_logs(
         optimizers.step()
         return torch.tensor(0.0)
 
-    engine.optim._run_update = run_update
-    engine.optim.step = partial(TorchFTOptim.step, engine.optim)
+    optim._run_update = run_update
     engine.optim_step = lambda: ft.FaultTolerantTrainingEngine.optim_step(engine)
     type(engine).step_committed = PropertyMock(
         side_effect=lambda: optimizers.step_committed
@@ -800,15 +799,14 @@ def test_ft_engine_advances_the_step_and_learning_rate_only_on_commit(
     engine.ft_manager = SimpleNamespace(
         enabled=True, use_async_quorum=True, manager=manager
     )
-    engine.optim = SimpleNamespace(
-        optimizers=optimizers,
-        lr_schedulers=lr_schedulers,
-        ema=None,
-        _quorum_manager=manager,
-        _is_first_step_call=False,
-        _run_update=lambda loss: optimizers.step(),
-    )
-    engine.optim.step = partial(TorchFTOptim.step, engine.optim)
+    optim = object.__new__(TorchFTOptim)
+    optim.optimizers = optimizers
+    optim.lr_schedulers = lr_schedulers
+    optim.ema = None
+    optim._quorum_manager = manager
+    optim._is_first_step_call = False
+    optim._run_update = lambda loss: optimizers.step()
+    engine.optim = optim
     engine.loss = torch.tensor(1.0)
     engine.sdc_replayer = None
     engine.num_completed_steps = 0
@@ -938,3 +936,148 @@ def test_ft_optim_steps_the_lr_schedule_and_ema_only_on_commit(committed) -> Non
     assert grad_norm == 1.5
     assert optim.lr_schedulers.step.call_count == int(committed)
     assert optim.ema.step.call_args_list == ([call(7)] if committed else [])
+
+
+def _ft_engine_with_ema(
+    votes: list[bool], *, initial_weight: float, ema_config: EMA.Config
+):
+    """Build a FaultTolerantTrainingEngine backed by a real EMA for step tests."""
+    model = torch.nn.Linear(1, 1, bias=False)
+    with torch.no_grad():
+        model.weight.fill_(initial_weight)
+    optimizers = TorchFTOptimizersContainer(
+        TorchFTOptimizersContainer.Config(
+            optimizers=[AdamW.Config(pattern=r".*", lr=0.1, fused=False)],
+        ),
+        model_parts=[model],
+    )
+    optimizers.init_cache_state_dict()
+    lr_schedulers = LRSchedulersContainer.Config(warmup_steps=30).build(
+        optimizers=optimizers, training_steps=30
+    )
+    ema = ema_config.build(model_parts=[model])
+
+    manager = _CommittedStepManager(votes=votes, use_async_quorum=True)
+    ft_manager = SimpleNamespace(enabled=True, use_async_quorum=True, manager=manager)
+    optimizers.configure_fault_tolerance(ft_manager)
+
+    optim = object.__new__(TorchFTOptim)
+    optim.optimizers = optimizers
+    optim.lr_schedulers = lr_schedulers
+    optim.ema = ema
+    optim._quorum_manager = manager
+    optim._is_first_step_call = False
+
+    def run_update(loss):
+        optimizers.step()
+        return torch.tensor(0.0)
+
+    optim._run_update = run_update
+
+    engine = object.__new__(ft.FaultTolerantTrainingEngine)
+    engine.ft_manager = ft_manager
+    engine.optim = optim
+    engine.loss = torch.tensor(1.0)
+    engine.sdc_replayer = None
+    engine.num_completed_steps = 0
+    engine.ntokens_seen = 0
+    return engine, model, optimizers, lr_schedulers, ema, manager
+
+
+@pytest.mark.parametrize(
+    "local_step, recover_to, source_step_offset, votes",
+    [
+        # Stale step 3 is below start_step=4, so EMA.step(3) would skip the
+        # step-20 firing that the healthy replica runs.
+        (2, 19, 0, [True]),
+        # Stale step 28 aligns with update_every_n_steps=4, so EMA.step(28)
+        # fires with num_updates=6 instead of 4, diverging half_life_fractions.
+        (27, 9, 10, [True]),
+        # Stale step 8 aligns with update_every_n_steps=4 and would spuriously
+        # fire on committed step 19, where the healthy replica does not update.
+        (7, 18, 0, [True]),
+        # Recovery followed by a failed vote keeps the recovered step-19 EMA;
+        # the retry then commits step 20 and matches the healthy replica.
+        (2, 19, 0, [False, True]),
+    ],
+    ids=[
+        "heal-forward",
+        "heal-backward-half-life",
+        "heal-non-firing-step",
+        "heal-vote-no-then-commit",
+    ],
+)
+def test_ft_engine_steps_ema_with_post_recovery_step(
+    local_step: int, recover_to: int, source_step_offset: int, votes: list[bool]
+) -> None:
+    """After an async-quorum recovery in should_commit(), EMA.step() must run
+    with the recovered committed step so the healed replica's EMA weights match
+    the healthy replica's."""
+    ema_config = EMA.Config(
+        decays=[0.5],
+        half_life_fractions=[0.5],
+        start_step=4,
+        update_every_n_steps=4,
+    )
+    recovered_step = recover_to + source_step_offset
+    target_step = recovered_step + 1
+
+    # Run a healthy reference replica to target_step, snapshotting its live-sync
+    # state right after recovered_step (before the step that commits target_step).
+    h_engine, h_model, h_opt, h_lr, h_ema, _ = _ft_engine_with_ema(
+        [True] * target_step, initial_weight=1.0, ema_config=ema_config
+    )
+    snapshot = None
+    for step in range(1, target_step + 1):
+        h_opt.zero_grad()
+        h_model.weight.grad = torch.full_like(h_model.weight, float(step))
+        h_engine.optim_step()
+        if step == recovered_step:
+            h_opt._refresh_cached_state_dict()
+            snapshot = {
+                "model": copy.deepcopy(h_model.state_dict()),
+                "optimizer": copy.deepcopy(h_opt.state_dict()),
+                "lr_scheduler": copy.deepcopy(h_lr.state_dict()),
+                "ema": copy.deepcopy(h_ema.state_dict()),
+                "train_state": copy.deepcopy(h_engine.state_dict()),
+            }
+    assert snapshot is not None
+
+    # Build a recovering replica with a different pre-recovery step and weights.
+    c_engine, c_model, c_opt, c_lr, c_ema, c_mgr = _ft_engine_with_ema(
+        votes, initial_weight=-3.0, ema_config=ema_config
+    )
+    c_engine.num_completed_steps = local_step
+    c_mgr.source_step_offset = source_step_offset
+
+    def load_recovery_state(train_state):
+        assert train_state["step"] == snapshot["train_state"]["step"]
+        c_model.load_state_dict(copy.deepcopy(snapshot["model"]))
+        c_opt.load_state_dict(copy.deepcopy(snapshot["optimizer"]))
+        c_lr.load_state_dict(copy.deepcopy(snapshot["lr_scheduler"]))
+        c_ema.load_state_dict(copy.deepcopy(snapshot["ema"]))
+        c_engine.load_state_dict(copy.deepcopy(snapshot["train_state"]))
+
+    c_mgr.load_train_state = load_recovery_state
+    c_mgr.recover_to = recover_to
+
+    for vote in votes:
+        c_opt.zero_grad()
+        c_model.weight.grad = torch.full_like(c_model.weight, float(target_step))
+        c_engine.optim_step()
+        if not vote:
+            # Vote failed after recovery: EMA stays at the recovered snapshot.
+            for key, expected in snapshot["ema"].items():
+                if torch.is_tensor(expected):
+                    torch.testing.assert_close(
+                        c_ema.state_dict()[key], expected, atol=0, rtol=0
+                    )
+
+    assert c_engine.num_completed_steps == target_step
+    torch.testing.assert_close(c_model.weight, h_model.weight, atol=0, rtol=0)
+    h_ema_sd = h_ema.state_dict()
+    c_ema_sd = c_ema.state_dict()
+    assert c_ema_sd.keys() == h_ema_sd.keys()
+    for key, expected in h_ema_sd.items():
+        if torch.is_tensor(expected):
+            torch.testing.assert_close(c_ema_sd[key], expected, atol=0, rtol=0)

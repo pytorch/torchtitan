@@ -155,26 +155,31 @@ class FaultTolerantTrainingEngine(TrainingEngine):
 
     def optim_step(self) -> torch.Tensor:
         """With a per-step quorum, advance the step only if TorchFT committed
-        it, and keep the step and the LR schedule that a recovery loaded.
+        it, and keep the step, LR schedule and EMA that a recovery loaded.
 
-        A recovery loads the healthy replica's train state and LR schedule
+        A recovery loads the healthy replica's train state, LR schedule and EMA
         before the optimizer steps: in should_commit with an async quorum, in
         start_quorum with a synchronous one. The base engine would overwrite
         that step with the one it computed before the recovery, and advances
-        the step and the LR schedule on every attempt, committed or not.
+        the step, the LR schedule and the EMA on every attempt, committed or
+        not.
         """
         # use_async_quorum is True for every per-step quorum, async or not.
         if not (self.ft_manager.enabled and self.ft_manager.use_async_quorum):
             return super().optim_step()
+        assert isinstance(self.optim, TorchFTOptim)
         assert isinstance(self.optim.optimizers, TorchFTOptimizersContainer)
         with sl.log_trace_span("optim_step"):
             if hasattr(self, "checkpointer"):
                 self.checkpointer.maybe_wait_for_staging()
+            # Defer reading num_completed_steps until after should_commit(), so
+            # EMA.step() receives the recovered step rather than the stale one.
             grad_norm = self.optim.step(
-                self.loss, current_step=self.num_completed_steps + 1
+                self.loss, current_step=lambda: self.num_completed_steps + 1
             )
-            # TorchFTOptim.step advances the LR schedule only on a commit, so a
-            # voted-out step runs again with the same step and LR.
+            # TorchFTOptim.step advances the LR schedule and EMA only on a
+            # commit, so a voted-out step runs again with the same step, LR and
+            # EMA.
             if self.step_committed:
                 self.num_completed_steps += 1
             return grad_norm
