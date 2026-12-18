@@ -190,6 +190,47 @@ if _HAS_TRITON:
         tl.store(payload_ptr + row * stride_pay_m + offs, x_val, mask=mask)
 
     @triton.jit
+    def _ep_block_permute_table_kernel(
+        counts_ptr,
+        src_starts_ptr,
+        dst_starts_ptr,
+        flat_counts_ptr,
+        tokens_per_local_ptr,
+        offs_i32_ptr,
+        P: tl.constexpr,
+        E: tl.constexpr,
+        P_PAD: tl.constexpr,
+        E_PAD: tl.constexpr,
+    ):
+        r = tl.arange(0, P_PAD)[:, None]
+        e = tl.arange(0, E_PAD)[None, :]
+        mask = (r < P) & (e < E)
+        idx = r * E + e
+
+        c = tl.load(counts_ptr + idx, mask=mask, other=0).to(tl.int64)
+        tl.store(flat_counts_ptr + idx, c, mask=mask)
+
+        # Row-major exclusive prefix sum -> src_starts[r, e]
+        row_sum = tl.sum(c, axis=1)
+        row_base = tl.cumsum(row_sum, axis=0) - row_sum
+        in_row = tl.cumsum(c, axis=1) - c
+        src_starts = row_base[:, None] + in_row
+        tl.store(src_starts_ptr + idx, src_starts, mask=mask)
+
+        # Column-major exclusive prefix sum -> dst_starts[r, e], plus expert counts & int32 offs
+        col_sum = tl.sum(c, axis=0)
+        col_inc = tl.cumsum(col_sum, axis=0)
+        col_base = col_inc - col_sum
+        in_col = tl.cumsum(c, axis=0) - c
+        dst_starts = col_base[None, :] + in_col
+        tl.store(dst_starts_ptr + idx, dst_starts, mask=mask)
+
+        e_1d = tl.arange(0, E_PAD)
+        e_mask = e_1d < E
+        tl.store(tokens_per_local_ptr + e_1d, col_sum, mask=e_mask)
+        tl.store(offs_i32_ptr + e_1d, col_inc.to(tl.int32), mask=e_mask)
+
+    @triton.jit
     def _ep_block_permute_kernel(
         src_ptr,
         dst_ptr,
@@ -580,16 +621,49 @@ def fused_dispatch_gather_and_inv_order(
 
 def compute_ep_block_permute_table(
     recv_counts_per_rank: torch.Tensor,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Compute ``(src_starts, dst_starts, flat_counts, tokens_per_local)`` for EP block transpose.
+    *,
+    return_offs: bool = False,
+) -> (
+    tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
+    | tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
+):
+    """Compute ``(src_starts, dst_starts, flat_counts, tokens_per_local[, offs_i32])`` for EP block transpose.
 
     Tokens received from ``all_to_all_single`` arrive in contiguous ``(rank, local_expert)``
     blocks of sizes ``recv_counts_per_rank[r, e]``. Transposing those blocks into
     ``(local_expert, rank)`` order for ``torch._grouped_mm`` is purely deterministic from
-    the ``[P, E_local]`` count table -- eliminating ``repeat_interleave`` and CUB radix
-    ``argsort`` completely.
+    the ``[P, E_local]`` count table -- collapsing 11 small ATen prefix/transpose ops into
+    one single-CTA Triton kernel on CUDA.
     """
     ep_size, experts_per_rank = int(recv_counts_per_rank.shape[0]), int(recv_counts_per_rank.shape[1])
+    num_blocks = ep_size * experts_per_rank
+    if _HAS_TRITON and recv_counts_per_rank.is_cuda and ep_size > 0 and experts_per_rank > 0:
+        p_pad = triton.next_power_of_2(ep_size)
+        e_pad = triton.next_power_of_2(experts_per_rank)
+        if p_pad * e_pad <= 1024:
+            counts_c = recv_counts_per_rank.contiguous()
+            dev = counts_c.device
+            src_starts = torch.empty((num_blocks,), dtype=torch.int64, device=dev)
+            dst_starts = torch.empty((num_blocks,), dtype=torch.int64, device=dev)
+            flat_counts = torch.empty((num_blocks,), dtype=torch.int64, device=dev)
+            tokens_per_local = torch.empty((experts_per_rank,), dtype=torch.int64, device=dev)
+            offs_i32 = torch.empty((experts_per_rank,), dtype=torch.int32, device=dev)
+            _ep_block_permute_table_kernel[(1,)](
+                counts_c,
+                src_starts,
+                dst_starts,
+                flat_counts,
+                tokens_per_local,
+                offs_i32,
+                P=ep_size,
+                E=experts_per_rank,
+                P_PAD=p_pad,
+                E_PAD=e_pad,
+            )
+            if return_offs:
+                return src_starts, dst_starts, flat_counts, tokens_per_local, offs_i32
+            return src_starts, dst_starts, flat_counts, tokens_per_local
+
     flat_counts = recv_counts_per_rank.reshape(-1).to(dtype=torch.int64).contiguous()
     src_starts = torch.cumsum(flat_counts, dim=0) - flat_counts
 
@@ -599,6 +673,9 @@ def compute_ep_block_permute_table(
         dst_starts_er.view(experts_per_rank, ep_size).transpose(0, 1).contiguous().reshape(-1)
     )
     tokens_per_local = recv_counts_per_rank.sum(dim=0).to(dtype=torch.int64)
+    if return_offs:
+        offs_i32 = torch.cumsum(tokens_per_local, dim=0, dtype=torch.int32)
+        return src_starts, dst_starts, flat_counts, tokens_per_local, offs_i32
     return src_starts, dst_starts, flat_counts, tokens_per_local
 
 

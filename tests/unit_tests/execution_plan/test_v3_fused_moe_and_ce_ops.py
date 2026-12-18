@@ -414,11 +414,24 @@ def test_fused_ep_block_permute_roundtrip_parity() -> None:
     unsorted_ref = torch.empty_like(routed_ref)
     unsorted_ref.index_copy_(0, sort_order, routed_ref)
 
-    src_starts, dst_starts, flat_counts, tok_per_local = compute_ep_block_permute_table(counts)
+    src_starts, dst_starts, flat_counts, tok_per_local, offs_i32 = compute_ep_block_permute_table(
+        counts, return_offs=True
+    )
     routed_got = fused_ep_block_permute(recv_payload, src_starts, dst_starts, flat_counts)
     unsorted_got = fused_ep_block_permute(routed_got, dst_starts, src_starts, flat_counts)
 
     assert torch.equal(tok_per_local, counts.sum(dim=0))
+    assert torch.equal(offs_i32, torch.cumsum(counts.sum(dim=0), dim=0, dtype=torch.int32))
     assert torch.equal(routed_got, routed_ref)
     assert torch.equal(unsorted_got, unsorted_ref)
     assert torch.equal(unsorted_got, recv_payload)
+
+    # Also test non-power-of-2 (P, E) table dimensions for Triton padded-lane exactness.
+    np_counts = torch.randint(0, 7, (3, 5), device=device, dtype=torch.int64)
+    np_counts[1, 2] = 0
+    s_np, d_np, f_np, t_np, o_np = compute_ep_block_permute_table(np_counts, return_offs=True)
+    np_pay = torch.randn(int(np_counts.sum().item()), 64, device=device, dtype=dtype)
+    np_rt = fused_ep_block_permute(fused_ep_block_permute(np_pay, s_np, d_np, f_np), d_np, s_np, f_np)
+    assert torch.equal(t_np, np_counts.sum(dim=0))
+    assert torch.equal(o_np, torch.cumsum(np_counts.sum(dim=0), dim=0, dtype=torch.int32))
+    assert torch.equal(np_rt, np_pay)

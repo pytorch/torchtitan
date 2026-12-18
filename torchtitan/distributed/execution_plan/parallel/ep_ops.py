@@ -180,13 +180,14 @@ def _grouped_linear_bwd_weight(
 def _sort_received_tokens(
     recv_payload: torch.Tensor,
     recv_counts_per_rank: torch.Tensor,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Reorder received ``(rank, local_expert)`` blocks into ``(local_expert, rank)`` order."""
-    src_starts, dst_starts, flat_counts, tokens_per_local = compute_ep_block_permute_table(
-        recv_counts_per_rank
+    src_starts, dst_starts, flat_counts, tokens_per_local, offs_i32 = compute_ep_block_permute_table(
+        recv_counts_per_rank,
+        return_offs=True,
     )
     routed_tokens = fused_ep_block_permute(recv_payload, src_starts, dst_starts, flat_counts)
-    return routed_tokens, tokens_per_local, src_starts, dst_starts, flat_counts
+    return routed_tokens, tokens_per_local, src_starts, dst_starts, flat_counts, offs_i32
 
 
 @dataclass(frozen=True, slots=True)
@@ -540,16 +541,20 @@ def _ep_experts_and_combine(
         src_starts = None
         dst_starts = None
         flat_counts = None
+        offs = (
+            torch.cumsum(tokens_per_local, dim=0, dtype=torch.int32)
+            if (routed_tokens.is_cuda and routed_tokens.dtype in (torch.bfloat16, torch.float16))
+            else None
+        )
     else:
-        routed_tokens, tokens_per_local, src_starts, dst_starts, flat_counts = (
+        routed_tokens, tokens_per_local, src_starts, dst_starts, flat_counts, offs_i32 = (
             _sort_received_tokens(fwd.recv_payload, fwd.recv_counts_per_rank)
         )
-
-    offs = (
-        torch.cumsum(tokens_per_local, dim=0, dtype=torch.int32)
-        if (routed_tokens.is_cuda and routed_tokens.dtype in (torch.bfloat16, torch.float16))
-        else None
-    )
+        offs = (
+            offs_i32
+            if (routed_tokens.is_cuda and routed_tokens.dtype in (torch.bfloat16, torch.float16))
+            else None
+        )
     gate_up = _grouped_linear_op(routed_tokens, gate_up_proj, tokens_per_local, offs=offs)
     act = fused_gated_act_fwd(gate_up, ctx.act_fn)
     expert_out = _grouped_linear_op(act, down_proj, tokens_per_local, offs=offs)
