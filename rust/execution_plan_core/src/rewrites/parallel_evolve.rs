@@ -106,18 +106,24 @@ fn synchronize_plan_from_bindings(
         let shard_group_size = if state.can_shard {
             if primary_par.ep > 1 && is_moe {
                 axes.push("ep".to_string());
-                if primary_par.dp_shard > 1 || devs.len() > 1 {
+                let ep_dp_shard = (devs.len() as u32 / primary_par.ep.max(1)).max(1);
+                if ep_dp_shard > 1 || devs.len() > 1 {
                     axes.push("dp_shard".to_string());
                 }
                 if primary_par.dp_replicate > 1 {
                     axes.push("dp_replicate".to_string());
                 }
-                primary_par.dp_shard
+                ep_dp_shard
             } else {
                 if primary_par.dp_replicate > 1 {
                     axes.push("dp_replicate".to_string());
                 }
-                if primary_par.dp_shard > 1 {
+                let dense_dp_shard = if primary_par.dp_replicate <= 1 && primary_par.tp <= 1 {
+                    (devs.len() as u32).max(1)
+                } else {
+                    primary_par.dp_shard
+                };
+                if dense_dp_shard > 1 {
                     axes.push("dp_shard".to_string());
                 }
                 if primary_par.tp > 1 {
@@ -126,7 +132,7 @@ fn synchronize_plan_from_bindings(
                 if primary_par.cp > 1 {
                     axes.push("cp".to_string());
                 }
-                primary_par.dp_shard
+                dense_dp_shard
             }
         } else {
             if devs.len() > 1 {
@@ -189,9 +195,13 @@ fn candidate_parallel_specs(
     cur: BlockParallelSpec,
 ) -> Vec<BlockParallelSpec> {
     let mut specs = Vec::new();
-    if stage_size <= 1 {
+    let cp = cur.cp.max(1);
+    if stage_size <= 1 || stage_size % cp != 0 {
         return specs;
     }
+    // Preserve model-wide Context Parallelism (`cp`) invariant during per-archetype
+    // mutations so sequence sharding remains consistent from `embed_tokens` to `lm_head`.
+    let rem = stage_size / cp;
 
     let mut push_if_valid = |cand: BlockParallelSpec| {
         if cand != cur
@@ -203,21 +213,21 @@ fn candidate_parallel_specs(
         }
     };
 
-    // 1. Transition Replicated DDP -> FSDP2 (`dp_shard = stage_size`, `dp_replicate = 1`).
-    push_if_valid(BlockParallelSpec::new(stage_size, 1, 1, 1, 1, 1));
+    // 1. Transition Replicated DDP -> FSDP2 within the non-CP factor `rem`.
+    push_if_valid(BlockParallelSpec::new(rem, 1, 1, 1, cp, 1));
 
-    // 2. Hybrid 2D HSDP (`dp_shard * dp_replicate = stage_size`).
-    if stage_size >= 4 && stage_size % 2 == 0 {
-        push_if_valid(BlockParallelSpec::new(stage_size / 2, 2, 1, 1, 1, 1));
-        push_if_valid(BlockParallelSpec::new(2, stage_size / 2, 1, 1, 1, 1));
+    // 2. Hybrid 2D HSDP (`dp_shard * dp_replicate = rem`) preserving `cp`.
+    if rem >= 4 && rem % 2 == 0 {
+        push_if_valid(BlockParallelSpec::new(rem / 2, 2, 1, 1, cp, 1));
+        push_if_valid(BlockParallelSpec::new(2, rem / 2, 1, 1, cp, 1));
     }
 
     // 3. MoE Expert Parallelism evolution (`ep = 1 -> 2 -> 4 -> 8`, paired with FSDP `dp_shard`).
     if is_moe {
         let max_ep = if num_experts > 0 {
-            stage_size.min(num_experts)
+            rem.min(num_experts)
         } else {
-            stage_size
+            rem
         };
         // Step-wise doubling from current EP and direct stage-full EP.
         let mut ep_steps = vec![(cur.ep * 2).min(max_ep), max_ep];
@@ -227,29 +237,25 @@ fn candidate_parallel_specs(
             }
         }
         for ep in ep_steps {
-            if ep >= 2 && ep <= max_ep && stage_size % ep == 0 {
-                let dp_s = stage_size / ep;
-                push_if_valid(BlockParallelSpec::new(dp_s, 1, 1, 1, 1, ep));
+            if ep >= 2 && ep <= max_ep && rem % ep == 0 {
+                let dp_s = rem / ep;
+                push_if_valid(BlockParallelSpec::new(dp_s, 1, 1, 1, cp, ep));
             }
         }
         // Step-wise halving of EP if communication-bound.
         if cur.ep >= 2 {
             let half_ep = cur.ep / 2;
-            if stage_size % half_ep == 0 {
-                push_if_valid(BlockParallelSpec::new(stage_size / half_ep, 1, 1, 1, 1, half_ep));
+            if rem % half_ep == 0 {
+                push_if_valid(BlockParallelSpec::new(rem / half_ep, 1, 1, 1, cp, half_ep));
             }
         }
-    } else {
+    } else if cp == 1 {
         // 4. Dense Tensor+Sequence Parallelism (`tp = sp in {2, 4}`) paired with FSDP.
         for tp in [2u32, 4u32] {
-            if tp <= stage_size && stage_size % tp == 0 {
-                let dp_s = stage_size / tp;
+            if tp <= rem && rem % tp == 0 {
+                let dp_s = rem / tp;
                 push_if_valid(BlockParallelSpec::new(dp_s, 1, tp, tp, 1, 1));
             }
-        }
-        // 5. Dense Context Parallelism (`cp = 2`) paired with FSDP.
-        if stage_size >= 2 && stage_size % 2 == 0 {
-            push_if_valid(BlockParallelSpec::new(stage_size / 2, 1, 1, 1, 2, 1));
         }
     }
 
