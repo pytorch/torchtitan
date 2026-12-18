@@ -12,8 +12,8 @@ pip install -r .ci/docker/requirements-vlm.txt
 ```
 
 KDA uses Attention Gym kernels, which need an NVIDIA GPU with CUDA capability
-9.0 or newer. Attention Gym runs its CuTe kernels on SM100/SM103 and its Triton
-kernels on other GPUs.
+9.0 or newer. Attention Gym runs its warpdrive CuTe kernels on GPUs where its
+auto backend selects them, and its Triton kernels on other GPUs.
 
 ## Architecture
 
