@@ -1,0 +1,2 @@
+# FlexShard FX annotations merged in meta-pytorch/flex_shard#128.
+flex-shard @ git+https://github.com/meta-pytorch/flex_shard.git@main
