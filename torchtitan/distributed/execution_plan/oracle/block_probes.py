@@ -361,21 +361,27 @@ class BlockExecProbeExecutor(ProbeExecutor):
             )
             if is_fused_lm_head:
                 x_in = inputs[0]
-                vocab_sz = int(mod.weight.shape[0])
                 fake_tgt = torch.zeros(
                     x_in.shape[:-1], dtype=torch.long, device=x_in.device
                 )
+                fake_grad_out = torch.ones((), dtype=torch.float32, device=x_in.device)
                 chunk_sz = int(ctx.fused_chunked_loss_chunk_size)
                 if kind in ("Forward", "Glue"):
                     def _run_fused_lm_fwd() -> Any:
-                        loss_val, gx, gw, gb = chunked_linear_cross_entropy_fwd_bwd(
-                            x_in,
-                            mod.weight,
-                            mod.bias,
-                            fake_tgt,
-                            chunk_size=chunk_sz,
-                            need_weight_grad=bool(mod.weight.requires_grad),
-                        )
+                        with torch.no_grad():
+                            loss_val, _valid, gx, gw, gb = chunked_linear_cross_entropy_fwd_bwd(
+                                x_in,
+                                mod.weight,
+                                fake_tgt,
+                                fake_grad_out,
+                                bias=mod.bias,
+                                chunk_size=chunk_sz,
+                                need_grad_h=True,
+                                need_grad_w=bool(mod.weight.requires_grad),
+                                need_grad_b=bool(
+                                    mod.bias is not None and mod.bias.requires_grad
+                                ),
+                            )
                         del gx, gw, gb
                         return loss_val
 
@@ -393,7 +399,7 @@ class BlockExecProbeExecutor(ProbeExecutor):
                     samples = [1.0] * max(1, int(ctx.config.num_profile_samples))
                     peak_b = 0
                     steady_b = 0
-                del fake_tgt, vocab_sz
+                del fake_tgt, fake_grad_out
             elif kind in ("Forward", "Glue"):
                 def _run_fwd() -> Any:
                     return runner.run_forward(inputs, is_recompute=False)
