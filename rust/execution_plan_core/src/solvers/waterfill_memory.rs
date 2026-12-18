@@ -22,6 +22,10 @@
 //!   1. Pull CPU-offloaded states back onto GPU (`cpu_offload: true -> false`, smallest first)
 //!      whenever doing so stays feasible and strictly lowers step latency.
 //!   2. Relax recomputed/offloaded activations back to `Keep` while staying strictly feasible.
+//!   3. Upgrade FSDP states from ZeRO-3 to ZeRO-2 (`reshard_after_forward: true -> false`,
+//!      smallest collective footprint first) to eliminate redundant AllGather traffic.
+//!   4. When `num_microbatches > 1`, enable deferred gradient sync (`defer_grad_sync: false -> true`,
+//!      smallest collective footprint first) to eliminate intermediate ReduceScatter traffic.
 //!
 //! # Academic Background and Formal Definitions
 //! - **Joint Activation-State Water-Filling Knapsack**: Minimizes total rematerialization
@@ -393,6 +397,60 @@ impl SubproblemSolver for WaterfillMemorySolver {
                 }
             },
         );
+
+        // Sort GPU-resident FSDP states by ascending unsharded collective footprint so
+        // remaining HBM headroom eliminates the maximum number of AllGather / ReduceScatter
+        // collectives per gigabyte (exact dual of Phases 2a/2b).
+        let collective_bytes = |sid: usize, p: &PlanState| -> u64 {
+            let st = &graph.states[sid];
+            let res = &p.state_residencies[sid];
+            if !res.is_sharded_collective() && st.expert_param_bytes > 0 {
+                st.param_bytes.saturating_sub(st.expert_param_bytes)
+            } else {
+                st.param_bytes
+            }
+        };
+
+        let mut reshard_sids_asc: Vec<usize> = (0..graph.states.len())
+            .filter(|&sid| {
+                let res = &working.state_residencies[sid];
+                !res.cpu_offload && res.has_fsdp_collective() && res.reshard_after_forward
+            })
+            .collect();
+        reshard_sids_asc.sort_by_key(|&sid| collective_bytes(sid, &working));
+        bisect_reclaim(
+            &mut working,
+            &mut best_us,
+            &mut improved,
+            &reshard_sids_asc,
+            &|p, slice| {
+                for &sid in slice {
+                    p.state_residencies[sid].reshard_after_forward = false;
+                }
+            },
+        );
+
+        if graph.wave.num_microbatches > 1 {
+            let mut sync_sids_asc: Vec<usize> = (0..graph.states.len())
+                .filter(|&sid| {
+                    let res = &working.state_residencies[sid];
+                    !res.cpu_offload && res.has_fsdp_collective() && !res.defer_grad_sync
+                })
+                .collect();
+            sync_sids_asc.sort_by_key(|&sid| collective_bytes(sid, &working));
+            bisect_reclaim(
+                &mut working,
+                &mut best_us,
+                &mut improved,
+                &sync_sids_asc,
+                &|p, slice| {
+                    for &sid in slice {
+                        p.state_residencies[sid].defer_grad_sync = true;
+                    }
+                },
+            );
+        }
+
         improved.then_some(working)
     }
 }
