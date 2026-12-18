@@ -30,8 +30,10 @@ _RECIPE_MODULES = [
 ]
 # Reward packages that some recipe modules import (dapo_math, the verifiers recipes).
 _OPTIONAL_PACKAGES = {"math_verify", "verifiers"}
-# Recipes that need an optional package: torchao nightly (MXFP8), dist_moe and SGLang.
+# Recipes that need an optional package: torchao nightly (MXFP8), dist_moe, SGLang and
+# Verifiers.
 _OPTIONAL_PACKAGE_RECIPES = {
+    "rl_grpo_muse_glimmer1_5_30b_terminal_bench",
     "rl_grpo_qwen3_0_6b_varlen_mxfp8",
     "rl_grpo_qwen3_0_6b_varlen_sglang",
     "rl_cispo_score_centering_qwen3_0_6b_varlen_sglang_top_p",
