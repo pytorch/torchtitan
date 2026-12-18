@@ -92,23 +92,17 @@ class DirectionalP2pChannels:
             for stream in self.backward_streams:
                 register_unified_pool_stream(device, stream)
 
-        if dist.is_initialized() and dist.get_world_size() > 1:
-            rank = dist.get_rank()
-            world_size = dist.get_world_size()
-            world_ranks = list(range(world_size))
-            warm = torch.zeros(1, dtype=torch.int32, device=device) if self.is_cuda else None
-            for _ in range(self.num_channels):
-                fpg = dist.new_group(ranks=world_ranks)
-                bpg = dist.new_group(ranks=world_ranks)
-                self.forward_pgs.append(fpg)
-                self.backward_pgs.append(bpg)
-                if warm is not None:
-                    # Eagerly initialize each directional NCCL communicator so batched P2P ops
-                    # never trigger lazy 2-rank communicator creation deadlocks on step 0.
-                    dist.all_reduce(warm, group=fpg)
-                    dist.all_reduce(warm, group=bpg)
-
+        # Provision directional world P2P communicators only when P2P transfers exist (or
+        # when caller omitted `directed_p2p_pairs`). Single-stage DP/EP/ZeRO plans pass an
+        # empty `directed_p2p_pairs=set()` and skip 4 unused world-sized NCCL communicators,
+        # saving ~1.5-2 GB of raw CUDA HBM outside the unified pool.
+        need_world_pgs = directed_p2p_pairs is None or bool(directed_p2p_pairs)
+        if dist.is_initialized() and dist.get_world_size() > 1 and need_world_pgs:
+            self._init_world_pgs()
             if directed_p2p_pairs:
+                rank = dist.get_rank()
+                world_size = dist.get_world_size()
+                warm = torch.zeros(1, dtype=torch.int32, device=device) if self.is_cuda else None
                 per_rank_count: dict[int, int] = {}
                 for src, dst in sorted(directed_p2p_pairs):
                     if src == dst or not (0 <= src < world_size and 0 <= dst < world_size):
@@ -139,6 +133,26 @@ class DirectionalP2pChannels:
         self.backward_stream: torch.cuda.Stream | None = (
             self.backward_streams[0] if self.backward_streams else None
         )
+
+    def _init_world_pgs(self) -> None:
+        if self.forward_pgs and self.backward_pgs:
+            return
+        if not dist.is_initialized() or dist.get_world_size() <= 1:
+            return
+        world_ranks = list(range(dist.get_world_size()))
+        warm = torch.zeros(1, dtype=torch.int32, device=self.device) if self.is_cuda else None
+        for _ in range(self.num_channels):
+            fpg = dist.new_group(ranks=world_ranks)
+            bpg = dist.new_group(ranks=world_ranks)
+            self.forward_pgs.append(fpg)
+            self.backward_pgs.append(bpg)
+            if warm is not None:
+                # Eagerly initialize each directional NCCL communicator so batched P2P ops
+                # never trigger lazy 2-rank communicator creation deadlocks on step 0.
+                dist.all_reduce(warm, group=fpg)
+                dist.all_reduce(warm, group=bpg)
+        self.forward_pg = self.forward_pgs[0] if self.forward_pgs else None
+        self.backward_pg = self.backward_pgs[0] if self.backward_pgs else None
 
     @staticmethod
     def collect_directed_pairs(timeline: Sequence[dict[str, Any]]) -> set[tuple[int, int]]:
@@ -174,6 +188,8 @@ class DirectionalP2pChannels:
         pair_pg = self.pair_pgs.get((src_rank, dst_rank))
         if pair_pg is not None:
             return pair_pg
+        if not self.forward_pgs or not self.backward_pgs:
+            self._init_world_pgs()
         if not self.forward_pgs or not self.backward_pgs:
             raise RuntimeError(
                 "DirectionalP2pChannels requires an initialized multi-rank process group."

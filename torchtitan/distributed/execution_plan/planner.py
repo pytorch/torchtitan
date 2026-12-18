@@ -46,6 +46,7 @@ Example
 """
 
 import copy
+import gc
 import json
 import time
 from collections.abc import Callable
@@ -641,7 +642,7 @@ class ExecutionPlanner:
                 TaskGraph,
                 dict[str, Any],
                 list[dict[str, Any]],
-                MeasurementOracle,
+                OracleTable,
             ] | None = None
             mb_trials: list[dict[str, Any]] = []
 
@@ -700,6 +701,13 @@ class ExecutionPlanner:
                     )
                     continue
 
+                oracle_table_cand = oracle.to_oracle_table()
+                del oracle
+                if len(mb_candidates) > 1:
+                    gc.collect()
+                    if device.type == "cuda":
+                        torch.cuda.empty_cache()
+
                 cand_top_plans = opt_result.get("top_plans", [])
                 if self.config.constraints is not None and cand_top_plans:
                     cand_top_plans = [
@@ -750,7 +758,7 @@ class ExecutionPlanner:
                         cand_graph,
                         opt_result,
                         cand_top_plans,
-                        oracle,
+                        oracle_table_cand,
                     )
 
             if best_bundle is None:
@@ -767,7 +775,7 @@ class ExecutionPlanner:
                 selected_graph,
                 opt_result,
                 top_plans,
-                oracle,
+                oracle_table,
             ) = best_bundle
             winner = top_plans[0]
             winner["selected_num_microbatches"] = selected_m
@@ -798,7 +806,7 @@ class ExecutionPlanner:
                     topology=topo,
                     cache_hit=False,
                     search_summary=summary,
-                    oracle_table=oracle.to_oracle_table(),
+                    oracle_table=oracle_table,
                     kernel_benchmarks=kernel_benchmarks,
                     external_kernel_statuses=external_kernel_statuses,
                     precision_report=precision_report,
@@ -809,7 +817,6 @@ class ExecutionPlanner:
 
             try:
                 codec = load_proto_codec()
-                oracle_table = oracle.to_oracle_table()
                 calibrated_oracle_pb = codec.encode_oracle(oracle_table)
                 calibrated_oracle_json = oracle_table.to_json()
 

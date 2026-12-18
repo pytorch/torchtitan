@@ -120,6 +120,9 @@ def _local_world_size(world_size: int, device: torch.device) -> int:
     return world_size
 
 
+_GLOBAL_PROBE_DOMAIN_GROUPS: dict[tuple[int, int, int], dist.ProcessGroup] = {}
+
+
 def _resolve_domain_group(
     ctx: ProbeContext,
     domain_id: int,
@@ -151,17 +154,22 @@ def _resolve_domain_group(
         if eff_size == world:
             return ctx.group, peer
         cache_key = (1, eff_size)
+        g_key = (id(ctx.group), 1, eff_size)
         if cache_key not in ctx.domain_groups:
-            my_pg: dist.ProcessGroup | None = None
-            for node_idx in range(num_nodes):
-                node_base = node_idx * lws
-                for off in range(0, lws, eff_size):
-                    ranks = list(range(node_base + off, node_base + off + eff_size))
-                    pg = dist.new_group(ranks=ranks)
-                    if rank in ranks:
-                        my_pg = pg
-            assert my_pg is not None
-            ctx.domain_groups[cache_key] = my_pg
+            cached_pg = _GLOBAL_PROBE_DOMAIN_GROUPS.get(g_key)
+            if cached_pg is None:
+                my_pg: dist.ProcessGroup | None = None
+                for node_idx in range(num_nodes):
+                    node_base = node_idx * lws
+                    for off in range(0, lws, eff_size):
+                        ranks = list(range(node_base + off, node_base + off + eff_size))
+                        pg = dist.new_group(ranks=ranks)
+                        if rank in ranks:
+                            my_pg = pg
+                assert my_pg is not None
+                _GLOBAL_PROBE_DOMAIN_GROUPS[g_key] = my_pg
+                cached_pg = my_pg
+            ctx.domain_groups[cache_key] = cached_pg
         return ctx.domain_groups[cache_key], peer
 
     # Cross-node domain (`domain_id == 0`, `num_nodes > 1`).
@@ -175,16 +183,21 @@ def _resolve_domain_group(
     if eff_size <= num_nodes and num_nodes % eff_size == 0:
         # Same-rail cross-node subgroup `[local_r + node*lws]` (HSDP replica / cross-node PP rail).
         cache_key = (0, eff_size)
+        g_key = (id(ctx.group), 0, eff_size)
         if cache_key not in ctx.domain_groups:
-            my_pg = None
-            for rail in range(lws):
-                for n_off in range(0, num_nodes, eff_size):
-                    ranks = [rail + (n_off + k) * lws for k in range(eff_size)]
-                    pg = dist.new_group(ranks=ranks)
-                    if rank in ranks:
-                        my_pg = pg
-            assert my_pg is not None
-            ctx.domain_groups[cache_key] = my_pg
+            cached_pg = _GLOBAL_PROBE_DOMAIN_GROUPS.get(g_key)
+            if cached_pg is None:
+                my_pg = None
+                for rail in range(lws):
+                    for n_off in range(0, num_nodes, eff_size):
+                        ranks = [rail + (n_off + k) * lws for k in range(eff_size)]
+                        pg = dist.new_group(ranks=ranks)
+                        if rank in ranks:
+                            my_pg = pg
+                assert my_pg is not None
+                _GLOBAL_PROBE_DOMAIN_GROUPS[g_key] = my_pg
+                cached_pg = my_pg
+            ctx.domain_groups[cache_key] = cached_pg
         return ctx.domain_groups[cache_key], peer
 
     while eff_size > 1 and world % eff_size != 0:
@@ -192,15 +205,20 @@ def _resolve_domain_group(
     if eff_size == world:
         return ctx.group, peer
     cache_key = (2, eff_size)
+    g_key = (id(ctx.group), 2, eff_size)
     if cache_key not in ctx.domain_groups:
-        my_pg = None
-        for off in range(0, world, eff_size):
-            ranks = list(range(off, off + eff_size))
-            pg = dist.new_group(ranks=ranks)
-            if rank in ranks:
-                my_pg = pg
-        assert my_pg is not None
-        ctx.domain_groups[cache_key] = my_pg
+        cached_pg = _GLOBAL_PROBE_DOMAIN_GROUPS.get(g_key)
+        if cached_pg is None:
+            my_pg = None
+            for off in range(0, world, eff_size):
+                ranks = list(range(off, off + eff_size))
+                pg = dist.new_group(ranks=ranks)
+                if rank in ranks:
+                    my_pg = pg
+            assert my_pg is not None
+            _GLOBAL_PROBE_DOMAIN_GROUPS[g_key] = my_pg
+            cached_pg = my_pg
+        ctx.domain_groups[cache_key] = cached_pg
     return ctx.domain_groups[cache_key], peer
 
 
