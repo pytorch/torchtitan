@@ -29,7 +29,9 @@ from torchtitan.distributed.execution_plan.parallel.embedding_tp import (
 from torchtitan.distributed.execution_plan.parallel.tp_cp import (
     ContextParallelAdapter,
     recurrent_linear_attention_cp_handoff,
+    resolve_effective_cp_mode,
     ring_attention_forward,
+    shard_microbatches_for_cp,
     ulysses_attention,
     zigzag_shard_sequence,
     zigzag_unshard_sequence,
@@ -187,3 +189,41 @@ def test_sparse_table_role_detection_and_cp_mode_validation() -> None:
     for mode in ("auto", "ulysses", "ring", "zigzag_ring", "hybrid"):
         assert ContextParallelAdapter(mode=mode).mode == mode
     assert EmbeddingTableParallelAdapter().name == "embedding_table_parallel"
+
+    # Verify deterministic CP mode resolution agrees on GQA vs MHA models.
+    class _FakeGqaAttn(nn.Module):
+        num_heads = 16
+        num_kv_heads = 2
+
+    class _FakeMhaAttn(nn.Module):
+        num_heads = 8
+        num_kv_heads = 8
+
+    assert resolve_effective_cp_mode(_FakeGqaAttn(), cp_size=8, requested_mode="auto") == "zigzag_ring"
+    assert resolve_effective_cp_mode(_FakeGqaAttn(), cp_size=32, requested_mode="auto") == "zigzag_ring"
+    assert resolve_effective_cp_mode(_FakeMhaAttn(), cp_size=4, requested_mode="auto") == "ulysses"
+
+
+def _e2e_cp_bridge_worker(rank: int, world_size: int, port: int) -> None:
+    os.environ["MASTER_ADDR"] = "127.0.0.1"
+    os.environ["MASTER_PORT"] = str(port)
+    dist.init_process_group(backend="gloo", rank=rank, world_size=world_size)
+    try:
+        cp_group = dist.new_group(list(range(world_size)))
+        x = torch.arange(32).view(2, 16)
+        tgt = torch.arange(32).view(2, 16)
+        mbs, tgts = shard_microbatches_for_cp(
+            [(x,)], [tgt], cp_group=cp_group, cp_mode="zigzag_ring"
+        )
+        assert mbs[0][0].shape == (2, 4)
+        assert tgts[0].shape == (2, 4)
+        gathered = [torch.empty_like(mbs[0][0]) for _ in range(world_size)]
+        dist.all_gather(gathered, mbs[0][0], group=cp_group)
+        torch.testing.assert_close(zigzag_unshard_sequence(gathered, seq_dim=1), x)
+    finally:
+        dist.destroy_process_group()
+
+
+def test_cp_sequence_sharding_roundtrip() -> None:
+    port = _find_free_port()
+    mp.spawn(_e2e_cp_bridge_worker, args=(4, port), nprocs=4, join=True)

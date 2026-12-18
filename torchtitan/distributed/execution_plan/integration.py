@@ -57,6 +57,10 @@ from torchtitan.distributed.execution_plan.ir import ClusterTopology, OracleTabl
 from torchtitan.distributed.execution_plan.parallel.registry import (
     build_full_parallel_registry,
 )
+from torchtitan.distributed.execution_plan.parallel.tp_cp import (
+    cp_allreduce_loss,
+    shard_microbatches_for_cp,
+)
 from torchtitan.distributed.execution_plan.planner import (
     ExecutionPlanner,
     PlannedExecution,
@@ -159,6 +163,14 @@ class ExecutionPlanEngineBridge:
             # split for the same total batch, slice along M* transparently.
             eff_num_mbs = planned_m
         mbs, targets = self.batch_adapter.split_microbatches(batch, eff_num_mbs)
+        mat = self.planned.runtime.materialized
+        if mat.cp_size > 1 and mat.cp_group is not None:
+            mbs, targets = shard_microbatches_for_cp(
+                mbs,
+                targets,
+                cp_group=mat.cp_group,
+                cp_mode=mat.cp_mode,
+            )
 
         def _mb_loss(outs: tuple[torch.Tensor, ...], mb_idx: int) -> torch.Tensor:
             return eff_loss_fn(outs[0], targets[mb_idx])
@@ -173,7 +185,7 @@ class ExecutionPlanEngineBridge:
             if (optimizer is not None and optimizer.param_groups)
             else 1e-4
         )
-        return self.planned.runtime.train_step(
+        res = self.planned.runtime.train_step(
             microbatches=mbs,
             loss_fn=_mb_loss,
             optimizer_step_fn=_opt_step if optimizer is not None else None,
@@ -184,6 +196,9 @@ class ExecutionPlanEngineBridge:
             if isinstance(eff_loss_fn, ChunkedCrossEntropyLoss)
             else None,
         )
+        if mat.cp_size > 1 and mat.cp_group is not None and res.loss is not None:
+            res.loss = cp_allreduce_loss(res.loss, mat.cp_group)
+        return res
 
     def local_trainable_parameters(self) -> list[nn.Parameter]:
         """Return deduplicated GPU trainable parameters owned by this rank."""
@@ -339,7 +354,7 @@ def auto_plan_and_compile(
     topology: ClusterTopology | None = None,
     batch_adapter: BatchAdapter | None = None,
     enable_gpu_probing: bool = True,
-    cp_mode: str = "ulysses",
+    cp_mode: str = "auto",
     model_factory: Callable[[], nn.Module] | None = None,
 ) -> ExecutionPlanEngineBridge:
     """One-call planner + compiler + materializer entry point for any PyTorch/TorchTitan model."""

@@ -43,6 +43,7 @@ import time
 from typing import Any
 
 import torch
+import torch.distributed as dist
 
 from torchtitan.distributed.execution_plan.compiler.aot_blocks import (
     SplitBlockRunner,
@@ -87,6 +88,45 @@ def _param_grad_bytes(mod: torch.nn.Module) -> int:
         if p.grad is not None and p.grad.is_cuda:
             total += p.grad.numel() * p.grad.element_size()
     return total
+
+
+class _LocalSparseTableProbeShard(torch.nn.Module):
+    """Single-GPU local row-shard proxy for probing 1B+ sparse lookup tables without OOM."""
+
+    def __init__(
+        self,
+        orig: torch.nn.Module,
+        *,
+        shard_divisor: int,
+        device: torch.device,
+    ) -> None:
+        super().__init__()
+        orig_w = getattr(orig, "weight")
+        total_rows = int(orig_w.shape[0])
+        dim = int(orig_w.shape[1])
+        div = max(1, int(shard_divisor))
+        self.local_rows = max(1, (total_rows + div - 1) // div)
+        self.weight = torch.nn.Parameter(
+            torch.empty((self.local_rows, dim), dtype=orig_w.dtype, device=device).normal_(0.0, 0.02),
+            requires_grad=bool(orig_w.requires_grad),
+        )
+
+    def forward(self, ids: torch.Tensor, dtype: torch.dtype | None = None) -> torch.Tensor:
+        out_dtype = dtype if dtype is not None else self.weight.dtype
+        local_ids = ids.long().remainder(self.local_rows)
+        return self.weight.index_select(0, local_ids.reshape(-1)).reshape(
+            *ids.shape, self.weight.shape[1]
+        ).to(dtype=out_dtype)
+
+
+def _is_large_sparse_table_child(mod: torch.nn.Module, min_params: int = 1_000_000_000) -> bool:
+    w = getattr(mod, "weight", None)
+    return (
+        isinstance(w, torch.nn.Parameter)
+        and w.ndim == 2
+        and int(w.numel()) >= min_params
+        and (isinstance(mod, torch.nn.Embedding) or hasattr(mod, "total_rows"))
+    )
 
 
 def _time_callable_us(
@@ -206,10 +246,13 @@ class BlockExecProbeExecutor(ProbeExecutor):
         # (`ep_size=parallel.ep`) BEFORE materializing so both `ep == 1` and `ep > 1` probes measure
         # exact fused Tensor-Core `torch._grouped_mm` execution and `E / ep` HBM footprint.
         saved_ep_children: list[tuple[torch.nn.Module, str, torch.nn.Module]] = []
+        saved_sparse_children: list[tuple[torch.nn.Module, str, torch.nn.Module]] = []
         for parent in mod.modules():
             for child_name, child_mod in parent.named_children():
                 if is_3d_gated_experts_module(child_mod):
                     saved_ep_children.append((parent, child_name, child_mod))
+                elif _is_large_sparse_table_child(child_mod):
+                    saved_sparse_children.append((parent, child_name, child_mod))
         for parent, child_name, child_mod in saved_ep_children:
             setattr(
                 parent,
@@ -219,6 +262,21 @@ class BlockExecProbeExecutor(ProbeExecutor):
                     ep_size=parallel.ep,
                     device=ctx.device,
                     preserve_params=(parallel.ep <= 1),
+                ),
+            )
+        sparse_div = max(
+            1,
+            dist.get_world_size() if dist.is_initialized() else 1,
+            parallel.total_group_size(),
+        )
+        for parent, child_name, child_mod in saved_sparse_children:
+            setattr(
+                parent,
+                child_name,
+                _LocalSparseTableProbeShard(
+                    child_mod,
+                    shard_divisor=sparse_div,
+                    device=ctx.device,
                 ),
             )
         moved = False
@@ -255,6 +313,8 @@ class BlockExecProbeExecutor(ProbeExecutor):
                 )
             except Exception:
                 for parent, child_name, orig_child in saved_ep_children:
+                    setattr(parent, child_name, orig_child)
+                for parent, child_name, orig_child in saved_sparse_children:
                     setattr(parent, child_name, orig_child)
                 if was_meta:
                     dematerialize_to_meta_(mod)
@@ -430,6 +490,8 @@ class BlockExecProbeExecutor(ProbeExecutor):
             )
         finally:
             for parent, child_name, orig_child in saved_ep_children:
+                setattr(parent, child_name, orig_child)
+            for parent, child_name, orig_child in saved_sparse_children:
                 setattr(parent, child_name, orig_child)
             if was_meta:
                 dematerialize_to_meta_(mod)

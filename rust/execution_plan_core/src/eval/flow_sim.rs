@@ -1424,10 +1424,16 @@ pub fn simulate_flow_timeline(
                     compile_mode: BlockCompileMode::ExplicitPythonOp,
                     precision: unit.precision.clone(),
                 };
-                let fallback_us = oracle
+                let local_us = oracle
                     .get(&local_base_key)
                     .map(|r| r.latency.mean_us)
                     .unwrap_or(10_000.0);
+                // When a parallelized `(tp, cp)` variant is unprobed, scale the local
+                // baseline latency by `1 / (tp * cp)` since each rank executes `1 / (tp * cp)`
+                // of the channels/tokens (comm overhead is accounted for explicitly below).
+                let compute_div =
+                    (binding.parallel.tp.max(1) as f64) * (binding.parallel.cp.max(1) as f64);
+                let fallback_us = (local_us / compute_div).max(50.0);
                 query_probe_latency_us(
                     oracle,
                     &block_key,
@@ -1478,12 +1484,17 @@ pub fn simulate_flow_timeline(
                 let cp_len = (binding.parallel.cp as usize).clamp(1, binding.devices.len());
                 let cp_devs = &binding.devices[..cp_len];
                 let dom_cp = topology.group_lca_domain(cp_devs).unwrap_or(0);
+                // Each CP rank holds `S / cp` local tokens; Ring/ZigZag P2P or Ulysses
+                // communicates `O(local_act_bytes)` per rank (and GQA KV ring is further
+                // overlapped with FlashAttention).
+                let local_cp_bytes =
+                    (act_bytes / (binding.parallel.cp.max(1) as u64)).max(65_536);
                 let cp_key = ProbeKey::CommTransfer {
                     comm_kind: CommKind::AllToAll,
                     alg: CollectiveAlgorithm::Auto,
                     domain_id: dom_cp,
                     group_size: binding.parallel.cp,
-                    nbytes_bucket: OracleTable::size_bucket(act_bytes),
+                    nbytes_bucket: OracleTable::size_bucket(local_cp_bytes),
                 };
                 let cp_us = oracle
                     .get(&cp_key)
@@ -1503,14 +1514,16 @@ pub fn simulate_flow_timeline(
                             .map(|&l| topology.links[l as usize].base_latency_us)
                             .fold(0.0f64, f64::max);
                         let eff_bw = if bw.is_finite() && bw > 0.0 { bw } else { 50_000.0 };
-                        lat.max(5.0) + (act_bytes as f64) / eff_bw
+                        lat.max(5.0) + (local_cp_bytes as f64) / eff_bw
                     });
-                dur_us += 2.0 * cp_us;
+                dur_us += cp_us;
             }
             let mut ep_comm_info: Option<(f64, u64, Vec<DeviceId>, bool)> = None;
             if binding.parallel.ep > 1 {
                 let arch = &graph.archetypes[unit.archetype_id as usize];
-                let ep_bytes = act_bytes.saturating_mul(arch.top_k.max(1) as u64);
+                let local_tok_bytes =
+                    (act_bytes / (binding.parallel.cp.max(1) as u64)).max(65_536);
+                let ep_bytes = local_tok_bytes.saturating_mul(arch.top_k.max(1) as u64);
                 let ep_len = (binding.parallel.ep as usize).clamp(1, binding.devices.len());
                 let ep_devs = &binding.devices[..ep_len];
                 let dom_ep = topology.group_lca_domain(ep_devs).unwrap_or(0);

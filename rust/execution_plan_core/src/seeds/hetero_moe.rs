@@ -323,8 +323,10 @@ fn build_moe_plan(
     stage_groups: &[Vec<crate::ir::DeviceId>],
     layer_map: &[usize],
     ep: u32,
+    cp: u32,
     reshard_after_forward: bool,
     defer_grad_sync: bool,
+    lifecycle: ValueLifecycle,
     max_active_microbatches: u32,
 ) -> Option<PlanState> {
     let pp = stage_groups.len();
@@ -332,12 +334,15 @@ fn build_moe_plan(
         return None;
     }
     let stage_size = stage_groups[0].len() as u32;
-    if ep < 2 || ep > stage_size || stage_size % ep != 0 {
+    let eff_cp = cp.max(1);
+    let ep_cp = ep.saturating_mul(eff_cp);
+    if ep < 2 || ep_cp > stage_size || stage_size % ep_cp != 0 {
         return None;
     }
-    let dp_for_moe = stage_size / ep;
-    let dense_spec = BlockParallelSpec::new(stage_size, 1, 1, 1, 1, 1);
-    let moe_spec = BlockParallelSpec::new(dp_for_moe, 1, 1, 1, 1, ep);
+    let dp_for_moe = stage_size / ep_cp;
+    let dp_for_dense = stage_size / eff_cp;
+    let dense_spec = BlockParallelSpec::new(dp_for_dense, 1, 1, 1, eff_cp, 1);
+    let moe_spec = BlockParallelSpec::new(dp_for_moe, 1, 1, 1, eff_cp, ep);
 
     let unit_bindings: Vec<UnitBinding> = graph
         .units
@@ -392,7 +397,7 @@ fn build_moe_plan(
                 } else {
                     vec!["dp_shard".to_string()]
                 },
-                shard_group_size: if is_moe { dp_for_moe } else { stage_size },
+                shard_group_size: if is_moe { stage_size / ep } else { stage_size },
                 reshard_after_forward,
                 cpu_offload: false,
                 defer_grad_sync,
@@ -439,7 +444,7 @@ fn build_moe_plan(
         unit_bindings,
         edge_layouts,
         state_residencies,
-        value_lifecycles: vec![ValueLifecycle::Keep; graph.values.len()],
+        value_lifecycles: vec![lifecycle; graph.values.len()],
         schedule: ScheduleSpec {
             unit_priority,
             mb_priority_slope,
@@ -489,9 +494,10 @@ impl SeedGenerator for MoeOverlapDualSeed {
 
         let mut out = Vec::new();
 
-        // 1. Full-cluster (`PP = 1`) EP x FSDP2 candidates across `ep in {w, domain_sizes, w/2}`.
-        let mut ep_candidates: Vec<u32> = vec![w, (w / 2).max(2)];
+        // 1. Full-cluster (`PP = 1`) EP x FSDP2 candidates across `ep in {w, domain_sizes, w/2, 8, 4, 2}`.
+        let mut ep_candidates: Vec<u32> = vec![w, (w / 2).max(2), 8, 4, 2];
         ep_candidates.extend(domain_sizes.iter().copied());
+        ep_candidates.retain(|&e| e >= 2 && e <= w && w % e == 0);
         ep_candidates.sort_unstable();
         ep_candidates.dedup();
         ep_candidates.reverse();
@@ -506,8 +512,10 @@ impl SeedGenerator for MoeOverlapDualSeed {
                 &full_stage,
                 &full_map,
                 ep,
+                1,
                 true,
                 false,
+                ValueLifecycle::Keep,
                 num_mbs,
             ) {
                 out.push(p);
@@ -519,8 +527,10 @@ impl SeedGenerator for MoeOverlapDualSeed {
                     &full_stage,
                     &full_map,
                     ep,
+                    1,
                     true,
                     true,
+                    ValueLifecycle::Keep,
                     num_mbs,
                 ) {
                     out.push(p);
@@ -531,8 +541,47 @@ impl SeedGenerator for MoeOverlapDualSeed {
                     &full_stage,
                     &full_map,
                     ep,
+                    1,
                     false,
                     true,
+                    ValueLifecycle::Keep,
+                    num_mbs,
+                ) {
+                    out.push(p);
+                }
+            }
+            // 1b. Long-context MoE hybrid `EP x CP x FSDP + Remat` candidates (orthogonal
+            //     intra-node EP + inter-node ZigZag Ring CP for 64K-1M+ MoE training).
+            for cp in [2u32, 4u32, 8u32, 16u32, 32u32] {
+                if w % (ep * cp) != 0 {
+                    continue;
+                }
+                if let Some(p) = build_moe_plan(
+                    format!("moe_ep{ep}_cp{cp}_remat"),
+                    graph,
+                    &full_stage,
+                    &full_map,
+                    ep,
+                    cp,
+                    true,
+                    num_mbs > 1,
+                    ValueLifecycle::Recompute,
+                    num_mbs,
+                ) {
+                    out.push(p);
+                }
+                if let Some(p) = build_moe_plan(
+                    format!("moe_ep{ep}_cp{cp}_attn_remat"),
+                    graph,
+                    &full_stage,
+                    &full_map,
+                    ep,
+                    cp,
+                    true,
+                    num_mbs > 1,
+                    ValueLifecycle::SelectiveRemat {
+                        mode: "attn_only".to_string(),
+                    },
                     num_mbs,
                 ) {
                     out.push(p);
@@ -571,8 +620,10 @@ impl SeedGenerator for MoeOverlapDualSeed {
                 &stage_groups,
                 &layer_map,
                 stage_size,
+                1,
                 false,
                 defer,
+                ValueLifecycle::Keep,
                 pp as u32,
             ) {
                 out.push(p);
@@ -583,8 +634,10 @@ impl SeedGenerator for MoeOverlapDualSeed {
                 &stage_groups,
                 &layer_map,
                 stage_size,
+                1,
                 true,
                 defer,
+                ValueLifecycle::Keep,
                 pp as u32,
             ) {
                 out.push(p);

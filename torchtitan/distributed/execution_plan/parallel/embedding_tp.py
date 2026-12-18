@@ -77,6 +77,7 @@ class SparseTableContext:
     table_group: dist.ProcessGroup | None
     dedup_ids: bool = True
     padding_idx: int | None = None
+    grad_scale: float = 1.0
 
 
 class SparseTableRegistry:
@@ -96,6 +97,7 @@ class SparseTableRegistry:
         table_group: dist.ProcessGroup | None,
         dedup_ids: bool = True,
         padding_idx: int | None = None,
+        grad_scale: float = 1.0,
     ) -> int:
         with self._lock:
             cid = self._next_id
@@ -107,6 +109,7 @@ class SparseTableRegistry:
                 table_group=table_group,
                 dedup_ids=bool(dedup_ids),
                 padding_idx=padding_idx,
+                grad_scale=float(grad_scale),
             )
 
         def _cleanup(ctx_id: int = cid) -> None:
@@ -200,6 +203,7 @@ def _owner_routed_lookup_fwd(
         "send_splits": send_splits,
         "recv_splits": recv_splits,
         "group": group,
+        "grad_scale": float(ctx.grad_scale),
     }
     return out_flat.reshape(*orig_shape, weight.shape[1]), saved
 
@@ -250,6 +254,9 @@ def _owner_routed_lookup_bwd(
     grad_w = torch.zeros(weight_shape, dtype=weight_dtype, device=grad_flat.device)
     if local_ids.numel() > 0:
         grad_w.index_add_(0, local_ids, recv_grad.to(dtype=weight_dtype))
+    grad_scale = float(saved.get("grad_scale", 1.0))
+    if grad_scale != 1.0:
+        grad_w.mul_(grad_scale)
     return grad_w
 
 
@@ -341,6 +348,7 @@ class ShardedSparseTable(nn.Module):
         local_weight: nn.Parameter,
         dedup_ids: bool = True,
         padding_idx: int | None = None,
+        grad_scale: float = 1.0,
     ) -> None:
         super().__init__()
         self.total_rows = int(total_rows)
@@ -348,6 +356,7 @@ class ShardedSparseTable(nn.Module):
         self.embedding_dim = int(embedding_dim)
         self.padding_idx = padding_idx
         self.dedup_ids = bool(dedup_ids)
+        self.grad_scale = float(grad_scale)
         self.weight = local_weight
         self._table_group = table_group
         self._ctx_id = _SPARSE_TABLE_REGISTRY.register(
@@ -357,6 +366,7 @@ class ShardedSparseTable(nn.Module):
             table_group=table_group,
             dedup_ids=self.dedup_ids,
             padding_idx=padding_idx,
+            grad_scale=self.grad_scale,
         )
 
     @classmethod
@@ -369,6 +379,7 @@ class ShardedSparseTable(nn.Module):
         dedup_ids: bool = True,
         seed: int = 1234,
         init_std: float = 0.02,
+        grad_scale: float = 1.0,
     ) -> "ShardedSparseTable":
         orig_w = getattr(orig, "weight")
         total_rows = int(orig_w.shape[0])
@@ -400,6 +411,7 @@ class ShardedSparseTable(nn.Module):
             local_weight=local_param,
             dedup_ids=dedup_ids,
             padding_idx=padding_idx,
+            grad_scale=grad_scale,
         )
 
     def forward(
@@ -469,7 +481,7 @@ class EmbeddingTableParallelAdapter:
         mesh_cache: DeviceMeshCache,
     ) -> None:
         del parallel
-        if len(devices) <= 1 or local_rank not in devices:
+        if len(devices) <= 1:
             return
 
         targets: list[tuple[str, nn.Module]] = []
@@ -481,13 +493,20 @@ class EmbeddingTableParallelAdapter:
         if not targets:
             return
 
+        # Collective ProcessGroup creation must run on ALL world ranks in canonical order
+        # even when this sparse table sits on a subset pipeline stage.
         table_group = mesh_cache.get_group(list(devices))
+        if local_rank not in devices:
+            return
+
+        grad_scale = 1.0 / float(max(1, len(devices)))
         for sub_name, sub_mod in targets:
             sharded = ShardedSparseTable.from_module(
                 sub_mod,
                 table_group=table_group,
                 device=device,
                 dedup_ids=self.dedup_ids,
+                grad_scale=grad_scale,
             )
             if not sub_name:
                 # Top-level module itself is the sparse table: replace parameter and forward.

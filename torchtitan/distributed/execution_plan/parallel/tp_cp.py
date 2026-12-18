@@ -198,6 +198,114 @@ def zigzag_unshard_sequence(
     return torch.cat([c for c in ordered if c is not None], dim=seq_dim)
 
 
+def resolve_effective_cp_mode(
+    model: nn.Module,
+    *,
+    cp_size: int,
+    requested_mode: str = "auto",
+) -> str:
+    """Resolve ``requested_mode`` deterministically from ``model`` head geometry and ``cp_size``.
+
+    Guarantees that input sequence sharding (ZigZag vs contiguous) and attention interception
+    inside ``_ContextParallelSdpaMode`` always agree 100% on token layout.
+    """
+    if requested_mode != "auto" or cp_size <= 1:
+        return requested_mode
+    min_h_q: int | None = None
+    max_gqa_ratio = 1
+    for sub in model.modules():
+        h_q = getattr(sub, "num_heads", getattr(sub, "num_attention_heads", None))
+        h_kv = getattr(sub, "num_kv_heads", getattr(sub, "num_key_value_heads", h_q))
+        if isinstance(h_q, int) and h_q > 0:
+            min_h_q = h_q if min_h_q is None else min(min_h_q, h_q)
+            if isinstance(h_kv, int) and h_kv > 0:
+                max_gqa_ratio = max(max_gqa_ratio, h_q // h_kv)
+    if min_h_q is not None and (cp_size > min_h_q or (max_gqa_ratio >= 4 and cp_size >= 4)):
+        return "zigzag_ring"
+    if cp_size > 8 and cp_size % 8 == 0:
+        return "hybrid"
+    if min_h_q is not None and min_h_q % cp_size == 0:
+        return "ulysses"
+    return "zigzag_ring"
+
+
+def _shard_tensor_for_cp(
+    t: torch.Tensor,
+    *,
+    cp_rank: int,
+    cp_size: int,
+    cp_mode: str,
+    seq_dim: int = 1,
+) -> torch.Tensor:
+    if cp_size <= 1 or t.ndim <= seq_dim:
+        return t
+    seq_len = int(t.shape[seq_dim])
+    if cp_mode == "zigzag_ring":
+        if seq_len % (2 * cp_size) == 0:
+            return zigzag_shard_sequence(t, cp_rank=cp_rank, cp_size=cp_size, seq_dim=seq_dim)
+        return torch.chunk(t, cp_size, dim=seq_dim)[cp_rank].contiguous()
+    if cp_mode == "hybrid" and cp_size > 8 and cp_size % 8 == 0:
+        u_size = 8
+        r_size = cp_size // u_size
+        r_rank = cp_rank // u_size
+        u_rank = cp_rank % u_size
+        if seq_len % (2 * cp_size) == 0:
+            # Outer ring uses ZigZag (2 balanced halves); inner Ulysses chunks each half contiguously.
+            ring_local = zigzag_shard_sequence(t, cp_rank=r_rank, cp_size=r_size, seq_dim=seq_dim)
+            h0, h1 = torch.chunk(ring_local, 2, dim=seq_dim)
+            u0 = torch.chunk(h0, u_size, dim=seq_dim)[u_rank]
+            u1 = torch.chunk(h1, u_size, dim=seq_dim)[u_rank]
+            return torch.cat((u0, u1), dim=seq_dim).contiguous()
+    if seq_len % cp_size == 0:
+        return torch.chunk(t, cp_size, dim=seq_dim)[cp_rank].contiguous()
+    return t
+
+
+def shard_microbatches_for_cp(
+    microbatches: list[tuple[torch.Tensor, ...]],
+    targets: list[Any],
+    *,
+    cp_group: dist.ProcessGroup | None,
+    cp_mode: str,
+    seq_dim: int = 1,
+) -> tuple[list[tuple[torch.Tensor, ...]], list[Any]]:
+    """Shard microbatch inputs and targets along ``seq_dim`` consistently with ``cp_mode``."""
+    if cp_group is None:
+        return microbatches, targets
+    cp_size = dist.get_world_size(group=cp_group)
+    if cp_size <= 1:
+        return microbatches, targets
+    cp_rank = dist.get_rank(group=cp_group)
+    sharded_mbs = [
+        tuple(
+            _shard_tensor_for_cp(t, cp_rank=cp_rank, cp_size=cp_size, cp_mode=cp_mode, seq_dim=seq_dim)
+            if isinstance(t, torch.Tensor)
+            else t
+            for t in mb
+        )
+        for mb in microbatches
+    ]
+    sharded_tgts = [
+        _shard_tensor_for_cp(tgt, cp_rank=cp_rank, cp_size=cp_size, cp_mode=cp_mode, seq_dim=seq_dim)
+        if isinstance(tgt, torch.Tensor)
+        else tgt
+        for tgt in targets
+    ]
+    return sharded_mbs, sharded_tgts
+
+
+def cp_allreduce_loss(
+    loss: torch.Tensor,
+    cp_group: dist.ProcessGroup | None,
+) -> torch.Tensor:
+    """Average scalar ``loss`` across ``cp_group`` (for reporting; backward uses local loss)."""
+    if cp_group is None or dist.get_world_size(group=cp_group) <= 1:
+        return loss
+    val = loss.detach().float().clone()
+    dist.all_reduce(val, op=dist.ReduceOp.AVG, group=cp_group)
+    return val
+
+
 def _expand_gqa_kv(k: torch.Tensor, v: torch.Tensor, h_q: int) -> tuple[torch.Tensor, torch.Tensor]:
     h_kv = int(k.shape[1])
     if h_kv == h_q:
@@ -943,6 +1051,10 @@ class ContextParallelAdapter:
     def can_handle(self, parallel: BlockParallelSpec) -> bool:
         return parallel.cp > 1
 
+    def resolve_mode(self, model: nn.Module, cp_size: int) -> str:
+        """Resolve effective CP layout mode deterministically across ``model``."""
+        return resolve_effective_cp_mode(model, cp_size=cp_size, requested_mode=self.mode)
+
     def apply(
         self,
         *,
@@ -961,12 +1073,24 @@ class ContextParallelAdapter:
 
         local_pg: dist.ProcessGroup | None = None
         local_sub_ranks: list[int] = []
-        for start in range(0, len(devices), cp):
-            sub_ranks = devices[start : start + cp]
-            pg = mesh_cache.get_group(sub_ranks)
-            if local_rank in sub_ranks:
-                local_pg = pg
-                local_sub_ranks = list(sub_ranks)
+        raw_stride = int(getattr(module, "_ep_cp_stride", 1))
+        stride = (
+            raw_stride
+            if (raw_stride > 1 and len(devices) % (cp * raw_stride) == 0)
+            else (
+                parallel.ep
+                if (parallel.ep > 1 and len(devices) % (cp * parallel.ep) == 0)
+                else 1
+            )
+        )
+        block = cp * stride
+        for base in range(0, len(devices), block):
+            for off in range(stride):
+                sub_ranks = [devices[base + k * stride + off] for k in range(cp)]
+                pg = mesh_cache.get_group(sub_ranks)
+                if local_rank in sub_ranks:
+                    local_pg = pg
+                    local_sub_ranks = list(sub_ranks)
 
         if local_pg is None:
             return
@@ -989,15 +1113,18 @@ class ContextParallelAdapter:
                     ring_pg = pg_r
 
         # Attach CP group and mode directly onto module (and any attention children).
+        eff_mode = getattr(module, "_ep_resolved_cp_mode", None) or resolve_effective_cp_mode(
+            module, cp_size=cp, requested_mode=self.mode
+        )
         setattr(module, "_ep_cp_group", local_pg)
-        setattr(module, "_ep_cp_mode", self.mode)
+        setattr(module, "_ep_cp_mode", eff_mode)
         setattr(module, "_ep_cp_ulysses_group", ulysses_pg)
         setattr(module, "_ep_cp_ring_group", ring_pg)
 
         handled_explicitly = False
         for sub in module.modules():
             if hasattr(sub, "set_context_parallel"):
-                sub.set_context_parallel(local_pg, self.mode)
+                sub.set_context_parallel(local_pg, eff_mode)
                 handled_explicitly = True
 
         # Zero-model-edit fallback: transparently route `F.scaled_dot_product_attention`
@@ -1006,7 +1133,7 @@ class ContextParallelAdapter:
             orig_forward = module.forward
             cp_mode_ctx = _ContextParallelSdpaMode(
                 cp_group=local_pg,
-                mode=self.mode,
+                mode=eff_mode,
                 ulysses_group=ulysses_pg,
                 ring_group=ring_pg,
             )

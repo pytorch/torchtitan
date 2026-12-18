@@ -733,6 +733,9 @@ class MaterializedPlan:
     edge_redistributors: dict[int, Callable[[torch.Tensor], torch.Tensor]] = field(
         default_factory=dict
     )
+    cp_size: int = 1
+    cp_group: dist.ProcessGroup | None = None
+    cp_mode: str = "auto"
 
     def local_trainable_parameters(self) -> list[nn.Parameter]:
         """Return deduplicated GPU trainable parameters owned by this rank."""
@@ -744,6 +747,12 @@ class MaterializedPlan:
             if handle.uses_sharding_engine:
                 for group in self.sharding_engine.groups_by_state.get(sid, ()):
                     p = group.local_shard
+                    if p.requires_grad and id(p) not in seen:
+                        seen.add(id(p))
+                        params.append(p)
+                # Also register owner-routed row-sharded sparse tables (e.g. Engram/N-gram)
+                # that are intentionally excluded from ZeRO/FSDP AllGather sharding groups.
+                for p in _collect_sparse_table_params(handle.module):
                     if p.requires_grad and id(p) not in seen:
                         seen.add(id(p))
                         params.append(p)
@@ -830,7 +839,37 @@ def materialize_plan(
     value_lifecycles = plan_state["value_lifecycles"]
 
     # 1. Apply intra-block ParallelAdapters before state sharding (canonical TP/EP -> sharding order).
+    # Pre-resolve consistent model-wide CP layout (mode + orthogonal EP stride) so input
+    # sequence sharding and every attention block agree 100% on token ordering.
+    plan_cp_size = max(
+        (int(unit_bindings[st.step_idx]["parallel"]["cp"]) for st in captured.steps),
+        default=1,
+    )
+    plan_max_ep = max(
+        (int(unit_bindings[st.step_idx]["parallel"]["ep"]) for st in captured.steps),
+        default=1,
+    )
+    plan_cp_stride = 1
+    if plan_cp_size > 1 and plan_max_ep > 1:
+        if all(
+            len(unit_bindings[st.step_idx]["devices"]) % (plan_cp_size * plan_max_ep) == 0
+            for st in captured.steps
+            if int(unit_bindings[st.step_idx]["parallel"]["cp"]) == plan_cp_size
+        ):
+            plan_cp_stride = plan_max_ep
+    plan_cp_mode = "auto"
+    if plan_cp_size > 1:
+        cp_adapter = next(
+            (a for a in p_reg.adapters if getattr(a, "name", "") == "context_parallel"),
+            None,
+        )
+        if cp_adapter is not None and hasattr(cp_adapter, "resolve_mode"):
+            plan_cp_mode = str(cp_adapter.resolve_mode(captured.model, plan_cp_size))
+        elif cp_adapter is not None:
+            plan_cp_mode = str(getattr(cp_adapter, "mode", "auto"))
+
     applied_fqns: set[str] = set()
+    plan_cp_group: dist.ProcessGroup | None = None
     for step in captured.steps:
         if step.fqn in applied_fqns:
             continue
@@ -844,6 +883,9 @@ def materialize_plan(
             cp=int(p_raw["cp"]),
             ep=int(p_raw["ep"]),
         )
+        if parallel.cp > 1:
+            setattr(step.module, "_ep_resolved_cp_mode", plan_cp_mode)
+            setattr(step.module, "_ep_cp_stride", plan_cp_stride)
         p_reg.apply_all(
             fqn=step.fqn,
             module=step.module,
@@ -853,6 +895,10 @@ def materialize_plan(
             device=device,
             mesh_cache=mesh_cache,
         )
+        if plan_cp_group is None and parallel.cp == plan_cp_size and plan_cp_size > 1:
+            pg = getattr(step.module, "_ep_cp_group", None)
+            if pg is not None:
+                plan_cp_group = pg
         applied_fqns.add(step.fqn)
 
     # 2. Materialize cross-step persistent StateResidencies in canonical StateId order.
@@ -1036,4 +1082,7 @@ def materialize_plan(
         unified_pool=unified_pool,
         mesh_cache=mesh_cache,
         edge_redistributors=edge_redistributors,
+        cp_size=plan_cp_size,
+        cp_group=plan_cp_group,
+        cp_mode=plan_cp_mode,
     )

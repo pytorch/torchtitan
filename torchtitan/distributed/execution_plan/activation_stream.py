@@ -107,6 +107,64 @@ def _extract_moe_counts(module: nn.Module) -> list[int] | None:
     return [int(x) for x in counts]
 
 
+@dataclass(frozen=True, slots=True)
+class TensorShapeSpec:
+    """Lightweight shape/dtype metadata enabling zero-OOM CP/SP-sliced synthesis at 256K-1M+."""
+
+    shape: tuple[int, ...]
+    dtype: torch.dtype
+
+
+def _parse_dtype_name(dtype_str: str) -> torch.dtype:
+    name = dtype_str.replace("torch.", "").strip().lower()
+    mapping: dict[str, torch.dtype] = {
+        "bfloat16": torch.bfloat16,
+        "bf16": torch.bfloat16,
+        "float16": torch.float16,
+        "fp16": torch.float16,
+        "float32": torch.float32,
+        "fp32": torch.float32,
+        "int64": torch.int64,
+        "long": torch.int64,
+        "int32": torch.int32,
+        "int": torch.int32,
+        "bool": torch.bool,
+    }
+    return mapping.get(name, torch.bfloat16)
+
+
+def _populate_shape_specs_from_captured(
+    store: "ActivationSnapshotStore",
+    captured: CapturedModelGraph,
+) -> None:
+    """Register exact symbolic input shape specs for every archetype from captured ValueSpecs."""
+    val_by_id = {int(v.id): v for v in captured.values}
+    seen_arch: set[int] = set()
+    for step in captured.steps:
+        if step.archetype_id in seen_arch:
+            continue
+        specs: list[TensorShapeSpec] = []
+        for vid in step.input_value_ids:
+            vspec = val_by_id.get(int(vid))
+            if vspec is not None and vspec.shape:
+                specs.append(
+                    TensorShapeSpec(
+                        shape=tuple(int(d) for d in vspec.shape),
+                        dtype=_parse_dtype_name(str(vspec.dtype)),
+                    )
+                )
+        if specs:
+            store.record_shape_specs(step.archetype_id, specs)
+            seen_arch.add(step.archetype_id)
+
+
+def _has_large_sparse_table(mod: nn.Module, min_params: int = 1_000_000_000) -> bool:
+    for p in mod.parameters(recurse=True):
+        if p.ndim == 2 and int(p.numel()) >= min_params:
+            return True
+    return False
+
+
 class ActivationSnapshotStore:
     """Bounded host-RAM repository of streaming-captured real logical activations."""
 
@@ -116,7 +174,12 @@ class ActivationSnapshotStore:
         self.max_host_bytes = int(max_host_bytes)
         self._used_bytes = 0
         self._by_archetype: dict[int, list[ActivationSnapshot]] = {}
+        self._shape_specs_by_archetype: dict[int, list[TensorShapeSpec]] = {}
         self._all_snapshots: list[ActivationSnapshot] = []
+
+    def record_shape_specs(self, archetype_id: int, specs: list[TensorShapeSpec]) -> None:
+        """Record zero-byte symbolic input specs for fallback CP/SP-sliced probing."""
+        self._shape_specs_by_archetype[int(archetype_id)] = list(specs)
 
     @property
     def used_bytes(self) -> int:
@@ -156,8 +219,50 @@ class ActivationSnapshotStore:
         snapshot_idx: int = 0,
     ) -> list[torch.Tensor]:
         """Move and slice real logical activations onto `device` matching `parallel`."""
-        raw_inputs = self.get_for_archetype(archetype_id, snapshot_idx=snapshot_idx)
         seq_shard_factor = parallel.cp * parallel.sp
+        snaps = self._by_archetype.get(archetype_id)
+        if not snaps:
+            specs = self._shape_specs_by_archetype.get(int(archetype_id))
+            if not specs:
+                raise KeyError(
+                    f"No real activation snapshot captured for archetype_id={archetype_id}."
+                )
+            gen = torch.Generator(device=device if device.type == "cuda" else "cpu")
+            gen.manual_seed(2026 + int(archetype_id))
+            synth: list[torch.Tensor] = []
+            for spec in specs:
+                shape = list(spec.shape)
+                if seq_shard_factor > 1:
+                    if (
+                        len(shape) == 4
+                        and shape[2] == shape[3]
+                        and shape[2] >= seq_shard_factor
+                        and shape[2] % seq_shard_factor == 0
+                    ):
+                        shape[2] //= seq_shard_factor
+                        shape[3] //= seq_shard_factor
+                    elif (
+                        len(shape) >= 2
+                        and shape[1] >= seq_shard_factor
+                        and shape[1] % seq_shard_factor == 0
+                    ):
+                        shape[1] //= seq_shard_factor
+                if spec.dtype in (torch.int64, torch.int32, torch.int16, torch.uint8):
+                    synth.append(
+                        torch.randint(
+                            0, 1024, tuple(shape), dtype=spec.dtype, device=device, generator=gen
+                        )
+                    )
+                elif spec.dtype == torch.bool:
+                    synth.append(torch.ones(tuple(shape), dtype=torch.bool, device=device))
+                else:
+                    synth.append(
+                        torch.randn(tuple(shape), dtype=spec.dtype, device=device, generator=gen)
+                        * 0.02
+                    )
+            return synth
+
+        raw_inputs = snaps[snapshot_idx % len(snaps)].inputs_cpu
         out: list[torch.Tensor] = []
         for t in raw_inputs:
             cur = t
@@ -220,7 +325,22 @@ def stream_capture_real_activations(
         raise ValueError("stream_capture_real_activations requires at least one real batch.")
 
     store = ActivationSnapshotStore(max_host_bytes=max_host_bytes)
+    _populate_shape_specs_from_captured(store, captured)
     rep_steps = _select_representative_steps(captured)
+
+    # When sample inputs are on the meta device or a single full-sequence activation exceeds
+    # 512 MiB (e.g. 256K-1M context) or any block owns a 1B+ sparse table, skip unsharded
+    # single-GPU streaming capture and let `slice_inputs_for_parallel` synthesize exact
+    # CP/SP-sliced probe inputs directly on `device` with O(S / CP) memory.
+    has_meta_sample = any(
+        isinstance(t, torch.Tensor) and t.is_meta
+        for batch_args in sample_batches
+        for t in batch_args
+    )
+    max_single_val = max((int(v.nbytes) for v in captured.values), default=0)
+    has_giant_table = any(_has_large_sparse_table(st.module) for st in captured.steps)
+    if has_meta_sample or max_single_val > 512 * (1 << 20) or has_giant_table:
+        return store
 
     with torch.no_grad():
         for step_idx_batch, batch_args in enumerate(sample_batches):
