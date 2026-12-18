@@ -461,6 +461,7 @@ def test_spawn_proc_mesh_gives_roles_sharing_a_host_mesh_disjoint_gpus(
             trainer=mesh_a,
             generators=[mesh_a, mesh_a, mesh_b, mesh_b, mesh_b, mesh_b],
             gpus_per_node=4,
+            all_hosts=_FakeHostMesh(2),
         ),
         num_generators=6,
     )
@@ -546,6 +547,7 @@ def test_spawn_proc_mesh_checks_gpus_per_host_before_spawning(
                 trainer=meshes["A"],
                 generators=[meshes[name] for name in layout],
                 gpus_per_node=4,
+                all_hosts=_FakeHostMesh(2 * num_hosts),
             ),
             num_generators=len(layout),
         )
@@ -591,6 +593,8 @@ def test_the_close_endpoint_reaches_each_worker_process(tmp_path):
                 _MarkerWorkerConfig(str(tmp_path)),
                 num_workers=2,
                 num_threads=1,
+                colocate_with=("trainer", "generators"),
+                exclude_controller_node=True,
             )
             await workers.close.call()
             assert list(tmp_path.glob("closed-*")) == []

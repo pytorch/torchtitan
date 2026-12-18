@@ -13,7 +13,7 @@ import math
 from abc import ABC, abstractmethod
 from collections.abc import Iterable
 from dataclasses import dataclass, field, replace
-from typing import Any, TYPE_CHECKING
+from typing import Any, get_args, Literal, TYPE_CHECKING
 
 import numpy as np
 
@@ -50,6 +50,8 @@ if TYPE_CHECKING:
 
 
 logger = logging.getLogger(__name__)
+
+RolloutWorkerHost = Literal["trainer", "generators"]
 
 
 class Rollouter(Configurable):
@@ -110,9 +112,10 @@ class Rollouter(Configurable):
         `BaseRolloutWorker` subclass by config type; one worker is built per pool process."""
 
         rollouts_per_worker: int = 128
-        """Training rollouts in flight per rollout worker process, on average. It sets the pool size,
-        rounded up: 300 training rollouts in flight / 128 per worker -> 3 workers. Not a cap: validation
-        rollouts come on top, and groups can land unevenly."""
+        """Training rollouts in flight per rollout worker process, on average. It sets the target
+        pool size, rounded up: 300 training rollouts in flight / 128 per worker -> 3 workers (on
+        several nodes, rounding to equal workers per node can add fewer than one node's share).
+        Not a cap: validation rollouts come on top, and groups can land unevenly."""
 
         rollouts_per_thread: int = 4
         """Rollouts per thread in each worker's `asyncio.to_thread` pool. Threads = rollouts_per_worker /
@@ -129,6 +132,16 @@ class Rollouter(Configurable):
         `close` stops what it still runs, e.g. its episodes' sandboxes. Past the limit, the workers
         stop anyway, and what they still ran is left behind. Not tuned."""
 
+        colocate_workers_with: tuple[RolloutWorkerHost, ...] = (
+            "trainer",
+            "generators",
+        )
+        """Which services' nodes run the rollout workers: ``"trainer"``, ``"generators"``, or both.
+        Without a launcher every service runs on this node, so the workers do too."""
+
+        exclude_controller_node: bool = True
+        """Keep rollout workers off the controller's node when the job has more than one node."""
+
         def __post_init__(self) -> None:
             if self.rollouts_per_thread < 1:
                 raise ValueError(
@@ -139,6 +152,17 @@ class Rollouter(Configurable):
                 raise ValueError(
                     "run_group_drain_timeout_s and worker_close_timeout_s must be positive, got "
                     f"{self.run_group_drain_timeout_s} and {self.worker_close_timeout_s}"
+                )
+
+            allowed = get_args(RolloutWorkerHost)
+            if (
+                not isinstance(self.colocate_workers_with, tuple)
+                or not self.colocate_workers_with
+                or not set(self.colocate_workers_with) <= set(allowed)
+            ):
+                raise ValueError(
+                    f"colocate_workers_with must be a tuple with at least one of {allowed}, "
+                    f"got {self.colocate_workers_with!r}"
                 )
 
     def __init__(self, config: Config, *, max_rollouts_in_flight: int) -> None:
@@ -207,6 +231,8 @@ class Rollouter(Configurable):
             num_threads=math.ceil(
                 self._config.rollouts_per_worker / self._config.rollouts_per_thread
             ),
+            colocate_with=self._config.colocate_workers_with,
+            exclude_controller_node=self._config.exclude_controller_node,
         )
         await self._worker_actors.setup_async.call(
             tokenizer_config=tokenizer_config,
@@ -571,6 +597,24 @@ class MessageEnvRolloutWorker(BaseRolloutWorker):
         super().__init__(config)
         self._message_env_config = config.message_env
         self._token_env_config = config.token_env
+
+    async def setup_async(
+        self,
+        *,
+        tokenizer_config: HuggingFaceTokenizer.Config,
+        renderer_config: RendererConfig,
+        hf_assets_path: str,
+        vision_processor_config: VisionProcessor.Config | None = None,
+    ) -> None:
+        # Check external env dependencies before loading the tokenizer/renderer so an
+        # unreachable service fails fast (and `super()` runs freeze + metrics last).
+        await self._message_env_config.check_worker_host()
+        await super().setup_async(
+            tokenizer_config=tokenizer_config,
+            renderer_config=renderer_config,
+            hf_assets_path=hf_assets_path,
+            vision_processor_config=vision_processor_config,
+        )
 
     def make_env_group(
         self,

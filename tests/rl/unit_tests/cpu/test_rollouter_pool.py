@@ -4,22 +4,27 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-"""Tests for Rollouter's controller-side worker dispatch."""
+"""Tests for Rollouter's worker pool placement, dispatch, and shutdown."""
 
 import asyncio
 import functools
 import gc
+import os
+import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 
+import cloudpickle
 import pytest
+from monarch.job import ProcessJob
 
 from torchtitan.observability import structured_logger as sl
 from torchtitan.rl.actors.monarch import (
     provisioning,
     rollout_worker as rollout_worker_module,
 )
+from torchtitan.rl.actors.monarch.launcher.base import Layout
 from torchtitan.rl.actors.monarch.rollout_worker import RolloutWorkerActor
 from torchtitan.rl.actors.monarch.system import MonarchActorSystem
 from torchtitan.rl.observability import metrics as m
@@ -235,6 +240,9 @@ class _ControllerHost:
         self.worker_mesh = worker_mesh
         self.spawn_kwargs = None
 
+    def __len__(self) -> int:
+        return 1
+
     def spawn_procs(self, **kwargs) -> _WorkerMesh:
         self.spawn_kwargs = kwargs
         return self.worker_mesh
@@ -252,6 +260,8 @@ def _rollouter_without_datasets() -> Rollouter:
         rollouts_per_thread=4,
         run_group_drain_timeout_s=30.0,
         worker_close_timeout_s=60.0,
+        colocate_workers_with=("trainer", "generators"),
+        exclude_controller_node=True,
     )
     # 20 training rollouts in flight / 7 per worker -> 3 workers
     rollouter._max_rollouts_in_flight = 20
@@ -472,3 +482,295 @@ def test_close_stops_the_pool_of_a_spawn_that_failed() -> None:
 
     asyncio.run(run())
     assert stop_calls == [True]
+
+
+class _FakeSliceableHostMesh:
+    """Sliceable stand-in for Monarch ``HostMesh`` in host-selection tests."""
+
+    def __init__(self, hosts: tuple[str, ...]) -> None:
+        self.hosts = hosts
+
+    def __len__(self) -> int:
+        return len(self.hosts)
+
+    def flatten(self, axis: str) -> "_FakeSliceableHostMesh":
+        assert axis == "hosts"
+        return self
+
+    def slice(self, *, hosts: slice) -> "_FakeSliceableHostMesh":
+        return _FakeSliceableHostMesh(self.hosts[hosts])
+
+
+def _make_host_meshes(
+    *, trainer_hosts: tuple[str, ...], generator_hosts: tuple[str, ...]
+) -> provisioning.HostMeshes:
+    trainer_mesh = _FakeSliceableHostMesh(trainer_hosts)
+    gen_meshes = [
+        trainer_mesh if (h,) == trainer_hosts else _FakeSliceableHostMesh((h,))
+        for h in generator_hosts
+    ]
+    all_names = tuple(dict.fromkeys([*trainer_hosts, *generator_hosts]))
+    return provisioning.HostMeshes(
+        trainer=trainer_mesh,
+        generators=gen_meshes,
+        gpus_per_node=8,
+        all_hosts=_FakeSliceableHostMesh(all_names),
+    )
+
+
+@pytest.mark.parametrize(
+    "trainer_hosts, generator_hosts, colocate_with, exclude, num_workers, controller_on_h0, expected, expect_probe",
+    [
+        # 6-node cluster (h0..h1 trainer, h2..h5 generators, controller on h0)
+        (
+            ("h0", "h1"),
+            ("h2", "h3", "h4", "h5"),
+            ("trainer", "generators"),
+            True,
+            5,
+            True,
+            ("h1", "h2", "h3", "h4", "h5"),
+            False,
+        ),
+        # 6 workers on 5 eligible hosts (h1..h5): ceil(6/5)=2/host -> last 3 hosts (6 workers, not 10).
+        (
+            ("h0", "h1"),
+            ("h2", "h3", "h4", "h5"),
+            ("trainer", "generators"),
+            True,
+            6,
+            True,
+            ("h3", "h4", "h5"),
+            True,
+        ),
+        (
+            ("h0", "h1"),
+            ("h2", "h3", "h4", "h5"),
+            ("trainer", "generators"),
+            True,
+            2,
+            True,
+            ("h4", "h5"),
+            False,
+        ),
+        (
+            ("h0", "h1"),
+            ("h2", "h3", "h4", "h5"),
+            ("trainer", "generators"),
+            False,
+            6,
+            True,
+            ("h0", "h1", "h2", "h3", "h4", "h5"),
+            False,
+        ),
+        # External controller (boot id does not match h0): h0 stays eligible.
+        (
+            ("h0", "h1"),
+            ("h2", "h3", "h4", "h5"),
+            ("trainer", "generators"),
+            True,
+            6,
+            False,
+            ("h0", "h1", "h2", "h3", "h4", "h5"),
+            True,
+        ),
+        # Generators only on non-packed job: h0 is never in the slice, so boot id is not queried.
+        # 5 workers on 4 hosts -> 2/host on last 3 hosts (6 workers, not 8).
+        (
+            ("h0", "h1"),
+            ("h2", "h3", "h4", "h5"),
+            ("generators",),
+            True,
+            5,
+            True,
+            ("h3", "h4", "h5"),
+            False,
+        ),
+        # Trainer only: skips controller host h0.
+        (
+            ("h0", "h1"),
+            ("h2", "h3", "h4", "h5"),
+            ("trainer",),
+            True,
+            2,
+            True,
+            ("h1",),
+            True,
+        ),
+        # Packed 2-node job (trainer + g0 + controller on h0, g1..g2 on h1).
+        (("h0",), ("h0", "h1"), ("generators",), True, 5, True, ("h1",), True),
+        (("h0",), ("h0", "h1"), ("trainer",), False, 5, True, ("h0",), False),
+        # Single-node launcher job (e.g. 4+4 or 1+1 GPUs on h0): naturally runs on h0.
+        (("h0",), ("h0",), ("trainer", "generators"), True, 3, True, ("h0",), False),
+    ],
+)
+def test_rollout_worker_hosts(
+    monkeypatch,
+    trainer_hosts,
+    generator_hosts,
+    colocate_with,
+    exclude,
+    num_workers,
+    controller_on_h0,
+    expected,
+    expect_probe,
+) -> None:
+    probed: list[tuple[str, ...]] = []
+
+    async def fake_is_this_machine(host) -> bool:
+        probed.append(host.hosts)
+        return controller_on_h0
+
+    monkeypatch.setattr(provisioning, "is_this_machine", fake_is_this_machine)
+    host_meshes = _make_host_meshes(
+        trainer_hosts=trainer_hosts, generator_hosts=generator_hosts
+    )
+
+    picked = asyncio.run(
+        provisioning.rollout_worker_hosts(
+            host_meshes=host_meshes,
+            colocate_with=colocate_with,
+            exclude_controller_node=exclude,
+            num_workers=num_workers,
+        )
+    )
+
+    assert picked.hosts == expected
+    assert probed == ([("h0",)] if expect_probe else [])
+
+
+def test_rollout_worker_hosts_raises_when_excluding_controller_leaves_no_host(
+    monkeypatch,
+) -> None:
+    """On a multi-node job where a service lives only on the controller's node, excluding
+    the controller leaves no host and fails loudly."""
+
+    async def always_this_machine(host) -> bool:
+        return True
+
+    monkeypatch.setattr(provisioning, "is_this_machine", always_this_machine)
+    host_meshes = _make_host_meshes(trainer_hosts=("h0",), generator_hosts=("h0", "h1"))
+
+    with pytest.raises(ValueError, match="leaves no node"):
+        asyncio.run(
+            provisioning.rollout_worker_hosts(
+                host_meshes=host_meshes,
+                colocate_with=("trainer",),
+                exclude_controller_node=True,
+                num_workers=2,
+            )
+        )
+
+
+@pytest.mark.parametrize("bad_value", [(), "generators"])
+def test_invalid_colocate_workers_with_raises(bad_value) -> None:
+    with pytest.raises(ValueError, match="colocate_workers_with"):
+        Rollouter.Config(
+            training_dataloader=SimpleNamespace(),
+            validation_dataset=SimpleNamespace(),
+            worker=SimpleNamespace(),
+            colocate_workers_with=bad_value,
+        )
+
+
+class _HostProbeWorker(BaseRolloutWorker):
+    """Returns its simulated ProcessJob host index in ``RolloutGroup.group_id``."""
+
+    def __init__(self) -> None:
+        pass
+
+    async def setup_async(self, **kwargs) -> None:
+        pass
+
+    async def run_group(self, *, group_id: int, **kwargs) -> RolloutGroup:
+        del group_id
+        # TODO: read a public ProcessJob host identifier once Monarch exposes one.
+        host_name = os.environ.get("HYPERACTOR_PROCESS_NAME", "unknown")
+        return RolloutGroup(
+            group_id=int(host_name.rsplit("_", 1)[-1]),
+            rollouts=[],
+        )
+
+    async def close(self) -> None:
+        pass
+
+
+class _HostProbeWorkerConfig:
+    def build(self) -> _HostProbeWorker:
+        return _HostProbeWorker()
+
+
+def test_rollout_workers_spread_across_hosts_as_one_mesh() -> None:
+    """Real Monarch ProcessJob (4 simulated hosts): default config checks h0's boot id,
+    skips h0, and spawns one ProcMesh across h1..h3; exclude_controller_node=False uses h0..h3."""
+
+    async def run() -> None:
+        job = ProcessJob({"hosts": 4})
+        cloudpickle.register_pickle_by_value(sys.modules[__name__])
+        try:
+            state = job.state(cached_path=None)
+            layout = Layout(
+                gpus_per_node=8,
+                mesh_nodes={"trainer": 2, "generator_0": 1, "generator_1": 1},
+                role_mesh={
+                    "trainer": "trainer",
+                    "generator_0": "generator_0",
+                    "generator_1": "generator_1",
+                },
+            )
+            host_meshes = layout.host_meshes(state.hosts)
+
+            # 5 workers on 4 hosts with exclude_controller_node=True: real boot_id check
+            # matches this machine on h0, so workers spawn on h1..h3 (ceil(5/3) = 2 each = 6).
+            system = MonarchActorSystem(
+                MonarchActorSystem.Config(), host_meshes=host_meshes
+            )
+            workers = await system.spawn_rollout_workers(
+                _HostProbeWorkerConfig(),
+                num_workers=5,
+                num_threads=1,
+                colocate_with=("trainer", "generators"),
+                exclude_controller_node=True,
+            )
+            await workers.setup_async.call(
+                tokenizer_config=None, renderer_config=None, hf_assets_path=""
+            )
+            results = await workers.run_group.call(
+                generate_fn=None,
+                release_session_fn=None,
+                sample=None,
+                group_id=0,
+                group_size=1,
+                sampling=None,
+            )
+            host_indices = [group.group_id for _, group in results.items()]
+            assert len(host_indices) == 6
+            assert set(host_indices) == {1, 2, 3}
+            await system.stop_rollout_workers()
+
+            # exclude_controller_node=False uses all 4 hosts (1 worker each).
+            workers_all = await system.spawn_rollout_workers(
+                _HostProbeWorkerConfig(),
+                num_workers=4,
+                num_threads=1,
+                colocate_with=("trainer", "generators"),
+                exclude_controller_node=False,
+            )
+            await workers_all.setup_async.call(
+                tokenizer_config=None, renderer_config=None, hf_assets_path=""
+            )
+            results_all = await workers_all.run_group.call(
+                generate_fn=None,
+                release_session_fn=None,
+                sample=None,
+                group_id=1,
+                group_size=1,
+                sampling=None,
+            )
+            assert {group.group_id for _, group in results_all.items()} == {0, 1, 2, 3}
+            await system.stop_rollout_workers()
+        finally:
+            cloudpickle.unregister_pickle_by_value(sys.modules[__name__])
+            job.kill()
+
+    asyncio.run(run())

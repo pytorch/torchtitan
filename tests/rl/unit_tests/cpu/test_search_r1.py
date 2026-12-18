@@ -10,8 +10,12 @@ No GPU, no retrieval server: the retrieval call is monkeypatched.
 """
 
 import asyncio
+import socket
+import threading
+from http.server import BaseHTTPRequestHandler, HTTPServer
 
 import numpy as np
+import pytest
 from renderers import CustomRendererConfig
 from renderers.base import ParsedToolCall
 
@@ -188,3 +192,44 @@ def test_reward_no_search_penalty_anti_closed_book():
         r(_rollout(answer="Paris", tool_results=["capital is Paris"]), EX)
     )
     assert searched == 1.0
+
+
+def test_check_worker_host_fails_loudly_when_retriever_unreachable():
+    host = "127.0.0.1"
+    # Reserve and close a localhost port so nothing listens on it.
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind((host, 0))
+        unused_port = sock.getsockname()[1]
+
+    config = SearchR1Env.Config(
+        search_url=f"http://{host}:{unused_port}/retrieve", timeout_s=2.0
+    )
+    with pytest.raises(RuntimeError, match="message_env.search_url"):
+        asyncio.run(config.check_worker_host())
+
+
+def test_check_worker_host_passes_when_retriever_responds():
+    class _Handler(BaseHTTPRequestHandler):
+        def do_POST(self):  # noqa: N802
+            length = int(self.headers.get("Content-Length", "0"))
+            self.rfile.read(length)
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b'{"result": [[]]}')
+
+        def log_message(self, format, *args):
+            pass
+
+    host = "127.0.0.1"
+    server = HTTPServer((host, 0), _Handler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        config = SearchR1Env.Config(
+            search_url=f"http://{host}:{port}/retrieve", timeout_s=2.0
+        )
+        asyncio.run(config.check_worker_host())
+    finally:
+        server.shutdown()
+        server.server_close()

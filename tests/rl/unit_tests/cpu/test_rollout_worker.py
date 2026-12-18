@@ -45,6 +45,9 @@ class _Config:
 
 
 class _MessageEnvConfig:
+    async def check_worker_host(self) -> None:
+        pass
+
     def build(self, *, env_input):
         return env_input
 
