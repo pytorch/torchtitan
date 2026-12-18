@@ -44,6 +44,9 @@ from torchtitan.distributed.execution_plan.compiler.kernel_backends import (
 )
 from torchtitan.distributed.execution_plan.config import ExpertCommBackendKind
 from torchtitan.distributed.execution_plan.ir import BlockParallelSpec
+from torchtitan.distributed.execution_plan.parallel.embedding_tp import (
+    EmbeddingTableParallelAdapter,
+)
 from torchtitan.distributed.execution_plan.parallel.ep import (
     ExpertCommBackend,
     ExpertParallelAdapter,
@@ -100,5 +103,6 @@ def build_full_parallel_registry(
     reg = ParallelAdapterRegistry()
     reg.register(TensorParallelAdapter(enable_async_tp=enable_async_tp))
     reg.register(ContextParallelAdapter(mode=cp_mode))
+    reg.register(EmbeddingTableParallelAdapter())
     reg.register(ExpertParallelAdapter(backend=select_expert_comm_backend(expert_comm_backend)))
     return reg

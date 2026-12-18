@@ -330,6 +330,16 @@ def _collect_ep_params(module: nn.Module) -> set[nn.Parameter]:
     return ep_params
 
 
+def _collect_sparse_table_params(module: nn.Module) -> set[nn.Parameter]:
+    """Return all owner-routed row-sharded sparse-table parameters inside ``module``."""
+    table_params: set[nn.Parameter] = set()
+    for sub in module.modules():
+        if getattr(sub, "_ep_sparse_table_sharded", False):
+            for p in sub.parameters(recurse=False):
+                table_params.add(p)
+    return table_params
+
+
 class _NativeShardedStateHandler:
     """Materializes 1D ZeRO-2/3, 2D HSDP, 2D TP+DP, and 2D/pure EP via ``ShardedParameterEngine``."""
 
@@ -399,6 +409,7 @@ class _NativeShardedStateHandler:
             if is_member:
                 _materialize_module_to_device(module, device, seed=42 + state_id)
                 ep_params = _collect_ep_params(module)
+                sparse_table_params = _collect_sparse_table_params(module)
                 dense_scale = float(total_devs) / float(max(1, grad_sync_divisor))
                 dense_groups = ParameterShardGroup.from_module(
                     state_id=state_id,
@@ -406,7 +417,7 @@ class _NativeShardedStateHandler:
                     device=device,
                     stream_ctx=sharding_engine.stream_ctx,
                     fqn_prefix=fqn_prefix,
-                    exclude_params=ep_params,
+                    exclude_params=ep_params | sparse_table_params,
                     shard_group=full_dp_ag,
                     ag_group=full_dp_ag,
                     rs_group=full_dp_rs,
@@ -486,12 +497,14 @@ class _NativeShardedStateHandler:
         registered = False
         if is_member:
             _materialize_module_to_device(module, device, seed=42 + state_id)
+            sparse_table_params = _collect_sparse_table_params(module)
             groups = ParameterShardGroup.from_module(
                 state_id=state_id,
                 module=module,
                 device=device,
                 stream_ctx=sharding_engine.stream_ctx,
                 fqn_prefix=fqn_prefix,
+                exclude_params=sparse_table_params or None,
                 shard_group=ag_group,
                 ag_group=ag_group,
                 rs_group=rs_group,
@@ -550,6 +563,7 @@ class _DdpStateHandler:
         registered = False
         if is_member:
             _materialize_module_to_device(module, device, seed=42 + state_id)
+            sparse_table_params = _collect_sparse_table_params(module)
             total_devs = len(residency.devices)
             grad_scale = float(total_devs) / float(max(1, grad_sync_divisor))
             groups = ParameterShardGroup.from_module(
@@ -558,6 +572,7 @@ class _DdpStateHandler:
                 device=device,
                 stream_ctx=sharding_engine.stream_ctx,
                 fqn_prefix=fqn_prefix,
+                exclude_params=sparse_table_params or None,
                 shard_group=None,
                 dp_replicate_group=dp_group,
                 reshard_after_forward=False,

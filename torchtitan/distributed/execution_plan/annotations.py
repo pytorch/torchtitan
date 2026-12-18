@@ -65,6 +65,7 @@ class ComponentRole(str, Enum):
     MOE_EXPERTS = "moe_experts"
     SHARED_EXPERT = "shared_expert"
     EMBEDDING = "embedding"
+    SPARSE_TABLE = "sparse_table"
     LM_HEAD = "lm_head"
     VISION_ENCODER = "vision_encoder"
     NORM = "norm"
@@ -260,9 +261,28 @@ class StructuralComponentMatcher(ComponentMatcher):
         cls_name = type(module).__name__
 
         if isinstance(module, nn.Embedding):
+            if int(module.weight.numel()) >= 1_000_000_000:
+                return ComponentSpec(
+                    role=ComponentRole.SPARSE_TABLE,
+                    parallel_axes=("ep",),
+                    atomic_boundary=True,
+                )
             return ComponentSpec(
                 role=ComponentRole.EMBEDDING,
                 parallel_axes=("dp_shard", "tp"),
+                atomic_boundary=True,
+            )
+        if (
+            not isinstance(module, nn.Linear)
+            and hasattr(module, "weight")
+            and isinstance(getattr(module, "weight"), nn.Parameter)
+            and getattr(module, "weight").ndim == 2
+            and int(getattr(module, "weight").numel()) >= 1_000_000_000
+            and any(tok in cls_name.lower() for tok in ("ngram", "engram", "table", "embed"))
+        ):
+            return ComponentSpec(
+                role=ComponentRole.SPARSE_TABLE,
+                parallel_axes=("ep",),
                 atomic_boundary=True,
             )
         if isinstance(module, (nn.LayerNorm, nn.GroupNorm)) or (

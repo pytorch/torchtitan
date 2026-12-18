@@ -28,6 +28,11 @@ Example
 True
 """
 
+from torchtitan.distributed.execution_plan.parallel.embedding_tp import (
+    EmbeddingTableParallelAdapter,
+    ShardedSparseTable,
+    row_shard_range,
+)
 from torchtitan.distributed.execution_plan.parallel.ep import (
     ExpertCommBackend,
     ExpertParallelAdapter,
@@ -51,27 +56,38 @@ from torchtitan.distributed.execution_plan.parallel.registry import (
 from torchtitan.distributed.execution_plan.parallel.tp_cp import (
     ContextParallelAdapter,
     TensorParallelAdapter,
+    hybrid_2d_cp_attention,
+    recurrent_linear_attention_cp_handoff,
     ring_attention_forward,
     ulysses_all_to_all,
     ulysses_attention,
+    zigzag_shard_sequence,
+    zigzag_unshard_sequence,
 )
 
 __all__ = [
     "CompositeUnitSpec",
     "ContextParallelAdapter",
+    "EmbeddingTableParallelAdapter",
     "ExpertCommBackend",
     "ExpertParallelAdapter",
     "NcclAllToAllBackend",
     "NcclDispatchState",
     "ShardedGrouped3dExperts",
+    "ShardedSparseTable",
     "TensorParallelAdapter",
     "VectorizedGroupedMoE",
     "all_gather_along_dim",
     "build_edge_redistributor",
     "build_full_parallel_registry",
+    "hybrid_2d_cp_attention",
+    "recurrent_linear_attention_cp_handoff",
     "ring_attention_forward",
+    "row_shard_range",
     "select_expert_comm_backend",
     "slice_along_dim",
     "ulysses_all_to_all",
     "ulysses_attention",
+    "zigzag_shard_sequence",
+    "zigzag_unshard_sequence",
 ]

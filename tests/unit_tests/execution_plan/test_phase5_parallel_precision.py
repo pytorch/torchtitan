@@ -161,6 +161,7 @@ def test_parallel_registry_exposes_tp_cp_ep() -> None:
     assert [a.name for a in reg.adapters] == [
         "tensor_parallel",
         "context_parallel",
+        "embedding_table_parallel",
         "expert_parallel",
     ]
 
