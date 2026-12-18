@@ -141,13 +141,11 @@ class RoutedExperts(Module):
         When parallelized, ``local_spmd`` (from ``sharding_config``) establishes
         the local SPMD types for the forward body.
 
-        ``padding_mask_T`` is unused: padding rows are dispatched and computed
-        like real tokens, and the router already leaves them out of the
-        load-balancing statistics.
+        ``padding_mask_T`` is forwarded to ``self.token_dispatcher.dispatch()``
+        (stock dispatchers currently ignore it and compute padding rows like
+        real tokens, while the router already leaves them out of load-balancing
+        statistics).
         """
-        # TODO(acisseJZhong): skip padding rows' dispatch, expert compute and
-        # combine in the stock token dispatchers too, as Dist-MoE does.
-        del padding_mask_T
         (
             routed_input_RD,
             num_global_tokens_per_local_expert_e,
@@ -157,6 +155,7 @@ class RoutedExperts(Module):
             topk_scores_TK,
             topk_expert_ids_TK,
             routing_map_TE,
+            padding_mask_T=padding_mask_T,
         )
         offsets_E = torch.cumsum(
             num_global_tokens_per_local_expert_e,
