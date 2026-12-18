@@ -33,5 +33,12 @@ class MuseGlimmerTokenizer(MultiModalTokenizer):
         "video_end",
     )
 
+    video_start_token: str
+    video_start_id: int
+    video_frame_separator_token: str
+    video_frame_separator_id: int
+    video_end_token: str
+    video_end_id: int
+
 
 __all__ = ["MuseGlimmerTokenizer"]

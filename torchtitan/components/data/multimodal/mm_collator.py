@@ -127,7 +127,6 @@ class MultiModalCollator(Collator):
             },
             num_tokens=self._num_tokens_per_microbatch,
             max_context_length=self._max_context_length,
-            # pyrefly: ignore [missing-attribute]
             fill_values={"input_ids": self.tokenizer.pad_id, "labels": IGNORE_INDEX},
             dtypes={"input_ids": torch.int64, "labels": torch.int64},
             pin_memory=False,
