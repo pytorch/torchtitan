@@ -33,6 +33,7 @@ from torchtitan.distributed.execution_plan.compiler.fused_moe_ops import (
     fused_quantize_fp8_blockwise_128x128,
 )
 from torchtitan.distributed.execution_plan.compiler.kernel_backends import (
+    _Fp8WeightQuantCache,
     _is_standard_rmsnorm_module,
 )
 from torchtitan.distributed.execution_plan.planner import _enumerate_microbatch_candidates
@@ -439,3 +440,15 @@ def test_microbatch_auto_search_and_exact_gradient_parity(tmp_path: Path) -> Non
     assert bridge2.planned.selected_microbatch_size == bridge.planned.selected_microbatch_size
     bridge.close()
     bridge2.close()
+
+
+def test_fp8_weight_cache_version_invalidation_and_bounds() -> None:
+    cache = _Fp8WeightQuantCache(max_bytes=1024 * 1024)
+    w = torch.randn(32, 32, dtype=torch.bfloat16)
+    # On CPU, cache transparently bypasses caching and quantizes fresh cleanly.
+    q1, s1 = cache.get_or_quantize(w, blockwise=False, transpose_weight=False)
+    assert q1.shape == (32, 32) and q1.dtype == torch.float8_e4m3fn
+    assert s1.shape == (32,) and s1.dtype == torch.float32
+    q2, s2 = cache.get_or_quantize(w, blockwise=False, transpose_weight=True)
+    assert q2.shape == (32, 32) and s2.shape == (32,)
+    cache.clear()

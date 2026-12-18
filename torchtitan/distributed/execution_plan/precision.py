@@ -213,8 +213,9 @@ class _Fp8ScaledLinearFn(torch.autograd.Function):
 
         grad_x_2d = dispatch_fp8_linear(
             go_2d,
-            weight.t().contiguous(),
+            weight,
             blockwise=bw,
+            transpose_weight=True,
             out_dtype=out_dtype,
             use_fast_accum=True,
         )

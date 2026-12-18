@@ -51,11 +51,16 @@ Public API Overview
 """
 
 from abc import ABC, abstractmethod
+from collections import OrderedDict
 from dataclasses import dataclass
 import importlib
 import importlib.metadata
 import importlib.util
 import inspect
+import os
+from pathlib import Path
+import sys
+import threading
 from typing import Any
 
 import torch
@@ -75,6 +80,60 @@ from torchtitan.distributed.execution_plan.compiler.kernel_registry import (
 _SM90_CAP_CACHE: dict[int, bool] = {}
 _MODULE_SPEC_CACHE: dict[str, bool] = {}
 _IMPORTED_MODULES: dict[str, Any | None] = {}
+_HF_HUB_KERNEL_CACHE: dict[str, Any | None] = {}
+
+
+def _hf_hub_cache_root() -> Path:
+    env_hub = os.environ.get("HF_HUB_CACHE")
+    if env_hub:
+        return Path(env_hub)
+    env_home = os.environ.get("HF_HOME")
+    if env_home:
+        return Path(env_home) / "hub"
+    return Path.home() / ".cache" / "huggingface" / "hub"
+
+
+def _has_cached_hf_hub_kernel(repo_id: str) -> bool:
+    if not _has_module("kernels"):
+        return False
+    slug = f"kernels--{repo_id.replace('/', '--')}"
+    snap_dir = _hf_hub_cache_root() / slug / "snapshots"
+    try:
+        return snap_dir.is_dir() and any(snap_dir.iterdir())
+    except OSError:
+        return False
+
+
+def _load_hf_hub_kernel(repo_id: str, versions: tuple[int, ...] = (2, 1)) -> Any | None:
+    """Load an already-cached HuggingFace ``kernels`` Hub binary safely (zero network stall)."""
+    if repo_id in _HF_HUB_KERNEL_CACHE:
+        return _HF_HUB_KERNEL_CACHE[repo_id]
+    if not _has_cached_hf_hub_kernel(repo_id):
+        _HF_HUB_KERNEL_CACHE[repo_id] = None
+        return None
+    kernels_mod = _safe_import("kernels")
+    get_kernel = getattr(kernels_mod, "get_kernel", None) if kernels_mod is not None else None
+    if not callable(get_kernel):
+        _HF_HUB_KERNEL_CACHE[repo_id] = None
+        return None
+    prev_offline = os.environ.get("HF_HUB_OFFLINE")
+    os.environ["HF_HUB_OFFLINE"] = "1"
+    loaded: Any | None = None
+    try:
+        for ver in versions:
+            try:
+                loaded = get_kernel(repo_id, version=ver)
+                if loaded is not None:
+                    break
+            except Exception:
+                continue
+    finally:
+        if prev_offline is None:
+            os.environ.pop("HF_HUB_OFFLINE", None)
+        else:
+            os.environ["HF_HUB_OFFLINE"] = prev_offline
+    _HF_HUB_KERNEL_CACHE[repo_id] = loaded
+    return loaded
 
 
 def _has_module(mod_name: str) -> bool:
@@ -200,7 +259,11 @@ class FlashAttentionAdapter(KernelLibraryAdapter):
             major = 0
         if major >= 10 and _has_module("flash_attn.cute"):
             return "FA4"
-        if major >= 9 and (_has_module("flash_attn_interface") or _has_module("flash_attn_3")):
+        if major >= 9 and (
+            _has_module("flash_attn_interface")
+            or _has_module("flash_attn_3")
+            or _has_cached_hf_hub_kernel("kernels-community/flash-attn3")
+        ):
             return "FA3"
         if _has_module("flash_attn"):
             return "FA2"
@@ -234,7 +297,13 @@ class FlashAttentionAdapter(KernelLibraryAdapter):
 
         active_desc = impl
         attn_mod = getattr(torch.nn, "attention", None)
-        if impl in ("FA3", "FA4") and attn_mod is not None:
+        hub_fa3_loaded = False
+        if impl == "FA3" and not _has_module("flash_attn_interface"):
+            fa3_mod = _load_hf_hub_kernel("kernels-community/flash-attn3", versions=(2, 1))
+            if fa3_mod is not None:
+                hub_fa3_loaded = True
+                active_desc = "hf_kernels:flash-attn3+cudnn_sdpa"
+        if impl in ("FA3", "FA4") and attn_mod is not None and not hub_fa3_loaded:
             activate_fn = getattr(attn_mod, "activate_flash_attention_impl", None)
             list_fn = getattr(attn_mod, "list_flash_attention_impls", None)
             if callable(activate_fn) and callable(list_fn) and impl in list_fn():
@@ -257,7 +326,7 @@ class FlashAttentionAdapter(KernelLibraryAdapter):
             if cur_impl == "eager":
                 target_hf_impl = (
                     "flash_attention_3"
-                    if active_desc.endswith(":FA3")
+                    if (active_desc.endswith(":FA3") or hub_fa3_loaded)
                     else "sdpa"
                 )
                 set_fn = getattr(model, "set_attn_implementation", None)
@@ -431,17 +500,40 @@ class DeepGemmAdapter(KernelLibraryAdapter):
 
 
 class CausalConv1dLibraryAdapter(KernelLibraryAdapter):
-    """Integrates Tri Dao's native CUDA ``causal_conv1d`` library when installed."""
+    """Integrates Tri Dao's native CUDA ``causal_conv1d`` (pip or cached HF ``kernels`` Hub)."""
 
     name = "causal_conv1d"
     category = "conv1d"
     priority = 35
 
     def is_available(self) -> bool:
-        return _has_module("causal_conv1d")
+        return _has_module("causal_conv1d") or _has_cached_hf_hub_kernel(
+            "kernels-community/causal-conv1d"
+        )
 
     def version(self) -> str | None:
-        return _pkg_version("causal-conv1d", "causal_conv1d")
+        ver = _pkg_version("causal-conv1d", "causal_conv1d")
+        if ver is not None:
+            return ver
+        if _has_cached_hf_hub_kernel("kernels-community/causal-conv1d"):
+            return "hf-hub"
+        return None
+
+    def activate_global(
+        self,
+        model: nn.Module | None = None,
+        *,
+        device: torch.device | None = None,
+    ) -> tuple[bool, str]:
+        del model, device
+        if _has_module("causal_conv1d"):
+            return True, "native causal_conv1d"
+        hub_mod = _load_hf_hub_kernel("kernels-community/causal-conv1d", versions=(4, 1))
+        if hub_mod is not None and callable(getattr(hub_mod, "causal_conv1d_fn", None)):
+            sys.modules.setdefault("causal_conv1d", hub_mod)
+            _IMPORTED_MODULES["causal_conv1d"] = hub_mod
+            return True, "hf_kernels:causal-conv1d"
+        return False, "not installed"
 
 
 class FlashLinearAttentionAdapter(KernelLibraryAdapter):
@@ -478,9 +570,13 @@ def try_external_causal_conv1d(
     bias: torch.Tensor | None = None,
     activation: str | None = None,
 ) -> torch.Tensor | None:
-    """Invoke native ``causal_conv1d.causal_conv1d_fn`` if installed, else return ``None``."""
+    """Invoke native ``causal_conv1d.causal_conv1d_fn`` (pip or HF kernels hub) if available."""
+    if not x.is_cuda:
+        return None
     mod = _safe_import("causal_conv1d")
-    if mod is None or not x.is_cuda:
+    if mod is None:
+        mod = _load_hf_hub_kernel("kernels-community/causal-conv1d", versions=(4, 1))
+    if mod is None:
         return None
     fn = getattr(mod, "causal_conv1d_fn", None)
     if not callable(fn):
@@ -493,29 +589,124 @@ def _pytorch_scaling_type(name: str) -> Any | None:
     return getattr(st, name, None) if st is not None else None
 
 
+class _Fp8WeightQuantCache:
+    """Version-keyed, bounded-HBM LRU cache for quantized FP8 parameter weights.
+
+    Eliminates redundant ``M``-fold weight quantization (and backward transpose copies)
+    across microbatches within a step. Automatically invalidates whenever ``optimizer.step()``
+    increments ``weight._version`` or ZeRO-3 AllGather changes ``weight.data_ptr()``.
+    """
+
+    def __init__(self, max_bytes: int = 2 * (1 << 30)) -> None:
+        self._max_bytes = max(0, int(max_bytes))
+        self._cur_bytes = 0
+        self._lock = threading.Lock()
+        self._entries: OrderedDict[tuple[Any, ...], tuple[torch.Tensor, torch.Tensor, int]] = (
+            OrderedDict()
+        )
+        self._latest_key_by_slot: dict[tuple[int, bool, bool], tuple[Any, ...]] = {}
+
+    def clear(self) -> None:
+        with self._lock:
+            self._entries.clear()
+            self._latest_key_by_slot.clear()
+            self._cur_bytes = 0
+
+    def get_or_quantize(
+        self,
+        weight: torch.Tensor,
+        *,
+        blockwise: bool,
+        transpose_weight: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        def _quantize_now() -> tuple[torch.Tensor, torch.Tensor]:
+            src = (
+                weight.transpose(-1, -2).contiguous()
+                if transpose_weight
+                else weight
+            )
+            if blockwise:
+                return fused_quantize_fp8_blockwise_128x128(src)
+            return fused_quantize_fp8_rowwise(src)
+
+        if (
+            self._max_bytes <= 0
+            or not weight.is_cuda
+            or torch.compiler.is_compiling()
+            or weight.numel() == 0
+        ):
+            return _quantize_now()
+
+        # Estimate FP8 cached footprint (~1 byte/elem + tiny scales). Skip caching if
+        # weight alone exceeds half the cache budget or HBM free headroom is tight.
+        est_bytes = int(weight.numel())
+        if est_bytes > self._max_bytes // 2:
+            return _quantize_now()
+
+        slot_id = (id(weight), bool(blockwise), bool(transpose_weight))
+        key = (
+            slot_id,
+            int(weight.data_ptr()),
+            int(getattr(weight, "_version", -1)),
+            tuple(int(s) for s in weight.shape),
+        )
+        with self._lock:
+            hit = self._entries.get(key)
+            if hit is not None:
+                self._entries.move_to_end(key)
+                return hit[0], hit[1]
+
+        wq, sw = _quantize_now()
+        entry_bytes = int(wq.nbytes) + int(sw.nbytes)
+        with self._lock:
+            # Drop any stale version for the exact same (parameter, mode, transpose) slot.
+            prev_key = self._latest_key_by_slot.get(slot_id)
+            if prev_key is not None and prev_key != key:
+                old = self._entries.pop(prev_key, None)
+                if old is not None:
+                    self._cur_bytes = max(0, self._cur_bytes - old[2])
+            # Respect dynamic free HBM headroom (never risk OOM for caching).
+            try:
+                free_b, _ = torch.cuda.mem_get_info(weight.device)
+                eff_cap = min(self._max_bytes, max(0, int(free_b) // 4))
+            except Exception:
+                eff_cap = self._max_bytes
+            if entry_bytes <= eff_cap:
+                while self._entries and (self._cur_bytes + entry_bytes > eff_cap):
+                    _ev_k, ev_v = self._entries.popitem(last=False)
+                    self._cur_bytes = max(0, self._cur_bytes - ev_v[2])
+                self._entries[key] = (wq, sw, entry_bytes)
+                self._latest_key_by_slot[slot_id] = key
+                self._cur_bytes += entry_bytes
+        return wq, sw
+
+
+_FP8_WEIGHT_CACHE = _Fp8WeightQuantCache()
+
+
+def clear_fp8_weight_cache() -> None:
+    """Release all cached quantized FP8 weights."""
+    _FP8_WEIGHT_CACHE.clear()
+
+
 def dispatch_fp8_linear(
     x_2d: torch.Tensor,
     weight: torch.Tensor,
     *,
     blockwise: bool = False,
+    transpose_weight: bool = False,
     out_dtype: torch.dtype = torch.bfloat16,
     use_fast_accum: bool = True,
 ) -> torch.Tensor | None:
-    """Execute 2D Hopper/Blackwell FP8 linear ``x_2d @ weight.T`` via best available backend.
+    """Execute 2D Hopper/Blackwell FP8 linear ``x_2d @ eff_weight.T`` via best available backend.
 
-    Routing hierarchy (zero silent degradation on shape mismatch -> returns ``None`` for caller
-    to execute exact BF16 ``F.linear``):
-    1. When ``blockwise=True`` and dims are multiples of 128:
-       - ``deep_gemm.fp8_gemm_nt`` (if installed)
-       - PyTorch 2.14 native ``F.scaled_mm(..., BlockWise1x128, BlockWise128x128)``
-       - Falls back to SM90 rowwise ``torch._scaled_mm`` if blockwise kernel unavailable.
-    2. When ``blockwise=False`` (or rowwise fallback) and dims are multiples of 16:
-       - SM90 rowwise ``torch._scaled_mm`` with fused single-pass Triton quantization.
+    When ``transpose_weight=True``, ``eff_weight = weight.t()`` (used for backward ``dX``)
+    while still keying the version-safe FP8 weight cache on the original ``weight`` parameter.
     """
     if not x_2d.is_cuda or not is_sm90_or_newer(x_2d.device):
         return None
     M, K = int(x_2d.shape[0]), int(x_2d.shape[1])
-    N = int(weight.shape[0])
+    N = int(weight.shape[1] if transpose_weight else weight.shape[0])
     if M == 0 or K == 0 or N == 0:
         return None
 
@@ -525,7 +716,9 @@ def dispatch_fp8_linear(
         if callable(dg_fn):
             try:
                 xq, sx = fused_quantize_fp8_blockwise_1x128(x_2d)
-                wq, sw = fused_quantize_fp8_blockwise_128x128(weight)
+                wq, sw = _FP8_WEIGHT_CACHE.get_or_quantize(
+                    weight, blockwise=True, transpose_weight=transpose_weight
+                )
                 out = torch.empty((M, N), dtype=out_dtype, device=x_2d.device)
                 dg_fn((xq, sx), (wq, sw), out)
                 return out
@@ -538,7 +731,9 @@ def dispatch_fp8_linear(
         if callable(scaled_mm_fn) and s_1x128 is not None and s_128x128 is not None:
             try:
                 xq, sx = fused_quantize_fp8_blockwise_1x128(x_2d)
-                wq, sw = fused_quantize_fp8_blockwise_128x128(weight)
+                wq, sw = _FP8_WEIGHT_CACHE.get_or_quantize(
+                    weight, blockwise=True, transpose_weight=transpose_weight
+                )
                 return scaled_mm_fn(
                     xq,
                     wq.t(),
@@ -554,7 +749,9 @@ def dispatch_fp8_linear(
 
     if M % 16 == 0 and K % 16 == 0 and N % 16 == 0:
         xq, sx = fused_quantize_fp8_rowwise(x_2d)
-        wq, sw = fused_quantize_fp8_rowwise(weight)
+        wq, sw = _FP8_WEIGHT_CACHE.get_or_quantize(
+            weight, blockwise=False, transpose_weight=transpose_weight
+        )
         return torch._scaled_mm(
             xq,
             wq.t(),
@@ -572,20 +769,22 @@ def dispatch_fp8_grouped_linear(
     offs: torch.Tensor,
     *,
     blockwise: bool = False,
+    transpose_weight: bool = False,
     out_dtype: torch.dtype = torch.bfloat16,
     use_fast_accum: bool = True,
 ) -> torch.Tensor | None:
     """Execute 3D Hopper/Blackwell FP8 grouped GEMM via best available backend.
 
     Supports DeepSeek-V3 ``BlockWise1x128 x BlockWise128x128`` via PyTorch 2.14
-    ``F.scaled_grouped_mm`` (falling back to SM90 rowwise ``torch._scaled_grouped_mm``).
+    ``F.scaled_grouped_mm`` (falling back to SM90 rowwise ``torch._scaled_grouped_mm``),
+    with version-keyed weight quantization caching across microbatches.
     """
     if not x.is_cuda or not is_sm90_or_newer(x.device):
         return None
     if x.dtype != torch.bfloat16 or weight_3d.dtype != torch.bfloat16:
         return None
     T, K = int(x.shape[0]), int(x.shape[1])
-    N = int(weight_3d.shape[1])
+    N = int(weight_3d.shape[2] if transpose_weight else weight_3d.shape[1])
     if T == 0 or K == 0 or N == 0:
         return None
 
@@ -596,7 +795,9 @@ def dispatch_fp8_grouped_linear(
         if callable(scaled_gmm_fn) and s_1x128 is not None and s_128x128 is not None:
             try:
                 xq, sx = fused_quantize_fp8_blockwise_1x128(x)
-                wq, sw = fused_quantize_fp8_blockwise_128x128(weight_3d)
+                wq, sw = _FP8_WEIGHT_CACHE.get_or_quantize(
+                    weight_3d, blockwise=True, transpose_weight=transpose_weight
+                )
                 return scaled_gmm_fn(
                     xq,
                     wq.transpose(-1, -2),
@@ -614,7 +815,9 @@ def dispatch_fp8_grouped_linear(
     scaled_grouped_mm = getattr(torch, "_scaled_grouped_mm", None)
     if scaled_grouped_mm is not None and K % 16 == 0 and N % 16 == 0:
         xq, sx = fused_quantize_fp8_rowwise(x)
-        wq, sw = fused_quantize_fp8_rowwise(weight_3d)
+        wq, sw = _FP8_WEIGHT_CACHE.get_or_quantize(
+            weight_3d, blockwise=False, transpose_weight=transpose_weight
+        )
         return scaled_grouped_mm(
             xq,
             wq.transpose(-1, -2),

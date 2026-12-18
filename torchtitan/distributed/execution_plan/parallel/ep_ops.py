@@ -160,9 +160,10 @@ def _grouped_linear_bwd_input(
         eff_offs = offs if offs is not None else torch.cumsum(tokens_per_expert, dim=0, dtype=torch.int32)
         fp8_out = dispatch_fp8_grouped_linear(
             grad_out,
-            weight_3d.transpose(-1, -2).contiguous(),
+            weight_3d,
             eff_offs,
             blockwise=fp8_blockwise,
+            transpose_weight=True,
             out_dtype=torch.bfloat16,
             use_fast_accum=True,
         )
