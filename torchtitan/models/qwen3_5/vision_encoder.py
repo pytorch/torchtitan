@@ -74,12 +74,13 @@ def _compute_learned_pos_embeds(
             hw_to_indices[key] = []
         hw_to_indices[key].append(i)
 
-    # Reshape pos_embed to 2D grid for F.interpolate:
-    # (num_position_embeddings, dim) → (1, dim, grid_side, grid_side)
+    # Reshape pos_embed to a 2D grid for F.interpolate, as a channels_last view:
+    # (num_position_embeddings, dim) -> (1, dim, grid_side, grid_side).
+    # Keep the 1 in the reshape: ATen picks its NHWC bilinear kernel only when the batch
+    # stride is the largest, ~30x faster forward here (4 images, GB300).
     pos_grid = (
-        learned_pos_embed.reshape(num_grid_per_side, num_grid_per_side, -1)
-        .permute(2, 0, 1)
-        .unsqueeze(0)
+        learned_pos_embed.reshape(1, num_grid_per_side, num_grid_per_side, -1)
+        .permute(0, 3, 1, 2)
         .float()
     )
 
