@@ -288,6 +288,7 @@ def _run(layout: str) -> dict[str, dict]:
                     microbatch.routing_token_counts * fsdp,
                     microbatch.loss_token_count * fsdp,
                 ),
+                ends_step=True,
             )
         )
         parts = [None] * dist.get_world_size()
