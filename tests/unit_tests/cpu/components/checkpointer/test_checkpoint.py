@@ -17,6 +17,7 @@ import uuid
 from concurrent.futures import Future
 from contextlib import contextmanager
 from types import SimpleNamespace
+from typing import cast
 from unittest import mock
 
 import fsspec
@@ -26,6 +27,7 @@ import torch.distributed.checkpoint as dist_checkpoint
 import torch.nn as nn
 from safetensors import safe_open
 from torch.distributed.checkpoint.api import CheckpointException
+from torch.distributed.checkpoint.protocol import CheckpointableTensor
 from torch.distributed.checkpoint.state_dict_saver import AsyncSaveResponse
 from torch.utils.data import DataLoader
 
@@ -33,6 +35,7 @@ from torchtitan.components.checkpointer.base import (
     BaseCheckpointManager,
     CheckpointStorage,
     DATALOADER,
+    export_state_dict,
     FilesystemCheckpointStorage,
     MODEL,
     ModelWrapper,
@@ -1793,6 +1796,27 @@ class TestPurgeThread(unittest.TestCase):
         purge_thread(q, rmtree)
 
         self.assertEqual(calls, ["fails", "succeeds"])
+
+
+class TestExportStateDict(unittest.TestCase):
+    def test_dtype_cast_preserves_checkpointable_tensor_shards(self):
+        weight = torch.arange(40, dtype=torch.float32).reshape(5, 8)
+        shard = cast(CheckpointableTensor, weight)
+        shard.global_shape = (8, 8)
+        shard.global_offsets = ((4, 0),)
+        shard.local_offsets = ((1, 0),)
+        shard.local_sizes = ((4, 8),)
+
+        exported = export_state_dict(
+            {"weight": weight}, dtype=torch.bfloat16, model_parts=[]
+        )["weight"]
+
+        torch.testing.assert_close(exported, weight.bfloat16())
+        self.assertIsInstance(exported, CheckpointableTensor)
+        self.assertEqual(exported.global_shape, shard.global_shape)
+        self.assertEqual(exported.global_offsets, shard.global_offsets)
+        self.assertEqual(exported.local_offsets, shard.local_offsets)
+        self.assertEqual(exported.local_sizes, shard.local_sizes)
 
 
 class TestModelWrapper(unittest.TestCase):
