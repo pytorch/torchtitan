@@ -187,12 +187,25 @@ def _collect_state_tied_param_links(
 _ATOMIC_CLASS_SUFFIXES = (
     "DecoderLayer",
     "EncoderLayer",
+    "PredictorLayer",
     "TransformerBlock",
     "TransformerLayer",
     "MambaBlock",
     "HybridBlock",
     "SsmBlock",
 )
+_MIXER_CHILD_NAMES = frozenset(
+    {"self_attn", "linear_attn", "attn", "attention", "mixer", "temporal_mixer", "mamba"}
+)
+_FFN_CHILD_NAMES = frozenset(
+    {"mlp", "feed_forward", "ffn", "moe", "block_sparse_moe", "sparse_moe"}
+)
+
+
+def _is_structural_layer_block(module: nn.Module) -> bool:
+    """Detect any Transformer/Hybrid/MoE layer structurally (mixer + FFN/MoE children)."""
+    child_names = {name for name, _ in module.named_children()}
+    return bool(child_names & _MIXER_CHILD_NAMES) and bool(child_names & _FFN_CHILD_NAMES)
 
 
 def _has_annotated_atomic_descendant(module: nn.Module) -> bool:
@@ -222,6 +235,7 @@ def _is_atomic_boundary(
         cls_name in atomic_types
         or cls_name in no_split_types
         or cls_name.endswith(_ATOMIC_CLASS_SUFFIXES)
+        or _is_structural_layer_block(module)
     ):
         return True
     if len(list(module.children())) == 0:
