@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import asyncio
+import gc
 import logging
 import math
 import threading
@@ -908,6 +909,38 @@ def test_event_loop_lag_measures_a_blocked_loop() -> None:
     not_blocked = {type(metric.value): metric.value for metric in after_no_block}
     assert not_blocked[m.Max].value < 200.0
     assert not_blocked[m.Mean].value < 200.0
+
+
+def test_garbage_collection_time_measures_collections() -> None:
+    # Only the explicit collections below run.
+    was_enabled = gc.isenabled()
+    gc.disable()
+    garbage_collection_time = m.GarbageCollectionTime("generator")
+    try:
+        gc.collect()
+        gc.collect()
+        after_two_collections = garbage_collection_time.flush()
+        after_no_collection = garbage_collection_time.flush()
+    finally:
+        garbage_collection_time.close()
+        if was_enabled:
+            gc.enable()
+
+    gc.collect()
+    after_close = garbage_collection_time.flush()
+
+    assert [metric.key for metric in after_two_collections] == [
+        "generator/garbage_collection_ms",
+        "generator/garbage_collection_ms_per_s",
+    ]
+    collected = {type(metric.value): metric.value for metric in after_two_collections}
+    longest_ms, total_ms = collected[m.Max].value, collected[m.Mean].value
+    assert 0.0 < longest_ms < total_ms <= 2 * longest_ms
+    # The Mean holds the ms of both collections over the seconds the flush covers.
+    assert 1000 * collected[m.Mean].count >= total_ms
+    # The flush started over, and a closed tracker no longer hears collections.
+    for metrics in (after_no_collection, after_close):
+        assert [metric.value.value for metric in metrics] == [0.0, 0.0]
 
 
 def test_thread_pool_lag_counts_a_stuck_pool(caplog) -> None:

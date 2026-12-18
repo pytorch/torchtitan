@@ -1125,6 +1125,7 @@ class Controller(Configurable):
         )
         # Start measuring after setup and the freeze: both hold the loop.
         self._event_loop_lag = m.EventLoopLag("controller")
+        self._garbage_collection_time = m.GarbageCollectionTime("controller")
 
         async_loop = self.config.async_loop
         num_training_steps = async_loop.num_training_steps
@@ -1254,6 +1255,7 @@ class Controller(Configurable):
                 return_exceptions=True,
             )
             self._event_loop_lag.close()
+            self._garbage_collection_time.close()
 
         await self._maybe_validate_after_training(step=num_training_steps)
 
@@ -1579,6 +1581,13 @@ class Controller(Configurable):
                     )
                 self._trainer_policy_version = optimizer_result.policy_version
 
+                # Sent here and read at the step log: a generator rank replies only after the
+                # collection it is in, and the pull and push waits below overlap that wait. So a
+                # step's generator numbers end here, not at its log.
+                generator_process_metrics_reply = (
+                    self.generator_router.flush_generator_process_metrics.call_one()
+                )
+
                 # Await the generator model state dict pull to finish before the trainer's next push.
                 with (
                     sl.log_trace_span("blocking_generator_pull_model_state_dict"),
@@ -1616,6 +1625,9 @@ class Controller(Configurable):
             # TODO(metrics): See if metrics are being computed at the right place. E.g. should we put all
             # rollout related metrics here, or move all of them to the rollouter.
             time_metrics = step_timer.flush()
+            with sl.log_trace_span("flush_generator_process_metrics"):
+                generator_process_metrics = await generator_process_metrics_reply
+
             with sl.log_trace_span("metrics_log"):
                 self.metrics_processor.log(
                     step=step,
@@ -1634,6 +1646,10 @@ class Controller(Configurable):
                         *time_metrics,
                         # The event loop's longest delay, and how many ms late it ran per second
                         *self._event_loop_lag.flush(),
+                        # The longest garbage collection, and ms of collection per second:
+                        # this process, then every rank of every generator
+                        *self._garbage_collection_time.flush(),
+                        *generator_process_metrics,
                         *policy_age_panel,
                         # This step's push and the previous step's pull.
                         m.Metric(

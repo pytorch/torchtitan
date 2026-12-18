@@ -91,6 +91,7 @@ def test_rollout_worker_actor_inits_its_logger_and_builds_its_worker_at_setup(
         assert actor._worker is worker
         worker._event_loop_lag.close()
         worker._thread_pool_lag.close()
+        worker._garbage_collection_time.close()
 
     try:
         asyncio.run(run())
@@ -164,6 +165,7 @@ def test_rollout_worker_reports_its_metrics() -> None:
         ]
         worker._event_loop_lag.close()
         worker._thread_pool_lag.close()
+        worker._garbage_collection_time.close()
         return groups
 
     try:
@@ -189,6 +191,8 @@ def test_rollout_worker_reports_its_metrics() -> None:
     assert second_metrics["rollout_worker/thread_pool_lag_ms/max"] >= 250.0
     assert second_metrics["rollout_worker/ram_gib/max"] > 0.0
     assert second_metrics["rollout_worker/peak_ram_gib/max"] > 0.0
+    assert "rollout_worker/garbage_collection_ms/max" in second_metrics
+    assert "rollout_worker/garbage_collection_ms_per_s/mean" in second_metrics
 
 
 class _CallEndpoint:
