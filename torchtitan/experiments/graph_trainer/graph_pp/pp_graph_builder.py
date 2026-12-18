@@ -24,6 +24,7 @@ from torchtitan.experiments.graph_trainer.common_utils import (
     maybe_register_attention_metadata_pytree_nodes,
 )
 from torchtitan.experiments.graph_trainer.configs import GraphTrainerCompileConfig
+from torchtitan.experiments.graph_trainer.fsdp_strategy import get_fsdp_strategy
 from torchtitan.experiments.graph_trainer.grad_accumulation import (
     insert_graph_gradient_accumulation,
 )
@@ -43,6 +44,7 @@ from torchtitan.experiments.graph_trainer.graph_pp.partition import (
 from torchtitan.experiments.graph_trainer.graph_pp.split_fsdp_collectives import (
     extract_fsdp_reduce_grad_graph,
     extract_fsdp_unshard_graph,
+    fsdp_param_input_names,
     remove_fsdp_reduction_tail,
 )
 from torchtitan.experiments.graph_trainer.graph_pp.stage import (
@@ -234,10 +236,7 @@ class GraphTrainerStageGraphs(SplitStageGraphs):
 
     @property
     def supports_backward_input_weight_split(self) -> bool:
-        return (
-            self.modules.bw_di is not None
-            and self.modules.bw_dw is not None
-        )
+        return self.modules.bw_di is not None and self.modules.bw_dw is not None
 
     def unshard_params(
         self,
@@ -1011,6 +1010,19 @@ def _build_stage_graphs(
         num_fwd_outputs=num_fwd_output_values,
         backward_only_input_indices=backward_only_indices,
     )
+    fsdp_strategy = get_fsdp_strategy(config.parallelism.storage_sharding)
+    get_regions = fsdp_strategy.graph_regions
+    unshard_regions = get_regions(
+        fw_module,
+        param_input_names=fsdp_param_input_names(
+            partition_meta.fwd_input_names,
+            flat_input_indices=partition_meta.fwd_flat_input_indices,
+            num_param_values=num_state_param_values,
+        )
+        if extract_fsdp_param_unshard
+        else None,
+        include_reduce_grad_inputs=False,
+    )
     fsdp_fw = extract_fsdp_unshard_graph(
         fw_module,
         num_params=num_state_param_values,
@@ -1018,19 +1030,24 @@ def _build_stage_graphs(
         flat_input_indices=partition_meta.fwd_flat_input_indices,
         side_effect_output_names=partition_meta.fwd_side_effect_output_names,
         mode="split" if extract_fsdp_param_unshard else "keep",
+        regions=unshard_regions,
     )
+    # User and saved outputs precede effects, even if they name the same node.
+    num_leading = partition_meta.num_fwd_user_outputs
+    num_leading += partition_meta.num_saved_for_backward
+    fwd_side_effect_output_names = fsdp_fw.compute_output_names[num_leading:]
     partition_meta = dataclasses.replace(
-        partition_meta,
-        fwd_side_effect_output_names=tuple(
-            name
-            for name in partition_meta.fwd_side_effect_output_names
-            if name in fsdp_fw.compute_output_names
-        ),
+        partition_meta, fwd_side_effect_output_names=fwd_side_effect_output_names
     )
     fsdp_bw = extract_fsdp_reduce_grad_graph(
         bw_module,
         num_param_grads=num_param_grad_values,
         mode="split" if extract_fsdp_grad_reduction else "keep",
+        regions=get_regions(
+            bw_module,
+            num_param_grads=num_param_grad_values,
+            include_reduce_grad_inputs=extract_fsdp_grad_reduction,
+        ),
     )
     remove_fsdp_reduction_tail(
         fsdp_fw.compute_module,
