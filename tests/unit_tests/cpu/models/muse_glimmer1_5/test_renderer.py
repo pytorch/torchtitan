@@ -380,6 +380,8 @@ def test_unnamed_tool_results_take_their_calls_names(tokenizer):
     assert '<|start|>tool web.fetch<|message|><tool_output name="web.fetch">' in text
     with pytest.raises(ValueError):
         renderer._render_text(messages[:1] + messages[2:], tools=_TOOLS)
+    # One dict object for both results: naming must copy the message, not mutate it,
+    # or the second result would inherit the first call's name.
     shared_result = {"role": "tool", "content": ""}
     text = renderer._render_text(
         messages[:2] + [shared_result, shared_result], tools=_TOOLS
