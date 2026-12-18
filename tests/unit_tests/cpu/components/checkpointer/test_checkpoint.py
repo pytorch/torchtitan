@@ -11,7 +11,6 @@ import shutil
 import subprocess
 import sys
 import tempfile
-import time
 import unittest
 import uuid
 from concurrent.futures import Future
@@ -160,6 +159,35 @@ class DummyTrainerConfig:
         )
 
 
+def test_optimizer_and_checkpointer_import_orders():
+    """Importing either package, or a helper module below it, first works.
+
+    The `optim` and `checkpointer` package __init__ files import from each
+    other, so a bad first import can close an import cycle. One interpreter
+    checks every order and deletes the torchtitan modules before each, so each
+    order imports torchtitan from scratch as in a fresh interpreter.
+    """
+    script = r"""
+import sys
+
+for statement in sys.argv[1:]:
+    for name in list(sys.modules):
+        if name.split(".")[0] == "torchtitan":
+            del sys.modules[name]
+    exec(statement)
+"""
+    statements = (
+        "from torchtitan.components.optim import LRSchedulersContainer\n"
+        "from torchtitan.components.checkpointer import CheckpointManager",
+        "from torchtitan.components.checkpointer import CheckpointManager\n"
+        "from torchtitan.components.optim import LRSchedulersContainer",
+        "from torchtitan.components.optim.utils import get_flat_optim_state_dict, "
+        "init_optim_state, load_flat_optim_state_dict",
+        "from torchtitan.components.checkpointer.utils import canonical_fqn",
+    )
+    subprocess.run([sys.executable, "-c", script, *statements], check=True)
+
+
 class TestCheckpointManager(unittest.TestCase):
     def test_rejects_manager_owned_extra_state_keys(self):
         with self.assertRaisesRegex(ValueError, "manager-owned keys"):
@@ -189,16 +217,6 @@ class TestCheckpointManager(unittest.TestCase):
         manager.close()
 
         self.assertEqual(calls, ["staging", "saving", "close"])
-
-    def test_optimizer_and_checkpointer_import_order(self):
-        for statement in (
-            "from torchtitan.components.optim import LRSchedulersContainer; "
-            "from torchtitan.components.checkpointer import CheckpointManager",
-            "from torchtitan.components.checkpointer import CheckpointManager; "
-            "from torchtitan.components.optim import LRSchedulersContainer",
-        ):
-            with self.subTest(statement=statement):
-                subprocess.run([sys.executable, "-c", statement], check=True)
 
     def test_purge_exempt_is_built_from_config(self):
         self.trainer_config.checkpointer.purge_exempt = CallableFunction.Config(
@@ -323,7 +341,6 @@ class TestCheckpointManager(unittest.TestCase):
     def tearDown(self):
         self.patcher_group.stop()
         shutil.rmtree(self.base_temp_dir)
-        time.sleep(0.1)
 
     def fake_save(self, state_dict: dict, checkpoint_id: str, storage_writer=None):
         os.makedirs(checkpoint_id, exist_ok=True)
@@ -399,15 +416,8 @@ class TestCheckpointManager(unittest.TestCase):
         manager.save(curr_step=1)
         manager.save(curr_step=2)
         manager.save(curr_step=3)
-        deadline = time.time() + 5.0
-
-        while True:
-            exist = sorted(os.listdir(self.test_folder))
-            if exist == ["step-2", "step-3"]:
-                break
-            if time.time() > deadline:
-                self.fail(f"Purge timed out; found {exist}")
-            time.sleep(0.05)
+        # close() joins the purge thread after it drains the queue.
+        manager.close()
 
         self.assertListEqual(sorted(os.listdir(self.test_folder)), ["step-2", "step-3"])
         calls = [c.kwargs.get("checkpoint_id") for c in mock_save.call_args_list]
@@ -419,7 +429,6 @@ class TestCheckpointManager(unittest.TestCase):
         )
         self.assertIn("optimizer", sd)
         torch.testing.assert_close(sd["optimizer"]["fake_param"], torch.tensor([1.0]))
-        manager.close()
 
     @mock.patch("torch.distributed.get_rank", return_value=1)
     @mock.patch.object(dist_checkpoint, "save")
@@ -439,12 +448,12 @@ class TestCheckpointManager(unittest.TestCase):
         manager.save(curr_step=1)
         manager.save(curr_step=2)
         manager.save(curr_step=3)
-        time.sleep(1)
+        # close() joins the purge thread, so any queued purge has run.
+        manager.close()
         self.assertListEqual(
             sorted(os.listdir(self.test_folder)), ["step-1", "step-2", "step-3"]
         )
         self.assertEqual(len(mock_save.call_args_list), 3)
-        manager.close()
 
     @mock.patch("torchtitan.components.checkpointer.base.logger")
     def test_load_returns_false_when_no_checkpoint_folder(self, mock_logger):
@@ -995,6 +1004,7 @@ class TestCheckpointManager(unittest.TestCase):
         # New future created
         new_future = manager.save_future
         new_future.result.assert_not_called()
+        manager.close()
 
     @mock.patch("torchtitan.components.checkpointer.dcp.dist.new_group")
     def test_purge_runs_before_this_step_save_is_issued(self, _mock_new_group):
@@ -1281,6 +1291,7 @@ class TestCheckpointManager(unittest.TestCase):
         manager.save(curr_step=1)
         manager.save(curr_step=2, last_step=True)
         manager.load(step=1)
+        manager.close()
 
 
 class TestConfigPostInit(unittest.TestCase):
