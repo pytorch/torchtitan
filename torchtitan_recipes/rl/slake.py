@@ -71,7 +71,6 @@ from torchtitan_recipes.rl.model_configs import build_rl_model_configs
 MUSE_SPARK_LORA_TARGETS = (
     "attention.qkv_linear.wqkv",
     "attention.wo",
-    "attention.output_gate",
 )
 
 # English SLAKE test questions without knowledge-graph ones (what SlakeDataset keeps).
@@ -102,7 +101,7 @@ def rl_muse_spark_816b_a42b_slake_lora_gb300(
     fp32 master weights and AdamW states and compute in bf16. The frozen base is stored in
     ``param_dtype`` (bf16): in fp32 the 816B base does not fit the 8-GPU trainer. The
     generators load the base from the HF checkpoint, so every weight sync carries only the
-    adapters (~51 MB).
+    adapters (~43 MB).
 
     Trainer: FSDP(shard)=8, EP=8 (the bf16 weights take ~204 GB per GPU). Generators: DP=2,
     TP=4, EP=8 per replica, bf16 weights, FULL CUDA graphs; each replica's EP group must

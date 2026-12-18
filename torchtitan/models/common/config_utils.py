@@ -126,13 +126,14 @@ def fused_qkv_param_init(
     n_heads: int,
     n_kv_heads: int,
     head_dim: int,
+    output_gate: bool = False,
 ) -> dict[str, Callable]:
-    """Initialize fused ``wqkv`` from logical ``wq``/``wk``/``wv`` draws.
+    """Initialize fused ``wqkv`` from logical ``wq``/``wk``/``wv`` (and optional ``wgate``) draws.
 
-    Q, K, and V are initialized as separate contiguous tensors, then packed into
-    the fused ``(n_kv_heads, R, head_dim, dim)`` layout, where
-    ``R = heads_per_kv + 2``. This preserves logical initialization order and
-    matches the packing used when loading separate checkpoint tensors.
+    Q, K, V (and ``gate`` when ``output_gate=True``) are initialized as separate
+    contiguous tensors, then packed into ``(n_kv_heads, R, head_dim, dim)``, where
+    ``R = heads_per_kv + 2`` (or ``2 * heads_per_kv + 2`` with ``output_gate=True``).
+    This preserves logical initialization order and matches checkpoint packing.
 
     Parallelism-agnostic RNG: at init ``t`` is the (possibly sharded) matrix --
     e.g. a ``Shard(0)`` DTensor for the colwise wqkv. ``t.new_empty(...)``
@@ -160,14 +161,16 @@ def fused_qkv_param_init(
             base_init(q)
             base_init(k)
             base_init(v)
-            fused = torch.cat(
-                [
-                    q.view(n_kv_heads, heads_per_kv, head_dim, *tail),
-                    k.view(n_kv_heads, 1, head_dim, *tail),
-                    v.view(n_kv_heads, 1, head_dim, *tail),
-                ],
-                dim=1,
-            ).view(-1, *tail)
+            parts = [
+                q.view(n_kv_heads, heads_per_kv, head_dim, *tail),
+                k.view(n_kv_heads, 1, head_dim, *tail),
+                v.view(n_kv_heads, 1, head_dim, *tail),
+            ]
+            if output_gate:
+                gate = t.new_empty(n_heads * head_dim, *tail)
+                base_init(gate)
+                parts.append(gate.view(n_kv_heads, heads_per_kv, head_dim, *tail))
+            fused = torch.cat(parts, dim=1).view(-1, *tail)
             with torch.no_grad():
                 # fused is Replicate (cat of Replicates). Flatten it to t's native
                 # 2D [(n_kv_heads*r_dim*head_dim), *tail] shape and copy_ into t,

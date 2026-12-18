@@ -41,7 +41,7 @@ def test_attention_region_matches_eager(region, layer_id):
 
         qkv = torch.randn(
             num_tokens,
-            (num_heads + 2 * num_kv_heads) * head_dim,
+            (2 * num_heads + 2 * num_kv_heads) * head_dim,
             device="cuda",
             dtype=torch.bfloat16,
         )
