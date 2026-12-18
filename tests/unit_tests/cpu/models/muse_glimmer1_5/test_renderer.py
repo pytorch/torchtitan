@@ -6,27 +6,26 @@
 
 """Parity between the Muse Glimmer 1.5 renderer and the released 1.5 chat template.
 
-Every template case asserts the renderer's text is byte-identical to
+``test_matches_chat_template`` asserts the renderer's text is byte-identical to
 ``apply_chat_template`` with the ``chat_template.jinja`` of
-``meta-models/Muse-Glimmer-1.5-30B``. Point ``MUSE_GLIMMER1_5_HF_ASSETS_PATH`` at a local
-download; the template test skips when it is unset:
+``meta-models/Muse-Glimmer-1.5-30B``. Point ``MUSE_GLIMMER1_5_TOKENIZER`` at a local
+download; that test skips when it is unset:
 
   python scripts/download_hf_assets.py --repo_id meta-models/Muse-Glimmer-1.5-30B \
       --assets tokenizer
-  MUSE_GLIMMER1_5_HF_ASSETS_PATH=assets/hf/Muse-Glimmer-1.5-30B \
+  MUSE_GLIMMER1_5_TOKENIZER=assets/hf/Muse-Glimmer-1.5-30B \
       pytest tests/unit_tests/cpu/models/muse_glimmer1_5/test_renderer.py -v
 
 Behavior the Muse Spark renderer shares (loss mask, bridge, parsing, images) is tested
-in tests/unit_tests/cpu/models/muse_spark/. The tokenizer is a character-level stand-in with
-Muse Glimmer's special-token ids.
+in tests/unit_tests/cpu/models/muse_spark/. The other tests use a character-level
+stand-in tokenizer with Muse Glimmer's special-token ids.
 """
 
 import json
 import os
-import tempfile
-import unittest
 from pathlib import Path
 
+import pytest
 import transformers
 
 from torchtitan.models.muse_glimmer1_5.renderer import (
@@ -34,18 +33,9 @@ from torchtitan.models.muse_glimmer1_5.renderer import (
     MuseGlimmerRendererConfig,
 )
 
-_HF_ASSETS_PATH = os.environ.get("MUSE_GLIMMER1_5_HF_ASSETS_PATH")
-_TEMPLATE = (
-    (Path(_HF_ASSETS_PATH) / "chat_template.jinja").read_text()
-    if _HF_ASSETS_PATH
-    else None
-)
-_needs_template = unittest.skipUnless(
-    _TEMPLATE, "MUSE_GLIMMER1_5_HF_ASSETS_PATH is not set"
-)
 _DATE = "2026-12-08"
 
-TOOLS = [
+_TOOLS = [
     {
         "type": "function",
         "function": {
@@ -85,15 +75,19 @@ def _tool_call(name="search", call_id=None, **arguments):
 
 
 # (id, messages, tools); each renders with and without a generation prompt.
-CASES = [
-    ("user_with_tools", [{"role": "user", "content": "who wrote Blade Runner"}], TOOLS),
+_CASES = [
+    (
+        "user_with_tools",
+        [{"role": "user", "content": "who wrote Blade Runner"}],
+        _TOOLS,
+    ),
     (
         "system_instructions",
         [
             {"role": "system", "content": "You are terse."},
             {"role": "user", "content": "hi"},
         ],
-        TOOLS,
+        _TOOLS,
     ),
     (
         "developer_instructions",
@@ -158,7 +152,7 @@ CASES = [
             {"role": "tool", "name": "search", "content": "Philip K. Dick"},
             {"role": "assistant", "content": "Philip K. Dick"},
         ],
-        TOOLS,
+        _TOOLS,
     ),
     (
         "tool_output_by_call_id",
@@ -170,7 +164,7 @@ CASES = [
             },
             {"role": "tool", "tool_call_id": "c1", "content": "<html>"},
         ],
-        TOOLS,
+        _TOOLS,
     ),
     (
         "tool_output_duplicate_and_unmatched_ids",
@@ -186,7 +180,7 @@ CASES = [
             {"role": "tool", "tool_call_id": "c1", "content": "r1"},
             {"role": "tool", "tool_call_id": "c9", "content": "r2"},
         ],
-        TOOLS,
+        _TOOLS,
     ),
     (
         "parallel_tool_calls",
@@ -197,7 +191,7 @@ CASES = [
                 "tool_calls": [_tool_call(query="a"), _tool_call(query="b")],
             },
         ],
-        TOOLS,
+        _TOOLS,
     ),
     (
         "tool_args_coercion",
@@ -218,7 +212,7 @@ CASES = [
                 ],
             },
         ],
-        TOOLS,
+        _TOOLS,
     ),
     (
         "consecutive_same_role",
@@ -271,7 +265,7 @@ CASES = [
     ),
 ]
 
-CONFIGS = [
+_CONFIGS = [
     ("defaults", {}),
     ("all_template_kwargs", {"reasoning_effort": "low", "cutoff_date": "2025-01-01"}),
 ]
@@ -291,11 +285,20 @@ _SPECIAL_TOKENS = {
 }
 
 
-def _synthetic_tokenizer(directory: str) -> transformers.PreTrainedTokenizerFast:
+@pytest.fixture(scope="module")
+def template():
+    path = os.environ.get("MUSE_GLIMMER1_5_TOKENIZER")
+    if path is None:
+        pytest.skip("MUSE_GLIMMER1_5_TOKENIZER is not set")
+    return (Path(path) / "chat_template.jinja").read_text()
+
+
+@pytest.fixture(scope="module")
+def tokenizer(tmp_path_factory):
     """One token per ASCII character plus the special tokens, at Glimmer's ids."""
-    path = os.path.join(directory, "tokenizer.json")
-    with open(path, "w") as f:
-        json.dump(
+    directory = tmp_path_factory.mktemp("tokenizer")
+    (directory / "tokenizer.json").write_text(
+        json.dumps(
             {
                 "version": "1.0",
                 "model": {
@@ -316,129 +319,114 @@ def _synthetic_tokenizer(directory: str) -> transformers.PreTrainedTokenizerFast
                     }
                     for token, token_id in _SPECIAL_TOKENS.items()
                 ],
-            },
-            f,
+            }
         )
-    with open(os.path.join(directory, "tokenizer_config.json"), "w") as f:
-        json.dump({"bos_token": "<|begin_of_text|>", "eos_token": "<|end_of_text|>"}, f)
+    )
     return transformers.PreTrainedTokenizerFast(
-        tokenizer_file=path,
+        tokenizer_file=str(directory / "tokenizer.json"),
         bos_token="<|begin_of_text|>",
         eos_token="<|end_of_text|>",
     )
 
 
-class MuseGlimmerRendererTest(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls) -> None:
-        cls.tmp = tempfile.TemporaryDirectory()
-        cls.tokenizer = _synthetic_tokenizer(cls.tmp.name)
+def _renderer(tokenizer, **overrides) -> MuseGlimmerRenderer:
+    overrides.setdefault("current_date", _DATE)
+    return MuseGlimmerRenderer(tokenizer, MuseGlimmerRendererConfig(**overrides))
 
-    @classmethod
-    def tearDownClass(cls) -> None:
-        cls.tmp.cleanup()
 
-    def _renderer(self, **overrides) -> MuseGlimmerRenderer:
-        overrides.setdefault("current_date", _DATE)
-        return MuseGlimmerRenderer(
-            self.tokenizer, MuseGlimmerRendererConfig(**overrides)
-        )
+@pytest.mark.parametrize("config_id,overrides", _CONFIGS, ids=[c[0] for c in _CONFIGS])
+@pytest.mark.parametrize("add_generation_prompt", [False, True])
+@pytest.mark.parametrize("case_id,messages,tools", _CASES, ids=[c[0] for c in _CASES])
+def test_matches_chat_template(
+    template,
+    tokenizer,
+    case_id,
+    messages,
+    tools,
+    add_generation_prompt,
+    config_id,
+    overrides,
+):
+    expected = tokenizer.apply_chat_template(
+        messages,
+        tools=tools,
+        chat_template=template,
+        add_generation_prompt=add_generation_prompt,
+        tokenize=False,
+        current_date=_DATE,
+        **overrides,
+    )
+    actual = _renderer(tokenizer, **overrides)._render_text(
+        messages, tools=tools, add_generation_prompt=add_generation_prompt
+    )
+    assert actual == expected
 
-    @_needs_template
-    def test_matches_chat_template(self) -> None:
-        for config_id, overrides in CONFIGS:
-            renderer = self._renderer(**overrides)
-            kwargs = {"current_date": _DATE, **overrides}
-            for case_id, messages, tools in CASES:
-                for add_generation_prompt in (False, True):
-                    with self.subTest(
-                        config=config_id, case=case_id, gen=add_generation_prompt
-                    ):
-                        expected = self.tokenizer.apply_chat_template(
-                            messages,
-                            tools=tools,
-                            chat_template=_TEMPLATE,
-                            add_generation_prompt=add_generation_prompt,
-                            tokenize=False,
-                            **kwargs,
-                        )
-                        actual = renderer._render_text(
-                            messages,
-                            tools=tools,
-                            add_generation_prompt=add_generation_prompt,
-                        )
-                        self.assertEqual(actual, expected)
 
-    def test_unnamed_tool_results_take_their_calls_names(self) -> None:
-        """Search-R1 sends tool results without a name or id; in a full re-render they
-        take the names of the preceding calls in order (the template raises)."""
-        renderer = self._renderer()
-        messages = [
-            {"role": "user", "content": "two"},
-            {
-                "role": "assistant",
-                "tool_calls": [
-                    _tool_call(query="a"),
-                    _tool_call("web.fetch", url="b"),
-                ],
-            },
-            {"role": "tool", "content": "r1"},
-            {"role": "tool", "content": "r2"},
-        ]
-        text = renderer._render_text(messages, tools=TOOLS)
-        self.assertIn(
-            '<|start|>tool search<|message|><tool_output name="search">', text
-        )
-        self.assertIn(
-            '<|start|>tool web.fetch<|message|><tool_output name="web.fetch">', text
-        )
-        with self.assertRaises(ValueError):
-            renderer._render_text(messages[:1] + messages[2:], tools=TOOLS)
-        shared_result = {"role": "tool", "content": ""}
-        text = renderer._render_text(
-            messages[:2] + [shared_result, shared_result], tools=TOOLS
-        )
-        self.assertIn('<tool_output name="search">', text)
-        self.assertIn('<tool_output name="web.fetch">', text)
-
-    def test_tool_arguments_round_trip_unescaped(self) -> None:
-        """The 1.5 template writes argument values raw (Muse Spark's HTML-escapes them),
-        so parsing must not unescape them: ``&amp;`` and ``&copy`` stay as written."""
-        renderer = self._renderer()
-        tools = [
-            {
-                "type": "function",
-                "function": {
-                    "name": "bash",
-                    "parameters": {
-                        "type": "object",
-                        "properties": {"command": {"type": "string"}},
-                    },
-                },
-            }
-        ]
-        command = 'grep -c "&amp;" i.html && curl "http://x/?a=1&not=2&copy=3" <a>'
-        history = [{"role": "user", "content": "run"}]
-        prompt = renderer._render_text(history, tools=tools, add_generation_prompt=True)
-        call_message = {
+def test_unnamed_tool_results_take_their_calls_names(tokenizer):
+    """Search-R1 sends tool results without a name or id; in a full re-render they
+    take the names of the preceding calls in order (the template raises)."""
+    renderer = _renderer(tokenizer)
+    messages = [
+        {"role": "user", "content": "two"},
+        {
             "role": "assistant",
-            "tool_calls": [_tool_call("bash", command=command)],
+            "tool_calls": [_tool_call(query="a"), _tool_call("web.fetch", url="b")],
+        },
+        {"role": "tool", "content": "r1"},
+        {"role": "tool", "content": "r2"},
+    ]
+    text = renderer._render_text(messages, tools=_TOOLS)
+    assert '<|start|>tool search<|message|><tool_output name="search">' in text
+    assert '<|start|>tool web.fetch<|message|><tool_output name="web.fetch">' in text
+    with pytest.raises(ValueError):
+        renderer._render_text(messages[:1] + messages[2:], tools=_TOOLS)
+    shared_result = {"role": "tool", "content": ""}
+    text = renderer._render_text(
+        messages[:2] + [shared_result, shared_result], tools=_TOOLS
+    )
+    assert '<tool_output name="search">' in text
+    assert '<tool_output name="web.fetch">' in text
+
+
+def test_tool_arguments_round_trip_unescaped(tokenizer):
+    """The 1.5 template writes argument values raw (Muse Spark's HTML-escapes them),
+    so parsing must not unescape them: ``&amp;`` and ``&copy`` stay as written."""
+    renderer = _renderer(tokenizer)
+    tools = [
+        {
+            "type": "function",
+            "function": {
+                "name": "bash",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"command": {"type": "string"}},
+                },
+            },
         }
-        turn = renderer._render_text(history + [call_message], tools=tools)
-        completion = self.tokenizer.encode(
-            turn[len(prompt) :], add_special_tokens=False
+    ]
+    command = 'grep -c "&amp;" i.html && curl "http://x/?a=1&not=2&copy=3" <a>'
+    history = [{"role": "user", "content": "run"}]
+    prompt = renderer._render_text(history, tools=tools, add_generation_prompt=True)
+    call_message = {
+        "role": "assistant",
+        "tool_calls": [_tool_call("bash", command=command)],
+    }
+    turn = renderer._render_text(history + [call_message], tools=tools)
+    completion = tokenizer.encode(turn[len(prompt) :], add_special_tokens=False)
+    (call,) = renderer.parse_response(completion, tools=tools).tool_calls
+    assert (call.name, call.arguments) == ("bash", {"command": command})
+
+
+@pytest.mark.parametrize(
+    "tools",
+    [
+        [{"type": "namespace", "name": "web", "tools": []}],
+        [{"type": "function", "function": {"name": "x", "defer_loading": True}}],
+    ],
+    ids=["namespace", "deferred"],
+)
+def test_rejects_unsupported_tools(tokenizer, tools):
+    with pytest.raises(ValueError):
+        _renderer(tokenizer).render_ids(
+            [{"role": "user", "content": "hi"}], tools=tools
         )
-        (call,) = renderer.parse_response(completion, tools=tools).tool_calls
-        self.assertEqual((call.name, call.arguments), ("bash", {"command": command}))
-
-    def test_rejects_unsupported_tools(self) -> None:
-        renderer = self._renderer()
-        messages = [{"role": "user", "content": "hi"}]
-        namespace = [{"type": "namespace", "name": "web", "tools": []}]
-        deferred = [
-            {"type": "function", "function": {"name": "x", "defer_loading": True}}
-        ]
-        for tools in (namespace, deferred):
-            with self.subTest(tools=tools), self.assertRaises(ValueError):
-                renderer.render_ids(messages, tools=tools)
-
