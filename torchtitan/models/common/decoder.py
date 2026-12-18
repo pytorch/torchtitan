@@ -589,3 +589,11 @@ class Decoder(BaseModel):
                     attention_metadata[backend] = metadata
                     break
         return attention_metadata
+
+    @classmethod
+    def _register_optimizer_hooks(
+        cls, optimizers, model_parts, parallelism_context
+    ) -> None:
+        from torchtitan.models.common.aux_loss import register_aux_loss_zero_hook
+
+        register_aux_loss_zero_hook(optimizers, model_parts, parallelism_context)

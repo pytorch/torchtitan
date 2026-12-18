@@ -243,8 +243,7 @@ class DeepSeekV3Model(MTPDecoder):
     def _register_optimizer_hooks(
         cls, optimizers, model_parts, parallelism_context
     ) -> None:
-        from torchtitan.models.common.aux_loss import register_aux_loss_zero_hook
         from torchtitan.models.common.moe import register_moe_load_balancing_hook
 
+        super()._register_optimizer_hooks(optimizers, model_parts, parallelism_context)
         register_moe_load_balancing_hook(optimizers, model_parts, parallelism_context)
-        register_aux_loss_zero_hook(optimizers, model_parts, parallelism_context)

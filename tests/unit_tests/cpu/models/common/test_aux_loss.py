@@ -637,6 +637,7 @@ class TestLoadBalanceLossSpmdTypes(DTensorTestBase):
         # The metric sums the reduce mesh, so it equals the sum over the DP
         # ranks' streams -- the step-global value a single-rank run over both
         # streams would produce (denominator 1 here).
+        AuxLoss._group_counts[_METRIC_KEY] = 1
         _zero_aux_losses([loss])
         ref_total = 0.0
         for stream in range(dp):
@@ -733,6 +734,7 @@ class TestLoadBalanceLossSpmdTypes(DTensorTestBase):
                     (local_scores.grad - ref_local_grad).abs().max().item(), 1e-10
                 )
 
+        AuxLoss._group_counts[_BATCH_METRIC_KEY] = 1
         _zero_aux_losses([loss])
         metrics = collect_aux_loss_metrics(parallelism_context)
         ref_metric = (
@@ -747,6 +749,76 @@ class TestLoadBalanceLossSpmdTypes(DTensorTestBase):
         self.assertAlmostEqual(
             metrics[f"{_BATCH_METRIC_KEY[1]}/mean"].item(), ref_metric, places=4
         )
+        _clear_aux_loss_registry()
+
+
+class TestAuxLossRegistryLifecycle(_AuxLossTestCase):
+    def test_init_does_not_leak_and_hook_resets_for_stage_copies(self):
+        import copy
+        from unittest.mock import Mock
+
+        from torchtitan.models.common.aux_loss import register_aux_loss_zero_hook
+
+        class DummyHookAuxLoss(AuxLoss):
+            def __init__(self, reduce_mesh: str):
+                super().__init__(AuxLoss.Config(coeff=0.1, reduce_mesh=reduce_mesh))
+
+        key = ("dp", "dummy_hook_aux_loss")
+        _clear_aux_loss_registry()
+
+        # Building a model must not leak entries into the class-level registry.
+        orig = DummyHookAuxLoss("dp")
+        self.assertNotIn(key, AuxLoss._group_counts)
+
+        # Simulate PP split_module(): deepcopy stage modules and drop original.
+        stage_copy = copy.deepcopy(orig)
+        del orig
+
+        optimizers = Mock()
+        parallelism_context = Mock()
+        parallelism_context.get_optional_mesh.return_value = None
+
+        register_aux_loss_zero_hook(optimizers, [stage_copy], parallelism_context)
+        self.assertEqual(AuxLoss._group_counts[key], 1)
+        optimizers.register_step_pre_hook.assert_called_once()
+
+        # Re-registering for a model with no AuxLoss modules clears prior groups (#6678).
+        dense_optimizers = Mock()
+        register_aux_loss_zero_hook(
+            dense_optimizers, [torch.nn.Linear(2, 2)], parallelism_context
+        )
+        self.assertEqual(dict(AuxLoss._group_counts), {})
+        dense_optimizers.register_step_pre_hook.assert_not_called()
+        _clear_aux_loss_registry()
+
+    def test_hook_gathers_counts_across_pp_stages(self):
+        from unittest.mock import Mock, patch
+
+        from torchtitan.models.common.aux_loss import register_aux_loss_zero_hook
+
+        key = ("dp", "pp_gather_aux_loss")
+        _clear_aux_loss_registry()
+
+        pp_mesh = Mock()
+        pp_mesh.size.return_value = 2
+        pp_mesh.get_group.return_value = "pp_group"
+        parallelism_context = Mock()
+        parallelism_context.get_optional_mesh.return_value = pp_mesh
+        optimizers = Mock()
+
+        def fake_all_gather_object(gathered, local_counts, group=None):
+            gathered[0] = local_counts
+            gathered[1] = {key: 3}
+
+        with patch(
+            "torch.distributed.all_gather_object", side_effect=fake_all_gather_object
+        ):
+            register_aux_loss_zero_hook(
+                optimizers, [torch.nn.Linear(2, 2)], parallelism_context
+            )
+
+        self.assertEqual(AuxLoss._group_counts[key], 3)
+        optimizers.register_step_pre_hook.assert_called_once()
         _clear_aux_loss_registry()
 
 
