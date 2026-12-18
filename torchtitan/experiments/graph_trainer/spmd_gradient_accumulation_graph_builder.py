@@ -175,10 +175,6 @@ class _FwdBwdGraphsMeta:
     # FORWARD_BACKWARD_FIRST_WITH_UNSHARD.
     num_unsharded_param_values: int
 
-    # Names of the gradient-reduction inputs, in reduction order. They locate
-    # where FORWARD_BACKWARD_LAST_WITH_REDUCE_GRAD accumulates before reducing.
-    reduce_grad_input_names: tuple[str, ...]
-
 
 @dataclasses.dataclass(slots=True)
 class GraphTrainerScheduledFwdBwdStageGraphs(JointStageGraphs):
@@ -562,7 +558,10 @@ def _extract_fwd_bwd_action_graphs(
         )
     }
     if plan.unshard_in_first_microbatch:
-        fwd_bwd_with_unshard = reduce_grad_extraction.compute_module
+        # The first microbatch returns prepared parameters for later microbatches.
+        # The module can be the repeated graph itself (no-op unshard extraction),
+        # which must not get these outputs or the in-place accumulation rewrite.
+        fwd_bwd_with_unshard = deepcopy(reduce_grad_extraction.compute_module)
         fwd_bwd_with_unshard_input_names = placeholder_names(fwd_bwd_with_unshard)
         _append_nodes_to_outputs(
             fwd_bwd_with_unshard,
@@ -603,7 +602,6 @@ def _extract_fwd_bwd_action_graphs(
         num_sharded_param_values=num_sharded_param_values,
         param_grad_values=param_grad_values,
         num_unsharded_param_values=len(unshard_extraction.unshard_output_names),
-        reduce_grad_input_names=reduce_grad_extraction.reduce_grad_input_names,
     )
     return graphs, meta, fsdp_bucketing_pass
 
@@ -621,6 +619,14 @@ def _configure_scheduled_fwd_bwd_gradient_accumulation(
 
     repeat_type = graphs.repeated_computation_type
     repeat_call = graphs.call_specs[repeat_type]
+    last_call = graphs.call_specs.get(FORWARD_BACKWARD_LAST_WITH_REDUCE_GRAD)
+    # Accumulation rewrites the repeated and final graphs differently.
+    # Separate shared modules before either rewrite, or the final graph can
+    # inherit one rewrite and then accumulate the same gradient again.
+    if last_call is not None and last_call.module is repeat_call.module:
+        graphs.call_specs[FORWARD_BACKWARD_LAST_WITH_REDUCE_GRAD] = dataclasses.replace(
+            last_call, module=deepcopy(last_call.module)
+        )
     if FORWARD_BACKWARD_FIRST_WITH_UNSHARD not in graphs.call_specs:
         graphs.call_specs[FORWARD_BACKWARD_NOGRADACCUM] = dataclasses.replace(
             repeat_call,
@@ -644,6 +650,8 @@ def _configure_scheduled_fwd_bwd_gradient_accumulation(
 
     reduce_grad_call = graphs.call_specs.get(FORWARD_BACKWARD_LAST_WITH_REDUCE_GRAD)
     if reduce_grad_call is not None:
+        # Accumulate at the repeat graph's gradient outputs: the reduce input
+        # for an extracted slot, otherwise the raw gradient.
         reduce_grad_accumulator_values: tuple[
             Any, ...
         ] = insert_graph_gradient_accumulation_before_reduction(
@@ -651,7 +659,17 @@ def _configure_scheduled_fwd_bwd_gradient_accumulation(
             param_grad_output_names=repeat_call.output_names[
                 1 : 1 + meta.num_param_grad_values
             ],
-            reduce_grad_input_names=meta.reduce_grad_input_names,
+            reduce_grad_input_names=tuple(
+                dict.fromkeys(
+                    name
+                    for name, accumulator in zip(
+                        repeat_call.output_names[1 : 1 + meta.num_param_grad_values],
+                        accumulator_values,
+                        strict=True,
+                    )
+                    if accumulator is not None
+                )
+            ),
             accumulators=accumulator_values,
             device=stage.device,
         )
