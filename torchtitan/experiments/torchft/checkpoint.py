@@ -187,10 +187,13 @@ class TorchFTCheckpointManager(CheckpointManager):
 
     def _save(self, curr_step: int, last_step: bool = False) -> bool:
         # FT dataloader checkpoint is saved every step (not gated by interval)
-        # to minimize data replay on replica failure.
+        # to minimize data replay on replica failure. So the FT trainer calls
+        # `save` every step, and the full checkpoint is gated here instead.
         if self.enable_ft_dataloader_checkpoints:
             self._ft_save(curr_step)
 
+        if not self.should_save(curr_step, last_step=last_step):
+            return False
         if self._is_checkpoint_owner():
             return super()._save(curr_step, last_step)
         assert self.ft_manager is not None

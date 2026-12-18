@@ -515,15 +515,6 @@ class TorchCheckpointingManager(BaseCheckpointManager):
                     )
 
     def _save(self, curr_step: int, last_step: bool = False) -> bool:
-        should_save = self._should_save(curr_step, last_step)
-        # Prewarm on a step we are not saving, so the first real save does not
-        # pay for pinned-buffer allocation.
-        if not should_save and self._should_prewarm():
-            self._manager.prewarm_staging(_unwrap_tensor_shards(self.states))
-            self._prewarmed = True
-        if not should_save:
-            return False
-
         sl.add_step_tag("checkpoint_save")
         # The backend stamps its own events from this context and carries it
         # into the async save subprocess, so without it every forwarded backend
@@ -713,8 +704,12 @@ class TorchCheckpointingManager(BaseCheckpointManager):
             manager.close()
         GarbageCollector.collect("GC collection invoked by checkpointer.")
 
-    def _should_prewarm(self) -> bool:
+    def maybe_prewarm(self) -> None:
+        """Allocate the pinned staging buffers in the background, once, so the first
+        save does not pay for the allocation."""
         # Only async saves stage into pinned buffers.
-        return not self._prewarmed and isinstance(
+        if not self._prewarmed and isinstance(
             self._manager_config.save, AsyncCheckpointSaverConfig
-        )
+        ):
+            self._manager.prewarm_staging(_unwrap_tensor_shards(self.states))
+            self._prewarmed = True

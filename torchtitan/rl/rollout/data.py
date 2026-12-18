@@ -229,5 +229,3 @@ class MapStyleRolloutDataLoader(RolloutDataLoader):
         self._next_index = next_index
         self._pending = set()
         self._replay = deque(sorted(pending))
-        # TODO: Replay finished rollouts from a cache instead of regenerating
-        # every pending prompt after resume.
