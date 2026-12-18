@@ -830,6 +830,14 @@ class TrainingBatchBuilder(Configurable):
     ) -> list[list[TrainingSample]] | None:
         """Put longest chunks first into a feasible bin that already holds one of their
         images, else into the highest-workload feasible bin.
+
+        Image affinity lets the trainer encode the images of a GRPO group in fewer
+        microbatches (step 1 in `_pack_image_inputs`'s example).
+        Adding a sample cannot increase padding-aware attention work. Break
+        workload ties by fewer packed tokens to spread full-length documents
+        whose work exactly replaces one padding segment.
+        Return None if token or document capacity blocks a sample; the caller
+        then discards this partial assignment and uses the FFD fallback.
         """
         num_tokens_per_bin = self._num_tokens_per_microbatch
         bins: list[list[TrainingSample]] = [[] for _ in range(target_num_bins)]
@@ -852,6 +860,8 @@ class TrainingBatchBuilder(Configurable):
                         or len(bin_) + len(chunk) <= self._max_num_documents
                     )
                 ),
+                # False for every bin when a sample has no images, so text samples pick
+                # the same bin as before.
                 key=lambda index: (
                     not image_hashes.isdisjoint(bin_image_hashes[index]),
                     bin_workloads[index],
@@ -964,7 +974,16 @@ class TrainingBatchBuilder(Configurable):
         bins.extend([] for _ in range(target_num_bins - len(bins)))
 
     def num_tokens_to_pack(self, training_sample: TrainingSample) -> int:
-        """Tokens this training_sample contributes to a packed input."""
+        """Tokens this training_sample contributes to a packed input.
+
+        The loss-target split drops the last token (``input_ids = raw[:-1]``), and batch-invariant
+        mode rounds the length up to ``per_sample_pad_multiple``.
+
+        Example:
+
+            # token_ids of length 6, per_sample_pad_multiple=1     -> 5
+            # token_ids of length 6, per_sample_pad_multiple=8     -> 8
+        """
         num_tokens = len(training_sample.token_ids) - 1
         return round_up(num_tokens, self._per_sample_pad_multiple)
 
@@ -1327,7 +1346,7 @@ class TrainingBatchBuilder(Configurable):
             num_packed_real_tokens=num_packed_real_tokens,
         )
         share_metrics: list[m.Metric] = []
-        if self._share_prompt and num_packed_real_tokens is not None:
+        if self._share_prompt:
             num_unshared = sum(len(sample.token_ids) - 1 for sample in training_samples)
             if num_unshared > 0:
                 share_metrics.append(
