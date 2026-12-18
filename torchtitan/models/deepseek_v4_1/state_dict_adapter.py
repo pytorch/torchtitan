@@ -52,6 +52,19 @@ class DeepSeekV41StateDictAdapter(MoEStateDictAdapter):
                 )
         if (vision := getattr(model_config, "vision", None)) is not None:
             self._add_vision(vision)
+        for index, layer in enumerate(model_config.mtp_layers):
+            hf, native = f"mtp.{index}", f"mtp_layers.{index}"
+            self._add_layer(hf, native, layer)
+            for name in (
+                "main_proj",
+                "main_norm",
+                "norm",
+                "markov_head.embed",
+                "markov_head.head",
+                "confidence_head.proj",
+            ):
+                if getattr(layer, name.split(".")[0]) is not None:
+                    self.from_hf_map[f"{hf}.{name}.weight"] = f"{native}.{name}.weight"
         if self.fqn_to_index_mapping is not None:
             self.fqn_to_index_mapping = {
                 key: index
@@ -166,10 +179,10 @@ class DeepSeekV41StateDictAdapter(MoEStateDictAdapter):
                 output[key] = value
         for key, value in state_dict.items():
             if self._is_expert_weight_key(key):
-                match = re.match(r"(layers)\.(\d+)\.(.*)", key)
+                match = re.match(r"(layers|mtp_layers)\.(\d+)\.(.*)", key)
                 assert match is not None
                 root, layer_id, tail = match.groups()
-                hf_root = root
+                hf_root = {"layers": "layers", "mtp_layers": "mtp"}[root]
                 projection = {
                     "feed_forward.routed_experts.w1_EFD": "w1",
                     "feed_forward.routed_experts.w2.weight": "w2",
@@ -292,10 +305,10 @@ class DeepSeekV41StateDictAdapter(MoEStateDictAdapter):
                 raise ValueError(f"Unmapped V4.1 HF checkpoint key: {key}")
             native = self.from_hf_map[key]
             if ".ffn.experts." in key:
-                match = re.match(r"(layers)\.(\d+)\.ffn\.experts\.(\d+)\.", key)
+                match = re.match(r"(layers|mtp)\.(\d+)\.ffn\.experts\.(\d+)\.", key)
                 assert match is not None
                 root, layer_id, expert_id = match.groups()
-                native_root = root
+                native_root = {"layers": "layers", "mtp": "mtp_layers"}[root]
                 abstract = native.replace(
                     f"{native_root}.{layer_id}.", f"{native_root}.{{}}.", 1
                 )

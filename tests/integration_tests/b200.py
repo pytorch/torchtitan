@@ -23,6 +23,7 @@ from torchtitan_recipes.tests.models.deepseek_v3 import (
     deepseek_v3_debugmodel_dist_moe_mxfp8_fsdp2_ep2,
 )
 from torchtitan_recipes.tests.models.deepseek_v4_1 import (
+    deepseek_v4_1_debugmodel_dspark_fsdp2_ep2,
     deepseek_v4_1_debugmodel_fsdp2_ep2,
     deepseek_v4_1_debugmodel_fsdp2_tp2_pp2_ep2,
 )
@@ -382,6 +383,13 @@ def build_b200_tests_list() -> list[IntegrationTestDefinition]:
             test_descr="DeepSeek V4.1 Flash FSDP+TP+SP+PP+EP",
             test_name="deepseek_v4_1_fsdp+tp+sp+pp+ep",
             ngpu=8,
+            use_real_pg=True,
+        ),
+        IntegrationTestDefinition(
+            configs=[deepseek_v4_1_debugmodel_dspark_fsdp2_ep2],
+            test_descr="DeepSeek V4.1 Flash DSpark drafter on a frozen backbone, FSDP+EP",
+            test_name="deepseek_v4_1_dspark_fsdp+ep",
+            ngpu=2,
             use_real_pg=True,
         ),
     ]
