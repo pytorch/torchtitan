@@ -1,0 +1,4 @@
+# Install alongside torchtitan/rl/requirements.txt. harbor provides the CLI that downloads
+# the V2.1 dataset.
+verifiers==0.5.0
+harbor==0.24.0
