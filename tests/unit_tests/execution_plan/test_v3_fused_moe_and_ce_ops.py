@@ -43,6 +43,13 @@ from torchtitan.distributed.execution_plan.compiler.fused_moe_ops import (
     fused_gated_act_fwd,
     fused_gather_sum_bwd,
     fused_gather_weighted_combine_fwd,
+    fused_quantize_fp8_rowwise,
+)
+from torchtitan.distributed.execution_plan.parallel.ep import LocalGrouped3dExpertsShard
+from torchtitan.distributed.execution_plan.parallel.ep_ops import get_ep_op_registry
+from torchtitan.distributed.execution_plan.precision import (
+    Fp8Linear,
+    apply_selective_low_precision,
 )
 from torchtitan.distributed.execution_plan.compiler.kernel_registry import (
     chunked_linear_cross_entropy_fwd_bwd,
@@ -435,3 +442,73 @@ def test_fused_ep_block_permute_roundtrip_parity() -> None:
     assert torch.equal(t_np, np_counts.sum(dim=0))
     assert torch.equal(o_np, torch.cumsum(np_counts.sum(dim=0), dim=0, dtype=torch.int32))
     assert torch.equal(np_rt, np_pay)
+
+
+def test_rowwise_fp8_quantizer_and_selective_fp8_linear_and_moe_experts() -> None:
+    """Verify single-pass rowwise FP8 quantizer and opt-in FP8 linear + 3D MoE experts."""
+    device = _test_device()
+    dtype = torch.bfloat16 if device.type == "cuda" else torch.float32
+    torch.manual_seed(2026)
+
+    # 1. Rowwise quantizer parity for 2D (single-pass and >4096 loop-pass) and 3D weights.
+    for shape in [(32, 256), (16, 5120), (8, 64, 128)]:
+        x = torch.randn(shape, device=device, dtype=dtype) * 2.5
+        xq, sx = fused_quantize_fp8_rowwise(x)
+        assert xq.dtype == torch.float8_e4m3fn
+        assert xq.shape == x.shape
+        assert sx.dtype == torch.float32
+        assert sx.shape == x.shape[:-1]
+        deq = xq.float() * sx.unsqueeze(-1)
+        rel_err = (deq - x.float()).abs().mean() / x.float().abs().mean().clamp_min(1e-6)
+        assert float(rel_err.item()) < 0.06, f"FP8 rowwise dequant rel_err too high: {rel_err}"
+
+    # 2. Selective opt-in FP8 across both nn.Linear and 3D MoE experts.
+    class _HybridFp8Block(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.proj = nn.Linear(64, 64, bias=False, device=device, dtype=dtype)
+            self.experts = LocalGrouped3dExpertsShard(
+                local_experts=4,
+                num_experts=4,
+                gate_up_proj=nn.Parameter(torch.randn(4, 128, 64, device=device, dtype=dtype) * 0.05),
+                down_proj=nn.Parameter(torch.randn(4, 64, 64, device=device, dtype=dtype) * 0.05),
+                act_fn=F.silu,
+            )
+
+        def forward(self, x: torch.Tensor, topk_idx: torch.Tensor, topk_w: torch.Tensor) -> torch.Tensor:
+            h = self.proj(x)
+            return self.experts(h, topk_idx, topk_w)
+
+    ref = _HybridFp8Block()
+    dut = _HybridFp8Block()
+    dut.load_state_dict(ref.state_dict())
+
+    converted = apply_selective_low_precision(dut, ("proj", "experts"))
+    assert "proj" in converted and "experts" in converted
+    assert isinstance(dut.proj, Fp8Linear)
+    assert getattr(dut.experts, "_execution_plan_low_precision", False) is True
+    assert get_ep_op_registry().get_context(dut.experts._ep_ctx_id).use_fp8 is True
+
+    x_ref = torch.randn(32, 64, device=device, dtype=dtype, requires_grad=True)
+    x_dut = x_ref.detach().clone().requires_grad_(True)
+    topk_idx = torch.randint(0, 4, (32, 2), device=device, dtype=torch.int64)
+    topk_w = torch.softmax(torch.randn(32, 2, device=device, dtype=torch.float32), dim=-1)
+
+    y_ref = ref(x_ref, topk_idx, topk_w)
+    y_dut = dut(x_dut, topk_idx, topk_w)
+    go = torch.randn_like(y_ref)
+    y_ref.backward(go)
+    y_dut.backward(go)
+
+    cos_y = F.cosine_similarity(y_dut.float().reshape(-1), y_ref.float().reshape(-1), dim=0)
+    cos_gx = F.cosine_similarity(
+        x_dut.grad.float().reshape(-1), x_ref.grad.float().reshape(-1), dim=0
+    )
+    cos_gw = F.cosine_similarity(
+        dut.experts.down_proj.grad.float().reshape(-1),
+        ref.experts.down_proj.grad.float().reshape(-1),
+        dim=0,
+    )
+    assert float(cos_y.item()) > 0.99
+    assert float(cos_gx.item()) > 0.99
+    assert float(cos_gw.item()) > 0.99

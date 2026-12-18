@@ -61,8 +61,32 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from torchtitan.distributed.execution_plan.compiler.fused_moe_ops import (
+    fused_quantize_fp8_rowwise,
+)
+from torchtitan.distributed.execution_plan.parallel.ep import (
+    LocalGrouped3dExpertsShard,
+    ShardedGrouped3dExperts,
+    is_3d_gated_experts_module,
+)
+from torchtitan.distributed.execution_plan.parallel.ep_ops import get_ep_op_registry
+
 _FP8_E4M3_MAX = 448.0
 _FP8_E5M2_MAX = 57344.0
+_SM90_CAP_CACHE: dict[int, bool] = {}
+
+
+def _is_sm90_or_newer(device: torch.device) -> bool:
+    if device.type != "cuda":
+        return False
+    idx = int(device.index if device.index is not None else torch.cuda.current_device())
+    cached = _SM90_CAP_CACHE.get(idx)
+    if cached is not None:
+        return cached
+    major, _ = torch.cuda.get_device_capability(idx)
+    res = major >= 9
+    _SM90_CAP_CACHE[idx] = res
+    return res
 
 
 @dataclass(frozen=True, slots=True)
@@ -87,7 +111,7 @@ def _to_fp8_dynamic(
 
 
 class _Fp8ScaledLinearFn(torch.autograd.Function):
-    """Differentiable FP8 E4M3/E5M2 linear using Hopper/Blackwell `torch._scaled_mm`."""
+    """Differentiable rowwise FP8 E4M3 linear using Hopper/Blackwell `torch._scaled_mm`."""
 
     @staticmethod
     def forward(
@@ -105,16 +129,19 @@ class _Fp8ScaledLinearFn(torch.autograd.Function):
             and x_2d.shape[0] % 16 == 0
             and x_2d.shape[1] % 16 == 0
             and weight.shape[0] % 16 == 0
+            and _is_sm90_or_newer(x_2d.device)
         ):
-            xq, sx = _to_fp8_dynamic(x_2d, torch.float8_e4m3fn, _FP8_E4M3_MAX)
-            wq, sw = _to_fp8_dynamic(weight.contiguous(), torch.float8_e4m3fn, _FP8_E4M3_MAX)
-            # _scaled_mm requires row-major A [M, K] and col-major B [K, N] (= wq.t()).
+            xq, sx = fused_quantize_fp8_rowwise(x_2d)
+            wq, sw = fused_quantize_fp8_rowwise(weight)
+            # Rowwise SM90 _scaled_mm requires row-major A [M, K], col-major B [K, N],
+            # scale_a [M, 1], and scale_b [1, N] (both E4M3).
             y_2d = torch._scaled_mm(
                 xq,
                 wq.t(),
-                scale_a=sx,
-                scale_b=sw,
+                scale_a=sx.unsqueeze(1),
+                scale_b=sw.unsqueeze(0),
                 out_dtype=out_dtype,
+                use_fast_accum=True,
             )
             if y_2d.dtype != x.dtype:
                 y_2d = y_2d.to(dtype=x.dtype)
@@ -137,27 +164,38 @@ class _Fp8ScaledLinearFn(torch.autograd.Function):
         go_2d = grad_out.reshape(-1, weight.shape[0]).contiguous()
         out_dtype = go_2d.dtype if go_2d.dtype in (torch.bfloat16, torch.float16) else torch.bfloat16
 
-        if (
+        use_fp8 = (
             go_2d.is_cuda
             and go_2d.shape[0] % 16 == 0
             and go_2d.shape[1] % 16 == 0
             and weight.shape[1] % 16 == 0
-        ):
-            go_q, s_go = _to_fp8_dynamic(go_2d, torch.float8_e5m2, _FP8_E5M2_MAX)
-            # For dX = go @ W: need col-major W [N, K] -> W.t().contiguous().t().
-            wt_col = weight.t().contiguous()
-            w_q, s_w = _to_fp8_dynamic(wt_col, torch.float8_e4m3fn, _FP8_E4M3_MAX)
+            and _is_sm90_or_newer(go_2d.device)
+        )
+        if use_fp8:
+            go_q, s_go = fused_quantize_fp8_rowwise(go_2d)
+            wt_q, s_wt = fused_quantize_fp8_rowwise(weight.t().contiguous())
             grad_x_2d = torch._scaled_mm(
                 go_q,
-                w_q.t(),
-                scale_a=s_go,
-                scale_b=s_w,
+                wt_q.t(),
+                scale_a=s_go.unsqueeze(1),
+                scale_b=s_wt.unsqueeze(0),
                 out_dtype=out_dtype,
+                use_fast_accum=True,
             ).to(dtype=x_2d.dtype)
+            got_q, s_got = fused_quantize_fp8_rowwise(go_2d.t().contiguous())
+            xt_q, s_xt = fused_quantize_fp8_rowwise(x_2d.t().contiguous())
+            grad_w = torch._scaled_mm(
+                got_q,
+                xt_q.t(),
+                scale_a=s_got.unsqueeze(1),
+                scale_b=s_xt.unsqueeze(0),
+                out_dtype=out_dtype,
+                use_fast_accum=True,
+            )
         else:
             grad_x_2d = go_2d @ weight
+            grad_w = go_2d.t() @ x_2d
 
-        grad_w = go_2d.t() @ x_2d
         grad_b = go_2d.sum(dim=0) if ctx.has_bias else None
         return grad_x_2d.reshape(ctx.orig_shape), grad_w.to(dtype=weight.dtype), grad_b
 
@@ -191,14 +229,17 @@ def apply_selective_low_precision(
     target: Callable[[str, nn.Module], bool] | Iterable[str],
     *,
     spec: LowPrecisionSpec | None = None,
+    include_experts: bool = True,
 ) -> list[str]:
-    """Explicitly convert matching `nn.Linear` modules to `Fp8Linear` in-place.
+    """Explicitly convert matching ``nn.Linear`` and 3D MoE expert modules to opt-in FP8.
 
     Args:
         model: Target PyTorch module hierarchy.
         target: Either a predicate ``(fqn, module) -> bool`` or an iterable of exact FQNs
             or FQN substrings to convert.
         spec: Optional ``LowPrecisionSpec`` controlling FP8 dtype alignment.
+        include_experts: Also enable Hopper rowwise FP8 ``_scaled_grouped_mm`` on matching
+            3D gated MoE expert containers.
 
     Returns:
         Sorted list of converted module FQNs.
@@ -213,14 +254,30 @@ def apply_selective_low_precision(
             return any(fqn == tok or tok in fqn for tok in target_tokens)
 
     to_convert: list[tuple[str, nn.Linear]] = []
+    expert_targets: list[tuple[str, nn.Module]] = []
     for fqn, sub in model.named_modules():
-        if fqn and isinstance(sub, nn.Linear) and predicate(fqn, sub):
+        if not fqn or not predicate(fqn, sub):
+            continue
+        if isinstance(sub, nn.Linear):
             to_convert.append((fqn, sub))
+        elif include_experts and (
+            isinstance(sub, (ShardedGrouped3dExperts, LocalGrouped3dExpertsShard))
+            or is_3d_gated_experts_module(sub)
+        ):
+            expert_targets.append((fqn, sub))
 
     converted_fqns: list[str] = []
     for fqn, lin in to_convert:
         fp8_mod = Fp8Linear(lin)
         _set_submodule_by_fqn(model, fqn, fp8_mod)
+        converted_fqns.append(fqn)
+
+    reg = get_ep_op_registry()
+    for fqn, exp_mod in expert_targets:
+        setattr(exp_mod, "_execution_plan_low_precision", True)
+        ctx_id = getattr(exp_mod, "_ep_ctx_id", None)
+        if isinstance(ctx_id, int):
+            reg.set_context_fp8(ctx_id, True)
         converted_fqns.append(fqn)
 
     # Mark ancestor atomic modules carrying converted FP8 leaves for TaskGraph capture.

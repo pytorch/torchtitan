@@ -326,6 +326,56 @@ if _HAS_TRITON:
         tl.store(out_ptr + tok * stride_out_n + offs, acc, mask=mask)
 
     @triton.jit
+    def _quantize_fp8_rowwise_single_pass_kernel(
+        x_ptr,
+        q_ptr,
+        scale_ptr,
+        C,
+        stride_x_r,
+        stride_q_r,
+        FP8_MAX: tl.constexpr,
+        BLOCK_C: tl.constexpr,
+    ):
+        row = tl.program_id(0).to(tl.int64)
+        offs = tl.arange(0, BLOCK_C)
+        mask = offs < C
+        x = tl.load(x_ptr + row * stride_x_r + offs, mask=mask, other=0.0).to(tl.float32)
+        amax = tl.max(tl.abs(x), axis=0)
+        scale = tl.maximum(amax, 1e-12) / FP8_MAX
+        inv_scale = 1.0 / scale
+        q = tl.minimum(tl.maximum(x * inv_scale, -FP8_MAX), FP8_MAX)
+        tl.store(scale_ptr + row, scale)
+        tl.store(q_ptr + row * stride_q_r + offs, q, mask=mask)
+
+    @triton.jit
+    def _quantize_fp8_rowwise_loop_kernel(
+        x_ptr,
+        q_ptr,
+        scale_ptr,
+        C,
+        stride_x_r,
+        stride_q_r,
+        FP8_MAX: tl.constexpr,
+        BLOCK_C: tl.constexpr,
+    ):
+        row = tl.program_id(0).to(tl.int64)
+        amax = tl.zeros((), dtype=tl.float32)
+        for start in range(0, C, BLOCK_C):
+            offs = start + tl.arange(0, BLOCK_C)
+            mask = offs < C
+            x = tl.load(x_ptr + row * stride_x_r + offs, mask=mask, other=0.0).to(tl.float32)
+            amax = tl.maximum(amax, tl.max(tl.abs(x), axis=0))
+        scale = tl.maximum(amax, 1e-12) / FP8_MAX
+        inv_scale = 1.0 / scale
+        tl.store(scale_ptr + row, scale)
+        for start in range(0, C, BLOCK_C):
+            offs = start + tl.arange(0, BLOCK_C)
+            mask = offs < C
+            x = tl.load(x_ptr + row * stride_x_r + offs, mask=mask, other=0.0).to(tl.float32)
+            q = tl.minimum(tl.maximum(x * inv_scale, -FP8_MAX), FP8_MAX)
+            tl.store(q_ptr + row * stride_q_r + offs, q, mask=mask)
+
+    @triton.jit
     def _ce_chunk_loss_kernel(
         logits_ptr,
         targets_ptr,
@@ -961,3 +1011,62 @@ def fused_ce_chunk_loss_and_grad_inplace(
         ignore_index=ignore_index,
     )
     return loss_sum, grad_logits
+
+
+def fused_quantize_fp8_rowwise(
+    x: torch.Tensor,
+    *,
+    fp8_dtype: torch.dtype = torch.float8_e4m3fn,
+    fp8_max: float = 448.0,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Single-pass Triton rowwise FP8 quantizer along the trailing dimension.
+
+    Supports both 2D ``[M, K]`` (returning ``scales: [M]``) and 3D ``[E, N, K]``
+    (returning ``scales: [E, N]``) tensors with zero intermediate FP32 full-tensor
+    allocations on CUDA.
+    """
+    orig_shape = x.shape
+    if x.ndim < 2:
+        raise ValueError(f"fused_quantize_fp8_rowwise expects >=2D tensor, got shape {orig_shape}.")
+    C = int(orig_shape[-1])
+    x_2d = x.reshape(-1, C).contiguous()
+    R = int(x_2d.shape[0])
+    scale_shape = orig_shape[:-1]
+    if R == 0 or C == 0:
+        return (
+            torch.empty(orig_shape, dtype=fp8_dtype, device=x.device),
+            torch.ones(scale_shape, dtype=torch.float32, device=x.device),
+        )
+    if _HAS_TRITON and x_2d.is_cuda:
+        q_2d = torch.empty((R, C), dtype=fp8_dtype, device=x_2d.device)
+        scales_1d = torch.empty((R,), dtype=torch.float32, device=x_2d.device)
+        if C <= 4096:
+            block_c = max(16, triton.next_power_of_2(C))
+            _quantize_fp8_rowwise_single_pass_kernel[(R,)](
+                x_2d,
+                q_2d,
+                scales_1d,
+                C,
+                x_2d.stride(0),
+                q_2d.stride(0),
+                FP8_MAX=float(fp8_max),
+                BLOCK_C=block_c,
+            )
+        else:
+            _quantize_fp8_rowwise_loop_kernel[(R,)](
+                x_2d,
+                q_2d,
+                scales_1d,
+                C,
+                x_2d.stride(0),
+                q_2d.stride(0),
+                FP8_MAX=float(fp8_max),
+                BLOCK_C=2048,
+            )
+        return q_2d.view(orig_shape), scales_1d.view(scale_shape)
+
+    x_f = x_2d.float()
+    amax = x_f.abs().amax(dim=-1).clamp_min(1e-12)
+    scales_1d = amax / float(fp8_max)
+    q_2d = (x_f / scales_1d.unsqueeze(-1)).clamp(-float(fp8_max), float(fp8_max)).to(fp8_dtype)
+    return q_2d.view(orig_shape), scales_1d.view(scale_shape)
