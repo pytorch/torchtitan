@@ -7,7 +7,8 @@
 """V4.1 Flash training model with explicit cross-layer state.
 
 T: tokens, C: HC branches, D: model width, S: global KV tokens,
-K: selected keys, P: candidate keys, L: Engram layers, Q: hash columns.
+K: selected keys, P: candidate keys, L: Engram layers, Q: hash columns,
+V: aligned visual tokens, M: image marker rows.
 """
 
 from dataclasses import dataclass, field
@@ -17,23 +18,47 @@ import torch
 import torch_remat as remat
 
 from torchtitan.distributed.local_compile import LocalCompileConfig
-from torchtitan.distributed.spmd_types import annotate_input_spmd_types
+from torchtitan.distributed.spmd_types import (
+    annotate_input_spmd_types,
+    spmd_local_context,
+)
 from torchtitan.models.base.module import ModuleDict
 from torchtitan.models.common.decoder import Decoder, TransformerBlock
+from torchtitan.models.common.decoder_sharding import token_id_placement
+from torchtitan.models.common.embedding import VocabParallelEmbedding
 from torchtitan.models.common.linear import maybe_gather_tp_input
+from torchtitan.models.common.multimodal import (
+    add_zero_vision_dependency,
+    build_dummy_vision_inputs,
+    build_vision_bank_indices,
+    gather_vision_embeds,
+    MultimodalModel,
+)
 from torchtitan.models.common.nn_modules import RMSNorm
 from torchtitan.models.common.row_sharded_embedding import (
     exclude_row_sharded_embeddings_from_fsdp,
     max_ids_per_owner,
     prepare_row_sharded_embedding,
 )
+from torchtitan.models.common.vision_encoder_sharding import multimodal_input_sharding
 from torchtitan.models.deepseek_v4.mhc import HcPost
 
 from .attention import CSA2InnerAttention, DeepSeekV41Attention, rms_norm
 from .engram import Engram, EngramHash
 from .mhc import HcCoefficients, initial_pre_mix, mix_branches
-from .moe import ModalityMoE
+from .moe import ModalityMoE, update_image_expert_bias
 from .state_dict_adapter import DeepSeekV41StateDictAdapter
+from .vision import VisionEncoder
+
+
+def _engram_token_mask(padding_mask_T, image_mask_T):
+    """Positions that join Engram n-grams: text tokens that are not padding."""
+    token_mask_T = None if image_mask_T is None else ~image_mask_T
+    if padding_mask_T is not None:
+        token_mask_T = (
+            ~padding_mask_T if token_mask_T is None else token_mask_T & ~padding_mask_T
+        )
+    return token_mask_T
 
 
 class DeepSeekV41TransformerBlock(TransformerBlock):
@@ -74,6 +99,7 @@ class DeepSeekV41TransformerBlock(TransformerBlock):
         positions,
         attention_metadata=None,
         padding_mask=None,
+        image_mask_T=None,
         engram_hashes_TQ=None,
         engram_token_mask_T=None,
         engram_routing=None,
@@ -118,6 +144,7 @@ class DeepSeekV41TransformerBlock(TransformerBlock):
         out_TD = self.feed_forward(
             rms_norm(self.ffn_norm, mix_branches(x_TCD, attn_pre_TC)),
             padding_mask_T=padding_mask,
+            image_mask_T=image_mask_T,
             aux_loss_denominator=aux_loss_denominator,
         )
         remat.recompute_needs_tensor(out_TD)
@@ -202,17 +229,24 @@ class DeepSeekV41Model(Decoder):
         register_aux_loss_zero_hook(optimizers, model_parts, parallelism_context)
 
     def preprocess_inputs(
-        self, input_dict, *, parallelism_context, parallelism, **kwargs
+        self,
+        input_dict,
+        *,
+        parallelism_context,
+        parallelism,
+        image_mask_T=None,
+        **kwargs,
     ):
         from .sharding import engram_hash_placement
 
         with spmd.no_typecheck():
-            padding_mask_T = input_dict.get("padding_mask")
             extras = {
                 "engram_hashes": self.engram_hash(
                     input_dict["input"],
                     input_dict["positions"],
-                    token_mask_T=None if padding_mask_T is None else ~padding_mask_T,
+                    token_mask_T=_engram_token_mask(
+                        input_dict.get("padding_mask"), image_mask_T
+                    ),
                 )
             }
         inputs, labels, model_kwargs, loss_kwargs = super().preprocess_inputs(
@@ -273,14 +307,39 @@ class DeepSeekV41Model(Decoder):
         engram_hashes=None,
         engram_routings=None,
     ):
+        return self._forward_backbone(
+            self.tok_embeddings(tokens),
+            tokens,
+            positions=positions,
+            attention_metadata=attention_metadata,
+            padding_mask=padding_mask,
+            aux_loss_denominators=aux_loss_denominators,
+            engram_hashes=engram_hashes,
+            engram_routings=engram_routings,
+            image_mask_T=None,
+        )
+
+    def _forward_backbone(
+        self,
+        hidden_TD,
+        tokens,
+        *,
+        positions,
+        attention_metadata,
+        padding_mask,
+        aux_loss_denominators,
+        engram_hashes,
+        engram_routings,
+        image_mask_T,
+    ):
+        """Run the blocks on token embeddings; image positions skip Engram."""
         if positions is None:
             positions = torch.arange(tokens.size(0), device=tokens.device)
-        token_mask_T = None if padding_mask is None else ~padding_mask
+        token_mask_T = _engram_token_mask(padding_mask, image_mask_T)
         if engram_hashes is None:
             engram_hashes = self.engram_hash(
                 tokens, positions, token_mask_T=token_mask_T
             )
-        hidden_TD = self.tok_embeddings(tokens)
         h_TCD = hidden_TD[:, None, :].expand(-1, self.config.hc_mult, -1)
         pre_mix = initial_pre_mix(h_TCD)
         # Empty shared state is replicated across TP, unlike the residual.
@@ -345,6 +404,7 @@ class DeepSeekV41Model(Decoder):
                 positions=positions,
                 attention_metadata=metadata,
                 padding_mask=padding_mask,
+                image_mask_T=image_mask_T,
                 engram_hashes_TQ=layer_hashes_TQ,
                 engram_token_mask_T=token_mask_T,
                 engram_routing=layer_routing,
@@ -355,3 +415,164 @@ class DeepSeekV41Model(Decoder):
         )
         output = hidden_TD if self._skip_lm_head else self.lm_head(hidden_TD)
         return output
+
+
+class DeepSeekV41MultimodalModel(DeepSeekV41Model, MultimodalModel):
+    """V4.1 backbone with DeepSeek ViT, its aligner, and image marker rows.
+
+    ``token_types`` labels each packed position: -1 text, 0 image start,
+    1 aligned visual token, 2 row newline, 3 image end. Image positions get no
+    Engram update and use the image expert biases for routing.
+
+    TODO: no data pipeline produces ``token_types``, DeepSeek patches and
+    ``grid_thw`` yet, so only tests and the HF parity script feed images.
+    """
+
+    multimodal_encoder_fqns = ("vision",)
+
+    # MultimodalModel.Config comes first so its flops estimator excludes the
+    # encoder before the V4.1 estimator counts the backbone.
+    @dataclass(kw_only=True, slots=True)
+    class Config(MultimodalModel.Config, DeepSeekV41Model.Config):
+        vision: VisionEncoder.Config
+        image_embeddings: VocabParallelEmbedding.Config
+
+    def __init__(self, config: Config):
+        super().__init__(config)
+        self.vision = config.vision.build()
+        self.image_embeddings = config.image_embeddings.build()
+
+    @classmethod
+    def _register_optimizer_hooks(cls, optimizers, model_parts, parallelism_context):
+        super()._register_optimizer_hooks(optimizers, model_parts, parallelism_context)
+        optimizers.register_step_pre_hook(
+            lambda *args, **kwargs: update_image_expert_bias(
+                model_parts, parallelism_context
+            )
+        )
+
+    def preprocess_inputs(
+        self, input_dict, *, parallelism_context, parallelism, **kwargs
+    ):
+        image_inputs = {
+            name: input_dict.pop(name)
+            for name in ("token_types", "pixel_values", "grid_thw")
+            if name in input_dict
+        }
+        if "pixel_values" in image_inputs and not {
+            "grid_thw",
+            "token_types",
+        }.issubset(image_inputs):
+            raise ValueError("Images require grid_thw and token_types.")
+        if "grid_thw" in image_inputs and "pixel_values" not in image_inputs:
+            raise ValueError("grid_thw requires pixel_values.")
+        image_mask_T = None
+        if "token_types" in image_inputs:
+            with spmd.no_typecheck():
+                image_mask_T = image_inputs["token_types"] >= 0
+        inputs, labels, model_kwargs, loss_kwargs = super().preprocess_inputs(
+            input_dict,
+            parallelism_context=parallelism_context,
+            parallelism=parallelism,
+            image_mask_T=image_mask_T,
+            **kwargs,
+        )
+        layouts = {
+            "token_types": token_id_placement(),
+            **multimodal_input_sharding(),
+        }
+        model_kwargs.update(
+            annotate_input_spmd_types(parallelism_context, image_inputs, layouts)
+        )
+        return inputs, labels, model_kwargs, loss_kwargs
+
+    def _merge_images(self, hidden_TD, *, pixel_values, grid_thw, token_types):
+        if pixel_values is None:
+            if token_types is not None and not torch.compiler.is_compiling():
+                torch._assert_async(
+                    (token_types < 0).all(), "Image positions require pixel_values."
+                )
+            # Run the encoder on a dummy image so FSDP reduces its gradients on
+            # ranks without images.
+            pixel_values, _ = build_dummy_vision_inputs(
+                patch_dim=self.vision.patch_embed.in_features,
+                grid_thw=(1, 3, 3),
+                device=hidden_TD.device,
+            )
+            features_VD = self.vision(pixel_values, grid_hw=((3, 3),))
+            hidden_TD = add_zero_vision_dependency(hidden_TD, features_VD)
+            # The marker table also needs a (zero) gradient for FSDP.
+            with spmd.local():
+                return hidden_TD + 0.0 * self.image_embeddings.weight.sum().to(
+                    hidden_TD.dtype
+                )
+        if grid_thw is None or token_types is None:
+            raise ValueError("Images require grid_thw and token_types.")
+        # TODO: keep grid_thw on the host from the data side to avoid this sync.
+        grids = grid_thw.tolist()
+        if any(time != 1 or height <= 0 or width <= 0 for time, height, width in grids):
+            raise ValueError("V4.1 vision expects positive image grids with time=1.")
+        max_coordinate = self.vision.layers[0].attn.rope.cache.shape[0]
+        if any(max(height, width) > max_coordinate for _, height, width in grids):
+            raise ValueError(
+                f"V4.1 vision supports image grids up to {max_coordinate} patches "
+                "per side."
+            )
+        features_VD = self.vision(
+            pixel_values, grid_hw=tuple((height, width) for _, height, width in grids)
+        )
+        if not torch.compiler.is_compiling():
+            torch._assert_async(
+                (token_types == 1).sum() == features_VD.size(0),
+                "Image patch placeholders must match the aligned visual token count.",
+            )
+        hidden_TD = gather_vision_embeds(
+            hidden_TD,
+            vision_bank_VD=features_VD,
+            vision_bank_indices_T=build_vision_bank_indices(
+                token_types, placeholder_id=1
+            ),
+        )
+        markers_MD = self.image_embeddings.weight.to(hidden_TD.dtype)
+        for token_type, row in ((0, 0), (2, 1), (3, 2)):
+            with spmd.local():
+                merged_TD = torch.where(
+                    (token_types == token_type)[:, None], markers_MD[row], hidden_TD
+                )
+            if spmd.is_type_checking():
+                spmd.assert_type_like(merged_TD, hidden_TD)
+            hidden_TD = merged_TD
+        return hidden_TD
+
+    def forward(
+        self,
+        tokens,
+        positions=None,
+        attention_metadata=None,
+        *,
+        padding_mask=None,
+        aux_loss_denominators=None,
+        engram_hashes=None,
+        engram_routings=None,
+        token_types=None,
+        pixel_values=None,
+        grid_thw=None,
+    ):
+        with spmd_local_context("dp"):
+            hidden_TD = self._merge_images(
+                self.tok_embeddings(tokens),
+                pixel_values=pixel_values,
+                grid_thw=grid_thw,
+                token_types=token_types,
+            )
+        return self._forward_backbone(
+            hidden_TD,
+            tokens,
+            positions=positions,
+            attention_metadata=attention_metadata,
+            padding_mask=padding_mask,
+            aux_loss_denominators=aux_loss_denominators,
+            engram_hashes=engram_hashes,
+            engram_routings=engram_routings,
+            image_mask_T=None if token_types is None else token_types >= 0,
+        )

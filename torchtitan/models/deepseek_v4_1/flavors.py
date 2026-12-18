@@ -24,6 +24,7 @@ from torchtitan.models.common import (
     SqrtSoftplus,
     VocabParallelEmbedding,
 )
+from torchtitan.models.common.attention import DeterministicVarlenInnerAttention
 from torchtitan.models.common.config_utils import (
     make_routed_experts_config,
     make_shared_expert_ffn_config,
@@ -39,15 +40,22 @@ from torchtitan.models.common.decoder_sharding import (
     rowwise_sharding_config,
     token_embedding_sharding_config,
 )
-from torchtitan.models.common.moe import TokenChoiceTopKRouter
-from torchtitan.models.common.moe.sharding import (
-    router_gate_sharding_config,
-    router_sharding_config,
-)
-from torchtitan.models.common.rope import YaRNScalingConfig
+from torchtitan.models.common.feed_forward import DenseFeedForward
+from torchtitan.models.common.moe.sharding import router_gate_sharding_config
+from torchtitan.models.common.rope import CosSinVisionRoPE, YaRNScalingConfig
 from torchtitan.models.common.row_sharded_embedding import (
     row_sharded_embedding_sharding_config,
     RowShardedEmbedding,
+)
+from torchtitan.models.common.vision_encoder import VisionAttention
+from torchtitan.models.common.vision_encoder_sharding import (
+    invariant_norm_sharding_config,
+    vision_attention_sharding_config,
+    vision_colwise_sharding_config,
+    vision_inner_attention_sharding_config,
+    vision_invariant_linear_sharding_config,
+    vision_rope_sharding_config,
+    vision_rowwise_sharding_config,
 )
 from torchtitan.models.deepseek_v4.compressor import SparseIndexerLoss
 from torchtitan.models.deepseek_v4.mhc import HcPost
@@ -60,16 +68,24 @@ from torchtitan.models.deepseek_v4.sharding import (
 from .attention import Compressor, CSA2InnerAttention, DeepSeekV41Attention, Indexer
 from .engram import compressed_token_map, Engram, EngramHash, hash_primes
 from .mhc import HcCoefficients
-from .model import DeepSeekV41Model, DeepSeekV41TransformerBlock
-from .moe import Float32LimitedSwiGLU, ModalityMoE
+from .model import (
+    DeepSeekV41Model,
+    DeepSeekV41MultimodalModel,
+    DeepSeekV41TransformerBlock,
+)
+from .moe import Float32LimitedSwiGLU, ModalityMoE, ModalityRouter
+from .reference_attention import ReferenceVarlenInnerAttention
 from .sharding import (
     compressor_sharding_config,
     csa2_inner_sharding_config,
     hc_coefficients_sharding_config,
     indexer_sharding_config,
     modality_moe_sharding_config,
+    modality_router_sharding_config,
     shared_attention_sharding_config,
+    vision_gate_up_sharding_config,
 )
+from .vision import Aligner, VisionEncoder, VisionTransformerBlock
 
 _LINEAR_INIT = {
     "weight": partial(nn.init.trunc_normal_, std=0.02),
@@ -111,6 +127,117 @@ def _norm_config(dim, eps, *, sharding=None):
     )
 
 
+# The reference image processor caps an image at 1024 aligned tokens, so a
+# single-row image is at most (1024 - 3) * 3 patches wide.
+_VISION_MAX_COORDINATE = 3072
+
+
+def _vision_configs(*, dim, released, attention_backend):
+    vision_dim, heads, num_layers, intermediate, patch = (
+        (1024, 16, 32, 2816, 14) if released else (64, 4, 2, 128, 2)
+    )
+
+    def linear(in_features, out_features, *, sharding, bias=True):
+        return Linear.Config(
+            in_features=in_features,
+            out_features=out_features,
+            bias=bias,
+            param_init=_LINEAR_INIT,
+            sharding_config=sharding,
+        )
+
+    norm = _norm_config(vision_dim, 1e-6, sharding=invariant_norm_sharding_config())
+    blocks = []
+    for _ in range(num_layers):
+        blocks.append(
+            VisionTransformerBlock.Config(
+                norm1=replace(norm),
+                norm2=replace(norm),
+                attn=VisionAttention.Config(
+                    dim=vision_dim,
+                    num_heads=heads,
+                    rope=CosSinVisionRoPE.Config(
+                        dim=vision_dim // heads,
+                        max_context_length=_VISION_MAX_COORDINATE,
+                        theta=10000.0,
+                        sharding_config=vision_rope_sharding_config(),
+                    ),
+                    wq=linear(
+                        vision_dim,
+                        vision_dim,
+                        sharding=vision_colwise_sharding_config(input_tp=spmd.R),
+                    ),
+                    wk=linear(
+                        vision_dim,
+                        vision_dim,
+                        sharding=vision_colwise_sharding_config(input_tp=spmd.R),
+                    ),
+                    wv=linear(
+                        vision_dim,
+                        vision_dim,
+                        sharding=vision_colwise_sharding_config(input_tp=spmd.R),
+                    ),
+                    proj=RowParallelLinear.Config(
+                        in_features=vision_dim,
+                        out_features=vision_dim,
+                        bias=True,
+                        param_init=_LINEAR_INIT,
+                        sharding_config=vision_rowwise_sharding_config(),
+                    ),
+                    inner_attention=(
+                        DeterministicVarlenInnerAttention
+                        if attention_backend == "fused"
+                        else ReferenceVarlenInnerAttention
+                    ).Config(sharding_config=vision_inner_attention_sharding_config()),
+                    sharding_config=vision_attention_sharding_config(
+                        positions_dp=spmd.V
+                    ),
+                ),
+                mlp=DenseFeedForward.Config(
+                    w13=Linear.Config(
+                        in_features=vision_dim,
+                        out_features=intermediate,
+                        num_linears=2,
+                        bias=False,
+                        param_init=_LINEAR_INIT,
+                        sharding_config=vision_gate_up_sharding_config(),
+                    ),
+                    w2=RowParallelLinear.Config(
+                        in_features=intermediate,
+                        out_features=vision_dim,
+                        bias=False,
+                        param_init=_LINEAR_INIT,
+                        sharding_config=vision_rowwise_sharding_config(),
+                    ),
+                ),
+            )
+        )
+    vision = VisionEncoder.Config(
+        patch_embed=linear(
+            3 * patch**2,
+            vision_dim,
+            sharding=vision_invariant_linear_sharding_config(),
+        ),
+        layers=blocks,
+        norm=norm,
+        aligner=Aligner.Config(
+            downsample_ratio=3,
+            w1=linear(
+                9 * vision_dim, dim, sharding=vision_invariant_linear_sharding_config()
+            ),
+            w2=linear(dim, dim, sharding=vision_invariant_linear_sharding_config()),
+        ),
+    )
+    # Image start, newline and end markers; the model reads the rows directly.
+    image_embeddings = VocabParallelEmbedding.Config(
+        num_embeddings=3,
+        embedding_dim=dim,
+        param_init={"weight": partial(nn.init.normal_, std=0.02)},
+        sharding_config=replicated_state_sharding_config("weight"),
+    )
+    return vision, image_embeddings
+
+
 def _make_config(
     *,
     seq_len,
@@ -119,6 +246,7 @@ def _make_config(
     tokenizer_path,
     quantize,
     indexer_loss_coeff,
+    multimodal,
     attention_backend,
 ):
     if (
@@ -300,7 +428,7 @@ def _make_config(
             quantize=quantize,
             sharding_config=shared_attention_sharding_config(enable_sp=enable_sp),
         )
-        router = TokenChoiceTopKRouter.Config(
+        router = ModalityRouter.Config(
             num_experts=num_experts,
             top_k=top_k,
             gate=HiMidLoLinear.Config(
@@ -315,7 +443,7 @@ def _make_config(
             score_func=SqrtSoftplus.Config(),
             route_norm=True,
             route_scale=1.5,
-            sharding_config=router_sharding_config(),
+            sharding_config=modality_router_sharding_config(),
         )
         expert_init: dict[str, Callable] = {
             "w1_EFD": _LINEAR_INIT["weight"],
@@ -399,7 +527,15 @@ def _make_config(
                 engram=engram,
             )
         )
-    return DeepSeekV41Model.Config(
+    model_config_cls = DeepSeekV41Model.Config
+    vision_fields = {}
+    if multimodal:
+        model_config_cls = DeepSeekV41MultimodalModel.Config
+        vision, image_embeddings = _vision_configs(
+            dim=dim, released=released, attention_backend=attention_backend
+        )
+        vision_fields = dict(vision=vision, image_embeddings=image_embeddings)
+    return model_config_cls(
         dim=dim,
         vocab_size=vocab_size,
         max_context_length=seq_len,
@@ -411,6 +547,7 @@ def _make_config(
         index_source_layers=index_sources,
         engram_layer_ids=engram_layers,
         engram_hash=hash_config,
+        **vision_fields,
         tok_embeddings=VocabParallelEmbedding.Config(
             num_embeddings=vocab_size,
             embedding_dim=dim,
@@ -441,8 +578,14 @@ def _deepseek_v4_1_flash(**kwargs):
 
 
 MODEL_FLAVORS = {
-    "debugmodel": (_debugmodel, 16384),
-    "deepseek_v4_1_flash": (_deepseek_v4_1_flash, 1048576),
+    "debugmodel": (partial(_debugmodel, multimodal=False), 16384),
+    "debugmodel_mm": (partial(_debugmodel, multimodal=True), 16384),
+    # The released decoder without the ViT, for text-only training.
+    "deepseek_v4_1_flash": (partial(_deepseek_v4_1_flash, multimodal=False), 1048576),
+    "deepseek_v4_1_flash_mm": (
+        partial(_deepseek_v4_1_flash, multimodal=True),
+        1048576,
+    ),
 }
 
 

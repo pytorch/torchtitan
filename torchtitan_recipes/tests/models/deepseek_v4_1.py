@@ -34,6 +34,7 @@ from torchtitan.distributed.flex_shard import (
 from torchtitan.distributed.local_compile import LocalCompileConfig
 from torchtitan.models.common.config_utils import decoder_vocab_size
 from torchtitan.models.deepseek_v4_1 import build_model_config, DeepSeekV41Model
+from torchtitan.models.deepseek_v4_1.model import DeepSeekV41MultimodalModel
 from torchtitan.observability.metrics import MetricsProcessor, TensorBoardLogger
 from torchtitan.trainer import Trainer
 
@@ -55,13 +56,14 @@ def deepseek_v4_1_optimizer(
 ) -> OptimizersContainer.Config:
     """The V4.1 report's optimizers (Sections 2.5 and 4.2.2), without Sinkhorn.
 
-    Muon updates the linear weights, splitting query projections by head
-    (head-wise Muon), with momentum 0.95 and Nesterov. AdamW updates the norm
+    Muon updates the linear weights, including the ViT and its vision-language
+    projector, with momentum 0.95 and Nesterov. It splits query projections, and
+    the ViT's key projections, by head (head-wise Muon). AdamW updates the norm
     weights with decay, including Engram's ``q_weight``/``k_weight`` (the gains
     of its query and key RMSNorms), and the biases and scaling factors without.
-    The token embedding, Engram tables and LM head, which the report updates
-    with Sinkhorn-balanced momentum, use AdamW without decay; Engram's learning
-    rate is scaled by 5 as in the report.
+    The token and image marker embeddings, Engram tables and LM head, which the
+    report updates with Sinkhorn-balanced momentum, use AdamW without decay;
+    Engram's learning rate is scaled by 5 as in the report.
     """
     owned = ComputeLayout(
         shardings_by_mesh_axis={"dp_shard": Owned()}, compute_dtype=torch.bfloat16
@@ -149,6 +151,29 @@ def deepseek_v4_1_optimizer(
     compute_sharding_by_fqn = {
         fqn: layout for layouts in layer_layouts_list for fqn, layout in layouts.items()
     }
+    if isinstance(model_config, DeepSeekV41MultimodalModel.Config):
+        # The ViT, whose patch embedding is a linear layer for Muon, and the
+        # vision-language projector (aligner).
+        vision_layouts = {
+            "vision.patch_embed.weight": owned,
+            "vision.aligner.w1.weight": owned,
+            "vision.aligner.w2.weight": owned,
+        }
+        for i, layer in enumerate(model_config.vision.layers):
+            head_dim = layer.attn.dim // layer.attn.num_heads
+            prefix = f"vision.layers.{i}"
+            vision_layouts |= {
+                f"{prefix}.attn.wq.weight": blocks(head_dim),
+                f"{prefix}.attn.wk.weight": blocks(head_dim),
+                f"{prefix}.attn.wv.weight": owned,
+                f"{prefix}.attn.proj.weight": owned,
+                f"{prefix}.mlp.w13.weight": per_matrix,
+                f"{prefix}.mlp.w2.weight": owned,
+            }
+        bucket_configs.append(
+            BucketConfig(name="vision", patterns=tuple(vision_layouts))
+        )
+        compute_sharding_by_fqn |= vision_layouts
     muon_pattern = "^(?:" + "|".join(map(re.escape, compute_sharding_by_fqn)) + ")$"
     adamw = dict(eps=1e-20)
     return OptimizersContainer.Config(
@@ -166,7 +191,7 @@ def deepseek_v4_1_optimizer(
             ),
             # Biases and scaling factors take no weight decay.
             AdamW.Config(
-                pattern=r"\.(?:hc_base|hc_scale|attn_sink\.weight)$",
+                pattern=r"\.(?:bias|hc_base|hc_scale|attn_sink\.weight)$",
                 lr=lr,
                 weight_decay=0.0,
                 **adamw,
@@ -179,7 +204,7 @@ def deepseek_v4_1_optimizer(
                 **adamw,
             ),
             AdamW.Config(
-                pattern=r"^(?:tok_embeddings|lm_head)\.weight$",
+                pattern=r"^(?:tok_embeddings|image_embeddings|lm_head)\.weight$",
                 lr=lr,
                 weight_decay=0.0,
                 **adamw,
