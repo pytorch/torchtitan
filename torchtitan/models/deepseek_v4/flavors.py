@@ -77,6 +77,7 @@ from .sharding import (
     indexer_sharding_config,
     inner_indexer_sharding_config,
     mtp_block_sharding_config,
+    mtp_input_sharding_config,
     wo_a_sharding_config,
 )
 
@@ -692,32 +693,40 @@ def _build_mtp_layers(
                     out_features=dim,
                     bias=False,
                     param_init=_LINEAR_INIT,
-                    sharding_config=replicated_state_sharding_config("weight"),
+                    sharding_config=mtp_input_sharding_config(
+                        enable_sp=enable_sp, hc_branches=False
+                    ),
                 ),
                 h_proj=Linear.Config(
                     in_features=dim,
                     out_features=dim,
                     bias=False,
                     param_init=_LINEAR_INIT,
-                    sharding_config=replicated_state_sharding_config("weight"),
+                    sharding_config=mtp_input_sharding_config(
+                        enable_sp=enable_sp, hc_branches=True
+                    ),
                 ),
                 enorm=RMSNorm.Config(
                     normalized_shape=dim,
                     eps=norm_eps,
                     param_init=_NORM_INIT,
-                    sharding_config=replicated_state_sharding_config("weight"),
+                    sharding_config=mtp_input_sharding_config(
+                        enable_sp=enable_sp, hc_branches=False
+                    ),
                 ),
                 hnorm=RMSNorm.Config(
                     normalized_shape=dim,
                     eps=norm_eps,
                     param_init=_NORM_INIT,
-                    sharding_config=replicated_state_sharding_config("weight"),
+                    sharding_config=mtp_input_sharding_config(
+                        enable_sp=enable_sp, hc_branches=True
+                    ),
                 ),
                 mtp_norm=RMSNorm.Config(
                     normalized_shape=dim,
                     eps=norm_eps,
                     param_init=_NORM_INIT,
-                    sharding_config=replicated_state_sharding_config("weight"),
+                    sharding_config=norm_sharding_config(enable_sp=enable_sp),
                 ),
                 hc_head=HcHead.Config(
                     hc_mult=hc_mult,
@@ -728,7 +737,7 @@ def _build_mtp_layers(
                     sharding_config=hc_head_sharding_config(enable_sp=enable_sp),
                 ),
                 param_init=_HC_INIT,
-                sharding_config=mtp_block_sharding_config(),
+                sharding_config=mtp_block_sharding_config(enable_sp=enable_sp),
             )
         )
     return mtp_layers
