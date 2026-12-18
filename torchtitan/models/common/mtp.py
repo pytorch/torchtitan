@@ -21,8 +21,12 @@ from torchtitan.components.loss import (
 )
 from torchtitan.config import PrecisionConfig
 from torchtitan.config.parallelism import ParallelismConfig
-from torchtitan.distributed.parallelism_context import ParallelismContext
-from torchtitan.distributed.spmd_types import annotate_input_spmd_types
+from torchtitan.distributed.parallelism_context import MeshAxisName, ParallelismContext
+from torchtitan.distributed.spmd_types import (
+    annotate_input_spmd_types,
+    spmd_dense_sp_enabled,
+    spmd_mesh_group,
+)
 from torchtitan.models.base.model import FlopsEstimator
 from torchtitan.models.base.module import Module, ModuleList
 from torchtitan.models.common.decoder import Decoder, TransformerBlock
@@ -101,6 +105,28 @@ def get_mtp_token_counts(
     if num_mtp_layers == 0:
         return loss_token_counts[0], torch.stack(routing_token_counts)
     return torch.stack(loss_token_counts), torch.stack(routing_token_counts)
+
+
+def shard_mtp_valid_mask_across_tp(
+    mtp_input_valid_mask_T: torch.Tensor,
+) -> torch.Tensor:
+    """Shard an MTP validity mask to match sequence-parallel MTP activations.
+
+    Under SP, the previous depth's hidden state arrives sharded on tokens
+    across TP while the validity mask arrives replicated.
+    """
+    if not spmd_dense_sp_enabled():
+        return mtp_input_valid_mask_T
+    tp_group = spmd_mesh_group(MeshAxisName.TP)
+    if tp_group is None:
+        return mtp_input_valid_mask_T
+    return spmd.redistribute(
+        mtp_input_valid_mask_T,
+        tp_group,
+        src=spmd.R,
+        dst=spmd.S(0),
+        backward_options={"op_dtype": mtp_input_valid_mask_T.dtype},
+    )
 
 
 class MTPDecoder(Decoder):
