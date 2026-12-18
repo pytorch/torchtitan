@@ -24,6 +24,7 @@ applied to every transformer block with `config.apply(model)`:
 - `FullActivationRematConfig` is a fixed policy with `save_regions=[]`. It
   recomputes every block operation except the regions model code always
   retains with `recompute=False`, such as routing decisions and trailing adds.
+  It also skips the forward replay of [absorbed native W2](../models/common/moe/ROUTER_SCORE_ABSORPTION.md#checkpoint-dependencies).
 - `DefaultActivationRematConfig` is the trainer's default policy:
   `save_regions=["*"]` and `recompute_regions=["*routed_experts.w13.*"]`.
   Its regions may change as measurements improve; use `ActivationRematConfig`
