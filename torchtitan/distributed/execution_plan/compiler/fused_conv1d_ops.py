@@ -34,6 +34,7 @@ from typing import Any
 import torch
 import torch.fx as fx
 import torch.nn.functional as F
+from torch._subclasses.fake_tensor import FakeTensor
 
 from torchtitan.distributed.execution_plan.compiler.kernel_backends import (
     try_external_causal_conv1d,
@@ -570,7 +571,13 @@ def fused_causal_conv1d(
         use_silu = True
     else:
         raise ValueError(f"Unsupported fused_causal_conv1d activation: {activation!r}")
-    if not torch.compiler.is_compiling() and x.is_cuda:
+    if (
+        not torch.compiler.is_compiling()
+        and x.is_cuda
+        and not x.is_meta
+        and not isinstance(x, FakeTensor)
+        and not isinstance(w_2d, FakeTensor)
+    ):
         ext_out = try_external_causal_conv1d(x, w_2d, bias=bias, activation=activation)
         if ext_out is not None:
             return ext_out

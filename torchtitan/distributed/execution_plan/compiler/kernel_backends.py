@@ -419,6 +419,8 @@ class _LigerRMSNormWrapper(nn.Module):
             and self.weight.is_cuda
             and not hidden_states.is_meta
             and not self.weight.is_meta
+            and not isinstance(hidden_states, FakeTensor)
+            and not isinstance(self.weight, FakeTensor)
             and hidden_states.shape[-1] == self.weight.shape[0]
         ):
             return self._liger_fn.apply(
@@ -572,7 +574,13 @@ def try_external_causal_conv1d(
     activation: str | None = None,
 ) -> torch.Tensor | None:
     """Invoke native ``causal_conv1d.causal_conv1d_fn`` (pip or HF kernels hub) if available."""
-    if not x.is_cuda:
+    if (
+        not x.is_cuda
+        or x.is_meta
+        or weight.is_meta
+        or isinstance(x, FakeTensor)
+        or isinstance(weight, FakeTensor)
+    ):
         return None
     mod = _safe_import("causal_conv1d")
     if mod is None:
