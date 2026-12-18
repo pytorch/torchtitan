@@ -520,6 +520,36 @@ impl SeedGenerator for MoeOverlapDualSeed {
             ) {
                 out.push(p);
             }
+            if let Some(p) = build_moe_plan(
+                format!("moe_ep{ep}_fsdp_remat"),
+                graph,
+                &full_stage,
+                &full_map,
+                ep,
+                1,
+                true,
+                false,
+                ValueLifecycle::Recompute,
+                num_mbs,
+            ) {
+                out.push(p);
+            }
+            if let Some(p) = build_moe_plan(
+                format!("moe_ep{ep}_fsdp_attn_remat"),
+                graph,
+                &full_stage,
+                &full_map,
+                ep,
+                1,
+                true,
+                false,
+                ValueLifecycle::SelectiveRemat {
+                    mode: "attn_only".to_string(),
+                },
+                num_mbs,
+            ) {
+                out.push(p);
+            }
             if num_mbs > 1 {
                 if let Some(p) = build_moe_plan(
                     format!("moe_ep{ep}_fsdp_nosync"),
@@ -531,6 +561,20 @@ impl SeedGenerator for MoeOverlapDualSeed {
                     true,
                     true,
                     ValueLifecycle::Keep,
+                    num_mbs,
+                ) {
+                    out.push(p);
+                }
+                if let Some(p) = build_moe_plan(
+                    format!("moe_ep{ep}_fsdp_nosync_remat"),
+                    graph,
+                    &full_stage,
+                    &full_map,
+                    ep,
+                    1,
+                    true,
+                    true,
+                    ValueLifecycle::Recompute,
                     num_mbs,
                 ) {
                     out.push(p);

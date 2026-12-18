@@ -306,9 +306,9 @@ pub fn verify_and_pack_unified_memory(
         } else {
             res.shard_group_size.max(1) as u64
         };
-        let has_split_moe_dense = ep_n > 1
+        let has_split_moe_dense = !is_owner_sparse_table
             && state.expert_param_bytes > 0
-            && state.expert_param_bytes < state.param_bytes;
+            && (ep_n > 1 || tp_n > 1);
         for &dev in &res.devices {
             let d = dev as usize;
             if res.cpu_offload {
@@ -318,9 +318,27 @@ pub fn verify_and_pack_unified_memory(
                     // stores only its `1 / shard_n` shard of CPU master weights, grads, and
                     // optimizer states in Host DRAM and gathers/scatters over the GPU fabric.
                     let host_shard = if res.is_sharded_collective() { shard_n } else { 1 };
-                    let host_param = local_param_bytes.div_ceil(host_shard);
-                    let host_opt = local_opt_bytes.div_ceil(host_shard);
-                    let host_grad = local_grad_bytes.div_ceil(host_shard);
+                    let (eff_p, eff_g, eff_o) = if has_split_moe_dense {
+                        // Routed experts shard only by `ep_n` (never by `tp_n`), while dense
+                        // sub-weights shard by `tp_n`.
+                        let exp_p = state.expert_param_bytes.min(state.param_bytes);
+                        let dense_p = state.param_bytes.saturating_sub(exp_p);
+                        let denom = (state.param_bytes.max(1)) as u128;
+                        let exp_g = ((state.grad_bytes as u128) * (exp_p as u128) / denom) as u64;
+                        let dense_g = state.grad_bytes.saturating_sub(exp_g);
+                        let exp_o = ((state.opt_bytes as u128) * (exp_p as u128) / denom) as u64;
+                        let dense_o = state.opt_bytes.saturating_sub(exp_o);
+                        (
+                            exp_p.div_ceil(ep_n).saturating_add(dense_p.div_ceil(tp_n)),
+                            exp_g.div_ceil(ep_n).saturating_add(dense_g.div_ceil(tp_n)),
+                            exp_o.div_ceil(ep_n).saturating_add(dense_o.div_ceil(tp_n)),
+                        )
+                    } else {
+                        (local_param_bytes, local_grad_bytes, local_opt_bytes)
+                    };
+                    let host_param = eff_p.div_ceil(host_shard);
+                    let host_opt = eff_o.div_ceil(host_shard);
+                    let host_grad = eff_g.div_ceil(host_shard);
                     let persistent_host = host_param.saturating_add(host_opt);
                     host_offload_peak_by_dev[h] =
                         host_offload_peak_by_dev[h].saturating_add(persistent_host);
@@ -343,8 +361,9 @@ pub fn verify_and_pack_unified_memory(
                 && state.opt_bytes == 0;
             let (state_bytes, g_shard) = if has_split_moe_dense {
                 // Exact 2D EP x ZeRO residency matching runtime materialization: routed experts
-                // shard over `(ep, dp_for_moe)` while dense weights (attention, norms, router,
-                // shared experts) shard over `(tp, full_stage_dp)` without dividing by `ep`.
+                // shard ONLY over `(ep, dp_for_moe)` (never by `tp`, since TensorParallelAdapter
+                // does not shard 3D routed expert banks), while dense weights (attention, norms,
+                // router, shared experts) shard over `(tp, dp_for_dense)`.
                 let exp_p = state.expert_param_bytes.min(state.param_bytes);
                 let dense_p = state.param_bytes.saturating_sub(exp_p);
                 let denom = (state.param_bytes.max(1)) as u128;
@@ -353,9 +372,9 @@ pub fn verify_and_pack_unified_memory(
                 let exp_o = ((state.opt_bytes as u128) * (exp_p as u128) / denom) as u64;
                 let dense_o = state.opt_bytes.saturating_sub(exp_o);
 
-                let e_local_p = exp_p.div_ceil(intra_shard);
-                let e_local_g = exp_g.div_ceil(intra_shard);
-                let e_local_o = exp_o.div_ceil(intra_shard);
+                let e_local_p = exp_p.div_ceil(ep_n);
+                let e_local_g = exp_g.div_ceil(ep_n);
+                let e_local_o = exp_o.div_ceil(ep_n);
                 let e_p_shard = align_up(e_local_p.div_ceil(shard_n));
                 let e_res_p = if res.is_sharded_collective() && !res.reshard_after_forward {
                     align_up(e_local_p).saturating_add(e_p_shard)
@@ -380,7 +399,7 @@ pub fn verify_and_pack_unified_memory(
                 let d_local_p = dense_p.div_ceil(tp_n);
                 let d_local_g = dense_g.div_ceil(tp_n);
                 let d_local_o = dense_o.div_ceil(tp_n);
-                let full_dp = res.devices.len().max(1) as u64;
+                let full_dp = (res.devices.len().max(1) as u64).div_ceil(tp_n);
                 let d_uses_fsdp =
                     res.shard_axes.iter().any(|a| a == "dp_shard") && full_dp > 1;
                 let d_shard_n = if d_uses_fsdp { full_dp } else { 1 };
