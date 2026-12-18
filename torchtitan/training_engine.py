@@ -309,6 +309,8 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
     _aux_loss_denominators: torch.Tensor
     """The current ``forward_backward`` call's ``aux_loss_denominators``, on device."""
     _step_started: bool
+    _has_unreduced_gradients: bool
+    """True after an ``ends_step=False`` eager call until a call with ``ends_step=True``."""
     _forward_backward_captures_whole_step: bool
     """True when this engine runs each optimizer step in one ``forward_backward`` call."""
     device_memory_monitor: DeviceMemoryMonitor
@@ -342,6 +344,7 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
         # Set by forward_backward and cleared by optim_step: the step's first forward_backward call
         # zeroes the gradients, and optim_step divides each step's gradients once.
         self._step_started = False
+        self._has_unreduced_gradients = False
         self._forward_backward_captures_whole_step = False
         self._forward_backward_num_flops = 0
         self.sdc_replayer = None
@@ -711,6 +714,7 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
         *,
         microbatch_groups: list[list[TrainingMicrobatch]],
         aux_loss_denominators: torch.Tensor,
+        ends_step: bool = True,
     ) -> ForwardBackwardResult:
         """Run microbatch groups and add their gradients to this optimizer step's gradients.
 
@@ -721,20 +725,26 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
         call's auxiliary losses.
 
         Example, with d01 and d012 the R / N of mb0-mb1 and of mb0-mb2:
-            engine.forward_backward(microbatch_groups=[[mb0], [mb1]], aux_loss_denominators=d01)
-            # zeroes, then adds
-            engine.forward_backward(microbatch_groups=[[mb2]], aux_loss_denominators=d012)
-            # adds to the same step
+            engine.forward_backward(
+                microbatch_groups=[[mb0], [mb1]], aux_loss_denominators=d01, ends_step=False
+            )
+            # zeroes, then adds without reducing HSDP / deferred FSDP gradients
+            engine.forward_backward(
+                microbatch_groups=[[mb2]], aux_loss_denominators=d012, ends_step=True
+            )
+            # adds to the same step and finishes gradient reduction
             # engine.local_loss_token_count: the loss tokens of mb0, mb1 and mb2
             grad_norm = engine.optim_step()  # divides by that count summed over DP ranks
         """
         if not microbatch_groups:
             raise ValueError("microbatch_groups must not be empty.")
 
-        if self._step_started and self._forward_backward_captures_whole_step:
+        if self._forward_backward_captures_whole_step and (
+            self._step_started or not ends_step
+        ):
             raise RuntimeError(
                 "This engine runs each optimizer step in one forward_backward call: "
-                "call optim_step before the next forward_backward."
+                "call optim_step before the next forward_backward, and keep ends_step=True."
             )
 
         if not self._step_started:
@@ -756,17 +766,25 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
         else:
             step_inputs = self._preprocess_microbatch_groups(microbatch_groups)
 
+        # Pass ends_step=False only when deferring eager reductions; a captured graph takes
+        # only step_inputs.
+        run_fwd_bwd = partial(self._run_forward_backward, step_inputs)
+        if not ends_step and not self._accelerator_graph_per_microbatch_group_enabled:
+            run_fwd_bwd = partial(run_fwd_bwd, ends_step=False)
         if self.sdc_replayer is not None:
             loss, loss_metrics = self.sdc_replayer.run_fwd_bwd(
-                partial(self._run_forward_backward, step_inputs),
+                run_fwd_bwd,
                 step=self.num_completed_steps + 1,
                 get_loss=lambda output: output[0],
             )
         else:
-            loss, loss_metrics = self._run_forward_backward(step_inputs)
+            loss, loss_metrics = run_fwd_bwd()
 
         self.loss = self.loss + loss if self._step_started else loss
         self._step_started = True
+        self._has_unreduced_gradients = (
+            not ends_step and not self._accelerator_graph_per_microbatch_group_enabled
+        )
         return ForwardBackwardResult(
             loss, loss_metrics, num_flops=self._forward_backward_num_flops
         )
@@ -838,6 +856,7 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
         *,
         defer_fsdp_gradient_reduction: bool,
         preprocess_microbatch_groups_lazily: bool = False,
+        ends_step: bool = True,
     ) -> LossAndMetrics:
         """Run all microbatch groups in one graphable call."""
 
@@ -845,7 +864,7 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
         loss_metrics: list[list[dict[str, torch.Tensor]]] = []
         num_accumulation_steps = len(microbatch_groups)
         for accumulation_index, microbatch_group in enumerate(microbatch_groups):
-            is_last_accumulation_step = accumulation_index == num_accumulation_steps - 1
+            is_step_end = accumulation_index == num_accumulation_steps - 1 and ends_step
             prepared_inputs = microbatch_group
             if preprocess_microbatch_groups_lazily:
                 # TODO: this waits ~4 ms per microbatch on pageable inputs and varlen's host sync
@@ -853,32 +872,30 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
                 prepared_inputs = self._preprocess_microbatch_group(microbatch_group)
 
             if self.parallelism_context.dp_replicate_enabled:
-                # All-reduce HSDP replicas only with each call's final accumulated gradient.
-                # TODO: a step of several calls reduces once per call, here and with deferral below.
-                # Once per step saves calls - 1 reductions, but needs to know the step's last call.
+                # All-reduce HSDP replicas only on the optimizer step's last microbatch.
                 for model_part in self.model_parts:
                     fsdp_root = cast(FSDPModule, model_part)
-                    fsdp_root.set_requires_all_reduce(is_last_accumulation_step)
+                    fsdp_root.set_requires_all_reduce(is_step_end)
 
             self.loss_metrics = {}
             if self.parallelism_context.pp_enabled:
                 arg_mbs, kwarg_mbs, target_mbs, loss_kwarg_mbs = prepared_inputs
-                # Finalization runs after the group's last PP microbatch.
+                # Finalization runs after the optimizer step's last PP microbatch.
                 loss, group_loss_metrics = self._pp_forward_backward_microbatch_group(
                     inputs=arg_mbs,
                     model_kwargs=kwarg_mbs,
                     labels=target_mbs,
                     loss_kwargs=loss_kwarg_mbs,
                     finalize_gradients=(
-                        not defer_fsdp_gradient_reduction or is_last_accumulation_step
+                        not defer_fsdp_gradient_reduction or is_step_end
                     ),
                 )
             else:
                 if defer_fsdp_gradient_reduction:
                     fsdp_root = cast(FSDPModule, self.model_parts[0])
-                    fsdp_root.set_is_last_backward(is_last_accumulation_step)
-                    fsdp_root.set_reshard_after_backward(is_last_accumulation_step)
-                    fsdp_root.set_requires_gradient_sync(is_last_accumulation_step)
+                    fsdp_root.set_is_last_backward(is_step_end)
+                    fsdp_root.set_reshard_after_backward(is_step_end)
+                    fsdp_root.set_requires_gradient_sync(is_step_end)
                 inputs, labels, model_kwargs, loss_kwargs = prepared_inputs
                 loss = self._non_pp_forward_backward_microbatch(
                     inputs=inputs,
@@ -979,6 +996,11 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
             raise RuntimeError(
                 "optim_step needs a forward_backward call since the last optim_step: "
                 "the gradients are already divided by their loss-token count."
+            )
+        if self._has_unreduced_gradients:
+            raise RuntimeError(
+                "optim_step needs a forward_backward(..., ends_step=True) call to "
+                "finish the deferred gradient reductions."
             )
 
         current_step = self.num_completed_steps + 1
