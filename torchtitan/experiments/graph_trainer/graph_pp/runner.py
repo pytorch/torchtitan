@@ -318,12 +318,8 @@ def _post_backward_common(
 ) -> None:
     """Store input gradients and propagate same-rank backward inputs."""
     # 1. Cache input grads in upstream's stage cache so SEND_B actions, or
-    #    same-rank previous stages, can retrieve them by microbatch. P2P sends
-    #    need contiguous tensors (see GraphPipelineStage._compute_input_grads).
-    stage.bwd_cache[mb_index] = tuple(
-        grad.contiguous() if isinstance(grad, torch.Tensor) else grad
-        for grad in input_grads
-    )
+    #    same-rank previous stages, can retrieve them by microbatch.
+    stage._record_graph_backward(mb_index, input_grads)
 
     # 2. Adjacent same-rank stages avoid SEND/RECV actions, so hand the grads
     #    directly to the previous stage's upstream local backward-input cache.

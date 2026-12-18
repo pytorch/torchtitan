@@ -881,7 +881,7 @@ def _build_stage_graphs(
         )
         backward_only_indices = ()
     else:
-        output_grads = stage_builder._flat_output_grads_from_stage_metadata(stage)
+        output_grads = stage.graph_example_output_grads()
 
         def stage_step(
             stage_args,
