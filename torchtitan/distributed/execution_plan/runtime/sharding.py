@@ -54,6 +54,7 @@ from typing import Any
 import torch
 import torch.distributed as dist
 import torch.nn as nn
+from torch.distributed.tensor import DTensor
 
 from torchtitan.distributed.execution_plan.runtime.memory_pool import (
     register_unified_pool_stream,
@@ -151,6 +152,8 @@ class ParamSliceMeta:
     offset: int
     numel: int
     shape: tuple[int, ...]
+    dtensor_mesh: Any | None = None
+    dtensor_placements: tuple[Any, ...] | None = None
 
 
 class ParameterShardGroup:
@@ -239,8 +242,17 @@ class ParameterShardGroup:
             if aligned_offset > offset:
                 padding_ranges.append((offset, aligned_offset))
             offset = aligned_offset
-            numel = int(param.numel())
-            shape = tuple(int(dim) for dim in param.shape)
+            if isinstance(param, DTensor):
+                local_t = param.to_local()
+                numel = int(local_t.numel())
+                shape = tuple(int(dim) for dim in local_t.shape)
+                dt_mesh = param.device_mesh
+                dt_placements: tuple[Any, ...] | None = tuple(param.placements)
+            else:
+                numel = int(param.numel())
+                shape = tuple(int(dim) for dim in param.shape)
+                dt_mesh = None
+                dt_placements = None
             slices.append(
                 ParamSliceMeta(
                     fqn=fqn,
@@ -250,6 +262,8 @@ class ParameterShardGroup:
                     offset=offset,
                     numel=numel,
                     shape=shape,
+                    dtensor_mesh=dt_mesh,
+                    dtensor_placements=dt_placements,
                 )
             )
             offset += numel
@@ -274,7 +288,8 @@ class ParameterShardGroup:
                 if s.param.requires_grad:
                     any_requires_grad = True
                 if s.numel > 0:
-                    src = s.param.detach().to(device=self.device, dtype=self.dtype)
+                    raw_p = s.param.to_local() if isinstance(s.param, DTensor) else s.param
+                    src = raw_p.detach().to(device=self.device, dtype=self.dtype)
                     flat[s.offset : s.offset + s.numel].copy_(src.reshape(-1))
 
         start = self.shard_rank * self.shard_numel
@@ -314,8 +329,7 @@ class ParameterShardGroup:
             self._bind_views(buf)
             self._is_unsharded = True
         else:
-            for s in self.slices:
-                s.param.data = self._empty_stub
+            self._unbind_to_stub()
             self._is_unsharded = False
 
     @classmethod
@@ -377,11 +391,28 @@ class ParameterShardGroup:
 
     def _bind_views(self, buf: torch.Tensor) -> None:
         for s in self.slices:
-            s.param.data = buf[s.offset : s.offset + s.numel].view(s.shape)
+            view = buf[s.offset : s.offset + s.numel].view(s.shape)
+            if s.dtensor_mesh is not None and s.dtensor_placements is not None:
+                s.param.data = DTensor.from_local(
+                    view,
+                    s.dtensor_mesh,
+                    s.dtensor_placements,
+                    run_check=False,
+                )
+            else:
+                s.param.data = view
 
     def _unbind_to_stub(self) -> None:
         for s in self.slices:
-            s.param.data = self._empty_stub
+            if s.dtensor_mesh is not None and s.dtensor_placements is not None:
+                s.param.data = DTensor.from_local(
+                    self._empty_stub,
+                    s.dtensor_mesh,
+                    s.dtensor_placements,
+                    run_check=False,
+                )
+            else:
+                s.param.data = self._empty_stub
         self._unsharded_buf = None
         self._is_unsharded = False
 
@@ -532,6 +563,8 @@ class ParameterShardGroup:
                 for s in self.slices:
                     g = s.param.grad
                     if g is not None:
+                        if isinstance(g, DTensor):
+                            g = g.to_local()
                         if g.dtype != self.dtype or g.device != self.device:
                             g = g.to(device=self.device, dtype=self.dtype)
                         if s.numel > 0:
@@ -556,6 +589,8 @@ class ParameterShardGroup:
                     if s.numel > 0:
                         view = flat_grad[s.offset : s.offset + s.numel]
                         if g is not None:
+                            if isinstance(g, DTensor):
+                                g = g.to_local()
                             if g.dtype != self.dtype or g.device != self.device:
                                 g = g.to(device=self.device, dtype=self.dtype)
                             dst_views.append(view)
