@@ -28,7 +28,11 @@ from vllm.distributed import get_tp_group
 from vllm.distributed.kv_transfer.kv_connector.utils import KVOutputAggregator
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
 from vllm.v1.core.sched.output import SchedulerOutput
-from vllm.v1.core.sched.request_queue import RequestQueue, SchedulingPolicy
+from vllm.v1.core.sched.request_queue import (
+    RequestQueue,
+    SchedulingPolicy,
+    TalliedRequestQueue,
+)
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.engine import EngineCoreOutputs
 from vllm.v1.outputs import KVConnectorOutput, ModelRunnerOutput
@@ -72,7 +76,7 @@ class _SharedIDRequestQueue(RequestQueue):
     def prepend_request(self, request: Request) -> None:
         self.add_request(request)
 
-    def prepend_requests(self, requests: RequestQueue) -> None:
+    def prepend_requests(self, requests: Iterable[Request]) -> None:
         for request in requests:
             self.add_request(request)
 
@@ -121,10 +125,17 @@ class KVOffloadScheduler(Scheduler):
         self.shared_to_local_request_ids: dict[str, str] = {}
         if self.policy == SchedulingPolicy.PRIORITY:
             # Requests waiting to be scheduled.
-            self.waiting = _SharedIDRequestQueue()
+            self.waiting = self._shared_id_request_queue()
             # Waiting requests that hold KV blocks (e.g. async KV loads); vLLM
             # always drains them before `waiting`.
-            self.kv_holding_waiting = _SharedIDRequestQueue()
+            self.kv_holding_waiting = self._shared_id_request_queue()
+
+    def _shared_id_request_queue(self) -> RequestQueue:
+        """A `_SharedIDRequestQueue`, wrapped to report to vLLM's waiting-request tally when
+        the scheduler keeps one."""
+        queue = _SharedIDRequestQueue()
+        tally = self.queued_workload_tally
+        return queue if tally is None else TalliedRequestQueue(queue, tally)
 
     def add_request(self, request: Request) -> None:
         """Override vLLM admission to track shared IDs before calling the base method.

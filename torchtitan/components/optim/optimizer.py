@@ -84,11 +84,10 @@ def _validate_adam_moments(
         raise ValueError("CPU-offloaded Adam moments require fused=True")
     accelerator = torch.accelerator.current_accelerator()
     # A host without an accelerator only builds configs, e.g. CPU recipe tests.
-    if accelerator is not None and (
-        accelerator.type != "cuda" or torch.version.hip is not None
-    ):
+    # ROCm reports the "cuda" accelerator type.
+    if accelerator is not None and accelerator.type != "cuda":
         raise ValueError(
-            "CPU-offloaded Adam moments require CUDA. "
+            "CPU-offloaded Adam moments require CUDA or ROCm. "
             "Set moment_cpu_offload_fraction=0."
         )
 
