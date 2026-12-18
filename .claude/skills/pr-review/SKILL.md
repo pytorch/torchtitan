@@ -46,7 +46,8 @@ Detected by `<formatted_context>`, `<pr_or_issue_body>`, and `<comments>` tags i
 the prompt. PR metadata, the description, and all comments are already in the
 prompt. The checkout is shallow, so get the diff with `gh pr diff <N>` rather than
 `git diff`. Allowed read-only commands: `gh pr view`, `gh pr diff`, `gh pr list`,
-`gh issue view`. Post the result with `gh pr review` (see "Posting").
+`gh issue view`. Also allowed: pr-image's renderer (Step 7), which writes PNGs in
+`pr_image/` and uploads one. Post the result with `gh pr review` (see "Posting").
 
 ### What was asked
 Read the triggering comment first; it decides what to answer and overrides the
@@ -62,6 +63,8 @@ changes nothing about X.
   scrutiny too. Report which earlier must-fix items are resolved (one line
   each), which remain ("still open", one line each, no re-explaining), and new
   problems.
+  If Step 7 draws a new image, add **What this PR does.** at the top and put
+  it there.
 - **"review my review" / "comment on my comments"**: evaluate the maintainer's
   comments one by one (see "Reviewing a maintainer's review").
 - **A specific question** ("is this the proper fix?", "give a concrete example",
@@ -234,7 +237,7 @@ each with the diff paths, the applicable rule files, and its checklist sections:
   location, unrelated changes, description accuracy.
 Sub-agents return candidate findings as `(file:line, claim, evidence)`. Tell
 every sub-agent not to post anything to GitHub: no `gh pr review`, no pending-review
-tools, and never call the inline-comment tool. Only you post, after Step 5.
+tools, and never call the inline-comment tool. Only you post, in Step 8.
 
 ### Step 4: Consolidate
 Flatten all candidates into `(file:line, one-line claim)` and collapse them before
@@ -271,8 +274,45 @@ PyTorch internals) cite the source or doc line you read, or are marked
 *unverified* and moved to Questions. If the dependency's source isn't available
 to you, don't approve on the strength of an assumption about it.
 
-### Step 6: Write and post
-Use the output format below, then post (Actions mode) or print (local mode).
+### Step 6: Write
+Write the whole review in the output format below. In Actions mode, write it to
+`review_body.md` in the working directory (never commit it). On a ghstack PR,
+Write is disabled: keep the review as text and skip Step 7. Don't post it yet.
+
+### Step 7: Image (GitHub Actions mode)
+Only after `review_body.md` is written, so drawing never shapes the review. Don't
+open pr-image's files before this step. A picture of the change goes under "What
+this PR does" on the first review, and again only after a major change. Only for
+a full review or a re-review (see "What was asked"). Skip this step locally, for
+"review my review", for a question, for an "override" with no new commits, and on
+ghstack PRs (Write is disabled there): no image and no line about it.
+1. Find the last review by `claude` (`author.login`) with a line that is exactly
+   `<!-- pr-image drawn at <40-hex sha> -->`, outside a code block (a review that
+   quotes the marker drew nothing): `gh pr view <N> --json reviews`. If there is
+   none, look for such a line in the raw PR body (an image the author drew with
+   pr-image): `gh pr view <N> --json body`. The prompt's copy drops HTML comments.
+2. None: draw. Found: check that image against the current diff (its alt text, and
+   the image sources under that review's Details; a body image has only alt text).
+   - Its main claim still holds, even if a name or line number changed: no image and
+     no line.
+   - Its main claim is false, or the PR's main change moved: draw a new one.
+3. No image and no line when the PR is trivial and "Example" is omitted.
+4. Only now load the `pr-image` skill, and draw with its "GitHub Actions" section.
+   When its §2 says nothing runs differently: no image and no line.
+5. Upload the picked image (pr-image's `--upload` command, which prints its URL).
+   In `review_body.md`, put `![<alt>](<url>)` and, on its own line,
+   `<!-- pr-image drawn at <40-hex PR head sha> -->` under "What this PR does", and
+   the image sources (label -> `path:line` or diff hunk) under Details.
+6. A failed render or upload, or a run over the render budget: no image, and one
+   line under "Not verified": "No image: <the reason>".
+
+TODO(ghstack): ghstack PRs (32 of 300 recent ones) get no image, because Write is
+disabled there. A render flag that takes the page as an argument could cover them
+(stdin would need a pipe or a redirect, which are denied). Untested.
+
+### Step 8: Post
+Post the review (Actions mode, see "Posting"): `review_body.md`, or the Step 6 text
+on a ghstack PR. Locally, print it.
 
 ## Reviewing a maintainer's review
 
@@ -295,6 +335,8 @@ under "Not verified" if it matters). Put long detail in a collapsible section.
 **Verdict: Approve | Request changes | Needs discussion** -- <one sentence: the decisive reason>
 
 **What this PR does.** <2-4 plain sentences.>
+
+<the image and its marker, when Step 7 drew one>
 
 **Example.** <5-15 lines: a minimal concrete scenario, before vs. after. For a
 refactor, show one representative call site before/after.>
