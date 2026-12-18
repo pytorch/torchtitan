@@ -290,3 +290,93 @@ def test_chunked_cross_entropy_loss_engine_bridge_exact_parity() -> None:
             assert torch.allclose(p_chk.grad, p_ref.grad, atol=1e-4, rtol=1e-4), f"grad mismatch on {name}"
     finally:
         bridge.close()
+
+
+def test_multi_output_fanout_dag_exact_gradient_parity() -> None:
+    """Verify reverse-mode AD fan-out gradient accumulation across multi-output skip DAGs."""
+    torch.manual_seed(123)
+
+    class _ProducerBlock(nn.Module):
+        def __init__(self, dim: int, kv_dim: int) -> None:
+            super().__init__()
+            self.h_proj = nn.Linear(dim, dim)
+            self.kv_proj = nn.Linear(dim, kv_dim)
+
+        def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+            return F.silu(self.h_proj(x)), self.kv_proj(x)
+
+    class _ConsumerBlock(nn.Module):
+        def __init__(self, dim: int, kv_dim: int) -> None:
+            super().__init__()
+            self.h_lin = nn.Linear(dim, dim)
+            self.kv_lin = nn.Linear(kv_dim, dim)
+
+        def forward(self, h: torch.Tensor, kv: torch.Tensor) -> torch.Tensor:
+            return F.silu(self.h_lin(h) + self.kv_lin(kv))
+
+    class _SharedKvFanoutNet(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.prod = _ProducerBlock(16, 12)
+            self.c1 = _ConsumerBlock(16, 12)
+            self.c2 = _ConsumerBlock(16, 12)
+            self.head = nn.Linear(16, 8)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            h, kv = self.prod(x)
+            h1 = self.c1(h, kv)
+            h2 = self.c2(h1, kv)
+            return self.head(h2)
+
+    m_ref = _SharedKvFanoutNet()
+    m_ep = _SharedKvFanoutNet()
+    m_ep.load_state_dict(m_ref.state_dict())
+
+    x = torch.randn(4, 5, 16)
+    tgt = torch.randn(4, 5, 8)
+
+    # Exact reference microbatch-averaged gradients.
+    loss_ref = torch.zeros(())
+    for xm, tm in zip(torch.chunk(x, 2, dim=0), torch.chunk(tgt, 2, dim=0), strict=True):
+        lm = F.mse_loss(m_ref(xm), tm) / 2.0
+        lm.backward()
+        loss_ref = loss_ref + lm.detach()
+
+    bridge = auto_plan_and_compile(
+        m_ep,
+        x[:2],
+        num_microbatches=2,
+        config=ExecutionPlannerConfig(
+            plan_cache_dir="/tmp/ep_test_fanout_dag_cache",
+            atomic_module_types=("_ProducerBlock", "_ConsumerBlock", "Linear"),
+        ),
+        device=torch.device("cpu"),
+        enable_gpu_probing=False,
+    )
+    try:
+        # Verify TaskGraph preserved BOTH consumer Grad edges on the fan-out value (`kv`).
+        val_by_id = {int(v.id): v for v in bridge.planned.graph.values}
+        max_fanout_grads = max(
+            sum(1 for vid in u.inputs if val_by_id[int(vid)].kind == "Grad")
+            for u in bridge.planned.graph.units
+            if u.fqn.endswith(".bwd_x")
+        )
+        assert max_fanout_grads >= 2, f"Expected >=2 incoming Grad edges on fan-out unit, got {max_fanout_grads}"
+
+        res = bridge.train_step(
+            (x, tgt),
+            num_microbatches=2,
+            loss_fn=lambda pred, target: F.mse_loss(pred, target),
+            optimizer=None,
+            enable_cuda_graphs=False,
+        )
+        assert torch.allclose(res.loss.float(), loss_ref.float(), atol=1e-4, rtol=1e-4)
+        ref_params = dict(m_ref.named_parameters())
+        for name, p_ep in m_ep.named_parameters():
+            p_ref = ref_params[name]
+            assert p_ep.grad is not None and p_ref.grad is not None
+            assert torch.allclose(p_ep.grad, p_ref.grad, atol=1e-4, rtol=1e-4), (
+                f"Fan-out gradient mismatch on {name}: max_err={(p_ep.grad - p_ref.grad).abs().max().item()}"
+            )
+    finally:
+        bridge.close()

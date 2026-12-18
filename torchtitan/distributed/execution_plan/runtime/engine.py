@@ -779,30 +779,44 @@ class ExecutionRuntime:
             self.p2p.wait_key((f"grad_out_{out_vid}", mb), self._values)
         for in_vid in unit.inputs:
             self.p2p.wait_key((in_vid, mb), self._values)
+
         grad_outputs: list[torch.Tensor | None] = []
         for out_vid in fwd_unit.outputs:
             if diff_vids and out_vid not in diff_vids:
                 grad_outputs.append(None)
                 continue
-            g_key = (f"grad_out_{out_vid}", mb)
-            if g_key in self._values:
-                grad_outputs.append(self._values[g_key])
-                continue
-            out_name = self._value_by_id[out_vid].name
+            out_spec = self._value_by_id[out_vid]
+            out_name = out_spec.name
+            out_shape = tuple(int(s) for s in out_spec.shape)
+
+            # Sum all explicit incoming consumer Grad edges for `out_vid` (exact fan-out AD
+            # across both local consumers and cross-stage P2P branches).
             matched: torch.Tensor | None = None
             for in_vid in unit.inputs:
                 if in_vid != out_vid and (in_vid, mb) in self._values:
                     v_spec = self._value_by_id[in_vid]
                     if v_spec.kind == "Grad" and v_spec.name == f"grad_{out_name}":
-                        matched = self._values[(in_vid, mb)]
-                        break
+                        g_val = self._values[(in_vid, mb)]
+                        matched = g_val if matched is None else (matched + g_val)
+
             if matched is None:
+                g_key = (f"grad_out_{out_vid}", mb)
+                if g_key in self._values:
+                    matched = self._values[g_key]
+
+            if matched is None:
+                # Shape-checked fallback for single-output / synthetic renamed grad edges;
+                # never substitute a gradient tensor whose shape belongs to another output.
                 for in_vid in unit.inputs:
                     if in_vid != out_vid and (in_vid, mb) in self._values:
-                        if self._value_by_id[in_vid].kind == "Grad":
-                            matched = self._values[(in_vid, mb)]
-                            break
-            if matched is None:
+                        v_spec = self._value_by_id[in_vid]
+                        if v_spec.kind == "Grad":
+                            cand = self._values[(in_vid, mb)]
+                            if not out_shape or tuple(int(s) for s in cand.shape) == out_shape:
+                                matched = cand
+                                break
+
+            if matched is None and len(fwd_unit.outputs) == 1:
                 raise KeyError(
                     f"Missing incoming gradient for unit {unit_id} (fwd {fwd_unit.id}, mb {mb})."
                 )
@@ -824,7 +838,9 @@ class ExecutionRuntime:
             grad_vid = grad_vid_by_name.get(f"grad_{in_spec.name}")
             if grad_vid is not None:
                 self._values[(grad_vid, mb)] = g
-                self._values[(f"grad_out_{in_vid}", mb)] = g
+                g_key = (f"grad_out_{in_vid}", mb)
+                prev = self._values.get(g_key)
+                self._values[g_key] = g if prev is None else (prev + g)
 
     def _exec_p2p(self, op_id: int, value_id: int, microbatch: int = -1) -> None:
         op_dict = self._timeline_by_op_id[op_id]

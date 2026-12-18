@@ -446,6 +446,25 @@ def _tensor_meta_to_shape_dtype(meta: Any) -> tuple[list[int], torch.dtype]:
     return [1], torch.bfloat16
 
 
+def _tensor_meta_list(meta: Any) -> list[tuple[list[int], torch.dtype]]:
+    """Collect `(shape, dtype)` pairs from `ShapeProp` `tensor_meta` (preserving `TensorMetadata` NamedTuples)."""
+    out: list[tuple[list[int], torch.dtype]] = []
+
+    def _visit(obj: Any) -> None:
+        if hasattr(obj, "shape") and hasattr(obj, "dtype"):
+            out.append(([int(d) for d in obj.shape], obj.dtype))
+            return
+        if isinstance(obj, (tuple, list)):
+            for item in obj:
+                _visit(item)
+        elif isinstance(obj, dict):
+            for item in obj.values():
+                _visit(item)
+
+    _visit(meta)
+    return out if out else [([1], torch.bfloat16)]
+
+
 def _build_glue_module(
     root_gm: fx.GraphModule,
     node: fx.Node,
@@ -1166,7 +1185,24 @@ def capture_model_graph(
     steps: list[CapturedStep] = []
     fqn_to_module: dict[str, nn.Module] = {}
 
+    # Detect pure tuple-unpack `operator.getitem(call_module, slot)` nodes on multi-output
+    # atomic modules so FX capture preserves exact tuple output arity like dispatch capture.
+    fx_multi_out_map: dict[fx.Node, tuple[fx.Node, int]] = {}
     for node in gm.graph.nodes:
+        if (
+            node.op == "call_function"
+            and node.target is operator.getitem
+            and len(node.args) == 2
+            and isinstance(node.args[0], fx.Node)
+            and isinstance(node.args[1], int)
+            and node.args[0].op == "call_module"
+            and len(_tensor_meta_list(node.args[0].meta.get("tensor_meta"))) > 1
+        ):
+            fx_multi_out_map[node] = (node.args[0], int(node.args[1]))
+
+    for node in gm.graph.nodes:
+        if node in fx_multi_out_map:
+            continue
         if node.op == "placeholder":
             meta = node.meta.get("tensor_meta")
             shape, dtype = _tensor_meta_to_shape_dtype(meta)
@@ -1288,40 +1324,75 @@ def capture_model_graph(
             prec = _dtype_to_precision(dtype)
 
         meta = node.meta.get("tensor_meta")
-        out_shape, out_dtype = _tensor_meta_to_shape_dtype(meta)
-        out_prec = _dtype_to_precision(
-            out_dtype, opt_in_low_precision=prec.is_user_opt_in_low_precision
-        )
-        out_numel = 1
-        for d in out_shape:
-            out_numel *= d
-        out_vid = len(values)
-        values.append(
-            ValueSpec(
-                id=out_vid,
-                name=f"{fqn}.out",
-                kind="Transient",
-                producer=step_idx,
-                consumers=[],
-                shape=out_shape,
-                dtype_bytes=out_prec.element_bytes,
-                nbytes=out_numel * out_prec.element_bytes,
-                is_dynamic_shape=False,
-                precision=out_prec,
+        out_metas = _tensor_meta_list(meta)
+        out_vids: list[int] = []
+        if len(out_metas) == 1:
+            out_shape, out_dtype = out_metas[0]
+            out_prec = _dtype_to_precision(
+                out_dtype, opt_in_low_precision=prec.is_user_opt_in_low_precision
             )
-        )
-        if out_dtype.is_floating_point:
-            differentiable_value_ids.add(out_vid)
-        node_to_val_id[node] = out_vid
+            out_numel = 1
+            for d in out_shape:
+                out_numel *= d
+            out_vid = len(values)
+            values.append(
+                ValueSpec(
+                    id=out_vid,
+                    name=f"{fqn}.out",
+                    kind="Transient",
+                    producer=step_idx,
+                    consumers=[],
+                    shape=out_shape,
+                    dtype_bytes=out_prec.element_bytes,
+                    nbytes=out_numel * out_prec.element_bytes,
+                    is_dynamic_shape=False,
+                    precision=out_prec,
+                )
+            )
+            if out_dtype.is_floating_point:
+                differentiable_value_ids.add(out_vid)
+            node_to_val_id[node] = out_vid
+            out_vids.append(out_vid)
+        else:
+            for out_slot, (out_shape, out_dtype) in enumerate(out_metas):
+                out_prec = _dtype_to_precision(
+                    out_dtype, opt_in_low_precision=prec.is_user_opt_in_low_precision
+                )
+                out_numel = 1
+                for d in out_shape:
+                    out_numel *= d
+                out_vid = len(values)
+                values.append(
+                    ValueSpec(
+                        id=out_vid,
+                        name=f"{fqn}.out_{out_slot}",
+                        kind="Transient",
+                        producer=step_idx,
+                        consumers=[],
+                        shape=out_shape,
+                        dtype_bytes=out_prec.element_bytes,
+                        nbytes=out_numel * out_prec.element_bytes,
+                        is_dynamic_shape=False,
+                        precision=out_prec,
+                    )
+                )
+                if out_dtype.is_floating_point:
+                    differentiable_value_ids.add(out_vid)
+                out_vids.append(out_vid)
+            for gi_node, (parent_n, out_slot) in fx_multi_out_map.items():
+                if parent_n is node and 0 <= out_slot < len(out_vids):
+                    node_to_val_id[gi_node] = out_vids[out_slot]
+            node_to_val_id[node] = out_vids[0]
 
         is_moe, num_experts, top_k = _detect_moe_metadata(
             submod, base_fqn=fqn, root_model=model
         )
         param_shapes = tuple(tuple(int(d) for d in p.shape) for p in submod.parameters(recurse=True))
         in_shapes = tuple(tuple(values[v].shape) for v in input_vids)
+        out_shapes = tuple(tuple(values[v].shape) for v in out_vids)
         arch_raw = (
             f"{type(submod).__name__}|{is_glue}|{param_shapes}|{in_shapes}|"
-            f"{tuple(out_shape)}|{prec.dtype_name}|{is_moe}|{num_experts}"
+            f"{out_shapes}|{prec.dtype_name}|{is_moe}|{num_experts}"
         )
         arch_hash = hashlib.sha256(arch_raw.encode("utf-8")).hexdigest()[:16]
         if arch_hash in arch_sig_to_id:
@@ -1353,11 +1424,11 @@ def capture_model_graph(
                 archetype_id=aid,
                 loop_iter=loop_iter,
                 input_value_ids=input_vids,
-                output_value_ids=[out_vid],
+                output_value_ids=out_vids,
                 precision=prec,
                 non_exportable=(fqn in non_export_set),
                 call_adapter=_build_call_adapter(node, input_nodes) if not is_glue else None,
-                needs_backward=out_dtype.is_floating_point,
+                needs_backward=any(v in differentiable_value_ids for v in out_vids),
             )
         )
 
@@ -1463,15 +1534,17 @@ def build_task_graph(
             states[step.state_id].tied_unit_ids.append(step.step_idx)
 
     # 2. Reverse-mode BackwardInput (B_x) and BackwardWeight (B_w) units for differentiable steps.
-    prev_grad_vid: dict[int, int] = {}
+    # Track ALL consumer gradients per forward value (`dict[int, list[int]]`) so fan-out skip
+    # connections and shared-KV edges emit exact reverse-mode dependencies and cross-stage P2P.
+    prev_grad_vids: dict[int, list[int]] = {}
     for step in reversed(captured.steps):
         if not step.needs_backward:
             continue
         fwd_uid = step.step_idx
         bwd_inputs: list[int] = list(step.output_value_ids)
         for out_vid in step.output_value_ids:
-            if out_vid in prev_grad_vid:
-                bwd_inputs.append(prev_grad_vid[out_vid])
+            if out_vid in prev_grad_vids:
+                bwd_inputs.extend(prev_grad_vids[out_vid])
 
         bx_uid = len(units)
         bx_outputs: list[int] = []
@@ -1497,7 +1570,7 @@ def build_task_graph(
                 )
             )
             bx_outputs.append(grad_vid)
-            prev_grad_vid[in_vid] = grad_vid
+            prev_grad_vids.setdefault(in_vid, []).append(grad_vid)
 
         bx_kind = "BackwardInput" if (split_bw and step.state_id is not None) else "BackwardCombined"
         units.append(
@@ -1528,7 +1601,7 @@ def build_task_graph(
             bw_inputs = (
                 list(step.output_value_ids)
                 + list(step.input_value_ids)
-                + [prev_grad_vid[v] for v in step.output_value_ids if v in prev_grad_vid]
+                + [gvid for v in step.output_value_ids for gvid in prev_grad_vids.get(v, ())]
             )
             units.append(
                 ExecUnit(
