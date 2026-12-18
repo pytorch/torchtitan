@@ -369,10 +369,11 @@ def build_b200_tests_list() -> list[IntegrationTestDefinition]:
         ),
         IntegrationTestDefinition(
             configs=[deepseek_v4_1_debugmodel_fsdp2_ep2],
-            test_descr="DeepSeek V4.1 Flash FSDP+EP",
+            test_descr="DeepSeek V4.1 Flash FSDP+EP numerics",
             test_name="deepseek_v4_1_fsdp+ep",
             ngpu=2,
             # Fake collectives would route Engram lookups to garbage rows.
             use_real_pg=True,
+            golden_numerics_path="tests/assets/losses/real_pg/deepseek_v4_1_b200.txt",
         ),
     ]
