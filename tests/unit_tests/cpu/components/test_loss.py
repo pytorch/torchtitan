@@ -522,7 +522,20 @@ class TestLossParallelCrossEntropy(DTensorTestBase):
         return 4
 
     @with_comms
-    def test_loss_parallel_cross_entropy_parity(self):
+    def test_loss_parallel_cross_entropy(self):
+        # The checks share one test so the four processes are spawned once.
+        torch.use_deterministic_algorithms(True)
+        torch.set_num_threads(1)
+        self._check_loss_parallel_cross_entropy_parity()
+        self._check_cross_entropy_and_logsumexp_parity()
+        self._check_loss_parallel_cross_entropy_confident_targets()
+        self._check_loss_parallel_cross_entropy_ignored_rows_and_inputs()
+        self._check_loss_parallel_cross_entropy_compiled()
+        self._check_vocab_parallel_policy_stats_parity()
+        self._check_vocab_parallel_topk_logprobs_parity()
+        self._check_vocab_parallel_kept_set_logprobs_parity()
+
+    def _check_loss_parallel_cross_entropy_parity(self):
         """
         Tests loss-parallel cross-entropy loss parity with torch.distributed.tensor.parallel.loss_parallel().
         Tests even/uneven vocab sharding, TP, DP+TP, and IGNORE_INDEX labels.
@@ -530,10 +543,6 @@ class TestLossParallelCrossEntropy(DTensorTestBase):
 
         Runs _LossParallelCrossEntropy under typing checking: logits S(1)@TP, labels I@TP -> I@TP.
         """
-        # Ensure the determinism.
-        torch.use_deterministic_algorithms(True)
-        torch.set_num_threads(1)
-
         T = 128
         mesh_configs = (
             ((4,), ("tp",), (Shard(1),), (Replicate(),)),
@@ -633,8 +642,7 @@ class TestLossParallelCrossEntropy(DTensorTestBase):
                         logits_dtensor.grad.full_tensor(),
                     )
 
-    @with_comms
-    def test_cross_entropy_and_logsumexp_parity(self):
+    def _check_cross_entropy_and_logsumexp_parity(self):
         """
         Vocab-parallel ``cross_entropy_and_logsumexp`` under strict typechecking,
         with uneven vocab shards and IGNORE_INDEX labels: CE matches
@@ -685,8 +693,7 @@ class TestLossParallelCrossEntropy(DTensorTestBase):
         ref_grad = ref_logits.grad[:, start : start + local_logits.shape[1]]
         torch.testing.assert_close(local_logits.grad, ref_grad.float())
 
-    @with_comms
-    def test_loss_parallel_cross_entropy_confident_targets(self):
+    def _check_loss_parallel_cross_entropy_confident_targets(self):
         """
         Confident targets keep their loss and target gradient.
 
@@ -763,8 +770,7 @@ class TestLossParallelCrossEntropy(DTensorTestBase):
                     atol=0,
                 )
 
-    @with_comms
-    def test_loss_parallel_cross_entropy_ignored_rows_and_inputs(self):
+    def _check_loss_parallel_cross_entropy_ignored_rows_and_inputs(self):
         """
         Ignored rows give zero loss and zero (never NaN) gradient even when the
         logit at the fallback label 0 is -inf, and the input logits are not
@@ -801,8 +807,7 @@ class TestLossParallelCrossEntropy(DTensorTestBase):
         self.assertTrue(torch.all(torch.isfinite(local_logits.grad)))
         self.assertTrue(torch.all(local_logits.grad[1:3] == 0))
 
-    @with_comms
-    def test_loss_parallel_cross_entropy_compiled(self):
+    def _check_loss_parallel_cross_entropy_compiled(self):
         """
         The local_compile("loss") region traces _LossParallelCrossEntropy with
         fullgraph=True. Forward and backward under torch.compile must match
@@ -861,11 +866,8 @@ class TestLossParallelCrossEntropy(DTensorTestBase):
                     torch.all(compiled_grad[local_labels == IGNORE_INDEX] == 0)
                 )
 
-    @with_comms
-    def test_vocab_parallel_policy_stats_parity(self):
+    def _check_vocab_parallel_policy_stats_parity(self):
         """Check no-gather logprobs, entropy, gradients, and SPMD types."""
-        torch.use_deterministic_algorithms(True)
-        torch.set_num_threads(1)
 
         T = 32
         mesh_configs = (
@@ -995,8 +997,7 @@ class TestLossParallelCrossEntropy(DTensorTestBase):
                     (logprobs * local_weights).sum().backward()
                     torch.testing.assert_close(local_logits.grad, expected_grad)
 
-    @with_comms
-    def test_vocab_parallel_topk_logprobs_parity(self):
+    def _check_vocab_parallel_topk_logprobs_parity(self):
         """Vocab-sharded logprobs and gradients match the full-vocab ones, with SPMD types."""
         num_tokens, num_topk = 16, 5
         mesh_configs = (
@@ -1107,8 +1108,7 @@ class TestLossParallelCrossEntropy(DTensorTestBase):
                         local_logits.grad, expected_grad, **tolerance
                     )
 
-    @with_comms
-    def test_vocab_parallel_kept_set_logprobs_parity(self):
+    def _check_vocab_parallel_kept_set_logprobs_parity(self):
         """Logprobs renormalized over padded kept sets, vocab-sharded under TP with SPMD types,
         match a per-token renormalization: values and gradients, finite for a token without a
         kept set."""

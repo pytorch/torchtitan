@@ -14,12 +14,13 @@ so the rewrap is unobservable and the GPU suite passes even with the function
 deleted. These run on a 2-rank gloo mesh, where dropping the rewrap halves the
 saved tensor.
 
-The second class covers the claim the whole design rests on: EMA subclasses
+The checkpoint checks cover the claim the whole design rests on: EMA subclasses
 ``OptimizersContainer`` so that DCP can save and *reshard* EMA state across a
 world-size change with no bespoke format. That is asserted nowhere else.
 """
 
 import tempfile
+import unittest
 
 import torch
 import torch.distributed as dist
@@ -35,7 +36,21 @@ from torch.testing._internal.distributed._tensor.common_dtensor import (
 from torchtitan.components.optim import EMA
 
 
-class TestEMADTensorRewrap(DTensorTestBase):
+class TestEMAPlainTensor(unittest.TestCase):
+    def test_plain_tensor_passes_through(self):
+        ema = EMA.Config(half_life_fractions=[0.05]).build(
+            model_parts=[torch.nn.Linear(2, 2)]
+        )
+        plain = torch.ones(3)
+        self.assertIs(ema._materialize_dtensor(plain, plain), plain)
+
+
+class TestEMATwoRanks(DTensorTestBase):
+    """EMA rewrap, checkpoint resharding, and lifecycle on a 2-rank mesh.
+
+    The checks run in one test so the two processes are spawned once.
+    """
+
     @property
     def world_size(self) -> int:
         return 2
@@ -47,6 +62,14 @@ class TestEMADTensorRewrap(DTensorTestBase):
     @property
     def device_type(self) -> str:
         return "cpu"
+
+    @with_comms
+    def test_sharded_ema_state(self):
+        self._check_rewrap_restores_the_global_shape()
+        self._check_rewrap_is_not_a_no_op_on_a_sharded_param()
+        self._check_sharded_ema_state_reloads_as_whole_tensors()
+        self._check_buffer_ema_reshards_too()
+        self._check_save_and_load_round_trip_over_sharded_params()
 
     def _ema(self) -> EMA:
         """A container over a throwaway parameter -- these tests exercise
@@ -62,8 +85,17 @@ class TestEMADTensorRewrap(DTensorTestBase):
         )
         return distribute_tensor(global_tensor, mesh, [Shard(0)]), global_tensor
 
-    @with_comms
-    def test_rewrap_restores_the_global_shape(self):
+    def _sharded_model(self):
+        mesh = self.build_device_mesh()
+        model = nn.Linear(8, 4, bias=False)
+        with torch.no_grad():
+            model.weight.fill_(1.0)
+        model.weight = nn.Parameter(
+            distribute_tensor(model.weight.detach(), mesh, [Shard(0)])
+        )
+        return model
+
+    def _check_rewrap_restores_the_global_shape(self):
         for num_rows, local_rows in ((4, (2, 2)), (5, (3, 2)), (1, (1, 0))):
             with self.subTest(num_rows=num_rows):
                 param, global_tensor = self._sharded_param(num_rows)
@@ -79,9 +111,8 @@ class TestEMADTensorRewrap(DTensorTestBase):
                 self.assertEqual(rewrapped.device_mesh, param.device_mesh)
                 torch.testing.assert_close(rewrapped.to_local(), local)
 
-    @with_comms
-    def test_rewrap_is_not_a_no_op_on_a_sharded_param(self):
-        """Pins the property that makes the test above meaningful: returning
+    def _check_rewrap_is_not_a_no_op_on_a_sharded_param(self):
+        """Pins the property that makes the check above meaningful: returning
         the local shard unchanged must be observably different."""
         param, global_tensor = self._sharded_param()
         local = param.to_local().clone()
@@ -90,31 +121,9 @@ class TestEMADTensorRewrap(DTensorTestBase):
         self.assertNotEqual(tuple(rewrapped.shape), tuple(local.shape))
         self.assertEqual(tuple(rewrapped.shape), tuple(global_tensor.shape))
 
-    @with_comms
-    def test_plain_tensor_passes_through(self):
-        ema = self._ema()
-        plain = torch.ones(3)
-        self.assertIs(ema._materialize_dtensor(plain, plain), plain)
-
-
-class TestEMACheckpointResharding(DTensorTestBase):
-    """Save EMA state from sharded parameters, then read it back in a
-    different layout -- whole global tensors instead of per-rank shards."""
-
-    @property
-    def world_size(self) -> int:
-        return 2
-
-    @property
-    def backend(self) -> str:
-        return "gloo"
-
-    @property
-    def device_type(self) -> str:
-        return "cpu"
-
-    @with_comms
-    def test_sharded_ema_state_reloads_as_whole_tensors(self):
+    def _check_sharded_ema_state_reloads_as_whole_tensors(self):
+        """Save EMA state from sharded parameters, then read it back in a
+        different layout -- whole global tensors instead of per-rank shards."""
         mesh = self.build_device_mesh()
         model = nn.Linear(8, 8, bias=False)
         # shard the parameter so each rank owns half of it
@@ -153,8 +162,7 @@ class TestEMACheckpointResharding(DTensorTestBase):
             atol=0,
         )
 
-    @with_comms
-    def test_buffer_ema_reshards_too(self):
+    def _check_buffer_ema_reshards_too(self):
         """Buffer EMA rides in the same "ema" key, so it has to reshard as
         well -- and buffer FQNs never collide with parameter FQNs."""
         mesh = self.build_device_mesh()
@@ -200,38 +208,12 @@ class TestEMACheckpointResharding(DTensorTestBase):
             atol=0,
         )
 
-
-class TestEMAMultiRankLifecycle(DTensorTestBase):
-    """The full EMA lifecycle over genuinely sharded parameters: update, DCP
-    save, DCP load into a fresh container. A 1-rank mesh cannot show that the
-    saved state is world-size independent, because the local shard is then the
-    whole tensor.
-    """
-
-    @property
-    def world_size(self) -> int:
-        return 2
-
-    @property
-    def backend(self) -> str:
-        return "gloo"
-
-    @property
-    def device_type(self) -> str:
-        return "cpu"
-
-    def _sharded_model(self):
-        mesh = self.build_device_mesh()
-        model = nn.Linear(8, 4, bias=False)
-        with torch.no_grad():
-            model.weight.fill_(1.0)
-        model.weight = nn.Parameter(
-            distribute_tensor(model.weight.detach(), mesh, [Shard(0)])
-        )
-        return model
-
-    @with_comms
-    def test_save_and_load_round_trip_over_sharded_params(self):
+    def _check_save_and_load_round_trip_over_sharded_params(self):
+        """The full EMA lifecycle over genuinely sharded parameters: update, DCP
+        save, DCP load into a fresh container. A 1-rank mesh cannot show that
+        the saved state is world-size independent, because the local shard is
+        then the whole tensor.
+        """
         model = self._sharded_model()
         self.assertEqual(model.weight.to_local().shape, (2, 8))  # really sharded
         ema = EMA.Config(half_life_fractions=[0.05]).build(model_parts=[model])
@@ -284,6 +266,11 @@ class TestEMAHsdpPlacements(DTensorTestBase):
     def device_type(self) -> str:
         return "cpu"
 
+    @with_comms
+    def test_hsdp_placements(self):
+        self._check_rewrap_preserves_replicate_and_shard()
+        self._check_update_is_identical_across_replicate_ranks()
+
     def _hsdp_param(self):
         mesh = init_device_mesh(
             "cpu", (2, 2), mesh_dim_names=("dp_replicate", "dp_shard")
@@ -291,8 +278,7 @@ class TestEMAHsdpPlacements(DTensorTestBase):
         global_tensor = torch.arange(8 * 4, dtype=torch.float32).reshape(8, 4)
         return distribute_tensor(global_tensor, mesh, [Replicate(), Shard(0)])
 
-    @with_comms
-    def test_rewrap_preserves_replicate_and_shard(self):
+    def _check_rewrap_preserves_replicate_and_shard(self):
         param = self._hsdp_param()
         self.assertEqual(param.to_local().shape, (4, 4))
         ema = EMA.Config(half_life_fractions=[0.05]).build(
@@ -304,8 +290,7 @@ class TestEMAHsdpPlacements(DTensorTestBase):
         self.assertEqual(rewrapped.shape, param.shape)
         self.assertEqual(rewrapped.device_mesh.ndim, 2)
 
-    @with_comms
-    def test_update_is_identical_across_replicate_ranks(self):
+    def _check_update_is_identical_across_replicate_ranks(self):
         """The invariant that makes run_check=False safe: every replica
         computes the same EMA from the same inputs, with no communication."""
         mesh = init_device_mesh(
@@ -339,6 +324,4 @@ class TestEMAHsdpPlacements(DTensorTestBase):
 
 
 if __name__ == "__main__":
-    import unittest
-
     unittest.main()

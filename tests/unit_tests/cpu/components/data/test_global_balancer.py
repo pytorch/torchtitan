@@ -9,7 +9,6 @@ import random
 import tempfile
 
 import grain.python as grain
-import pytest
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
@@ -42,10 +41,13 @@ def _global_rank(dp_rank: int, cp_rank: int, dp: int, cp: int, cp_outer: bool) -
     return cp_rank * dp + dp_rank if cp_outer else dp_rank * cp + cp_rank
 
 
-def _worker(rank, dp, cp, cp_outer, tmp, resume_at):
-    dist.init_process_group(
-        "gloo", init_method=f"file://{tmp}/init", rank=rank, world_size=dp * cp
-    )
+# (dp, cp, cp_outer, resume_at). All cases share one spawn of the largest
+# world; a case runs on the first dp * cp ranks and the others skip it.
+_CASES = [(4, 2, False, 0), (2, 2, True, 0), (2, 1, False, 5)]
+_WORLD_SIZE = max(dp * cp for dp, cp, _, _ in _CASES)
+
+
+def _run_case(rank, dp, cp, cp_outer, resume_at):
     dp_rank, cp_rank = (rank % dp, rank // dp) if cp_outer else divmod(rank, cp)
     # What the trainer passes: the global ranks of this rank's DP group.
     dp_ranks = [_global_rank(d, cp_rank, dp, cp, cp_outer) for d in range(dp)]
@@ -62,7 +64,17 @@ def _worker(rank, dp, cp, cp_outer, tmp, resume_at):
         it = iter(ds)
         it.set_state(state)
     got += list(itertools.islice(it, NUM_ROWS - resume_at))
-    torch.save(got, f"{tmp}/r{rank}.pt")
+    return got
+
+
+def _worker(rank, tmp):
+    dist.init_process_group(
+        "gloo", init_method=f"file://{tmp}/init", rank=rank, world_size=_WORLD_SIZE
+    )
+    for case, (dp, cp, cp_outer, resume_at) in enumerate(_CASES):
+        if rank < dp * cp:
+            got = _run_case(rank, dp, cp, cp_outer, resume_at)
+            torch.save(got, f"{tmp}/c{case}_r{rank}.pt")
     dist.destroy_process_group()
 
 
@@ -77,15 +89,18 @@ def test_plan_window():
     ]
 
 
-@pytest.mark.parametrize(
-    "dp,cp,cp_outer,resume_at",
-    [(4, 2, False, 0), (2, 2, True, 0), (2, 1, False, 5)],
-)
-def test_each_rank_trains_its_planned_rows(dp, cp, cp_outer, resume_at):
+def test_each_rank_trains_its_planned_rows():
     with tempfile.TemporaryDirectory() as tmp:
-        mp.spawn(_worker, args=(dp, cp, cp_outer, tmp, resume_at), nprocs=dp * cp)
-        got = [torch.load(f"{tmp}/r{r}.pt", weights_only=False) for r in range(dp * cp)]
+        mp.spawn(_worker, args=(tmp,), nprocs=_WORLD_SIZE)
+        for case, (dp, cp, cp_outer, _) in enumerate(_CASES):
+            got = [
+                torch.load(f"{tmp}/c{case}_r{r}.pt", weights_only=False)
+                for r in range(dp * cp)
+            ]
+            _check_planned_rows(got, dp, cp, cp_outer)
 
+
+def _check_planned_rows(got, dp, cp, cp_outer):
     moved = 0
     for w in range(0, NUM_ROWS, WINDOW):
         costs = [[_row(s, w + i)["cost"] for i in range(WINDOW)] for s in range(dp)]
@@ -95,7 +110,15 @@ def test_each_rank_trains_its_planned_rows(dp, cp, cp_outer, resume_at):
                 moved += s != d
                 for c in range(cp):  # CP peers get the same row
                     row = got[_global_rank(d, c, dp, cp, cp_outer)][w + k]
-                    assert row["id"] == expected["id"]
-                    assert torch.equal(row["pixels"], expected["pixels"])
-                    assert torch.equal(row["mask"], expected["mask"])
-    assert moved > 0
+                    assert row["id"] == expected["id"], (dp, cp, cp_outer)
+                    assert torch.equal(row["pixels"], expected["pixels"]), (
+                        dp,
+                        cp,
+                        cp_outer,
+                    )
+                    assert torch.equal(row["mask"], expected["mask"]), (
+                        dp,
+                        cp,
+                        cp_outer,
+                    )
+    assert moved > 0, (dp, cp, cp_outer)
