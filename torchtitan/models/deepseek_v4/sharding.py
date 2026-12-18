@@ -18,6 +18,7 @@ from torchtitan.models.common.decoder_sharding import (
     attention_activation_placement,
     dense_activation_placement,
     dense_param_placement,
+    replicated_activation_placement,
     residual_activation_placement,
     token_id_placement,
 )
@@ -253,8 +254,5 @@ def mtp_block_sharding_config(*, enable_sp: bool) -> ShardingConfig:
             "mtp_input_ids_T": token_id_placement(),
             "mtp_input_valid_mask": token_id_placement(),
         },
-        output_shardings=(
-            hc_branch_layout,
-            residual_activation_placement(enable_sp=enable_sp),
-        ),
+        output_shardings=(hc_branch_layout, replicated_activation_placement()),
     )

@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING
 import torch
 import torch_remat as remat
 
-from torchtitan.models.common.linear import Linear
+from torchtitan.models.common.linear import Linear, maybe_gather_tp_input
 from torchtitan.models.common.nn_modules import RMSNorm
 
 from .model import DeepSeekV4TransformerBlock
@@ -82,7 +82,9 @@ class DeepSeekV4MTPBlock(DeepSeekV4TransformerBlock):
             aux_loss_denominator=aux_loss_denominator,
         )
         prediction_hidden = self.hc_head(next_hc_hidden)
-        prediction_hidden = self.mtp_norm(prediction_hidden)
+        prediction_hidden = maybe_gather_tp_input(
+            self.mtp_norm, self.mtp_norm(prediction_hidden)
+        )
         return next_hc_hidden, prediction_hidden
 
 
