@@ -39,6 +39,7 @@ from .tensor import (
     _LinearShardedTensorWithMXFP8Compute,
     _MXFP8_BLOCK_SIZE,
     _quantize_mxfp8_weight,
+    MXFP8LinearOperands,
 )
 
 
@@ -373,6 +374,7 @@ class MXFP8Linear(Linear):
     """Linear using 1D activations and cached 32x32 weight quantization."""
 
     WEIGHT_BLOCK_SIZE = _MXFP8_BLOCK_SIZE
+    SCALING_MODE = _MXFP8_SCALING_MODE
 
     @dataclass(kw_only=True, slots=True)
     class Config(Linear.Config):
@@ -431,6 +433,38 @@ class MXFP8Linear(Linear):
         )
         spmd.assert_type_like(wrapped_weight, distributed_weight)
         self.weight = wrapped_weight
+
+    def unwrap_fsdp_weight_(self) -> torch.Tensor:
+        """Replace the FSDP sharded wrapper on ``self.weight`` with a plain parameter."""
+        if isinstance(self.weight, _LinearShardedTensorWithMXFP8Compute):
+            self.weight = self.weight.unwrap_parameter()
+        return self.weight
+
+    @staticmethod
+    def make_unsharded_weight(
+        fp8_data: torch.Tensor,
+        fwd_scale: torch.Tensor,
+        dgrad_scale: torch.Tensor,
+        *,
+        orig_dtype: torch.dtype,
+        requires_grad: bool,
+    ) -> torch.Tensor:
+        """Build an unsharded MXFP8 weight tensor from gathered 32x32 operands."""
+        operands = MXFP8LinearOperands(
+            weight_qdata_dgrad_NK=fp8_data.flatten(0, -2),
+            weight_scale_fprop_swizzled=fwd_scale,
+            weight_scale_dgrad_swizzled=dgrad_scale,
+        )
+        return _UnshardedFSDPTensor(
+            fp8_data,
+            operands,
+            _logical_size=fp8_data.size(),
+            _logical_stride=fp8_data.stride(),
+            _logical_storage_offset=0,
+            _logical_dtype=orig_dtype,
+            _logical_device=fp8_data.device,
+            _logical_requires_grad=requires_grad,
+        )
 
     def _linear(
         self,

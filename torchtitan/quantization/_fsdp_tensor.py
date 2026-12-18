@@ -342,6 +342,16 @@ class _ShardedFSDPTensor(_FSDPTensorBase):
         """Wrap an FSDP-sharded ``tensor`` like this parameter."""
         return type(self)(tensor)
 
+    def unwrap_parameter(self) -> torch.nn.Parameter:
+        """Return a plain ``nn.Parameter`` over ``_tensor`` with preserved metadata."""
+        plain = torch.nn.Parameter(self._tensor, requires_grad=self.requires_grad)
+        if self.grad_dtype != plain.dtype:
+            plain.grad_dtype = self.grad_dtype
+        for attr, value in vars(self).items():
+            if attr not in ("_tensor", "_is_param"):
+                setattr(plain, attr, value)
+        return plain
+
     def _build_operands(
         self,
         logical_tensor: torch.Tensor,
@@ -588,7 +598,9 @@ class _UnshardedFSDPTensor(_FSDPTensorBase):
             # tensor for those two and give the view's logical metadata for
             # everything else. Which one does not matter: they
             # share the unsharded tensor's device, layout, and pinning.
-            layout_source = _unsharded_inner_tensors(operands)[0]
+            layout_source = getattr(
+                operands, _unsharded_inner_tensor_names(type(operands))[0]
+            )
             # Ensure the wrapper and inner tensor use the same inference mode
             with torch.inference_mode(template.is_inference()):
                 return _UnshardedFSDPTensor(

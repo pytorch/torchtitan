@@ -319,9 +319,92 @@ Training and model configurations for this run:
 For distributed training, MXFP8 is compatible with:
 - `torch.compile`
 - FSDP2/TP/EP/PP
+- `FlexShardConfig` (dense `MXFP8Linear` weights on `dp_shard`)
 - Full activation checkpointing
 
-All distributed communication for MXFP8 training is currently done in high precision.
+Under FSDP2, distributed communication runs in high precision. Under
+`parallelism.storage_sharding=FlexShardConfig()`, `MXFP8Linear` weights
+all-gather in 32x32 MXFP8
+(1 byte per element plus blocked E8M0 scales), while gradient reduce-scatter
+stays in high precision. For example, splitting a 96 x 128 weight equally
+over two ranks would give 48 rows per rank and cut across a 32-row tile.
+FlexShard assigns that weight as one block to one rank. The other rank
+can own a different weight in the same bucket. Payload size depends on
+padding and how evenly blocks fill the bucket.
+
+Use SM 10.x with CUDA 12.8 or newer, the FlexShard revision pinned in
+`.github/workflows/unit_test_gpu.yaml`, and the CuTeDSL runtime
+(`cuda-python`, `nvidia-cutlass-dsl`, `apache-tvm-ffi`). Use BF16 compute,
+disable accelerator graphs and checkpoint saving, and use a non-chunked
+loss. For layers traced by `torch.compile`, set `inplace_wgrad_accum=False`
+on their linears. Leave a tied output projection unquantized. Quantized grouped
+experts and NVFP4 weights are unsupported with FlexShard.
+
+#### Check FlexShard with Llama 3 8B
+
+Run from the repository root on eight B300 GPUs with the test dependencies,
+Python 3.11, PyTorch 2.17.0.dev20261213+cu132, torchao 0.19.0.dev20261119+cu132,
+FlexShard d6bb5463 and the CuTeDSL packages above. This uses the bundled
+C4 sample and test tokenizer. Each rank processes 8192 tokens per step.
+Compare the full loss and gradient norm traces with and without resharding
+after forward. This is a smoke test, not a convergence benchmark.
+
+```bash
+set -eu
+python -c 'import torch; assert torch.cuda.device_count() == 8 and torch.cuda.get_device_capability()[0] == 10'
+python -m pytest -v --strict-markers tests/unit_tests/gpu/quantization/test_mxfp8_linear.py tests/unit_tests/gpu/quantization/test_mxfp8_flex_shard.py
+run_dir=$(mktemp -d ./outputs-mxfp8-XXXXXXXX)
+for policy in always never; do
+  torchrun --standalone --nproc-per-node=8 --no-python python -c '
+import sys
+from dataclasses import replace
+import torch.distributed as dist
+from torchtitan.components.data import ConcatThenSplitPackingConfig, GrainDataLoader
+from torchtitan.components.data.text_datasets import DATASETS
+from torchtitan.components.loss import CrossEntropyLoss
+from torchtitan.config.transform import apply_transforms
+from torchtitan.distributed.storage_sharding import FlexShardConfig
+from torchtitan.models.llama3 import build_model_config
+from torchtitan.observability.logging import init_logger
+from torchtitan_recipes.models.llama3 import llama3_8b, llama3_mxfp8_linear_transform
+
+init_logger()
+base = llama3_8b(seq_len=8192)
+storage = FlexShardConfig(reshard_after_forward=sys.argv[1])
+parallelism = replace(base.parallelism, storage_sharding=storage)
+model = build_model_config("8B", parallelism=parallelism, seq_len=8192, attn_backend="flex")
+config = replace(
+    base, model=model, parallelism=parallelism, dump_folder=sys.argv[2],
+    hf_assets_path="./tests/assets/tokenizer",
+    loss=CrossEntropyLoss.Config(global_vocab_size=model.vocab_size),
+    training=replace(base.training, steps=12, disable_accelerator_graphs=True),
+    debug=replace(base.debug, seed=42, deterministic=True),
+    metrics=replace(base.metrics, log_freq=1, disable_color_printing=True),
+    dataloader=GrainDataLoader.Config(
+        dataset=ConcatThenSplitPackingConfig(dataset=DATASETS["c4_test"]), shuffle=False
+    ),
+)
+trainer = apply_transforms(config, [llama3_mxfp8_linear_transform()]).build()
+try:
+    trainer.train()
+finally:
+    trainer.close()
+    dist.destroy_process_group()
+' "$policy" "$run_dir/$policy"
+done
+python - "$run_dir" <<'PY'
+import json, math, sys
+from scripts.loss_compare import assert_metrics_equal, extract_metrics_from_tensorboard
+results = {}
+for policy in ("always", "never"):
+    metrics = extract_metrics_from_tensorboard(sys.argv[1], policy + "/tb", ("loss", "grad_norm"))
+    for series in metrics.values():
+        assert set(series) == set(range(1, 13)) and all(map(math.isfinite, series.values()))
+    results[policy] = metrics
+print(json.dumps(results, indent=2))
+assert_metrics_equal(results["always"], results["never"])
+PY
+```
 
 ### Known Limitations
 - Currently in prototype stage - no BC guarantees.

@@ -244,7 +244,7 @@ def test_mxfp8_square_weight_dgrad_qdata_is_transpose_view():
 def test_operands_fields_must_be_distinct_allocations():
     """FSDP owns each field's storage, so a field may not alias another.
 
-    Derived views belong in properties, as ``_MXFP8LinearOperands`` does for
+    Derived views belong in properties, as ``MXFP8LinearOperands`` does for
     its FPROP qdata. A format that made one a field instead would have FSDP
     free the same storage twice.
     """

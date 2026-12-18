@@ -23,8 +23,8 @@ from torchtitan.models.common.linear import (
 )
 from torchtitan.models.common.moe import RoutedExperts
 from torchtitan.quantization.mxfp8 import _mxfp8_linear_import_error, MXFP8Linear
-from torchtitan.quantization.mxfp8.experts import _get_mxfp8_grouped_linear_cls
-from torchtitan.quantization.nvfp4 import _get_nvfp4_grouped_linear_cls, NVFP4Linear
+from torchtitan.quantization.mxfp8.experts import get_mxfp8_grouped_linear_cls
+from torchtitan.quantization.nvfp4 import get_nvfp4_grouped_linear_cls, NVFP4Linear
 from torchtitan.quantization.utils import get_quantized_linear, swap_token_dispatcher
 from torchtitan.tools.utils import has_cuda_capability
 
@@ -265,7 +265,7 @@ class MXFP8GroupedLinearTransform(QuantizationTransform):
             _require_stock_config(config, fqn)
             routed_configs[id(parent)] = parent
             base_module_cls = type(config)._owner
-            quantized_cls = _get_mxfp8_grouped_linear_cls(base_module_cls)
+            quantized_cls = get_mxfp8_grouped_linear_cls(base_module_cls)
             config_cls = quantized_cls.Config  # type: ignore[attr-defined]
             new_config = config_cls(
                 **{f.name: getattr(config, f.name) for f in fields(config)},
@@ -350,7 +350,7 @@ class NVFP4GroupedLinearTransform(QuantizationTransform):
             )
 
     def transform(self, model):
-        if _get_nvfp4_grouped_linear_cls is None:
+        if get_nvfp4_grouped_linear_cls is None:
             raise ImportError("torchao NVFP4 training prototype is required")
         if not has_cuda_capability(10, 0):
             raise ValueError("NVFP4 is only supported on SM100 or later architectures")
@@ -373,13 +373,13 @@ class NVFP4GroupedLinearTransform(QuantizationTransform):
                     f"out_features={config.out_features}."
                 )
 
-        assert _get_nvfp4_grouped_linear_cls is not None
+        assert get_nvfp4_grouped_linear_cls is not None
         routed_configs: dict[int, RoutedExperts.Config] = {}
         for _fqn, config, parent, attr in targets:
             assert isinstance(parent, RoutedExperts.Config)
             routed_configs[id(parent)] = parent
             base_module_cls = type(config)._owner
-            quantized_cls = _get_nvfp4_grouped_linear_cls(base_module_cls)
+            quantized_cls = get_nvfp4_grouped_linear_cls(base_module_cls)
             config_cls = quantized_cls.Config  # type: ignore[attr-defined]
             setattr(
                 parent,
