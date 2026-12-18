@@ -10,9 +10,9 @@ RL training loop on an actor framework (Monarch by default; see ``Controller.Con
 This demonstrates:
 1. Distributed actor architecture with Generator (vLLM) and Trainer (TorchTitan)
    running on separate GPU meshes
-2. Model state dict transfer across meshes via TorchStore: the trainer publishes its
-   model state dict and the generator pulls it into its own parallelism layout,
-   with direct GPU-to-GPU RDMA transfer when available
+2. Model state dict transfer across meshes via ModelStateDictTransport: generators
+   read the trainer's model state dict into their own parallelism layout with
+   one-sided RDMA reads
 3. Envs driven rollouts; reward and advantage computation live inline
    in the controller.
 

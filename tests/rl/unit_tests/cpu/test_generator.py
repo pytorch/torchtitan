@@ -18,18 +18,16 @@ import json
 import os
 from types import SimpleNamespace
 from typing import cast
-from unittest.mock import AsyncMock, Mock, patch
+from unittest.mock import Mock, patch
 
 import numpy as np
 import pytest
 import torch
 
-import torchtitan.rl.generator.generator as generator_module
 import torchtitan.rl.generator.vllm.engine as vllm_engine_module
 import vllm.v1.worker.gpu.cudagraph_utils as cudagraph_utils
 import vllm.v1.worker.gpu.model_runner as vllm_model_runner
 from renderers import PlaceholderRange
-from torchstore import RankRole
 from torchtitan.components.optim import AdamW
 from torchtitan.config import DebugConfig, PrecisionConfig
 from torchtitan.distributed.activation_remat import FullActivationRematConfig
@@ -187,50 +185,6 @@ class _FakeVisionProcessor:
 
     def patchify(self, pixels: torch.Tensor):
         return self.pixel_values, torch.tensor([1, 2, 2])
-
-
-def test_initialize_torchstore_client_uses_requester_index():
-    async def main():
-        generator = Generator.__new__(Generator)
-        client = AsyncMock()
-        with patch.object(generator_module.ts, "client", client):
-            await generator.initialize_torchstore_client(requester_index=3)
-
-        client.assert_awaited_once_with(role=RankRole.REQUESTER, group=3)
-        assert generator._torchstore_loop is asyncio.get_running_loop()
-
-    asyncio.run(main())
-
-
-def test_prefetch_model_state_dict_updates_staging_buffers_in_place():
-    async def main():
-        staging_state_dict = {"weight": torch.zeros(2)}
-        generator = Generator.__new__(Generator)
-        generator.config = SimpleNamespace(model_state_dict_load_mode="cpu_prefetch")
-        generator._model_state_dict_transport = None
-        generator._prefetched_model_state_dict = staging_state_dict
-
-        def fill_state_dict(*args, **kwargs):
-            assert kwargs["user_state_dict"] is staging_state_dict
-            staging_state_dict["weight"].fill_(1)
-            return staging_state_dict
-
-        get_state_dict = AsyncMock(side_effect=fill_state_dict)
-        with patch.object(generator_module.ts, "get_state_dict", get_state_dict):
-            await generator.prefetch_model_state_dict()
-        weights = {"weight": torch.zeros(2)}
-        assert generator._copy_prefetched_model_state_dict(weights) == weights.keys()
-
-        assert generator._prefetched_model_state_dict is staging_state_dict
-        get_state_dict.assert_awaited_once_with(
-            "model_state_dict",
-            user_state_dict=staging_state_dict,
-            strict=False,
-            direct_rdma=False,
-        )
-        assert torch.equal(weights["weight"], torch.ones(2))
-
-    asyncio.run(main())
 
 
 def _dispatcher(*, rank=0, dp_degree=1, tp_degree=1, dp_routing_strategy=None):
@@ -709,7 +663,7 @@ def test_reset_kv_cache_on_model_state_dict_load_controls_cache_reset(
     if serves_images:
         engine._vision_processor = _FakeVisionProcessor()
 
-    engine.load_model_state_dict(lambda state_dict: state_dict.keys())
+    engine.load_model_state_dict(lambda state_dict: None)
 
     fake = cast(_FakeLLMEngine, engine._engine)
     expected = [((), {"reset_running_requests": True})] if reset_kv_cache else []
