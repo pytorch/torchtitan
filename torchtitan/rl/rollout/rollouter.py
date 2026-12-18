@@ -10,6 +10,7 @@ import asyncio
 import itertools
 import logging
 import math
+import socket
 from abc import ABC, abstractmethod
 from collections.abc import Iterable
 from dataclasses import dataclass, field, replace
@@ -362,7 +363,7 @@ def log_failed_rollout(rollout: Rollout) -> None:
 
     Example:
         "rollout group=3/rollout=1 failed: ERROR_TIMEOUT | TimeoutError: MessageEnv.step timed out
-        after 1800.0s"
+        after 1800.0s | host=gpu-7"
     """
     if not rollout.status.is_error():
         return
@@ -383,6 +384,9 @@ def log_failed_rollout(rollout: Rollout) -> None:
     other_logs = {key: value for key, value in rollout.logs.items() if key != "errors"}
     if other_logs:
         parts.append(" ".join(f"{key}={value}" for key, value in other_logs.items()))
+
+    # Rollout workers can run on any node of the job: name it.
+    parts.append(f"host={socket.gethostname()}")
 
     logger.warning(" | ".join(parts))
 
