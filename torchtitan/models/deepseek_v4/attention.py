@@ -11,6 +11,7 @@ import torch
 import torch_remat as remat
 from torch.export import register_dataclass
 
+from torchtitan.distributed.local_compile import local_compile
 from torchtitan.distributed.parallelism_context import MeshAxisName
 from torchtitan.distributed.spmd_types import spmd_dense_sp_enabled, spmd_mesh_group
 from torchtitan.models.common.attention import (
@@ -431,7 +432,6 @@ class DeepSeekV4Attention(Attention):
             )
 
         num_tokens = x.size(0)
-        rd = self.rope_head_dim
 
         qr = self.wq_a(x)
         # q_norm reads the wq_a projection output with bare ops.
@@ -441,20 +441,15 @@ class DeepSeekV4Attention(Attention):
         with spmd.local():
             q = q.view(num_tokens, -1, self.head_dim)
             _assert_spmd_attention_type(q, tp=spmd.S(1))
-        # The rescale reads the wq_b projection output with bare ops.
-        remat.recompute_needs_tensor(q)
-        q = q * torch.rsqrt(q.square().mean(-1, keepdim=True) + self.norm_eps)
-        q_nope, q_rope = torch.split(q, [self.head_dim - rd, rd], dim=-1)
 
         kv = self.wkv(x)
         # kv_norm reads the wkv projection output with bare ops.
         remat.recompute_needs_tensor(kv)
         kv = self.kv_norm(kv)
-        kv_nope, kv_rope = torch.split(kv, [self.head_dim - rd, rd], dim=-1)
 
-        q_rope, kv_rope = self.rope(q_rope, kv_rope.unsqueeze(1), positions)
-        q = torch.cat([q_nope, q_rope], dim=-1)
-        kv = torch.cat([kv_nope, kv_rope.squeeze(1)], dim=-1)
+        # _q_norm_rope reads the wq_b projection output with bare ops.
+        remat.recompute_needs_tensor(q)
+        q, kv = self._q_norm_rope(q, kv, positions)
 
         attn_sink_param = self.attn_sink.weight.squeeze(-1)
         if self.compress_ratio == 4:
@@ -503,15 +498,11 @@ class DeepSeekV4Attention(Attention):
                 attention_metadata=attention_metadata,
             )
 
-        o_nope, o_rope = torch.split(o, [self.head_dim - rd, rd], dim=-1)
-        o_rope = self.rope(o_rope, positions=positions, inverse=True)
-        o = torch.cat([o_nope, o_rope], dim=-1)
+        o = self._inverse_partial_rope(o, positions)
 
         with spmd.local():
-            n_local_heads = o.shape[1]
-            n_local_groups = self.n_groups // (self.n_heads // n_local_heads)
-            o = o.view(num_tokens, n_local_groups, -1)
-            _assert_spmd_attention_type(o, tp=spmd.S(1))
+            # _inverse_partial_rope returns (T, G, heads/G * D).
+            n_local_groups = o.shape[1]
             wo_a = self.wo_a.weight.view(n_local_groups, self.o_lora_rank, -1)
             if spmd.is_type_checking():
                 spmd.assert_type(
@@ -523,3 +514,76 @@ class DeepSeekV4Attention(Attention):
             o = o.reshape(num_tokens, -1)
             _assert_spmd_attention_type(o, tp=spmd.S(1))
         return self.wo_b(o)
+
+    # No pointwise autotuning, as in ComplexRoPE.forward: RoPE is inlined here,
+    # so this region's options apply.
+    @local_compile(
+        "q_norm_rope",
+        batch_invariant=False,
+        options={"triton.autotune_pointwise": False},
+    )
+    def _q_norm_rope(
+        self, q: torch.Tensor, kv: torch.Tensor, positions: torch.Tensor | None
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """RMS-normalize each query head, then rotate the last ``rope_head_dim`` channels of q and kv.
+
+        Example (local heads H=64, head_dim 512, rope_head_dim 64):
+
+            q (T, 64, 512), kv (T, 512) -> same shapes, channels [448, 512) rotated
+        """
+        nope_head_dim = self.head_dim - self.rope_head_dim
+        q = q * torch.rsqrt(q.square().mean(-1, keepdim=True) + self.norm_eps)
+
+        q_nope, q_rope = torch.split(q, [nope_head_dim, self.rope_head_dim], dim=-1)
+        kv_nope, kv_rope = torch.split(kv, [nope_head_dim, self.rope_head_dim], dim=-1)
+        q_rope, kv_rope = self.rope(q_rope, kv_rope.unsqueeze(1), positions)
+
+        q = torch.cat([q_nope, q_rope], dim=-1)
+        kv = torch.cat([kv_nope, kv_rope.squeeze(1)], dim=-1)
+        return q, kv
+
+    # Lower the cat as per-input copies: on GB300 Inductor's default single
+    # masked pointwise cat kernel is about 2x slower here.
+    # No pointwise autotuning, as in ComplexRoPE.forward: RoPE is inlined here,
+    # so this region's options apply.
+    @local_compile(
+        "inverse_partial_rope",
+        batch_invariant=True,
+        options={
+            "max_pointwise_cat_inputs": 0,
+            "max_complex_pointwise_cat_inputs": 0,
+            "triton.autotune_pointwise": False,
+        },
+    )
+    def _inverse_partial_rope(
+        self, o: torch.Tensor, positions: torch.Tensor | None
+    ) -> torch.Tensor:
+        """Undo the rotation of the last ``rope_head_dim`` channels and group heads for ``wo_a``.
+
+        Example (local heads H=64 in G=8 groups, T tokens):
+
+            o (T, 64, 512) -> (T, 8, 4096), stored group-major
+            (strides (4096, T * 4096, 1))
+        """
+        o_nope, o_rope = torch.split(
+            o, [self.head_dim - self.rope_head_dim, self.rope_head_dim], dim=-1
+        )
+        o_rope = self.rope(o_rope, positions=positions, inverse=True)
+
+        with spmd.local():
+            num_tokens, n_local_heads = o.shape[:2]
+            n_local_groups = self.n_groups // (self.n_heads // n_local_heads)
+
+            # Concatenate straight into group-major storage [G, T, heads/G, D]:
+            # the grouped wo_a einsum runs a plain bmm and its input gradient
+            # comes back in this layout, avoiding a full transpose copy.
+            o_nope_GTHD = o_nope.view(
+                num_tokens, n_local_groups, -1, o_nope.shape[-1]
+            ).transpose(0, 1)
+            o_rope_GTHD = o_rope.view(
+                num_tokens, n_local_groups, -1, o_rope.shape[-1]
+            ).transpose(0, 1)
+            o_GTHD = torch.cat([o_nope_GTHD, o_rope_GTHD], dim=-1)
+            o = o_GTHD.flatten(2).transpose(0, 1)
+            _assert_spmd_attention_type(o, tp=spmd.S(1))
+        return o
