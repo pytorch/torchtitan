@@ -35,16 +35,18 @@ from torchtitan.models.common.linear import Linear, maybe_gather_tp_input
 from torchtitan.models.common.moe import MoE
 from torchtitan.models.common.multimodal import MultimodalModel, replicate_to_residual
 from torchtitan.models.common.nn_modules import Identity
+from torchtitan.models.common.row_sharded_embedding import (
+    exclude_row_sharded_embeddings_from_fsdp,
+    max_ids_per_owner,
+    prepare_row_sharded_embedding,
+    RowShardedEmbeddingMetadata,
+)
 from torchtitan.models.qwen3_5.model import Qwen35Model, Qwen35MultimodalModel
 from torchtitan.models.qwen3_5.vision_encoder import Qwen35VisionEncoder
 
 from .attention import QSAAttention, QSAIndexMetadata
-from .embedding import NGramTable, PLELayer
+from .embedding import PLELayer
 from .norm import GroupedOffsetRMSNorm
-from .row_sharded_embedding import (
-    prepare_row_sharded_embedding,
-    RowShardedEmbeddingMetadata,
-)
 from .state_dict_adapter import Qwen38FlashNextStateDictAdapter
 
 # T = packed tokens, D = model dimension, S = residual streams, C = S * D.
@@ -257,19 +259,7 @@ class Qwen38FlashNextModel(Qwen35Model):
         precision: PrecisionConfig,
         parallelism: ParallelismConfig,
     ) -> None:
-        from torch.distributed.fsdp import fully_shard
-
-        # Config validation allows exactly one PLE layer, so at most one table
-        # (none on a pipeline stage without it).
-        table = next((m for m in self.modules() if isinstance(m, NGramTable)), None)
-        if table is not None and table.row_mesh is not None:
-            # An ignored-only FSDP child keeps ancestor FSDP units from
-            # gathering this parameter, while retaining their lifecycle.
-            fully_shard(
-                table,
-                mesh=table.row_mesh,
-                ignored_params={table.get_parameter("weight")},
-            )
+        exclude_row_sharded_embeddings_from_fsdp(self)
         super()._apply_fsdp(
             parallelism_context=parallelism_context,
             precision=precision,
@@ -324,8 +314,11 @@ class Qwen38FlashNextModel(Qwen35Model):
                         row_mesh=table.row_mesh,
                         # Packing pads every microbatch to the configured token
                         # count, so T and the bound agree on all row owners.
-                        max_ids_per_owner=embedding.max_ids_per_owner(
-                            hashes_TN.shape[0], num_owners=table.row_mesh.size()
+                        max_ids_per_owner=max_ids_per_owner(
+                            embedding.config.head_vocab_sizes,
+                            num_embeddings=table.num_embeddings,
+                            num_tokens=hashes_TN.shape[0],
+                            num_owners=table.row_mesh.size(),
                         ),
                     )
                 with set_current_spmd_mesh(parallelism_context.spmd_dense_mesh()):
