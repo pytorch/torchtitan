@@ -112,9 +112,11 @@ and [`torchtitan_recipes`](torchtitan_recipes/README.md) for the verified recipe
 | [DeepSeek V3](torchtitan/models/deepseek_v3) | 16B, 236B, 671B | Text | `deepseek_v3_671b` (+ Dist-MoE, NVFP4) | |
 | [DeepSeek V4](torchtitan/models/deepseek_v4) | Flash, Pro | Text | | Soon |
 | [gpt-oss](torchtitan/models/gpt_oss) | 20B, 120B | Text | | ✅ |
+| [Inkling 2](torchtitan/models/inkling2) | Mini (26B), Small (594B) | Text | | |
 | [Kimi K2.7](torchtitan/models/kimi_k2_7) | Moonlight-16B-A3B, Kimi-VL-A3B, K2.5 | Text, vision | | |
-| [Kimi K3](torchtitan/models/kimi_k3) | K3 | Text, vision | | Soon |
+| [Kimi K3](torchtitan/models/kimi_k3) | K3 | Text, vision | | ✅ |
 | [Muse Glimmer](torchtitan/models/muse_glimmer) | 30B | Text, vision | `muse_glimmer_30b` | ✅ |
+| [Muse Glimmer 1.5](torchtitan/models/muse_glimmer1_5) | 30B | Text, vision, video | | ✅ |
 | [Muse-Spark-Open](torchtitan/models/muse_spark) | 816B-A42B | Text, vision, audio | `muse_spark_816b_a42b_dist_moe_bf16_spmd_256` | ✅ text |
 | [FLUX](torchtitan/models/flux) | dev, schnell | Text-to-image | `flux_dev`, `flux_schnell` | |
 
