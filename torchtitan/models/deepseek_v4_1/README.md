@@ -49,6 +49,16 @@ uses the public attention-gym fused kernels. The explicit `reference` backend
 uses eager PyTorch attention for independent CPU comparisons. Training runs the
 full graph; optimized serving prefill is not implemented here.
 
+The text model can run forward and backward in one accelerator graph with the
+fused attention backend. With EP > 1 the stock all-to-all dispatcher syncs with
+the CPU, so graphs need the HybridEP dispatcher
+(`torchtitan/distributed/deepep/hybridep.py`) with
+`non_blocking_capacity_factor` set. That factor sizes fixed receive buffers, and
+a dispatch beyond them drops tokens without raising; read
+`check_hybridep_over_budget()` after each step when choosing it. The vision
+encoder and the `reference` attention backend sync with the CPU and are not
+capturable.
+
 The adapter maps released HF text checkpoint keys and reads block-scaled FP8
 and packed FP4 tensors through slice-aware DCP loading. The manifest check does
 not download the released parameter values.
@@ -133,6 +143,7 @@ multiples of 1024 rows; the adapter trims the padding for HF checkpoints.
 Verified: FSDP+EP, TP+SP+EP and FSDP+TP+SP+PP+EP with interleaved stages on the
 debug model (CI `deepseek_v4_1_fsdp+ep` and
 `deepseek_v4_1_fsdp+tp+sp+pp+ep`), DSpark drafter training on the debug model
-(CI `deepseek_v4_1_dspark_fsdp+ep`), and
+(CI `deepseek_v4_1_dspark_fsdp+ep`), accelerator graphs with FSDP on the debug
+model (CI `deepseek_v4_1_fsdp_accelerator_graph`), and
 the released Flash checkpoint trained for 100 steps on 64 GB300 GPUs with
-FSDP64+EP64.
+FSDP64+EP64, both eagerly and with accelerator graphs through HybridEP.
