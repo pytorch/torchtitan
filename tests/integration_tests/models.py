@@ -116,11 +116,12 @@ def llama3_debugmodel_fsdp2_tp2_pp2() -> Trainer.Config:
 def deepseek_v3_debugmodel_mtp_fsdp4_ep2() -> Trainer.Config:
     config = deepseek_v3_debugmodel_mtp(
         attn_backend="flex",
-        seq_len=2048,
+        seq_len=512,
         parallelism=ParallelismConfig(expert_parallel_degree=2),
     )
     _set_spmd_typechecking(config, typechecking=False)
     config.parallelism.data_parallel_shard_degree = 4
+    config.training.num_tokens_per_microbatch_per_dp_rank = 512
     config.training.disable_accelerator_graphs = True
     return config
 
