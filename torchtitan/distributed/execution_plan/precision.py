@@ -165,52 +165,64 @@ def _to_fp8_dynamic(
     return q, scale.reshape(1)
 
 
-class _Fp8ScaledLinearFn(torch.autograd.Function):
-    """Differentiable Hopper/Blackwell FP8 E4M3 linear (RowWise or BlockWise 1x128x128)."""
+@torch.library.custom_op("torchtitan_ep::fp8_linear_fwd", mutates_args=())
+def _fp8_linear_fwd_op(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor | None,
+    blockwise: bool,
+) -> torch.Tensor:
+    orig_shape = x.shape
+    x_2d = x.reshape(-1, orig_shape[-1]).contiguous()
+    out_dtype = x.dtype if x.dtype in (torch.bfloat16, torch.float16) else torch.bfloat16
 
-    @staticmethod
-    def forward(
-        ctx: Any,
-        x: torch.Tensor,
-        weight: torch.Tensor,
-        bias: torch.Tensor | None,
-        blockwise: bool,
-    ) -> torch.Tensor:
-        orig_shape = x.shape
-        x_2d = x.reshape(-1, orig_shape[-1]).contiguous()
-        out_dtype = x.dtype if x.dtype in (torch.bfloat16, torch.float16) else torch.bfloat16
+    y_2d = dispatch_fp8_linear(
+        x_2d,
+        weight,
+        blockwise=bool(blockwise),
+        out_dtype=out_dtype,
+        use_fast_accum=True,
+    )
+    if y_2d is not None:
+        if y_2d.dtype != x.dtype:
+            y_2d = y_2d.to(dtype=x.dtype)
+    else:
+        y_2d = F.linear(x_2d, weight)
 
-        y_2d = dispatch_fp8_linear(
-            x_2d,
-            weight,
-            blockwise=blockwise,
-            out_dtype=out_dtype,
-            use_fast_accum=True,
-        )
-        if y_2d is not None:
-            if y_2d.dtype != x.dtype:
-                y_2d = y_2d.to(dtype=x.dtype)
-        else:
-            y_2d = F.linear(x_2d, weight)
+    if bias is not None:
+        y_2d = y_2d + bias
+    return y_2d.reshape(*orig_shape[:-1], weight.shape[0])
 
-        if bias is not None:
-            y_2d = y_2d + bias
-        ctx.save_for_backward(x_2d, weight)
-        ctx.has_bias = bias is not None
-        ctx.orig_shape = orig_shape
-        ctx.blockwise = bool(blockwise)
-        return y_2d.reshape(*orig_shape[:-1], weight.shape[0])
 
-    @staticmethod
-    def backward(
-        ctx: Any,
-        grad_out: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, None]:
-        x_2d, weight = ctx.saved_tensors
-        go_2d = grad_out.reshape(-1, weight.shape[0]).contiguous()
-        out_dtype = go_2d.dtype if go_2d.dtype in (torch.bfloat16, torch.float16) else torch.bfloat16
-        bw = bool(ctx.blockwise)
+@_fp8_linear_fwd_op.register_fake
+def _fp8_linear_fwd_fake(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor | None,
+    blockwise: bool,
+) -> torch.Tensor:
+    del bias, blockwise
+    return x.new_empty((*x.shape[:-1], weight.shape[0]))
 
+
+@torch.library.custom_op("torchtitan_ep::fp8_linear_bwd", mutates_args=())
+def _fp8_linear_bwd_op(
+    grad_out: torch.Tensor,
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    has_bias: bool,
+    blockwise: bool,
+    need_grad_x: bool,
+    need_grad_w: bool,
+    need_grad_b: bool,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    orig_shape = x.shape
+    x_2d = x.reshape(-1, orig_shape[-1]).contiguous()
+    go_2d = grad_out.reshape(-1, weight.shape[0]).contiguous()
+    out_dtype = go_2d.dtype if go_2d.dtype in (torch.bfloat16, torch.float16) else torch.bfloat16
+    bw = bool(blockwise)
+
+    if need_grad_x:
         grad_x_2d = dispatch_fp8_linear(
             go_2d,
             weight,
@@ -223,7 +235,11 @@ class _Fp8ScaledLinearFn(torch.autograd.Function):
             grad_x_2d = grad_x_2d.to(dtype=x_2d.dtype)
         else:
             grad_x_2d = go_2d @ weight
+        grad_x = grad_x_2d.reshape(orig_shape)
+    else:
+        grad_x = x.new_empty(0)
 
+    if need_grad_w:
         grad_w = dispatch_fp8_linear(
             go_2d.t().contiguous(),
             x_2d.t().contiguous(),
@@ -233,9 +249,74 @@ class _Fp8ScaledLinearFn(torch.autograd.Function):
         )
         if grad_w is None:
             grad_w = go_2d.t() @ x_2d
+        grad_w = grad_w.to(dtype=weight.dtype)
+    else:
+        grad_w = weight.new_empty(0)
 
-        grad_b = go_2d.sum(dim=0) if ctx.has_bias else None
-        return grad_x_2d.reshape(ctx.orig_shape), grad_w.to(dtype=weight.dtype), grad_b, None
+    if has_bias and need_grad_b:
+        grad_b = go_2d.sum(dim=0).to(dtype=weight.dtype)
+    else:
+        grad_b = weight.new_empty(0)
+
+    return grad_x, grad_w, grad_b
+
+
+@_fp8_linear_bwd_op.register_fake
+def _fp8_linear_bwd_fake(
+    grad_out: torch.Tensor,
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    has_bias: bool,
+    blockwise: bool,
+    need_grad_x: bool,
+    need_grad_w: bool,
+    need_grad_b: bool,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    del grad_out, blockwise
+    return (
+        x.new_empty(x.shape) if need_grad_x else x.new_empty(0),
+        weight.new_empty(weight.shape) if need_grad_w else weight.new_empty(0),
+        weight.new_empty((weight.shape[0],)) if (has_bias and need_grad_b) else weight.new_empty(0),
+    )
+
+
+def _fp8_linear_setup_context(ctx: Any, inputs: tuple[Any, ...], _output: torch.Tensor) -> None:
+    x, weight, bias, blockwise = inputs
+    ctx.save_for_backward(x, weight)
+    ctx.has_bias = bias is not None
+    ctx.blockwise = bool(blockwise)
+
+
+def _fp8_linear_autograd_bwd(
+    ctx: Any,
+    grad_out: torch.Tensor,
+) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None, None]:
+    x, weight = ctx.saved_tensors
+    need_x = bool(ctx.needs_input_grad[0])
+    need_w = bool(ctx.needs_input_grad[1])
+    need_b = bool(ctx.has_bias and ctx.needs_input_grad[2])
+    gx, gw, gb = torch.ops.torchtitan_ep.fp8_linear_bwd(
+        grad_out,
+        x,
+        weight,
+        bool(ctx.has_bias),
+        bool(ctx.blockwise),
+        need_x,
+        need_w,
+        need_b,
+    )
+    return (
+        gx if need_x else None,
+        gw if need_w else None,
+        gb if need_b else None,
+        None,
+    )
+
+
+_fp8_linear_fwd_op.register_autograd(
+    _fp8_linear_autograd_bwd,
+    setup_context=_fp8_linear_setup_context,
+)
 
 
 class Fp8Linear(nn.Module):
@@ -254,7 +335,12 @@ class Fp8Linear(nn.Module):
         self._ep_kernel_backend = "fp8_blockwise" if blockwise else "fp8_rowwise"
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return _Fp8ScaledLinearFn.apply(x, self.weight, self.bias, self.blockwise)
+        return torch.ops.torchtitan_ep.fp8_linear_fwd(
+            x,
+            self.weight,
+            self.bias,
+            self.blockwise,
+        )
 
 
 def _cast_floating_tensors_fp32(obj: Any) -> Any:

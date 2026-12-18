@@ -66,6 +66,7 @@ from typing import Any
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torch._subclasses.fake_tensor import FakeTensor
 
 from torchtitan.distributed.execution_plan.compiler.fused_moe_ops import (
     fused_quantize_fp8_blockwise_1x128,
@@ -703,7 +704,14 @@ def dispatch_fp8_linear(
     When ``transpose_weight=True``, ``eff_weight = weight.t()`` (used for backward ``dX``)
     while still keying the version-safe FP8 weight cache on the original ``weight`` parameter.
     """
-    if not x_2d.is_cuda or not is_sm90_or_newer(x_2d.device):
+    if (
+        not x_2d.is_cuda
+        or x_2d.is_meta
+        or weight.is_meta
+        or isinstance(x_2d, FakeTensor)
+        or isinstance(weight, FakeTensor)
+        or not is_sm90_or_newer(x_2d.device)
+    ):
         return None
     M, K = int(x_2d.shape[0]), int(x_2d.shape[1])
     N = int(weight.shape[1] if transpose_weight else weight.shape[0])
@@ -779,7 +787,14 @@ def dispatch_fp8_grouped_linear(
     ``F.scaled_grouped_mm`` (falling back to SM90 rowwise ``torch._scaled_grouped_mm``),
     with version-keyed weight quantization caching across microbatches.
     """
-    if not x.is_cuda or not is_sm90_or_newer(x.device):
+    if (
+        not x.is_cuda
+        or x.is_meta
+        or weight_3d.is_meta
+        or isinstance(x, FakeTensor)
+        or isinstance(weight_3d, FakeTensor)
+        or not is_sm90_or_newer(x.device)
+    ):
         return None
     if x.dtype != torch.bfloat16 or weight_3d.dtype != torch.bfloat16:
         return None

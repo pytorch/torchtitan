@@ -32,6 +32,11 @@ import math
 
 import torch
 import torch.nn.functional as F
+from torch._subclasses.fake_tensor import FakeTensor
+
+
+def _can_run_triton_cuda(t: torch.Tensor) -> bool:
+    return bool(_HAS_TRITON and t.is_cuda and not t.is_meta and not isinstance(t, FakeTensor))
 
 try:
     import triton
@@ -1121,7 +1126,7 @@ def fused_quantize_fp8_rowwise(
             torch.empty(orig_shape, dtype=fp8_dtype, device=x.device),
             torch.ones(scale_shape, dtype=torch.float32, device=x.device),
         )
-    if _HAS_TRITON and x_2d.is_cuda:
+    if _can_run_triton_cuda(x_2d):
         q_2d = torch.empty((R, C), dtype=fp8_dtype, device=x_2d.device)
         scales_1d = torch.empty((R,), dtype=torch.float32, device=x_2d.device)
         if C <= 4096:
@@ -1185,7 +1190,7 @@ def fused_quantize_fp8_blockwise_1x128(
             torch.empty(orig_shape, dtype=fp8_dtype, device=x.device),
             torch.ones(scale_shape, dtype=torch.float32, device=x.device),
         )
-    if _HAS_TRITON and x_2d.is_cuda and block_size == 128:
+    if _can_run_triton_cuda(x_2d) and block_size == 128:
         q_2d = torch.empty((R, K), dtype=fp8_dtype, device=x_2d.device)
         scales_2d = torch.empty((R, num_k_blocks), dtype=torch.float32, device=x_2d.device)
         block_r = 8
@@ -1245,7 +1250,7 @@ def fused_quantize_fp8_blockwise_128x128(
             torch.empty(orig_shape, dtype=fp8_dtype, device=w.device),
             torch.ones(scale_shape, dtype=torch.float32, device=w.device),
         )
-    if _HAS_TRITON and w_3d.is_cuda and block_size == 128:
+    if _can_run_triton_cuda(w_3d) and block_size == 128:
         q_3d = torch.empty((B_mat, N, K), dtype=fp8_dtype, device=w_3d.device)
         scales_3d = torch.empty(
             (B_mat, num_n_blocks, num_k_blocks),
