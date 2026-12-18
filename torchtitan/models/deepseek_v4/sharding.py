@@ -241,8 +241,5 @@ def mtp_block_sharding_config(*, enable_sp: bool) -> ShardingConfig:
             "mtp_input_ids_T": token_id_placement(),
             "mtp_input_valid_mask": token_id_placement(),
         },
-        output_shardings=(
-            hc_branch_layout,
-            residual_activation_placement(enable_sp=enable_sp),
-        ),
+        output_shardings=(hc_branch_layout, replicated_activation_placement()),
     )
