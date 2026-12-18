@@ -166,7 +166,12 @@ def test_lpt_falls_back_when_ffd_fits_but_lpt_cannot() -> None:
         replays_kept_sets=False,
     )
     samples = _make_samples([3] * 8 + [2] * 9)
-    assert training_batch_builder._pack_with_lpt(samples, target_num_bins=7) is None
+    assert (
+        training_batch_builder._pack_with_lpt(
+            [[sample] for sample in samples], target_num_bins=7
+        )
+        is None
+    )
 
     assignments = training_batch_builder._assign_training_samples_to_microbatches(samples)
 
@@ -697,3 +702,45 @@ def test_microbatch_ships_topk_rows_for_loss_tokens_only() -> None:
     # The loss drops a token with a non-finite generator logprob, so its row is not checked.
     second.logprobs[3] = np.nan
     training_batch_builder._pack_training_samples([first, second])
+
+
+def test_share_prompt_reorders_topk_rows_and_sets_flag() -> None:
+    """When share_prompt groups [A1, B1, A2] -> [A1, A2, B1], top-k rows follow the packed order."""
+    builder = TrainingBatchBuilder.Config(
+        share_prompt=True, rdma_min_tensor_bytes=None
+    ).build(
+        num_tokens_per_microbatch_per_dp_rank=16,
+        max_context_length=16,
+        num_prompts_per_train_step=1,
+        dp_degree=1,
+        pad_id=0,
+        temperature=1.0,
+        num_topk_logprobs=2,
+        replays_kept_sets=False,
+    )
+
+    def _sample(tokens: list[int], topk_val: int) -> TrainingSample:
+        n = len(tokens)
+        mask = np.array([False] * (n - 1) + [True])
+        return TrainingSample(
+            token_ids=np.array(tokens, dtype=np.int64),
+            logprobs=np.full(n, -0.5, dtype=np.float32),
+            loss_mask=mask,
+            advantage=np.ones(n, dtype=np.float32),
+            min_policy_version=0,
+            max_policy_version=0,
+            rollout_id=RolloutTurnID(group_id=0, rollout_id=topk_val, turn_id=0),
+            topk_token_ids=np.array([[topk_val, topk_val + 10]], dtype=np.int32),
+            topk_logprobs=np.array([[-0.1, -2.0]], dtype=np.float32),
+        )
+
+    # A1 and A2 share prompt [10, 11, 12]; B1 has distinct prompt [20, 21, 22].
+    a1 = _sample([10, 11, 12, 31], 1)
+    b1 = _sample([20, 21, 22, 41], 2)
+    a2 = _sample([10, 11, 12, 32], 3)
+
+    microbatch = builder._pack_training_samples([a1, b1, a2])
+    assert microbatch.allow_shared_prefixes is True
+    assert microbatch.as_input_dict()["allow_shared_prefixes"] is True
+    # Grouped order is [A1, A2, B1], so top-k rows must appear in order [1, 3, 2] (not [1, 2, 3]).
+    assert microbatch.generator_topk_token_ids[:, 0].tolist() == [1, 3, 2]
