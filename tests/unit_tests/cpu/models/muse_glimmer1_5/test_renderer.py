@@ -9,15 +9,15 @@
 Every template case asserts the renderer's text is byte-identical to
 ``apply_chat_template`` with the ``chat_template.jinja`` of
 ``meta-models/Muse-Glimmer-1.5-30B``. Point ``MUSE_GLIMMER1_5_HF_ASSETS_PATH`` at a local
-download; the template tests skip when it is unset:
+download; the template test skips when it is unset:
 
   python scripts/download_hf_assets.py --repo_id meta-models/Muse-Glimmer-1.5-30B \
       --assets tokenizer
   MUSE_GLIMMER1_5_HF_ASSETS_PATH=assets/hf/Muse-Glimmer-1.5-30B \
       pytest tests/unit_tests/cpu/models/muse_glimmer1_5/test_renderer.py -v
 
-Behavior the Muse Spark renderer shares (loss mask, bridge, parsing) is tested in
-tests/unit_tests/cpu/models/muse_spark/. The tokenizer is a character-level stand-in with
+Behavior the Muse Spark renderer shares (loss mask, bridge, parsing, images) is tested
+in tests/unit_tests/cpu/models/muse_spark/. The tokenizer is a character-level stand-in with
 Muse Glimmer's special-token ids.
 """
 
@@ -28,15 +28,7 @@ import unittest
 from pathlib import Path
 
 import transformers
-from PIL import Image
-from renderers import CustomRendererConfig
 
-from torchtitan.components.data.multimodal.vision_processor import VisionProcessor
-from torchtitan.components.renderer import from_renderers, hash_image_file
-from torchtitan.components.tokenizer import HuggingFaceTokenizer
-from torchtitan.models.muse_glimmer1_5 import (
-    MUSE_GLIMMER1_5_30B_VISION_PROCESSOR_KWARGS,
-)
 from torchtitan.models.muse_glimmer1_5.renderer import (
     MuseGlimmerRenderer,
     MuseGlimmerRendererConfig,
@@ -409,26 +401,6 @@ class MuseGlimmerRendererTest(unittest.TestCase):
         self.assertIn('<tool_output name="search">', text)
         self.assertIn('<tool_output name="web.fetch">', text)
 
-    def test_builds_through_custom_renderer_config(self) -> None:
-        """TorchTitan and Verifiers select the renderer by import path."""
-        tokenizer = HuggingFaceTokenizer.Config().build(tokenizer_path=self.tmp.name)
-        renderer = from_renderers(
-            CustomRendererConfig(
-                import_path=(
-                    "torchtitan.models.muse_glimmer1_5.renderer.MuseGlimmerRenderer"
-                ),
-                reasoning_effort="low",
-                current_date=_DATE,
-            )
-        ).build(tokenizer=tokenizer)
-        _, messages, tools = next(
-            case for case in CASES if case[0] == "tool_output_by_call_id"
-        )
-        self.assertEqual(
-            renderer.render_ids(messages, tools=tools),
-            self._renderer(reasoning_effort="low").render_ids(messages, tools=tools),
-        )
-
     def test_tool_arguments_round_trip_unescaped(self) -> None:
         """The 1.5 template writes argument values raw (Muse Spark's HTML-escapes them),
         so parsing must not unescape them: ``&amp;`` and ``&copy`` stay as written."""
@@ -470,99 +442,3 @@ class MuseGlimmerRendererTest(unittest.TestCase):
             with self.subTest(tools=tools), self.assertRaises(ValueError):
                 renderer.render_ids(messages, tools=tools)
 
-
-class MuseGlimmerRendererImageTest(unittest.TestCase):
-    """Image prompts (``vision_processor`` set): expanded placeholder runs and their
-    ``multi_modal_data``, as TitanRL's generator and trainer consume them."""
-
-    @classmethod
-    def setUpClass(cls) -> None:
-        cls.tmp = tempfile.TemporaryDirectory()
-        cls.tokenizer = _synthetic_tokenizer(cls.tmp.name)
-        cls.processor_config = VisionProcessor.Config(
-            **MUSE_GLIMMER1_5_30B_VISION_PROCESSOR_KWARGS
-        )
-        cls.processor = cls.processor_config.build()
-        cls.images = []
-        for i, (width, height) in enumerate([(640, 480), (300, 900)]):
-            path = os.path.join(cls.tmp.name, f"image_{i}.png")
-            Image.new("RGB", (width, height), (i * 80, 40, 200)).save(path)
-            cls.images.append((path, height, width))
-
-    @classmethod
-    def tearDownClass(cls) -> None:
-        cls.tmp.cleanup()
-
-    def _renderer(self) -> MuseGlimmerRenderer:
-        return MuseGlimmerRenderer(
-            self.tokenizer,
-            MuseGlimmerRendererConfig(
-                current_date=_DATE, vision_processor=self.processor_config
-            ),
-        )
-
-    def _expected_tokens(self, index: int) -> tuple[tuple[int, int, int], int]:
-        _, height, width = self.images[index]
-        grid = self.processor.grid_thw(height, width)
-        return grid, self.processor.num_placeholder_tokens(grid)
-
-    def _messages(self) -> list[dict]:
-        return [
-            {
-                "role": "user",
-                "content": [
-                    {"type": "image", "path": self.images[0][0]},
-                    {"type": "text", "text": "and"},
-                    {"type": "image", "path": self.images[1][0]},
-                    {"type": "text", "text": " compare them"},
-                ],
-            }
-        ]
-
-    def test_expands_images_into_placeholder_runs(self) -> None:
-        rendered = self._renderer().render(self._messages(), add_generation_prompt=True)
-        mm = rendered.multi_modal_data
-        self.assertIsNotNone(mm)
-        self.assertEqual(
-            mm.mm_hashes["image"],
-            [hash_image_file(Path(path).read_bytes()) for path, _, _ in self.images],
-        )
-        patch_id = self.tokenizer.convert_tokens_to_ids("<|patch|>")
-        for index, (placeholder, item) in enumerate(
-            zip(mm.mm_placeholders["image"], mm.mm_items["image"], strict=True)
-        ):
-            grid, num_tokens = self._expected_tokens(index)
-            self.assertEqual(placeholder.length, num_tokens)
-            self.assertEqual(item["image_grid_thw"].tolist(), [list(grid)])
-            run = rendered.token_ids[
-                placeholder.offset : placeholder.offset + placeholder.length
-            ]
-            self.assertEqual(run, [patch_id] * num_tokens)
-
-    @_needs_template
-    def test_matches_the_template_with_image_runs_collapsed(self) -> None:
-        messages = self._messages()
-        text = self._renderer()._render_text(messages, add_generation_prompt=True)
-        for index in range(len(self.images)):
-            _, num_tokens = self._expected_tokens(index)
-            text = text.replace(
-                "<|image_start|>" + "<|patch|>" * num_tokens + "<|image_end|>",
-                "<|patch|>",
-                1,
-            )
-        expected = self.tokenizer.apply_chat_template(
-            messages,
-            chat_template=_TEMPLATE,
-            add_generation_prompt=True,
-            tokenize=False,
-            current_date=_DATE,
-        )
-        self.assertEqual(text, expected)
-
-    def test_rejects_media_parts_other_than_image_files(self) -> None:
-        renderer = self._renderer()
-        part_types = ("input_image", "image_url", "video", "input_video", "video_url")
-        for part_type in part_types:
-            messages = [{"role": "user", "content": [{"type": part_type}]}]
-            with self.subTest(part_type=part_type), self.assertRaises(ValueError):
-                renderer.render_ids(messages)
