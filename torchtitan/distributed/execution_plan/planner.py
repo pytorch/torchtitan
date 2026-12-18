@@ -487,6 +487,12 @@ class ExecutionPlanner:
             precision_report = policy.apply(model)
             if precision_report.has_low_precision:
                 eff_numeric_equiv = "ExplicitLowPrecision"
+        elif any(
+            getattr(m, "_ep_precision_mode", None) == "fp8"
+            or type(m).__name__ in ("Fp8Linear", "Fp8GroupedExperts")
+            for m in model.modules()
+        ):
+            eff_numeric_equiv = "ExplicitLowPrecision"
 
         kernel_benchmarks: tuple[KernelBenchmarkResult, ...] = ()
         if effective_kreg.list_overrides():

@@ -147,10 +147,15 @@ def _populate_shape_specs_from_captured(
         for vid in step.input_value_ids:
             vspec = val_by_id.get(int(vid))
             if vspec is not None and vspec.shape:
+                dtype_name = (
+                    str(vspec.precision.dtype_name)
+                    if getattr(vspec, "precision", None) is not None
+                    else str(getattr(vspec, "dtype", "bfloat16"))
+                )
                 specs.append(
                     TensorShapeSpec(
                         shape=tuple(int(d) for d in vspec.shape),
-                        dtype=_parse_dtype_name(str(vspec.dtype)),
+                        dtype=_parse_dtype_name(dtype_name),
                     )
                 )
         if specs:

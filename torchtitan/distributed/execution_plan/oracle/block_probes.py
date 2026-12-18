@@ -247,38 +247,49 @@ class BlockExecProbeExecutor(ProbeExecutor):
         # exact fused Tensor-Core `torch._grouped_mm` execution and `E / ep` HBM footprint.
         saved_ep_children: list[tuple[torch.nn.Module, str, torch.nn.Module]] = []
         saved_sparse_children: list[tuple[torch.nn.Module, str, torch.nn.Module]] = []
-        for parent in mod.modules():
-            for child_name, child_mod in parent.named_children():
-                if is_3d_gated_experts_module(child_mod):
-                    saved_ep_children.append((parent, child_name, child_mod))
-                elif _is_large_sparse_table_child(child_mod):
-                    saved_sparse_children.append((parent, child_name, child_mod))
-        for parent, child_name, child_mod in saved_ep_children:
-            setattr(
-                parent,
-                child_name,
-                LocalGrouped3dExpertsShard.from_experts_module(
-                    child_mod,
-                    ep_size=parallel.ep,
-                    device=ctx.device,
-                    preserve_params=(parallel.ep <= 1),
-                ),
-            )
         sparse_div = max(
             1,
             dist.get_world_size() if dist.is_initialized() else 1,
             parallel.total_group_size(),
         )
-        for parent, child_name, child_mod in saved_sparse_children:
-            setattr(
-                parent,
-                child_name,
-                _LocalSparseTableProbeShard(
-                    child_mod,
-                    shard_divisor=sparse_div,
-                    device=ctx.device,
-                ),
+        orig_mod_for_probe = mod
+        if _is_large_sparse_table_child(mod):
+            # Top-level module itself is a 1B+ sparse table (e.g. 20B Engram): probe a
+            # local 1/W row shard instead of materializing all 40+ GB on one GPU.
+            mod = _LocalSparseTableProbeShard(
+                mod,
+                shard_divisor=sparse_div,
+                device=ctx.device,
             )
+            was_meta = False
+        else:
+            for parent in mod.modules():
+                for child_name, child_mod in parent.named_children():
+                    if is_3d_gated_experts_module(child_mod):
+                        saved_ep_children.append((parent, child_name, child_mod))
+                    elif _is_large_sparse_table_child(child_mod):
+                        saved_sparse_children.append((parent, child_name, child_mod))
+            for parent, child_name, child_mod in saved_ep_children:
+                setattr(
+                    parent,
+                    child_name,
+                    LocalGrouped3dExpertsShard.from_experts_module(
+                        child_mod,
+                        ep_size=parallel.ep,
+                        device=ctx.device,
+                        preserve_params=(parallel.ep <= 1),
+                    ),
+                )
+            for parent, child_name, child_mod in saved_sparse_children:
+                setattr(
+                    parent,
+                    child_name,
+                    _LocalSparseTableProbeShard(
+                        child_mod,
+                        shard_divisor=sparse_div,
+                        device=ctx.device,
+                    ),
+                )
         moved = False
         if has_meta_tensors(mod):
             materialize_meta_module_(mod, ctx.device, seed=42 + archetype_id)
@@ -489,18 +500,23 @@ class BlockExecProbeExecutor(ProbeExecutor):
                 status="Unsupported",
             )
         finally:
-            for parent, child_name, orig_child in saved_ep_children:
-                setattr(parent, child_name, orig_child)
-            for parent, child_name, orig_child in saved_sparse_children:
-                setattr(parent, child_name, orig_child)
-            if was_meta:
-                dematerialize_to_meta_(mod)
+            if mod is not orig_mod_for_probe:
+                del mod
                 if ctx.device.type == "cuda":
                     torch.cuda.empty_cache()
-            elif moved:
-                mod.to(orig_dev)
-                if ctx.device.type == "cuda":
-                    torch.cuda.empty_cache()
+            else:
+                for parent, child_name, orig_child in saved_ep_children:
+                    setattr(parent, child_name, orig_child)
+                for parent, child_name, orig_child in saved_sparse_children:
+                    setattr(parent, child_name, orig_child)
+                if was_meta:
+                    dematerialize_to_meta_(mod)
+                    if ctx.device.type == "cuda":
+                        torch.cuda.empty_cache()
+                elif moved:
+                    mod.to(orig_dev)
+                    if ctx.device.type == "cuda":
+                        torch.cuda.empty_cache()
 
         return ProbeRecord(
             key=key,
