@@ -276,6 +276,8 @@ class _AtomicDispatchTracer(TorchDispatchMode):
         self.graph = dev_node.graph
         self.dev_node = dev_node
         self.tensor_to_node: dict[int, fx.Node] = {}
+        self.param_id_to_fqn: dict[int, str] = {}
+        self._attr_nodes: dict[str, fx.Node] = {}
         self.node_tensor_info: dict[fx.Node, list[_TracedTensorInfo]] = {}
         self.keepalive: list[torch.Tensor] = []
 
@@ -291,8 +293,17 @@ class _AtomicDispatchTracer(TorchDispatchMode):
         )
 
     def map_arg(self, obj: Any) -> Any:
-        if isinstance(obj, torch.Tensor) and id(obj) in self.tensor_to_node:
-            return self.tensor_to_node[id(obj)]
+        if isinstance(obj, torch.Tensor):
+            tid = id(obj)
+            if tid in self.tensor_to_node:
+                return self.tensor_to_node[tid]
+            attr_fqn = self.param_id_to_fqn.get(tid)
+            if attr_fqn is not None:
+                node = self._attr_nodes.get(attr_fqn)
+                if node is None:
+                    node = self.graph.get_attr(attr_fqn)
+                    self._attr_nodes[attr_fqn] = node
+                return node
         return obj
 
     def _replace_bool_indices(self, indices: Any) -> tuple[Any, bool]:
@@ -518,8 +529,16 @@ def _build_coalesced_glue_module(
     if dev_node not in env and first_ph is not None:
         env[dev_node] = sub_graph.call_function(getattr, args=(first_ph, "device"))
 
+    def _resolve_env(orig: fx.Node) -> fx.Node:
+        if orig not in env and orig.op == "get_attr":
+            env[orig] = sub_graph.get_attr(str(orig.target))
+        return env[orig]
+
     for n in run_nodes:
-        env[n] = sub_graph.node_copy(n, lambda orig: env[orig])
+        if n.op == "get_attr":
+            env[n] = sub_graph.get_attr(str(n.target))
+        else:
+            env[n] = sub_graph.node_copy(n, _resolve_env)
 
     if len(output_nodes) == 1:
         sub_graph.output(env[output_nodes[0]])
@@ -744,6 +763,13 @@ def _capture_via_atomic_dispatch(
                             sub._buffers[b_name] = torch.empty(
                                 b.shape, dtype=b.dtype, device=fake_dev
                             )
+            # Register every model parameter and buffer so glue ops referencing bare
+            # parameters or helper-method submodules emit real `get_attr` nodes instead
+            # of leaking raw FakeTensors into generated FX Python code.
+            for p_fqn, p_val in model.named_parameters():
+                tracer.param_id_to_fqn[id(p_val)] = p_fqn
+            for b_fqn, b_val in model.named_buffers():
+                tracer.param_id_to_fqn[id(b_val)] = b_fqn
 
             fake_args_list: list[Any] = []
             for arg, ph in zip(sample_args, placeholders, strict=True):
@@ -1021,12 +1047,16 @@ def _capture_via_atomic_dispatch(
             idx_n += 1
             continue
 
+        if node.op == "get_attr":
+            idx_n += 1
+            continue
+
         # Coalesce maximal contiguous run of inter-block functional glue nodes into 1 GlueRegion.
         run_nodes: list[fx.Node] = []
         while idx_n < len(all_nodes):
             cand = all_nodes[idx_n]
             if (
-                cand.op in ("placeholder", "output", "call_module")
+                cand.op in ("placeholder", "output", "call_module", "get_attr")
                 or cand is dev_node
                 or cand in multi_out_map
             ):
@@ -1102,6 +1132,45 @@ def _capture_via_atomic_dispatch(
             )
 
         needs_bwd = any(v in differentiable_value_ids for v in out_vids)
+        glue_params = list(glue_mod.parameters())
+        glue_state_id: int | None = None
+        if glue_params:
+            sig = tuple(sorted(id(p) for p in glue_params))
+            if sig in param_sig_to_state_id:
+                glue_state_id = param_sig_to_state_id[sig]
+                if fqn not in state_id_to_fqns[glue_state_id]:
+                    state_id_to_fqns[glue_state_id].append(fqn)
+                state_loop_counts[glue_state_id] = state_loop_counts.get(glue_state_id, 1) + 1
+            else:
+                glue_state_id = len(states)
+                param_sig_to_state_id[sig] = glue_state_id
+                state_id_to_fqns.append([fqn])
+                state_loop_counts[glue_state_id] = 1
+                p_bytes = sum(int(p.numel()) * int(p.element_size()) for p in glue_params)
+                g_bytes = sum(
+                    int(p.numel()) * int(p.element_size())
+                    for p in glue_params
+                    if p.requires_grad
+                )
+                o_bytes = sum(
+                    opt_spec.opt_bytes_for_param(p)
+                    for p in glue_params
+                    if p.requires_grad
+                )
+                states.append(
+                    StateSpec(
+                        id=glue_state_id,
+                        name=fqn,
+                        param_bytes=p_bytes,
+                        grad_bytes=g_bytes,
+                        opt_bytes=o_bytes,
+                        optimizer_kind=opt_spec.kind,
+                        can_shard=p_bytes >= 1024 * 1024,
+                        can_offload_cpu=False,
+                        tied_unit_ids=[],
+                        expert_param_bytes=0,
+                    )
+                )
         fqn_to_module[fqn] = glue_mod
         steps.append(
             CapturedStep(
@@ -1109,7 +1178,7 @@ def _capture_via_atomic_dispatch(
                 fqn=fqn,
                 module=glue_mod,
                 is_glue=True,
-                state_id=None,
+                state_id=glue_state_id,
                 archetype_id=aid,
                 loop_iter=0,
                 input_value_ids=input_vids,
