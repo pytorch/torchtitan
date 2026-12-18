@@ -145,6 +145,7 @@ Per-layer settings belong to the transform:
 | `bf16_grouped_gemm_preset` | Optional BF16 FPROP/DGRAD schedule override for expert users. `None` uses the annex's shape-aware production defaults. BF16 WGRAD has its own production schedule. |
 | `block_scaled_config` | MXFP8-only annex policy. `pipeline="staged"` uses separate expert kernels; `pipeline="mega"` uses the fused chunk-pipelined implementation. `fast_math` selects approximate fused-SwiGLU sigmoid math, and `kernel_config` is an expert-only CuTe tuning override. |
 | `mxfp8_mega_fused_inference` | MXFP8 RL generator only; requires `pipeline="mega"`. Prepare weights in the interleaved format so the Mega kernel can fuse SwiGLU into the W13 GEMM, for inference only. Quantized weights and scales match training numerics exactly. |
+| `bf16_prepared_inference` | BF16 RL generator only. Selects `BlockMajorBf16DistMoeRoutedExperts`, which prepares expert weights into `[E, K / 64, N, 64]` block-major layout (and gate/up-interleaved W13 for fused SwiGLU when `dist_moe.should_fuse_bf16_swiglu` holds) in-place across FSDP unshards so CUDA graphs stay valid across weight syncs. Requires `w13.in_features % 64 == 0` and `w2.in_features % 64 == 0`; bitwise identical to row-major BF16. |
 
 One `DistMoeRuntime.Config` owns rank-wide resources shared by every local
 Dist-MoE layer:
