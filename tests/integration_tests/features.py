@@ -744,7 +744,7 @@ def qwen3_debugmodel_higher_precision_rms_norm_tp2() -> Trainer.Config:
 
 def deepseek_v3_debugmodel_fused_swiglu_tp2_ep4() -> Trainer.Config:
     config = deepseek_v3_debugmodel(
-        seq_len=2048,
+        seq_len=512,
         attn_backend="flex",
         parallelism=ParallelismConfig(
             tensor_parallel_degree=2, expert_parallel_degree=4
@@ -752,6 +752,7 @@ def deepseek_v3_debugmodel_fused_swiglu_tp2_ep4() -> Trainer.Config:
     )
     _set_spmd_typechecking(config, typechecking=True)
     config.override.imports = ["torchtitan_recipes.overrides.fused_swiglu.fused_swiglu"]
+    config.training.num_tokens_per_microbatch_per_dp_rank = 512
     config.training.disable_accelerator_graphs = True
     return config
 
