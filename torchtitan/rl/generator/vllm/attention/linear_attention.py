@@ -63,6 +63,7 @@ class TorchTitanLinearAttentionMetadata(GDNAttentionMetadata):
     # Drafts only: S, the leading tokens the verify kernels see (see
     # `TorchTitanLinearAttentionMetadataBuilder._build_with_drafts`).
     num_verify_tokens: int | None = None
+    spec_read_state_indices: torch.Tensor | None = None
 
 
 def get_linear_attention_metadata(
@@ -217,6 +218,9 @@ class TorchTitanLinearAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
                 num_rows, 1 + self.num_spec, device=device, dtype=torch.int32
             )
             self.num_accepted_tokens = torch.ones(
+                num_rows, device=device, dtype=torch.int32
+            )
+            self.spec_read_state_indices = torch.zeros(
                 num_rows, device=device, dtype=torch.int32
             )
             # The verify kernels see at most this many leading tokens (see _build_with_drafts).
@@ -447,6 +451,7 @@ class TorchTitanLinearAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
                     1,
                 )
             )
+        self._stage_spec_read_state_indices(num_rows)
 
         # ======== Stage the offsets ========
         torch.clamp(
@@ -488,6 +493,7 @@ class TorchTitanLinearAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
             prefill_query_start_loc=self.prefill_query_start_loc[: num_rows + 1],
             prefill_state_indices=self.prefill_state_indices[:num_rows],
             num_verify_tokens=num_verify_tokens,
+            spec_read_state_indices=self.spec_read_state_indices[:num_rows],
             state_block_column=state_block_column,
         )
 
@@ -608,11 +614,22 @@ class TorchTitanLinearAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
         }
         for name, buffer in copies.items():
             buffer.copy_(getattr(metadata, name))
+        self._stage_spec_read_state_indices(num_rows)
         return replace(
             metadata,
             spec_state_indices_tensor=self.spec_state_indices_tensor[:num_rows],
             prefill_state_indices=self.prefill_state_indices[:num_rows],
+            spec_read_state_indices=self.spec_read_state_indices[:num_rows],
             **copies,
+        )
+
+    def _stage_spec_read_state_indices(self, num_rows: int) -> None:
+        self.spec_read_state_indices[:num_rows].copy_(
+            torch.gather(
+                self.spec_state_indices_tensor[:num_rows],
+                1,
+                (self.num_accepted_tokens[:num_rows, None] - 1).long(),
+            ).squeeze(1)
         )
 
     def _stage_state_indices(
