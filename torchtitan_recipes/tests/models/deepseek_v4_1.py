@@ -26,6 +26,7 @@ from torchtitan.components.optim import (
 )
 from torchtitan.config import DebugConfig, TrainingConfig
 from torchtitan.config.parallelism import ParallelismConfig
+from torchtitan.config.transform import apply_transforms, LoRATransform
 from torchtitan.distributed.flex_shard import (
     BlockShard,
     BucketConfig,
@@ -35,6 +36,7 @@ from torchtitan.distributed.flex_shard import (
 from torchtitan.distributed.local_compile import LocalCompileConfig
 from torchtitan.models.common.config_utils import decoder_vocab_size
 from torchtitan.models.deepseek_v4_1 import build_model_config, DeepSeekV41Model
+from torchtitan.models.deepseek_v4_1.dspark import DSparkLoss
 from torchtitan.models.deepseek_v4_1.model import DeepSeekV41MultimodalModel
 from torchtitan.observability.metrics import MetricsProcessor, TensorBoardLogger
 from torchtitan.trainer import Trainer
@@ -309,4 +311,26 @@ def deepseek_v4_1_debugmodel_fsdp2_tp2_pp2_ep2() -> Trainer.Config:
             num_pp_microbatches=4,
             expert_parallel_degree=2,
         )
+    )
+
+
+def deepseek_v4_1_debugmodel_dspark_fsdp2_ep2() -> Trainer.Config:
+    """Train the DSpark drafter on the frozen backbone with FSDP2 and EP2.
+
+    Only ``mtp_layers`` train; the main cross entropy is logged as a metric.
+    """
+    parallelism = ParallelismConfig(
+        data_parallel_shard_degree=2,
+        expert_parallel_degree=2,
+    )
+    config = deepseek_v4_1_debugmodel(parallelism=parallelism)
+    config.model = replace(
+        build_model_config("debugmodel_dspark", seq_len=128, parallelism=parallelism),
+        local_compile=LocalCompileConfig(regions=[]),
+    )
+    config.loss = DSparkLoss.Config()
+    # One label depth per draft position.
+    config.dataloader.num_mtp_layers = config.model.dspark_block_size
+    return apply_transforms(
+        config, [LoRATransform(target_modules=[], trainable_modules=["mtp_layers"])]
     )

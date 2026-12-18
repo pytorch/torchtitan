@@ -6,10 +6,11 @@
 
 """The released Flash architecture and a feature-preserving debug architecture."""
 
+import copy
 from collections.abc import Callable
-from dataclasses import replace
+from dataclasses import fields, replace
 from functools import partial
-from typing import Literal
+from typing import Any, Literal
 
 import spmd_types as spmd
 from torch import nn
@@ -67,6 +68,7 @@ from torchtitan.models.deepseek_v4.sharding import (
 )
 
 from .attention import Compressor, CSA2InnerAttention, DeepSeekV41Attention, Indexer
+from .dspark import ConfidenceHead, DSparkAttention, DSparkBlock, MarkovHead
 from .engram import compressed_token_map, Engram, EngramHash, hash_primes
 from .mhc import HcCoefficients
 from .model import (
@@ -240,6 +242,92 @@ def _vision_configs(*, dim, released, attention_backend):
     return vision, image_embeddings
 
 
+# The released drafter's draft positions per block (HF dspark_block_size).
+_DSPARK_BLOCK_SIZE = 5
+
+
+def _dspark_layers(template, *, dim, vocab_size, seq_len, released, enable_ep):
+    """Three sliding-window blocks with their own experts, like ``template``.
+
+    Each block deep-copies the template's sub-configs, so freezing the backbone
+    never shares a config with the trainable drafter.
+    """
+    num_experts, top_k = (128, 3) if released else (4, 2)
+    markov_rank = 256 if released else 32
+    norm_eps = template.attention_norm.eps
+    blocks = []
+    for index in range(3):
+        base = copy.deepcopy(template)
+        attention = base.attention
+        attention.rope.max_context_length = seq_len + _DSPARK_BLOCK_SIZE
+        attention.inner_attention.window_size = 0
+        attention.inner_attention.index_topk = 0
+        router = replace(
+            base.feed_forward.router,
+            num_experts=num_experts,
+            top_k=top_k,
+            gate=replace(base.feed_forward.router.gate, out_features=num_experts),
+        )
+        experts = make_routed_experts_config(
+            dim=dim,
+            hidden_dim=base.feed_forward.routed_experts.w2.in_features,
+            num_experts=num_experts,
+            top_k=top_k,
+            param_init={
+                "w1_EFD": _LINEAR_INIT["weight"],
+                "w3_EFD": _LINEAR_INIT["weight"],
+                "w2_EDF": _LINEAR_INIT["weight"],
+            },
+            enable_ep=enable_ep,
+        )
+        experts.activation_fn = base.feed_forward.routed_experts.activation_fn
+        last = index == 2
+        blocks.append(
+            DSparkBlock.Config(
+                attention=DSparkAttention.Config(
+                    **{
+                        field.name: getattr(attention, field.name)
+                        for field in fields(attention)
+                        if field.init
+                    },
+                ),
+                attention_norm=base.attention_norm,
+                ffn_norm=base.ffn_norm,
+                feed_forward=replace(
+                    base.feed_forward,
+                    num_experts=num_experts,
+                    router=router,
+                    routed_experts=experts,
+                ),
+                hc_attn=base.hc_attn,
+                hc_ffn=base.hc_ffn,
+                hc_post=base.hc_post,
+                main_proj=_replicated_linear(3 * dim, dim) if index == 0 else None,
+                main_norm=_norm_config(dim, norm_eps) if index == 0 else None,
+                norm=_norm_config(dim, norm_eps) if last else None,
+                markov_head=MarkovHead.Config(
+                    embed=VocabParallelEmbedding.Config(
+                        num_embeddings=vocab_size,
+                        embedding_dim=markov_rank,
+                        param_init={"weight": partial(nn.init.normal_, std=0.02)},
+                        sharding_config=replicated_state_sharding_config("weight"),
+                    ),
+                    head=_replicated_linear(markov_rank, vocab_size),
+                )
+                if last
+                else None,
+                # The released checkpoint stores this projection in BF16; the
+                # confidence logits are computed in FP32.
+                confidence_head=ConfidenceHead.Config(
+                    proj=_replicated_linear(dim + markov_rank, 1, fp32=True)
+                )
+                if last
+                else None,
+            )
+        )
+    return blocks
+
+
 def _make_config(
     *,
     seq_len,
@@ -249,6 +337,7 @@ def _make_config(
     quantize,
     indexer_loss_coeff,
     multimodal,
+    dspark,
     attention_backend,
 ):
     enable_sp = parallelism.enable_sequence_parallel
@@ -383,8 +472,9 @@ def _make_config(
                 num_heads=num_heads,
                 compress_ratio=ratio,
             )
-            if ratio and indexer_loss_coeff
-            else None,
+            # DSpark training freezes the backbone, so its indexer gets no
+            # gradient.
+            if ratio and indexer_loss_coeff and not dspark else None,
             sharding_config=csa2_inner_sharding_config(),
         )
         attention = DeepSeekV41Attention.Config(
@@ -541,7 +631,29 @@ def _make_config(
             )
         )
     model_config_cls = DeepSeekV41Model.Config
-    vision_fields = {}
+    extra_fields: dict[str, Any] = {}
+    if dspark:
+        if parallelism.tensor_parallel_degree > 1:
+            raise ValueError("DSpark does not support tensor parallelism yet.")
+        if parallelism.pipeline_parallel_degree > 1:
+            # The drafter reads the last three blocks' inputs, which the
+            # pipeline stages do not carry.
+            raise ValueError("DSpark does not support pipeline parallelism yet.")
+        extra_fields |= dict(
+            mtp_layers=_dspark_layers(
+                layers[0],
+                dim=dim,
+                vocab_size=vocab_size,
+                seq_len=seq_len,
+                released=released,
+                enable_ep=enable_ep,
+            ),
+            # The released drafter reads the inputs of the last three layers.
+            dspark_target_layer_ids=tuple(range(num_layers - 3, num_layers)),
+            dspark_noise_token_id=128799 if released else vocab_size - 1,
+            dspark_block_size=_DSPARK_BLOCK_SIZE,
+            dspark_window=window,
+        )
     if multimodal and parallelism.pipeline_parallel_degree > 1:
         raise ValueError(
             "DeepSeek V4.1 pipeline parallelism supports the text model only."
@@ -551,7 +663,7 @@ def _make_config(
         vision, image_embeddings = _vision_configs(
             dim=dim, released=released, attention_backend=attention_backend
         )
-        vision_fields = dict(vision=vision, image_embeddings=image_embeddings)
+        extra_fields |= {"vision": vision, "image_embeddings": image_embeddings}
     return model_config_cls(
         dim=dim,
         vocab_size=vocab_size,
@@ -564,7 +676,7 @@ def _make_config(
         index_source_layers=index_sources,
         engram_layer_ids=engram_layers,
         engram_hash=hash_config,
-        **vision_fields,
+        **extra_fields,
         tok_embeddings=VocabParallelEmbedding.Config(
             num_embeddings=vocab_size,
             embedding_dim=dim,
@@ -595,12 +707,24 @@ def _deepseek_v4_1_flash(**kwargs):
 
 
 MODEL_FLAVORS = {
-    "debugmodel": (partial(_debugmodel, multimodal=False), 16384),
-    "debugmodel_mm": (partial(_debugmodel, multimodal=True), 16384),
+    "debugmodel": (partial(_debugmodel, multimodal=False, dspark=False), 16384),
+    "debugmodel_mm": (partial(_debugmodel, multimodal=True, dspark=False), 16384),
+    # The text backbone plus the DSpark drafter, for drafter training.
+    "debugmodel_dspark": (
+        partial(_debugmodel, multimodal=False, dspark=True),
+        16384,
+    ),
     # The released decoder without the ViT, for text-only training.
-    "deepseek_v4_1_flash": (partial(_deepseek_v4_1_flash, multimodal=False), 1048576),
+    "deepseek_v4_1_flash": (
+        partial(_deepseek_v4_1_flash, multimodal=False, dspark=False),
+        1048576,
+    ),
     "deepseek_v4_1_flash_mm": (
-        partial(_deepseek_v4_1_flash, multimodal=True),
+        partial(_deepseek_v4_1_flash, multimodal=True, dspark=False),
+        1048576,
+    ),
+    "deepseek_v4_1_flash_dspark": (
+        partial(_deepseek_v4_1_flash, multimodal=False, dspark=True),
         1048576,
     ),
 }
