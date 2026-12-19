@@ -325,38 +325,3 @@ def compute_rollout_metrics(prefix: str, rollouts: list[Rollout]) -> list[m.Metr
         )
     )
     return out
-
-
-# Keys must match Trainer.optim_step(). num_alloc_retries and num_ooms are
-# cumulative per-rank counts since process start, so /sum is fleet cumulative.
-_TRAINER_RANK_REDUCERS: dict[str, tuple[type[m.MetricValue], ...]] = {
-    "trainer/fwd_bwd_s": (m.Min, m.Max),
-    "trainer/memory/max_active_gib": (m.Min, m.Max),
-    "trainer/memory/max_reserved_gib": (m.Min, m.Max),
-    "trainer/memory/num_alloc_retries": (m.Max, m.Sum),
-    "trainer/memory/num_ooms": (m.Sum,),
-}
-
-
-def reduce_trainer_rank_metrics(
-    rank_metrics: list[dict[str, float]],
-) -> list[m.Metric]:
-    """Reduce each trainer rank's step metrics to cross-rank min, max, and sum.
-
-    Example:
-        # 2 trainer ranks, rank 1 is slower and uses more memory:
-        reduce_trainer_rank_metrics([
-            {"trainer/fwd_bwd_s": 10.0, ...},
-            {"trainer/fwd_bwd_s": 14.0, ...},
-        ])
-        # -> trainer/fwd_bwd_s/min=10.0, trainer/fwd_bwd_s/max=14.0, ...
-    """
-    out: list[m.Metric] = []
-    for key, reducers in _TRAINER_RANK_REDUCERS.items():
-        # Minimal stub trainers omit these keys; once rank 0 emits a key, every
-        # rank must provide it so a missing rank fails loudly instead of dropping.
-        if key not in rank_metrics[0]:
-            continue
-        values = [entry[key] for entry in rank_metrics]
-        out.extend(m.Metric(key, reducer.from_list(values)) for reducer in reducers)
-    return out

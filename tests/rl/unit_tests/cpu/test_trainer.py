@@ -603,7 +603,6 @@ def test_optim_step_advances_profiler_and_reports_aux_loss_metrics() -> None:
             "trainer/lr/AdamW/0": 0.25,
             "trainer/lr/AdamW/1": 0.125,
             "trainer/policy_version": 5.0,
-            "trainer/fwd_bwd_s": 0.0,
             "trainer/tokens_per_second": 10.0,
             "trainer/tflops": 2.0,
             "trainer/memory/max_active_gib": 3.0,
@@ -614,6 +613,16 @@ def test_optim_step_advances_profiler_and_reports_aux_loss_metrics() -> None:
             "trainer/memory/num_ooms": 0.0,
             "trainer/mfu_percent": 50.0,
             "aux_loss/mean": 0.5,
+        }
+        assert MetricsProcessor._aggregate_metrics(result.per_rank_metrics) == {
+            "trainer/memory/max_active_gib/min": 3.0,
+            "trainer/memory/max_active_gib/max": 3.0,
+            "trainer/memory/max_reserved_gib/min": 5.0,
+            "trainer/memory/max_reserved_gib/max": 5.0,
+            "trainer/memory/num_alloc_retries/max": 0.0,
+            "trainer/memory/num_alloc_retries/sum": 0.0,
+            "trainer/memory/num_ooms/max": 0.0,
+            "trainer/memory/num_ooms/sum": 0.0,
         }
         engine.optim_step.assert_called_once_with()
         assert trainer._resume_state.value == {"next_index": 3}

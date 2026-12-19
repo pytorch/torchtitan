@@ -27,6 +27,7 @@ from torchtitan.models.common.aux_loss import collect_aux_loss_metrics
 from torchtitan.observability import structured_logger as sl
 from torchtitan.observability.logging import init_logger
 from torchtitan.observability.metrics import compute_training_performance_metrics
+from torchtitan.rl.observability import metrics as m
 from torchtitan.rl.controller.metrics import combine_microbatch_metrics
 from torchtitan.rl.trainer.training_batch_builder import TrainingMicrobatch
 from torchtitan.rl.transport.model_state_dict import (
@@ -70,6 +71,7 @@ class OptimizerStepOutput:
 
     policy_version: int
     metrics: dict[str, float]
+    per_rank_metrics: list[m.Metric] = field(default_factory=list)
 
 
 class Trainer(Configurable):
@@ -93,9 +95,6 @@ class Trainer(Configurable):
 
         model: BaseModel.Config
         """Trainer model config, built for ``parallelism``."""
-
-    # Host wall seconds accumulated in forward_backward since the last optim_step.
-    _step_fwd_bwd_s: float = 0.0
 
     def __init__(
         self,
@@ -189,8 +188,6 @@ class Trainer(Configurable):
             self.dp_rank = 0
         # Batches read over RDMA so far; the next batch's `batch_index` must equal it.
         self._num_rdma_batches_read = 0
-        # Host wall seconds accumulated in forward_backward since the last optim_step.
-        self._step_fwd_bwd_s = 0.0
 
     @property
     def policy_version(self) -> int:
@@ -338,15 +335,11 @@ class Trainer(Configurable):
                 [microbatch.preprocess_images() for microbatch in group]
                 for group in microbatch_groups
             ]
-        # Host wall time (no device sync): FSDP/TP collectives couple ranks, so
-        # cross-rank max - min is a lower bound on straggler skew.
-        fwd_bwd_start = time.perf_counter()
         result = engine.forward_backward(
             microbatch_groups=microbatch_groups,
             global_loss_token_counts=global_loss_token_counts,
             global_routing_token_counts=global_routing_token_counts,
         )
-        self._step_fwd_bwd_s += time.perf_counter() - fwd_bwd_start
         self._num_flops = result.num_flops
         if not engine.pp_has_last_stage:
             return None
@@ -429,15 +422,48 @@ class Trainer(Configurable):
             f"policy_version={self.policy_version}"
         )
 
-        step_fwd_bwd_s = self._step_fwd_bwd_s
-        self._step_fwd_bwd_s = 0.0
+        per_rank_metrics: list[m.Metric] = [
+            m.Metric(
+                "trainer/memory/max_active_gib",
+                m.Min(device_mem_stats.max_active_gib),
+            ),
+            m.Metric(
+                "trainer/memory/max_active_gib",
+                m.Max(device_mem_stats.max_active_gib),
+            ),
+            m.Metric(
+                "trainer/memory/max_reserved_gib",
+                m.Min(device_mem_stats.max_reserved_gib),
+            ),
+            m.Metric(
+                "trainer/memory/max_reserved_gib",
+                m.Max(device_mem_stats.max_reserved_gib),
+            ),
+        ]
+        # `get_peak_stats` reports -1 when the backend lacks allocator stats.
+        if device_mem_stats.num_alloc_retries >= 0:
+            retries = float(device_mem_stats.num_alloc_retries)
+            per_rank_metrics.extend(
+                [
+                    m.Metric("trainer/memory/num_alloc_retries", m.Max(retries)),
+                    m.Metric("trainer/memory/num_alloc_retries", m.Sum(retries)),
+                ]
+            )
+        if device_mem_stats.num_ooms >= 0:
+            ooms = float(device_mem_stats.num_ooms)
+            per_rank_metrics.extend(
+                [
+                    m.Metric("trainer/memory/num_ooms", m.Max(ooms)),
+                    m.Metric("trainer/memory/num_ooms", m.Sum(ooms)),
+                ]
+            )
+
         return OptimizerStepOutput(
             policy_version=self.policy_version,
             metrics={
                 "trainer/grad_norm/mean": float(grad_norm.item()),
                 **{f"trainer/{key}": value for key, value in lr_metrics.items()},
                 "trainer/policy_version": float(self.policy_version),
-                "trainer/fwd_bwd_s": step_fwd_bwd_s,
                 "trainer/tokens_per_second": performance["tokens_per_second"],
                 "trainer/tflops": performance["tflops"],
                 "trainer/memory/max_active_gib": device_mem_stats.max_active_gib,
@@ -462,6 +488,7 @@ class Trainer(Configurable):
                     else {}
                 ),
             },
+            per_rank_metrics=per_rank_metrics,
         )
 
     @sl.log_trace_span("push_model_state_dict")

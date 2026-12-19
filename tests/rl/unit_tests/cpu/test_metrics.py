@@ -21,10 +21,7 @@ import numpy as np
 import pytest
 
 from torchtitan.observability.metrics import TensorBoardLogger, WandBLogger
-from torchtitan.rl.controller.metrics import (
-    compute_rollout_metrics,
-    reduce_trainer_rank_metrics,
-)
+from torchtitan.rl.controller.metrics import compute_rollout_metrics
 
 from torchtitan.rl.observability import metrics as m
 from torchtitan.rl.rollout import Rollout, RolloutStatus, RolloutTurn
@@ -939,41 +936,3 @@ def test_thread_pool_lag_counts_a_stuck_pool(caplog) -> None:
     # `Mean.value` is the total ms late, the wait so far included.
     assert values["rollout_worker/thread_pool_lag_ms_per_s"] >= 200.0
     assert "No free thread" in caplog.text
-
-
-def test_reduce_trainer_rank_metrics_surfaces_straggler_ranks() -> None:
-    rank_outputs = [
-        {
-            "trainer/fwd_bwd_s": 50.0,
-            "trainer/memory/max_active_gib": 210.0,
-            "trainer/memory/max_reserved_gib": 230.0,
-            "trainer/memory/num_alloc_retries": 0.0,
-            "trainer/memory/num_ooms": 0.0,
-        },
-        {
-            "trainer/fwd_bwd_s": 58.0,
-            "trainer/memory/max_active_gib": 265.0,
-            "trainer/memory/max_reserved_gib": 278.0,
-            "trainer/memory/num_alloc_retries": 4.0,
-            "trainer/memory/num_ooms": 1.0,
-        },
-    ]
-    # Mix rank-0 NoReduce keys with cross-rank reductions as controller.py does.
-    combined = [
-        *(m.Metric(key, m.NoReduce(val)) for key, val in rank_outputs[0].items()),
-        *reduce_trainer_rank_metrics(rank_outputs),
-    ]
-    reduced = m.MetricsProcessor._aggregate_metrics(combined)
-    # Bare rank-0 keys stay intact alongside cross-rank /min, /max, and /sum keys.
-    assert reduced["trainer/fwd_bwd_s"] == 50.0
-    assert reduced["trainer/fwd_bwd_s/min"] == 50.0
-    assert reduced["trainer/fwd_bwd_s/max"] == 58.0
-    assert reduced["trainer/memory/max_active_gib"] == 210.0
-    assert reduced["trainer/memory/max_active_gib/min"] == 210.0
-    assert reduced["trainer/memory/max_active_gib/max"] == 265.0
-    assert reduced["trainer/memory/max_reserved_gib/min"] == 230.0
-    assert reduced["trainer/memory/max_reserved_gib/max"] == 278.0
-    assert reduced["trainer/memory/num_alloc_retries"] == 0.0
-    assert reduced["trainer/memory/num_alloc_retries/max"] == 4.0
-    assert reduced["trainer/memory/num_alloc_retries/sum"] == 4.0
-    assert reduced["trainer/memory/num_ooms/sum"] == 1.0
