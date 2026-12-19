@@ -748,7 +748,6 @@ def test_forward_passes_postprocess_module_and_wgrad_policy() -> None:
             torch.empty(2, 32),
             torch.empty(2, 2),
             torch.empty(2, 2, dtype=torch.int64),
-            routing_map_TE=torch.empty(4, dtype=torch.int64),
         )
 
     options = execute.call_args.kwargs["options"]
@@ -804,7 +803,6 @@ def _run_forward_with_padding(
             torch.ones(num_tokens, 32),
             torch.full((num_tokens, 2), 0.5),
             torch.arange(num_tokens * 2, dtype=torch.int64).view(num_tokens, 2),
-            routing_map_TE=torch.empty(4, dtype=torch.int64),
             padding_mask_T=padding_mask_T,
         )
     return out_TD, execute

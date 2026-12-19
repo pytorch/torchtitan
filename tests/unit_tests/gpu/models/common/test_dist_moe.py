@@ -183,9 +183,6 @@ class TestDistMoeNumerics(DTensorTestBase):
         topk_expert_ids_TK = (
             global_token_ids_T[:, None] * _K + torch.arange(_K, device=device)[None, :]
         ) % num_experts
-        routing_map_TE = torch.zeros(
-            _T, num_experts, dtype=torch.bool, device=device
-        ).scatter_(1, topk_expert_ids_TK, True)
         return (
             mesh,
             num_experts,
@@ -196,7 +193,6 @@ class TestDistMoeNumerics(DTensorTestBase):
             w2_EDF,
             topk_scores_TK,
             topk_expert_ids_TK,
-            routing_map_TE,
         )
 
     @with_comms
@@ -223,7 +219,6 @@ class TestDistMoeNumerics(DTensorTestBase):
             w2_EDF,
             topk_scores_TK,
             topk_expert_ids_TK,
-            routing_map_TE,
         ) = self._set_up_ep_inputs()
         grad_out_TD = 0.02 * torch.randn(
             _T,
@@ -258,7 +253,6 @@ class TestDistMoeNumerics(DTensorTestBase):
                 stock_x_TD,
                 stock_scores_TK,
                 topk_expert_ids_TK,
-                routing_map_TE=routing_map_TE,
             )
         stock_out_TD.backward(grad_out_TD)
 
@@ -317,7 +311,6 @@ class TestDistMoeNumerics(DTensorTestBase):
                 annex_x_TD,
                 annex_scores_TK,
                 topk_expert_ids_TK,
-                routing_map_TE=routing_map_TE,
             )
             annex_out_TD.backward(grad_out_TD)
         finally:
@@ -458,7 +451,7 @@ class TestDistMoeNumerics(DTensorTestBase):
                 activation_fn=FusedSwiGLU.Config(),
             )
             with torch.no_grad(), set_current_spmd_mesh(mesh):
-                return stock(x_TD, routing[0], routing[1], routing_map_TE=routing[2])
+                return stock(x_TD, routing[0], routing[1])
 
         error = _relative_error(eager_TD, stock_out(w13_E2FD, w2_EDF))
         assert error < _MXFP8_REL_TOL, error

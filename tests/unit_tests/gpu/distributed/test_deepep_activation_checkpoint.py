@@ -99,14 +99,10 @@ class _EPBlock(Module):
         expert_ids_TK = (token_ids_T1 + offsets_1K) % self.num_experts
         # Scores depend on the gate, so the router gets a gradient too.
         scores_TK = torch.sigmoid(self.gate(x_TD).float()).gather(1, expert_ids_TK)
-        routing_map_TE = torch.zeros(
-            num_tokens, self.num_experts, dtype=torch.bool, device=x_TD.device
-        ).scatter_(1, expert_ids_TK, True)
         out_TD = self.routed_experts(
             x_TD,
             scores_TK,
             expert_ids_TK,
-            routing_map_TE=routing_map_TE,
         )
         # The loss is a bare consumer of the routed-expert output.
         remat.recompute_needs_tensor(out_TD)
@@ -123,12 +119,9 @@ class _PostW2(_EPBlock):
         expert_ids_TK = (token_ids_T1 + offsets_1K) % self.num_experts
         # Scores depend on the gate, so the router gets a gradient too.
         scores_TK = torch.sigmoid(self.gate(x_TD).float()).gather(1, expert_ids_TK)
-        routing_map_TE = torch.zeros(
-            num_tokens, self.num_experts, dtype=torch.bool, device=x_TD.device
-        ).scatter_(1, expert_ids_TK, True)
         experts = self.routed_experts
         routed_RD, counts_E, metadata = experts.token_dispatcher.dispatch(
-            x_TD, scores_TK, expert_ids_TK, routing_map_TE
+            x_TD, scores_TK, expert_ids_TK
         )
         offsets_E = counts_E.cumsum(dim=0, dtype=torch.int32)
         gate_up_R2F = experts.w13(routed_RD.bfloat16(), offsets_E)
