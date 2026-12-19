@@ -445,20 +445,23 @@ def test_metrics_stat_logger_accumulates_resets_and_merges_across_dp_ranks() -> 
         queries: int,
     ):
         return SchedulerStats(
+            kv_cache_usage=kv,
             num_running_reqs=running,
             num_waiting_reqs=waiting,
-            kv_cache_usage=kv,
-            prefix_cache_stats=PrefixCacheStats(
-                reset=False, requests=1, queries=queries, hits=hits
-            ),
             num_preempted_reqs=preempted,
+            prefix_cache_stats=PrefixCacheStats(queries=queries, hits=hits),
         )
 
     def _iter(prompt: int, cached: int, gen: int):
-        return IterationStats(
-            num_generation_tokens=gen,
-            prompt_token_stats=PromptTokenStats(total=prompt, cached_tokens=cached),
+        iteration = IterationStats()
+        iteration.num_generation_tokens = gen
+        iteration.prompt_token_stats = PromptTokenStats(
+            computed=prompt - cached,
+            local_cache_hit=cached,
+            cached_tokens=cached,
+            total=prompt,
         )
+        return iteration
 
     # Distinct values for cached_prompt_tokens vs prefix_cache_hits and
     # prompt_tokens vs prefix_cache_queries guard against swapped field mappings.
