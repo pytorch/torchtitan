@@ -18,6 +18,7 @@ from torchtitan.config.transform import LoRATransform
 from torchtitan.models.base.module import Module
 from torchtitan.models.common.linear import Linear
 from torchtitan.models.common.nn_modules import RMSNorm
+from torchtitan.rl.observability.metrics.processor import MetricsProcessor
 from torchtitan.rl.trainer.trainer import MirroredState, Trainer
 from torchtitan.rl.trainer.training_batch_builder import TrainingMicrobatch
 from torchtitan.rl.transport.model_state_dict import ModelStateDictTransport
