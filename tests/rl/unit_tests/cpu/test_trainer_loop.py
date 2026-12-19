@@ -110,7 +110,7 @@ def _controller(
     )
 
     async def flush_generator_metrics():
-        return [m.Metric("generator/engine_steps", m.Sum(1.0))]
+        return [m.Metric("generator/engine/steps", m.Sum(1.0))]
 
     controller.generator_router = SimpleNamespace(
         sync_log_step=_Endpoint(),
@@ -243,7 +243,7 @@ def test_push_time_is_logged_at_its_step_and_pull_time_one_step_late() -> None:
     # Step 1 logs its own push; it has no previous pull.
     assert first[TRAINER_PUSH_KEY].value.value > 0.0
     assert first[GENERATOR_PULL_KEY].value.value == 0.0
-    assert first["generator/engine_steps"].value.value == 1.0
+    assert first["generator/engine/steps"].value.value == 1.0
     # Step 2 logs step 1's pull, which has run by then.
     assert second[GENERATOR_PULL_KEY].value.value > 0.0
 

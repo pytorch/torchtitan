@@ -473,19 +473,21 @@ def test_metrics_stat_logger_accumulates_resets_and_merges_across_dp_ranks() -> 
     reduced = MetricsProcessor._aggregate_metrics(
         [*rank0.flush_metrics(), *rank1.flush_metrics()]
     )
-    assert reduced["generator/engine_steps/sum"] == 3.0
-    assert reduced["generator/kv_cache_usage/mean"] == pytest.approx(1.6 / 3.0)
-    assert reduced["generator/kv_cache_usage/max"] == pytest.approx(0.8)
-    assert reduced["generator/num_running_reqs/mean"] == pytest.approx(24.0 / 3.0)
-    assert reduced["generator/num_running_reqs/max"] == 12.0
-    assert reduced["generator/num_waiting_reqs/mean"] == pytest.approx(6.0 / 3.0)
-    assert reduced["generator/num_waiting_reqs/max"] == 4.0
-    assert reduced["generator/num_preemptions/sum"] == 3.0
-    assert reduced["generator/prompt_tokens/sum"] == 400.0
-    assert reduced["generator/generation_tokens/sum"] == 60.0
-    assert reduced["generator/cached_prompt_tokens/sum"] == 230.0
-    assert reduced["generator/prefix_cache_hits/sum"] == 250.0
-    assert reduced["generator/prefix_cache_queries/sum"] == 430.0
+    assert reduced["generator/engine/steps/sum"] == 3.0
+    assert reduced["generator/engine/kv_cache_usage/mean"] == pytest.approx(1.6 / 3.0)
+    assert reduced["generator/engine/kv_cache_usage/max"] == pytest.approx(0.8)
+    assert reduced["generator/engine/num_running_reqs/mean"] == pytest.approx(
+        24.0 / 3.0
+    )
+    assert reduced["generator/engine/num_running_reqs/max"] == 12.0
+    assert reduced["generator/engine/num_waiting_reqs/mean"] == pytest.approx(6.0 / 3.0)
+    assert reduced["generator/engine/num_waiting_reqs/max"] == 4.0
+    assert reduced["generator/engine/num_preemptions/sum"] == 3.0
+    assert reduced["generator/engine/prompt_tokens/sum"] == 400.0
+    assert reduced["generator/engine/generation_tokens/sum"] == 60.0
+    assert reduced["generator/engine/cached_prompt_tokens/sum"] == 230.0
+    assert reduced["generator/engine/prefix_cache_hits/sum"] == 250.0
+    assert reduced["generator/engine/prefix_cache_queries/sum"] == 430.0
 
     # Counters reset after flush.
     assert rank0.flush_metrics() == []

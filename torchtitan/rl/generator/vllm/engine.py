@@ -504,23 +504,21 @@ class VLLMEngine(GenerationEngine):
 
     def _build_stat_loggers(self, context: StatLoggerContext) -> list:
         """Build vLLM stat logger factories: MetricsStatLogger plus optional OTel."""
+        metrics_logger = MetricsStatLogger()
+        self._metrics_stat_logger = metrics_logger
 
         def build_metrics_stat_logger(vllm_config, engine_index):
-            if self._metrics_stat_logger is not None:
-                raise RuntimeError(
-                    "MetricsStatLogger already initialized for this VLLMEngine"
-                )
-            stat_logger = MetricsStatLogger(vllm_config, engine_index=engine_index)
-            self._metrics_stat_logger = stat_logger
-            return stat_logger
+            del vllm_config
+            assert engine_index == 0, f"expected single engine, got {engine_index}"
+            return metrics_logger
 
         factories = [build_metrics_stat_logger]
         stat_logger_config = self.config.stat_logger
         if stat_logger_config is None:
             logger.info(
-                "VllmOtelStatLogger inactive because stat_logger=None. To record vLLM "
-                "metrics, set VLLMEngine.Config.stat_logger to VllmOtelStatLogger.Config() "
-                "and set OTEL_METRICS_EXPORTER=jsonl or otlp"
+                "VllmOtelStatLogger inactive because stat_logger=None. To export "
+                "vLLM metrics to OTel, set VLLMEngine.Config.stat_logger to "
+                "VllmOtelStatLogger.Config() and set OTEL_METRICS_EXPORTER=jsonl or otlp"
             )
             return factories
 
