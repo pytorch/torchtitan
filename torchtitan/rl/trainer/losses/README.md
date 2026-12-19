@@ -133,7 +133,7 @@ Requirements and limits:
   trainer's `p_S` bitwise.
 - `trainer/entropy/mean` is the entropy of `p_S`, the policy the loss trains.
 - Costs: 8 * top_k bytes per generated token, as for a top-k of the same k. The trainer gathers
-  `top_k + 1` logits per token (one TP all-reduce) instead of a log-softmax over the
+  `top_k` logits per token (one TP all-reduce) instead of a log-softmax over the
   vocabulary.
 - The gradient reaches only the kept tokens' logits; the LM-head backward is still a dense
   matmul over the vocabulary (TODO in `PolicyGradientLoss`).
