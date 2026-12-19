@@ -10,7 +10,7 @@ import os
 import pickle
 import time
 from contextlib import nullcontext
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any
 
 import torch
@@ -71,7 +71,7 @@ class OptimizerStepOutput:
 
     policy_version: int
     metrics: dict[str, float]
-    per_rank_metrics: list[m.Metric] = field(default_factory=list)
+    per_rank_metrics: list[m.Metric]
 
 
 class Trainer(Configurable):
