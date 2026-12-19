@@ -181,6 +181,13 @@ class KVRoomAdmission(Configurable):
             for capacity, charge in zip(self._capacities, self._charges(), strict=True)
         ]
 
+    def charged_gpu_fractions(self) -> list[float]:
+        """Per generator, its running (and uncalled) blocks over its GPU blocks."""
+        return [
+            charge.num_running_blocks / capacity.num_blocks
+            for capacity, charge in zip(self._capacities, self._charges(), strict=True)
+        ]
+
     def _charges(self) -> list[_Charge]:
         """Each generator's placed groups, and the total and GPU-running blocks they charge."""
         mean_reply = _mean(self._replies)

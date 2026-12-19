@@ -142,8 +142,11 @@ def test_cpu_offload_dual_pool_admits_idle_groups_but_caps_gpu_running_blocks():
     admission.start_call("r0", session_id="s0", group_id=0, num_prompt_tokens=160)
     admission.start_call("r1", session_id="s1", group_id=0, num_prompt_tokens=160)
     # While group 0 is running, GPU running blocks (38) leave no room for group 1.
+    assert admission.charged_fractions() == [pytest.approx(38 / 140)]
+    assert admission.charged_gpu_fractions() == [pytest.approx(38 / 40)]
     assert admission.place(1, num_sessions=2) is None
     # Once group 0 goes idle, its blocks (26) can sit in CPU offload while GPU running = 0.
     admission.end_call("r0", num_reply_tokens=0)
     admission.end_call("r1", num_reply_tokens=0)
+    assert admission.charged_gpu_fractions() == [0.0]
     assert admission.place(1, num_sessions=2) == 0

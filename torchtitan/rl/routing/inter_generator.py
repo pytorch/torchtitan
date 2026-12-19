@@ -243,8 +243,8 @@ class InterGeneratorRouter(Configurable):
             self._waiting_groups.pop(group_id, None)
 
     def admission_metrics(self) -> list[m.Metric]:
-        """Groups waiting for KV room, and the fullest generator's charged fraction of its KV
-        blocks; empty without ``admission``."""
+        """Groups waiting for KV room, and the fullest generator's charged fractions of
+        its total (GPU + CPU) and GPU-running KV blocks; empty without ``admission``."""
         if self._admission is None:
             return []
         return [
@@ -252,6 +252,10 @@ class InterGeneratorRouter(Configurable):
             m.Metric(
                 "admission/charged_kv_fraction",
                 m.Max.from_list(self._admission.charged_fractions()),
+            ),
+            m.Metric(
+                "admission/charged_gpu_kv_fraction",
+                m.Max.from_list(self._admission.charged_gpu_fractions()),
             ),
         ]
 
