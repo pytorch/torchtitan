@@ -11,7 +11,11 @@ from unittest.mock import patch
 
 import pytest
 
-from torchtitan.rl._env import apply_env_defaults, RL_ENV_DEFAULTS
+from torchtitan.rl._env import (
+    apply_cpu_proc_env_defaults,
+    apply_env_defaults,
+    RL_ENV_DEFAULTS,
+)
 
 
 def test_apply_env_defaults() -> None:
@@ -56,3 +60,9 @@ def test_apply_env_defaults_rejects_legacy_or_conflicting_allocator(canonical) -
         with pytest.raises(ValueError, match="Use PYTORCH_ALLOC_CONF"):
             apply_env_defaults()
         assert dict(os.environ) == explicit
+
+
+def test_apply_cpu_proc_env_defaults_keeps_explicit_value() -> None:
+    with patch.dict(os.environ, {"OMP_NUM_THREADS": "4"}, clear=True):
+        apply_cpu_proc_env_defaults()
+        assert os.environ["OMP_NUM_THREADS"] == "4"

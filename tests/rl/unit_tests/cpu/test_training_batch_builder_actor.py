@@ -8,11 +8,13 @@
 
 import asyncio
 import dataclasses
+import os
 
 import numpy as np
 import pytest
 import torch
-from monarch.actor import ActorError, this_host
+from monarch.actor import Actor, ActorError, endpoint, this_host
+from torchtitan.rl.actors.monarch.provisioning import spawn_cpu_procs
 from torchtitan.rl.actors.monarch.training_batch_builder import (
     TrainingBatchBuilderActor,
 )
@@ -165,3 +167,28 @@ def test_training_batch_builder_actor_returns_the_in_process_batch(tmp_path) -> 
             torch.testing.assert_close(
                 comparable(batch), comparable(expected_batch), rtol=0, atol=0
             )
+
+
+class _TorchThreadsProbeActor(Actor):
+    @endpoint
+    async def get_num_threads(self) -> tuple[str | None, int]:
+        return os.environ.get("OMP_NUM_THREADS"), torch.get_num_threads()
+
+
+def test_spawn_cpu_procs_caps_torch_num_threads(monkeypatch) -> None:
+    monkeypatch.delenv("OMP_NUM_THREADS", raising=False)
+
+    async def probe(mesh) -> tuple[str | None, int]:
+        try:
+            actor = mesh.spawn("threads_probe", _TorchThreadsProbeActor)
+            return await actor.get_num_threads.call_one()
+        finally:
+            await mesh.stop()
+
+    _, default_threads = asyncio.run(
+        probe(this_host().spawn_procs(per_host={"cpus": 1}))
+    )
+    if default_threads == 1:
+        pytest.skip("host defaults to 1 torch thread; cap is unobservable")
+
+    assert asyncio.run(probe(spawn_cpu_procs(1))) == ("1", 1)
