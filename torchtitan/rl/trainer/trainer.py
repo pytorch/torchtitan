@@ -521,8 +521,8 @@ class Trainer(Configurable):
                     preserve_dtype_keys=preserve_dtype_keys,
                 )
             )
-        # TODO: ask TorchStore's put_state_dict to return the bytes it put so this
-        # does not mirror TorchStore's transfer_dtype cast rule.
+        # Local bytes put via TorchStore, matching register_trainer_source's cast rule
+        # (TorchStore's put_state_dict does not return a byte count).
         return sum(
             local_tensor(tensor).numel()
             * (
