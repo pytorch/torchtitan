@@ -26,6 +26,10 @@ _MEMPOLICY_SYSCALLS: dict[str, tuple[int, int]] = {
 # Keep 1 GiB of headroom on the local node before forcing MPOL_BIND so
 # genuinely oversized allocations spill instead of invoking the OOM killer.
 _MIN_LOCAL_HEADROOM_BYTES = 1 << 30
+# PCI vendor IDs (NVIDIA, AMD) and class prefixes (VGA, 3D GPU, accelerator)
+# used to count physical GPUs per NUMA node while ignoring BMC VGA controllers.
+_GPU_PCI_VENDORS = frozenset({"0x10de", "0x1002"})
+_GPU_PCI_CLASS_PREFIXES = ("0x0300", "0x0302", "0x1200")
 
 
 @cache
@@ -45,7 +49,7 @@ def _warn_once(reason: str, msg: str, *args: object) -> None:
 def _physical_gpus_on_numa_node(
     numa_node: int, pci_devices_dir: str = "/sys/bus/pci/devices"
 ) -> int:
-    """Count display/3D PCI accelerators physically attached to ``numa_node``.
+    """Count NVIDIA/AMD PCI accelerators physically attached to ``numa_node``.
 
     Reads PCI sysfs directly so co-located processes with partitioned
     ``CUDA_VISIBLE_DEVICES`` masks still see every GPU sharing ``numa_node``.
@@ -55,20 +59,28 @@ def _physical_gpus_on_numa_node(
         entries = os.listdir(pci_devices_dir)
     except OSError:
         return 0
+
     for entry in entries:
         dev_dir = os.path.join(pci_devices_dir, entry)
         try:
-            with open(os.path.join(dev_dir, "class")) as f:
-                pci_class = f.read().strip()
-            # PCI base class 0x03 = display controller (0x0300 VGA, 0x0302 3D GPU).
-            if not pci_class.startswith("0x03"):
+            with open(os.path.join(dev_dir, "vendor")) as f:
+                vendor = f.read().strip().lower()
+            if vendor not in _GPU_PCI_VENDORS:
                 continue
+
+            with open(os.path.join(dev_dir, "class")) as f:
+                pci_class = f.read().strip().lower()
+            if not pci_class.startswith(_GPU_PCI_CLASS_PREFIXES):
+                continue
+
             with open(os.path.join(dev_dir, "numa_node")) as f:
                 dev_node = int(f.read().strip())
         except (OSError, ValueError):
             continue
+
         if max(dev_node, 0) == numa_node:
             count += 1
+
     return count
 
 
@@ -77,7 +89,7 @@ def _cached_numa_topology(device_index: int) -> tuple[tuple[int, ...], int, int]
     """Return ``(all_nodes, numa_node, devices_on_node)`` for ``device_index``."""
     # TODO: replace private torch.numa.binding helpers and raw Linux mempolicy
     # syscalls once PyTorch exposes a public NUMA memory-binding API in
-    # torch.numa (no upstream issue yet; to be filed with PyTorch maintainers).
+    # torch.numa (pending maintainer decision on torch.numa vs torchtitan home).
     from torch.numa.binding import (
         _get_device_indices_for_numa_node,
         _get_numa_node_index_for_device_index,
@@ -88,13 +100,24 @@ def _cached_numa_topology(device_index: int) -> tuple[tuple[int, ...], int, int]
         all_nodes = tuple(_get_systemwide_numa_node_indices())
         if len(all_nodes) <= 1:
             return None
+
         numa_node = _get_numa_node_index_for_device_index(device_index=device_index)
         visible_on_node = len(
             _get_device_indices_for_numa_node(numa_node_index=numa_node)
         )
         physical_on_node = _physical_gpus_on_numa_node(numa_node)
-        devices_on_node = max(1, visible_on_node, physical_on_node)
-        return all_nodes, numa_node, devices_on_node
+        if physical_on_node < visible_on_node:
+            _warn_once(
+                f"pci_count:{numa_node}",
+                "Skipping MPOL_BIND on NUMA node %d: PCI sysfs counted %d "
+                "accelerators, fewer than %d visible devices.",
+                numa_node,
+                physical_on_node,
+                visible_on_node,
+            )
+            return None
+
+        return all_nodes, numa_node, max(1, physical_on_node)
     except (OSError, RuntimeError) as exc:
         _warn_once(
             f"topology:{device_index}",

@@ -61,20 +61,51 @@ def test_local_reclaimable_bytes_excludes_unreclaimable_file_pages(tmp_path) -> 
 
 
 def test_physical_gpus_on_numa_node_counts_all_pci_accelerators(tmp_path) -> None:
-    # 2 display/3D accelerators on node 0, 1 NIC on node 0, 1 accelerator on node 1.
-    for name, pci_class, node in (
-        ("0000:01:00.0", "0x030200", "0"),
-        ("0000:02:00.0", "0x030000", "0"),
-        ("0000:03:00.0", "0x020000", "0"),
-        ("0000:81:00.0", "0x030200", "1"),
+    # Node 0: 1 NVIDIA 3D GPU + 1 AMD processing accelerator (counted),
+    # plus 1 ASPEED BMC VGA controller + 1 NIC (ignored).
+    # Node 1: 1 NVIDIA 3D GPU (counted).
+    for name, vendor, pci_class, node in (
+        ("0000:01:00.0", "0x10de", "0x030200", "0"),
+        ("0000:02:00.0", "0x1002", "0x120000", "0"),
+        ("0000:03:00.0", "0x1a03", "0x030000", "0"),
+        ("0000:04:00.0", "0x15b3", "0x020000", "0"),
+        ("0000:81:00.0", "0x10de", "0x030200", "1"),
     ):
         dev = tmp_path / name
         dev.mkdir()
+        (dev / "vendor").write_text(f"{vendor}\n")
         (dev / "class").write_text(f"{pci_class}\n")
         (dev / "numa_node").write_text(f"{node}\n")
 
     assert _physical_gpus_on_numa_node(0, pci_devices_dir=str(tmp_path)) == 2
     assert _physical_gpus_on_numa_node(1, pci_devices_dir=str(tmp_path)) == 1
+
+
+def test_cached_numa_topology_skips_when_pci_count_below_visible() -> None:
+    _cached_numa_topology.cache_clear()
+    _WARNED_REASONS.clear()
+
+    with (
+        patch(
+            "torch.numa.binding._get_systemwide_numa_node_indices",
+            return_value=[0, 1],
+        ),
+        patch(
+            "torch.numa.binding._get_numa_node_index_for_device_index",
+            return_value=0,
+        ),
+        patch(
+            "torch.numa.binding._get_device_indices_for_numa_node",
+            return_value=[0, 1],
+        ),
+        patch(
+            "torchtitan.distributed.offloading._physical_gpus_on_numa_node",
+            return_value=0,
+        ),
+    ):
+        assert _cached_numa_topology(0) is None
+
+    _cached_numa_topology.cache_clear()
 
 
 def test_local_numa_memory_policy_binds_restores_and_respects_physical_gpu_guard() -> (
