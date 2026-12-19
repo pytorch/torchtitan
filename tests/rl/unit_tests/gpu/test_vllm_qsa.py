@@ -90,7 +90,10 @@ def _common_metadata(
 def _metadata_builder(cache):
     config = qsa.get_current_vllm_config()
     return cache.get_attn_backend().get_builder_cls()(
-        cache.get_kv_cache_spec(config), [cache.prefix], config, torch.device("cuda")
+        cache.get_kv_cache_config(config).spec,
+        [cache.prefix],
+        config,
+        torch.device("cuda"),
     )
 
 
