@@ -528,15 +528,12 @@ class TrainingBatchBuilder(Configurable):
         pack_start = time.perf_counter()
         batch = self._pack_one_training_batch()
         pack_ms = (time.perf_counter() - pack_start) * 1e3
-        batch = replace(
-            batch,
-            metrics=[
-                *batch.metrics,
-                m.Metric("training_batch_builder/pack_ms", m.NoReduce(pack_ms)),
-            ],
-        )
+        pack_metric = m.Metric("training_batch_builder/pack_ms", m.NoReduce(pack_ms))
         if self._rdma_min_tensor_bytes is None:
-            return batch, group_is_trainable
+            return (
+                replace(batch, metrics=[*batch.metrics, pack_metric]),
+                group_is_trainable,
+            )
 
         # Trainer ranks read these tensors from this process. Microbatch indices
         # count rows across groups, in training order.
@@ -567,6 +564,7 @@ class TrainingBatchBuilder(Configurable):
                 microbatch_groups=rdma_microbatch_groups,
                 metrics=[
                     *batch.metrics,
+                    pack_metric,
                     m.Metric(
                         "training_batch_builder/rdma_register_ms",
                         m.NoReduce(rdma_register_ms),
@@ -1249,20 +1247,31 @@ class TrainingBatchBuilder(Configurable):
             num_microbatches=len(assignments),
             training_samples=training_samples,
         )
-        # Sum over microbatches of busiest rank's packed tokens divided by sum over
-        # microbatches of mean packed tokens across ranks (1.0 = balanced, dp_degree =
-        # one rank holds every token). DP ranks sync every microbatch, so skew that
-        # alternates between ranks must not cancel out.
-        per_microbatch_tokens = [
+        # Per-PP-step token skew across DP ranks: sum each DP rank's packed tokens
+        # over the `num_pp_microbatches` rows of a pipeline step (matching the
+        # sync boundary of `assign_sorted_bins_to_dp_ranks`), then take
+        # sum(max_rank_tokens_per_step) / sum(mean_rank_tokens_per_step).
+        # 1.0 = equal tokens per step; dp_degree = one rank holds every token.
+        # Note: the assigner balances quadratic attention workload, so even a
+        # workload-balanced step can report token skew > 1.0.
+        per_row_tokens = [
             [
                 sum(self.num_tokens_to_pack(sample) for sample in bin_)
                 for bin_ in row
             ]
             for row in assignments
         ]
-        total_tokens = sum(sum(row) for row in per_microbatch_tokens)
+        step_size = self._num_pp_microbatches
+        per_step_tokens = [
+            [
+                sum(row[rank] for row in per_row_tokens[start : start + step_size])
+                for rank in range(self._dp_degree)
+            ]
+            for start in range(0, len(per_row_tokens), step_size)
+        ]
+        total_tokens = sum(sum(step_row) for step_row in per_step_tokens)
         dp_rank_token_skew = (
-            sum(max(row) for row in per_microbatch_tokens)
+            sum(max(step_row) for step_row in per_step_tokens)
             * self._dp_degree
             / total_tokens
         )

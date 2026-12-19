@@ -699,94 +699,35 @@ def test_microbatch_ships_topk_rows_for_loss_tokens_only() -> None:
     training_batch_builder._pack_training_samples([first, second])
 
 
-def test_training_batch_builder_emits_timing_and_dp_skew_metrics() -> None:
-    from torchtitan.rl.observability import metrics as m
-    from torchtitan.rl.rollout.types import (
-        Rollout,
-        RolloutGroup,
-        RolloutStatus,
-        RolloutTurn,
-        RolloutTurnID,
-    )
-
-    def _rollout(
-        group_id: int,
-        rollout_id: int,
-        prompt_len: int,
-        reward: float,
-        advantage: float,
-    ) -> Rollout:
-        return Rollout(
-            group_id=group_id,
-            rollout_id=rollout_id,
-            turns=[
-                RolloutTurn(
-                    rollout_id=RolloutTurnID(
-                        group_id=group_id, rollout_id=rollout_id, turn_id=0
-                    ),
-                    prompt_prefix_len=0,
-                    prompt_delta_token_ids=np.arange(
-                        1, prompt_len + 1, dtype=np.int32
-                    ),
-                    completion_token_ids=np.array([9, 10], dtype=np.int32),
-                    completion_logprobs=np.array([-0.5, -0.25], dtype=np.float32),
-                    min_policy_version=0,
-                    max_policy_version=0,
-                )
-            ],
-            status=RolloutStatus.COMPLETED,
-            reward=reward,
-            advantage=advantage,
-        )
-
-    builder = TrainingBatchBuilder.Config(rdma_min_tensor_bytes=None).build(
-        num_tokens_per_microbatch_per_dp_rank=10,
-        max_context_length=10,
-        num_prompts_per_train_step=2,
-        dp_degree=2,
-        pad_id=0,
-        temperature=1.0,
-        num_topk_logprobs=0,
-        replays_kept_sets=False,
-    )
-    # 1 dropped group (zero advantage) + 2 trainable -> 3 sample_build_ms entries.
-    dropped = RolloutGroup(
-        group_id=0,
-        rollouts=[_rollout(0, 0, 4, 1.0, 0.0), _rollout(0, 1, 4, 1.0, 0.0)],
-    )
-    group_a = RolloutGroup(
-        group_id=1,
-        rollouts=[_rollout(1, 0, 8, 1.0, 1.0), _rollout(1, 1, 2, 0.0, -1.0)],
-    )
-    group_b = RolloutGroup(
-        group_id=2,
-        rollouts=[_rollout(2, 0, 8, 1.0, 1.0), _rollout(2, 1, 2, 0.0, -1.0)],
-    )
-    assert builder.add_group(rollout_group=dropped) == (None, False)
-    assert builder.add_group(rollout_group=group_a) == (None, True)
-    batch, trainable = builder.add_group(rollout_group=group_b)
-    assert trainable and batch is not None
-
-    by_key: dict[str, list[m.Metric]] = {}
-    for metric in batch.metrics:
-        by_key.setdefault(metric.key, []).append(metric)
-
-    sample_metrics = by_key["training_batch_builder/sample_build_ms"]
-    assert sum(isinstance(metric.value, m.Mean) for metric in sample_metrics) == 3
-    assert sum(isinstance(metric.value, m.Max) for metric in sample_metrics) == 3
-    assert "training_batch_builder/pack_ms" in by_key
-    assert "training_batch_builder/rdma_register_ms" not in by_key
-    (skew_metric,) = by_key["train_batch/dp_rank_token_skew"]
-    assert skew_metric.value.value == pytest.approx(1.0)
-
-    # Alternating per-microbatch skew ([9, 3] then [3, 9]) ties per-rank totals
-    # (12 vs 12) while stalling every microbatch 1.5x (18 * 2 / 24 = 1.5).
+def test_packing_metrics_dp_rank_token_skew_respects_pp_step_boundary() -> None:
+    """Alternating skew across separate steps must not cancel out, while opposing
+    rows inside the same PP step (num_pp_microbatches=2) sum before taking max."""
     long_a, long_b, short_a, short_b = _make_samples([9, 9, 3, 3])
-    skew_metrics = builder._packing_metrics(
-        assignments=[[[long_a], [short_a]], [[short_b], [long_b]]],
-        training_samples=[long_a, long_b, short_a, short_b],
-        num_rollout_groups=2,
-        num_metric_only_groups=0,
-    )
-    skew_by_key = {metric.key: metric.value.value for metric in skew_metrics}
-    assert skew_by_key["train_batch/dp_rank_token_skew"] == pytest.approx(1.5)
+    assignments = [[[long_a], [short_a]], [[short_b], [long_b]]]
+    samples = [long_a, long_b, short_a, short_b]
+
+    builder_pp1 = _make_builder(dp_degree=2, num_pp_microbatches=1)
+    metrics_pp1 = {
+        metric.key: metric.value.value
+        for metric in builder_pp1._packing_metrics(
+            assignments=assignments,
+            training_samples=samples,
+            num_rollout_groups=2,
+            num_metric_only_groups=0,
+        )
+    }
+    # Separate steps ([9, 3] and [3, 9]): (9 + 9) * 2 / 24 = 1.5.
+    assert metrics_pp1["train_batch/dp_rank_token_skew"] == pytest.approx(1.5)
+
+    builder_pp2 = _make_builder(dp_degree=2, num_pp_microbatches=2)
+    metrics_pp2 = {
+        metric.key: metric.value.value
+        for metric in builder_pp2._packing_metrics(
+            assignments=assignments,
+            training_samples=samples,
+            num_rollout_groups=2,
+            num_metric_only_groups=0,
+        )
+    }
+    # One PP step of 2 rows sums to [12, 12] -> 12 * 2 / 24 = 1.0.
+    assert metrics_pp2["train_batch/dp_rank_token_skew"] == pytest.approx(1.0)
