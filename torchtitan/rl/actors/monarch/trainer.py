@@ -83,8 +83,8 @@ class _TrainerActorEndpoints:
         return await super().optim_step(resume_state=resume_state, last_step=last_step)
 
     @concurrent_endpoint
-    async def push_model_state_dict(self) -> None:
-        await super().push_model_state_dict()
+    async def push_model_state_dict(self) -> int:
+        return await super().push_model_state_dict()
 
 
 class TrainerActor(Actor, _TrainerActorEndpoints, Trainer):

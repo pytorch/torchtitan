@@ -75,6 +75,7 @@ def _controller(
         if on_push is not None:
             await on_push()
         events.append("push end")
+        return _RankValues(1024)
 
     async def pull(policy_version):
         events.append(f"pull {policy_version}")
@@ -237,8 +238,10 @@ def test_push_time_is_logged_at_its_step_and_pull_time_one_step_late() -> None:
     # Step 1 logs its own push; it has no previous pull.
     assert first[TRAINER_PUSH_KEY].value.value > 0.0
     assert first[GENERATOR_PULL_KEY].value.value == 0.0
+    assert first["transport/weight_sync/push_bytes"].value.value == 1024
     # Step 2 logs step 1's pull, which has run by then.
     assert second[GENERATOR_PULL_KEY].value.value > 0.0
+    assert second["transport/weight_sync/push_bytes"].value.value == 1024
 
 
 def test_push_failure_fails_the_loop() -> None:

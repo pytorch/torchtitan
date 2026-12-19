@@ -447,6 +447,7 @@ class ModelStateDictTransport(Configurable):
         self._gpu_staging_nbytes = config.gpu_staging_nbytes
         # Group staging copies by key so full sync casts each local tensor once.
         self._staging: torch.Tensor | None = None
+        self._staged_nbytes = 0
         self._staging_plan: dict[str, tuple[torch.dtype, list[StagingCopy]]] = {}
         # Generator: (local view, remote buffer) per read, or None until connected;
         # the prefetch buffers; and (shard index, packed view) per piece of each
@@ -523,6 +524,7 @@ class ModelStateDictTransport(Configurable):
                     StagingCopy(key, index, start, view)
                 )
         self._staging = staging
+        self._staged_nbytes = nbytes
         return TrainerSource(pieces, memory.to_remote_buffer(), self._transport.bind())
 
     def _stage(self, model_state_dict: dict[str, torch.Tensor]) -> None:
@@ -540,12 +542,13 @@ class ModelStateDictTransport(Configurable):
         model_state_dict: dict[str, torch.Tensor],
         *,
         stream: torch.Stream | None = None,
-    ) -> None:
-        """Stage the shards, and return once the copies finish."""
+    ) -> int:
+        """Stage the shards; return the staged bytes after the copies finish."""
         with stream if stream is not None else nullcontext():
             self._stage(model_state_dict)
         if stream is not None:
             await asyncio.to_thread(stream.synchronize)
+        return self._staged_nbytes
 
     def connect_generator(
         self,

@@ -30,6 +30,7 @@ from torchtitan.observability.metrics import compute_training_performance_metric
 from torchtitan.rl.controller.metrics import combine_microbatch_metrics
 from torchtitan.rl.trainer.training_batch_builder import TrainingMicrobatch
 from torchtitan.rl.transport.model_state_dict import (
+    local_tensor,
     ModelStateDictTransport,
     TensorShard,
     TrainerSource,
@@ -453,8 +454,8 @@ class Trainer(Configurable):
         )
 
     @sl.log_trace_span("push_model_state_dict")
-    async def push_model_state_dict(self) -> None:
-        """Publish model weights for generators to pull.
+    async def push_model_state_dict(self) -> int:
+        """Publish model weights for generators to pull and return local bytes pushed.
 
         With TorchStore, the live GPU tensors are put directly, so the trainer
         keeps no CPU snapshot of its own. With the colocated SharedMemory transport,
@@ -485,13 +486,12 @@ class Trainer(Configurable):
         """
         transport = self._model_state_dict_transport
         if transport is not None:
-            await transport.prepare_transfer(
+            return await transport.prepare_transfer(
                 self._trainable_model_state_dict(),
                 stream=self._push_model_state_dict_stream,
             )
-            return
         model_state_dict = self._trainable_model_state_dict()
-        await asyncio.to_thread(
+        return await asyncio.to_thread(
             self._put_model_state_dict,
             model_state_dict,
             self._preserve_dtype_keys(model_state_dict),
@@ -501,8 +501,8 @@ class Trainer(Configurable):
         self,
         model_state_dict: dict[str, torch.Tensor],
         preserve_dtype_keys: frozenset[str],
-    ) -> None:
-        """Publish without blocking the actor event loop."""
+    ) -> int:
+        """Publish without blocking the actor event loop; return local bytes put."""
         # The current stream is thread-local; set it in this worker so TorchStore
         # copies wait on the optimizer step rather than on later default-stream
         # work. Synchronize because RDMA transports read outside stream order.
@@ -521,6 +521,18 @@ class Trainer(Configurable):
                     preserve_dtype_keys=preserve_dtype_keys,
                 )
             )
+        # Matches ts.put_state_dict's cast rule (float tensors outside preserve_dtype).
+        return sum(
+            local_tensor(tensor).numel()
+            * (
+                self._transfer_dtype.itemsize
+                if self._transfer_dtype is not None
+                and key not in preserve_dtype_keys
+                and tensor.is_floating_point()
+                else tensor.element_size()
+            )
+            for key, tensor in model_state_dict.items()
+        )
 
     def register_model_state_dict_source(
         self,

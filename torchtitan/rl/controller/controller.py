@@ -1601,8 +1601,11 @@ class Controller(Configurable):
                     ),
                 ):
                     push_start = time.perf_counter()
-                    await self.trainer.all_ranks.push_model_state_dict.call()
+                    push_results = (
+                        await self.trainer.all_ranks.push_model_state_dict.call()
+                    )
                     push_s = time.perf_counter() - push_start
+                    push_bytes = sum(push_results.values())
 
                 # Overlap this step's pull -> group release with the next step's fwd/bwd.
                 pull_task = asyncio.create_task(
@@ -1643,6 +1646,10 @@ class Controller(Configurable):
                         m.Metric(
                             "timing/weight_sync/generator_pull_model_state_dict",
                             m.NoReduce(pull_s),
+                        ),
+                        m.Metric(
+                            "transport/weight_sync/push_bytes",
+                            m.Sum(push_bytes),
                         ),
                         *compute_perf_ratio_metrics(
                             num_global_valid_tokens=int(
