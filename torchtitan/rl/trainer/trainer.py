@@ -186,6 +186,8 @@ class Trainer(Configurable):
             self.dp_rank = 0
         # Batches read over RDMA so far; the next batch's `batch_index` must equal it.
         self._num_rdma_batches_read = 0
+        # Host wall seconds accumulated in forward_backward since the last optim_step.
+        self._step_fwd_bwd_s = 0.0
 
     @property
     def policy_version(self) -> int:
@@ -333,11 +335,15 @@ class Trainer(Configurable):
                 [microbatch.preprocess_images() for microbatch in group]
                 for group in microbatch_groups
             ]
+        # Host wall time (no device sync): FSDP/TP collectives couple ranks, so
+        # cross-rank max - min is a lower bound on straggler skew.
+        fwd_bwd_start = time.perf_counter()
         result = engine.forward_backward(
             microbatch_groups=microbatch_groups,
             global_loss_token_counts=global_loss_token_counts,
             global_routing_token_counts=global_routing_token_counts,
         )
+        self._step_fwd_bwd_s += time.perf_counter() - fwd_bwd_start
         self._num_flops = result.num_flops
         if not engine.pp_has_last_stage:
             return None
@@ -420,12 +426,15 @@ class Trainer(Configurable):
             f"policy_version={self.policy_version}"
         )
 
+        step_fwd_bwd_s = self._step_fwd_bwd_s
+        self._step_fwd_bwd_s = 0.0
         return OptimizerStepOutput(
             policy_version=self.policy_version,
             metrics={
                 "trainer/grad_norm/mean": float(grad_norm.item()),
                 **{f"trainer/{key}": value for key, value in lr_metrics.items()},
                 "trainer/policy_version": float(self.policy_version),
+                "trainer/fwd_bwd_s": step_fwd_bwd_s,
                 "trainer/tokens_per_second": performance["tokens_per_second"],
                 "trainer/tflops": performance["tflops"],
                 "trainer/memory/max_active_gib": device_mem_stats.max_active_gib,

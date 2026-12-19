@@ -122,6 +122,7 @@ from torchtitan.rl.controller.metrics import (
     compute_policy_age_metrics,
     compute_rollout_metrics,
     MetricsTimer,
+    reduce_trainer_rank_metrics,
 )
 from torchtitan.rl.controller.work_buffer import (
     RolloutGroupWork,
@@ -1571,11 +1572,16 @@ class Controller(Configurable):
                     # training batch builder includes every consumed group ID here, including
                     # metric-only zero-std groups excluded from model inputs.
                     self._rollouter.commit_training_sample_ids(packed.group_ids)
-                    optimizer_result = self._get_rank_0_value(
-                        await self.trainer.all_ranks.optim_step.call(
-                            resume_state=self._rollouter.state_dict(),
-                            last_step=(step == num_training_steps),
-                        )
+                    optimizer_results = await self.trainer.all_ranks.optim_step.call(
+                        resume_state=self._rollouter.state_dict(),
+                        last_step=(step == num_training_steps),
+                    )
+                    optimizer_result = self._get_rank_0_value(optimizer_results)
+                    trainer_rank_metrics = reduce_trainer_rank_metrics(
+                        [
+                            rank_result.metrics
+                            for rank_result in optimizer_results.values()
+                        ]
                     )
                 self._trainer_policy_version = optimizer_result.policy_version
 
@@ -1630,6 +1636,7 @@ class Controller(Configurable):
                             m.Metric(key, m.NoReduce(value))
                             for key, value in optimizer_result.metrics.items()
                         ],
+                        *trainer_rank_metrics,
                         *self._group_buffer.metrics(),
                         *time_metrics,
                         # The event loop's longest delay, and how many ms late it ran per second
