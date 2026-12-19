@@ -127,19 +127,28 @@ class RoutedExperts(Module):
         del buffer_device
         self.token_dispatcher.init_buffer()
 
+    @property
+    def needs_routing_map(self) -> bool:
+        """Whether the configured token dispatcher consumes ``routing_map_TE``."""
+        return self.token_dispatcher.needs_routing_map
+
     def forward(
         self,
         x_TD: torch.Tensor,
         topk_scores_TK: torch.Tensor,
         topk_expert_ids_TK: torch.Tensor,
-        routing_map_TE: torch.Tensor,
         *,
+        routing_map_TE: torch.Tensor | None = None,
         padding_mask_T: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Dispatch tokens to experts, compute, and combine each token's routes.
 
         When parallelized, ``local_spmd`` (from ``sharding_config``) establishes
         the local SPMD types for the forward body.
+
+        ``routing_map_TE`` may be ``None`` for dispatchers that set
+        ``needs_routing_map = False``; dispatchers with
+        ``needs_routing_map = True`` require it.
 
         ``padding_mask_T`` is unused: padding rows are dispatched and computed
         like real tokens, and the router already leaves them out of the
@@ -148,6 +157,9 @@ class RoutedExperts(Module):
         # TODO(acisseJZhong): skip padding rows' dispatch, expert compute and
         # combine in the stock token dispatchers too, as Dist-MoE does.
         del padding_mask_T
+        if self.needs_routing_map and routing_map_TE is None:
+            dispatcher_name = type(self.token_dispatcher).__name__
+            raise ValueError(f"{dispatcher_name} requires routing_map_TE, got None")
         (
             routed_input_RD,
             num_global_tokens_per_local_expert_e,
@@ -286,18 +298,23 @@ class TokenChoiceTopKRouter(Module):
         *,
         padding_mask_T: torch.Tensor | None = None,
         aux_loss_denominator: torch.Tensor | None = None,
+        return_routing_map: bool = True,
         **router_kwargs,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
         """
         Args:
             x_TD: Input ``(T, D)``.
             expert_bias_E: Optional load-balancing bias ``(E,)``.
             padding_mask_T: Boolean ``(T,)`` mask that is true for padding.
+            return_routing_map: Eval only: if False, return ``None`` instead of
+                the ``(T, E)`` map. Training always builds it for load-balance
+                counters and auxiliary loss.
 
         Returns:
             topk_scores_TK: Routing scores ``(T, K)``.
             topk_expert_ids_TK: Expert indices ``(T, K)``.
-            routing_map_TE: One-hot boolean routing map ``(T, E)``.
+            routing_map_TE: One-hot boolean routing map ``(T, E)``, or ``None``
+                in eval mode when ``return_routing_map=False``.
         """
         # HiMidLoLinear returns FP32, so configured scoring runs in FP32.
         gate_TE = self.gate(x_TD)
@@ -339,6 +356,9 @@ class TokenChoiceTopKRouter(Module):
             )
             topk_scores_TK = topk_scores_TK / denominator_T1
         topk_scores_TK = topk_scores_TK * self.route_scale
+
+        if not self.training and not return_routing_map:
+            return topk_scores_TK, topk_expert_ids_TK, None
 
         # Build a one-hot boolean routing map (T, E) marking the experts each
         # token is routed to. Under TP/SP the router outputs are sharded on the
@@ -850,13 +870,14 @@ class MoE(FeedForward):
             routed_padding_mask_T,
         ) = self._maybe_shard_routed_branch_inputs_across_tp(x_TD, padding_mask_T)
 
-        # topk scores and expert IDs have shape (T, K); the routing map (T, E)
-        # marks the experts each token is routed to (built inside the router).
+        # topk scores and expert IDs have shape (T, K); return_routing_map=False
+        # is a hint that skips the (T, E) map in eval (training still builds it).
         (topk_scores_TK, topk_expert_ids_TK, routing_map_TE,) = self.router(
             routed_x_TD,
             self.expert_bias_E,
             padding_mask_T=routed_padding_mask_T,
             aux_loss_denominator=aux_loss_denominator,
+            return_routing_map=self.routed_experts.needs_routing_map,
             **router_kwargs,
         )
 
@@ -864,7 +885,7 @@ class MoE(FeedForward):
             routed_x_TD,
             topk_scores_TK,
             topk_expert_ids_TK,
-            routing_map_TE,
+            routing_map_TE=routing_map_TE,
             padding_mask_T=routed_padding_mask_T,
         )
         return self._add_shared_experts_and_reduce_across_tp(out_TD, x_TD)

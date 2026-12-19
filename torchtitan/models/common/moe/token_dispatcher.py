@@ -108,6 +108,8 @@ class LocalTokenDispatcher(Module):
     and policy state.
     """
 
+    needs_routing_map: bool = True
+
     @dataclass(kw_only=True, slots=True)
     class Config(Module.Config):
         num_experts: int
@@ -823,6 +825,8 @@ class DeepEPTokenDispatcher(BaseEPTokenDispatcher):
     and is never replayed.
     """
 
+    needs_routing_map: bool = False
+
     @dataclass(kw_only=True, slots=True)
     class Config(BaseEPTokenDispatcher.Config):
         # Select the dispatch layout. False (default, also forced under autograd): compact,
@@ -890,7 +894,7 @@ class DeepEPTokenDispatcher(BaseEPTokenDispatcher):
         x_TD: torch.Tensor,
         topk_scores_TK: torch.Tensor,
         topk_expert_ids_TK: torch.Tensor,
-        routing_map_TE: torch.Tensor,
+        routing_map_TE: torch.Tensor | None,
     ) -> tuple[torch.Tensor, torch.Tensor, EPDispatchMetadata]:
         """Dispatch through the preallocated ElasticBuffer."""
         # Ignore input routing_map_TE. DeepEP returns the number
@@ -958,6 +962,8 @@ class HybridEPTokenDispatcher(BaseEPTokenDispatcher):
     scans preserve expert-row order on dispatch replay, so its activations and
     scores still match the forward handle used by the saved combine.
     """
+
+    needs_routing_map: bool = False
 
     @dataclass(kw_only=True, slots=True)
     class Config(BaseEPTokenDispatcher.Config):
@@ -1031,7 +1037,7 @@ class HybridEPTokenDispatcher(BaseEPTokenDispatcher):
         x_TD: torch.Tensor,
         topk_scores_TK: torch.Tensor,
         topk_expert_ids_TK: torch.Tensor,
-        routing_map_TE: torch.Tensor,
+        routing_map_TE: torch.Tensor | None,
     ) -> tuple[torch.Tensor, torch.Tensor, EPDispatchMetadata]:
         """Dispatch through the preallocated HybridEP buffer."""
         # Ignore input routing_map_TE. HybridEP returns the

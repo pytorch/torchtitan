@@ -232,7 +232,7 @@ class _RoutedExpertsBlock(Module):
             x_TD,
             topk_scores_T1,
             topk_expert_ids_T1,
-            routing_map_T1,
+            routing_map_TE=routing_map_T1,
         )
         # The sum is a bare consumer of the routed-expert output.
         remat.recompute_needs_tensor(out_TD)

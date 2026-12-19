@@ -78,15 +78,19 @@ class TestFusedSwiGLUNumerics(unittest.TestCase):
             activation_fn=FusedSwiGLU.Config(),
         )
         num_tokens = 8
-        routing = (
+        routing_args = (
             torch.ones(num_tokens, 1, device=_DEVICE),
             torch.zeros(num_tokens, 1, device=_DEVICE, dtype=torch.long),
-            torch.ones(num_tokens, 1, device=_DEVICE, dtype=torch.bool),
         )
-        for config, extra_args in (
-            (dense, ()),
-            (routed_experts(GroupedLinear), routing),
-            (routed_experts(GptOssGroupedLinear), routing),
+        routing_kwargs = {
+            "routing_map_TE": torch.ones(
+                num_tokens, 1, device=_DEVICE, dtype=torch.bool
+            ),
+        }
+        for config, extra_args, extra_kwargs in (
+            (dense, (), {}),
+            (routed_experts(GroupedLinear), routing_args, routing_kwargs),
+            (routed_experts(GptOssGroupedLinear), routing_args, routing_kwargs),
         ):
             module = config.build().to(device=_DEVICE, dtype=torch.bfloat16)
             for parameter in module.parameters():
@@ -113,7 +117,7 @@ class TestFusedSwiGLUNumerics(unittest.TestCase):
                 patch.object(FusedSwiGLU, "__call__", capture),
                 torch.autograd.graph.saved_tensors_hooks(pack, lambda t: t),
             ):
-                module(x, *extra_args).sum().backward()
+                module(x, *extra_args, **extra_kwargs).sum().backward()
             with self.subTest(
                 module=type(module).__name__, w13=type(module.w13).__name__
             ):
