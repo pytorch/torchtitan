@@ -7,11 +7,13 @@
 from torchtitan.experiments.torchft.manager import (
     has_torchft,
     maybe_semi_sync_training,
+    NativeProcessGroup,
     TorchFTManager,
 )
 
 
 __all__ = [
+    "NativeProcessGroup",
     "TorchFTManager",
     "has_torchft",
     "maybe_semi_sync_training",

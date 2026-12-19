@@ -36,6 +36,171 @@ else:
     has_torchft = False
 
 
+def _store_host_port(store: str) -> tuple[str, int]:
+    """Splits host:port; an IPv6 host may be in brackets ("[::1]:29500")."""
+    host, _, port = store.rpartition(":")
+    if host.startswith("[") and host.endswith("]"):
+        host = host[1:-1]
+    if not host or not port.isdigit():
+        raise ValueError(f"native process group store must be host:port, got {store!r}")
+    return host, int(port)
+
+
+def _default_backend() -> str:
+    """The default c10d backend of the available accelerator, or "gloo" without one."""
+    # Without check_available, a build for an accelerator reports it also on a
+    # host that has none. c10d's own default checks availability too.
+    accelerator = torch.accelerator.current_accelerator(check_available=True)
+    if accelerator is None:
+        return "gloo"
+    device = accelerator.type
+    try:
+        return dist.get_default_backend_for_device(device)
+    except ValueError as error:
+        raise ValueError(
+            f"no default c10d backend for the current accelerator {device!r}; set "
+            "fault_tolerance.native_process_group.backend"
+        ) from error
+
+
+class NativeProcessGroup(Configurable):
+    """A native PyTorch process group across the replica groups, for
+    torchft.Manager(pg=...), created with enable_reconfigure=True.
+
+    Rank r of every replica group joins the same group, so its initial rank is
+    the replica ID and its initial size the number of replica groups. The group lives until
+    the process exits.
+
+    TODO: torch.distributed has no public API to create a group outside
+    init_process_group and new_group, and this group spans the separate worlds
+    of the replica groups. So it is assembled with private c10d names
+    (Backend._ensure_backend_registered, Backend._plugins,
+    _DistributedBackendOptions, ProcessGroup._register_backend,
+    _set_default_backend, _set_group_name and _set_group_desc) until c10d has a
+    public constructor for such a group.
+    """
+
+    @dataclass(kw_only=True, slots=True)
+    class Config(Configurable.Config):
+        store: str
+        """
+        host:port (an IPv6 host may be in brackets) of a TCPStore that every
+        replica group reaches. It must stay up for the whole job and serves one
+        job and one Lighthouse; see the README.
+        """
+
+        backend: str | None = None
+        """
+        A c10d backend registered with Backend.register_backend(...,
+        extended_api=True) whose factory returns a c10d Backend that supports
+        reconfigure, e.g. "gloo" or "nccl2". None (the default): the default
+        backend of the available accelerator, or "gloo" without one; see the
+        README for "nccl".
+        """
+
+        def __post_init__(self) -> None:
+            if not hasattr(dist.ProcessGroup, "reconfigure"):
+                raise ValueError(
+                    "a native TorchFT process group needs process group reconfigure "
+                    f"(PyTorch 2.14 or newer), torch is {torch.__version__}"
+                )
+            _store_host_port(self.store)
+
+    def __init__(
+        self, config: Config, *, replica_id: int, group_size: int, timeout: timedelta
+    ) -> None:
+        defaulted = config.backend is None
+        name = (_default_backend() if defaulted else config.backend).lower()
+        # For an error about a backend the user did not name.
+        hint = (
+            " (the current accelerator's default backend; set "
+            "fault_tolerance.native_process_group.backend)"
+            if defaulted
+            else ""
+        )
+        # Loads a backend exposed through the torch.distributed.backends entry
+        # point, which registers lazily on first use. PyTorch's own backends
+        # (gloo, nccl, ...) are registered the same way, with extended_api=True.
+        dist.Backend._ensure_backend_registered(name)
+        plugin = dist.Backend._plugins.get(name.upper())
+        if plugin is None or not plugin.extended_api:
+            raise ValueError(
+                f"native process group backend {name!r} is not a backend registered "
+                f"with Backend.register_backend(..., extended_api=True){hint}"
+            )
+
+        host, port = _store_host_port(config.store)
+        rank, world_size = dist.get_rank(), dist.get_world_size()
+        store = dist.PrefixStore(
+            f"torchtitan_ft_native/{rank}",
+            dist.TCPStore(
+                host,
+                port,
+                is_master=False,
+                wait_for_workers=False,
+                timeout=timeout,
+            ),
+        )
+        from torch._C._distributed_c10d import _DistributedBackendOptions
+
+        opts = _DistributedBackendOptions()
+        opts.store = store
+        opts.group_rank = replica_id
+        opts.group_size = group_size
+        opts.timeout = timeout
+        opts.group_id = f"torchtitan_ft_native_{name}"
+        opts.global_ranks_in_group = [r * world_size + rank for r in range(group_size)]
+        opts.enable_reconfigure = True
+        if hasattr(opts, "group_desc"):  # PyTorch 2.16 or newer
+            opts.group_desc = "torchtitan_ft_native"
+        pg = dist.ProcessGroup(store, replica_id, group_size)
+        opts.process_group = pg
+        backend_type = dist.Backend.backend_type_map.get(
+            name, dist.ProcessGroup.BackendType.CUSTOM
+        )
+        backend = plugin.creator_fn(opts, None)
+        if backend is None:
+            raise ValueError(
+                f"native process group backend {name!r} returned None, not a c10d "
+                f"Backend{hint}"
+            )
+        error = None
+        if isinstance(backend, dist.ProcessGroup):
+            error = (
+                f"native process group backend {name!r} returned a ProcessGroup, not "
+                f"a c10d Backend: its factory must return the Backend to register{hint}"
+            )
+        elif not backend.supports_reconfigure:
+            error = f"c10d backend {name!r} does not support reconfigure{hint}"
+        if error is not None:
+            # Nothing else holds the rejected backend. Best effort: the
+            # rejection is the error to report.
+            try:
+                backend.shutdown()
+            except Exception:
+                logger.warning(
+                    "Could not shut down the rejected backend %r", name, exc_info=True
+                )
+            raise ValueError(error)
+        # The devices the backend was registered for. For gloo these are CPU and
+        # CUDA only: c10d's Gloo rejects tensors of any other device, so on
+        # another accelerator use a backend registered for that device.
+        devices = [torch.device(d) for d in dist.Backend.backend_capability[name]]
+        for device in devices:
+            pg._register_backend(device, backend_type, backend)
+        pg._set_default_backend(backend_type)
+        pg._set_group_name(opts.group_id)
+        pg._set_group_desc("torchtitan_ft_native")
+        logger.info(
+            "Created the native TorchFT process group: backend=%s%s, replica %d of %d",
+            name,
+            " (accelerator default)" if defaulted else "",
+            replica_id,
+            group_size,
+        )
+        self.pg = pg
+
+
 class TorchFTManager(Configurable):
     @dataclass(kw_only=True, slots=True)
     class Config(Configurable.Config):
@@ -51,12 +216,22 @@ class TorchFTManager(Configurable):
         process_group: Literal["gloo", "nccl"] = "gloo"
         """
         The process group to use for fault tolerance. Currently, only "gloo" and "nccl" are supported.
+        Must stay "gloo" when native_process_group is set, which replaces it. An
+        explicit "gloo" cannot be told apart from the default, so it is accepted.
+        """
+
+        native_process_group: NativeProcessGroup.Config | None = None
+        """
+        A native PyTorch process group (created with enable_reconfigure=True) for
+        the Manager instead of a torchft one; see torchft's "Native
+        reconfiguration". None: the torchft process group of process_group.
         """
 
         process_group_timeout_ms: int = 10000
         """
         The process group will abort if operations don't succeed within this duration.
-        Note: This currently only works with gloo process group.
+        Note: This currently only works with the gloo process group or a native
+        process group.
         """
 
         timeout_ms: int = 60000
@@ -119,6 +294,18 @@ class TorchFTManager(Configurable):
                     "fault_tolerance.max_retries must be None or at least 0, "
                     f"not {self.max_retries}."
                 )
+            if self.enable and self.native_process_group is not None:
+                if self.process_group != "gloo":
+                    raise ValueError(
+                        "native_process_group replaces the torchft process group, "
+                        'so process_group must stay at its default "gloo", got '
+                        f"process_group={self.process_group!r}"
+                    )
+                if not 0 <= self.replica_id < self.group_size:
+                    raise ValueError(
+                        "a native process group needs 0 <= replica_id < group_size, "
+                        f"got replica_id={self.replica_id} group_size={self.group_size}"
+                    )
 
     def __init__(
         self,
@@ -132,7 +319,13 @@ class TorchFTManager(Configurable):
             raise ImportError("torchft is not installed. Please install it.")
 
         process_group_timeout = timedelta(milliseconds=config.process_group_timeout_ms)
-        if config.process_group == "gloo":
+        if config.native_process_group is not None:
+            pg = config.native_process_group.build(
+                replica_id=config.replica_id,
+                group_size=config.group_size,
+                timeout=process_group_timeout,
+            ).pg
+        elif config.process_group == "gloo":
             pg = torchft.ProcessGroupGloo(timeout=process_group_timeout)
         elif config.process_group == "nccl":
             pg = torchft.ProcessGroupNCCL(timeout=process_group_timeout)
