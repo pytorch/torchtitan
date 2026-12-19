@@ -1140,6 +1140,13 @@ class TestLossParallelCrossEntropy(DTensorTestBase):
                         torch.randperm(vocab_size, generator=generator)[: t % 4 + 1]
                         for t in range(num_tokens)
                     ]
+                    # One confident label and its runner-up on opposite shards.
+                    # Adding back 32 rounds away the fp32 logprob. At a gap
+                    # of 7 the label probability rounds to 1 in bf16.
+                    kept_rows[1] = torch.tensor([vocab_size - 1, 0])
+                    temperature[1] = 1.0
+                    global_logits[1, -1] = 32.0
+                    global_logits[1, 0] = 18.0 if dtype == torch.float32 else 25.0
                     labels = torch.stack([row[0] for row in kept_rows])
                     kept_token_ids = torch.zeros(num_tokens, width, dtype=torch.long)
                     kept_mask = torch.zeros(num_tokens, width, dtype=torch.bool)
@@ -1161,7 +1168,10 @@ class TestLossParallelCrossEntropy(DTensorTestBase):
                             )
                             continue
                         scaled = reference_logits[t, row.to(self.device_type)].float()
-                        logprobs = torch.log_softmax(scaled / temperature[t], dim=-1)
+                        # Use an independent fp64 reference for the small target gradient.
+                        logprobs = torch.log_softmax(
+                            scaled.double() / temperature[t], dim=-1
+                        ).float()
                         reference_label.append(logprobs[0])
                         reference_kept.append(logprobs)
                     reference_label = torch.stack(reference_label)
@@ -1169,6 +1179,8 @@ class TestLossParallelCrossEntropy(DTensorTestBase):
                     kept_weights = torch.randn(
                         len(reference_kept_flat), generator=generator
                     ).to(self.device_type)
+                    # Leave this row with just the sampled logprob's gradient.
+                    kept_weights[1:3] = 0
                     (
                         reference_label.sum()
                         + (reference_kept_flat * kept_weights).sum()
@@ -1255,6 +1267,11 @@ class TestLossParallelCrossEntropy(DTensorTestBase):
                     torch.testing.assert_close(
                         local_logits.grad, expected_grad, **tolerance
                     )
+                    if dp_rank == 0:
+                        # The absolute tolerance above would accept zero.
+                        torch.testing.assert_close(
+                            local_logits.grad[1], expected_grad[1], rtol=0.01, atol=0
+                        )
 
 
 class _FakeDecoder(nn.Module):

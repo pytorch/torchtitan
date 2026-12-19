@@ -641,10 +641,11 @@ def compute_topk_logprobs(
     their sampled tokens and logprobs. Those equal the trainer's bitwise, so the top-k
     logprobs match bitwise as well.
     """
+    # Masked rows gather a placeholder label. The caller drops those rows.
+    token_ids = torch.cat([labels.clamp_min(0).unsqueeze(-1), token_ids], dim=-1)
     scaled = _gather_scaled_logits(
         logits,
         token_ids,
-        labels=labels,
         vocab_parallel_group=vocab_parallel_group,
         global_vocab_size=global_vocab_size,
         temperature=temperature,
@@ -656,21 +657,17 @@ def _gather_scaled_logits(
     logits: torch.Tensor,
     token_ids: torch.Tensor,
     *,
-    labels: torch.Tensor,
     vocab_parallel_group: dist.ProcessGroup | None,
     global_vocab_size: int | None,
     temperature: torch.Tensor,
 ) -> torch.Tensor:
-    """``[T, 1 + k]`` fp32 ``logits / temperature`` of each label (column 0) and its
-    ``token_ids[T, k]``, gathered from a vocab shard under TP (`_VocabParallelGather`)."""
+    """Gather ``token_ids[T, k]`` logits across TP and scale by temperature in fp32."""
     if vocab_parallel_group is not None and global_vocab_size is None:
         raise ValueError(
             "global_vocab_size is required to gather logits from a vocab shard"
         )
 
-    # Ignored labels (loss-masked positions) gather a placeholder column; callers mask
-    # those rows.
-    token_ids = torch.cat([labels.clamp_min(0).unsqueeze(-1), token_ids], dim=-1).long()
+    token_ids = token_ids.long()
     if vocab_parallel_group is not None:
         gathered = _VocabParallelGather.apply(
             logits, token_ids, vocab_parallel_group, global_vocab_size
@@ -694,8 +691,8 @@ def compute_kept_set_logprobs(
     """Logprobs renormalized over each token's kept set S, the tokens top-k/top-p let the
     generator sample from: ``log p_S(v) = logits_v / T - logsumexp_{u in S}(logits_u / T)``.
 
-    Gathers only the label's and the kept tokens' logits, as `compute_topk_logprobs` does (one
-    TP all-reduce under TP), so no ``[T, V]`` softmax is computed or saved for backward.
+    Gathers only the kept logits, with one all-reduce under TP. No ``[T, V]`` softmax is
+    computed or saved for backward.
 
     Args:
         logits: [T, V] logits (a vocab shard under TP).
@@ -721,18 +718,23 @@ def compute_kept_set_logprobs(
     scaled = _gather_scaled_logits(
         logits,
         kept_token_ids,
-        labels=labels,
         vocab_parallel_group=vocab_parallel_group,
         global_vocab_size=global_vocab_size,
         temperature=temperature,
     )
-    # A row without kept tokens normalizes over its placeholders: logsumexp([-inf, ...]) = -inf
-    # would make its label logprob +inf, and a loss that multiplies by its mask NaN.
+    # Empty rows use finite placeholders so their backward stays finite.
     has_kept = kept_mask.any(-1, keepdim=True)
-    kept_scaled = torch.where(kept_mask | ~has_kept, scaled[:, 1:], -torch.inf)
-    log_normalizer = torch.logsumexp(kept_scaled, dim=-1, keepdim=True)
-    kept_logprobs = torch.where(kept_mask, kept_scaled - log_normalizer, -torch.inf)
-    return (scaled[:, :1] - log_normalizer).squeeze(-1), kept_logprobs
+    kept = torch.where(kept_mask | ~has_kept, scaled, -torch.inf)
+    # Restrict fp64 to the small kept set. In fp32 a confident label can
+    # round to probability 1, losing its logprob and gradient.
+    kept = kept.double()
+    logprobs = kept - kept.logsumexp(-1, keepdim=True)
+
+    # The label occurs once in each scored row. Read that slot so the
+    # gradients combine before the cast back to the logits dtype.
+    is_label = kept_mask & (kept_token_ids == labels.unsqueeze(-1))
+    sampled = torch.where(is_label, logprobs, 0.0).sum(-1)
+    return sampled.float(), torch.where(kept_mask, logprobs.float(), -torch.inf)
 
 
 class _VocabParallelGather(torch.autograd.Function):
