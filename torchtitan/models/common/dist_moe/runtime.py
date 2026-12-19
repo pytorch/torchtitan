@@ -377,7 +377,7 @@ class DistMoeRuntime(Configurable):
             device=device,
         )
         logger.info(
-            "Dist-MoE runtime initialized: ep_size=%d num_layers=%d "
+            "Dist-MoE runtime initialized: ep_size=%d num_local_moe_layers=%d "
             "pp_activation_slot_policy=%s config=%s",
             ep_pg.size(),
             len(self._modules),
