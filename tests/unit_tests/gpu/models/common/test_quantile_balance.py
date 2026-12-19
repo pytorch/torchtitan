@@ -149,7 +149,7 @@ class TestQuantileBalancingDistributed(DTensorTestBase):
                     padding_mask_T,
                     token_id_placement(),
                 )
-                topk_scores_TK, topk_expert_ids_TK, routing_map_TE = router(
+                topk_scores_TK, topk_expert_ids_TK = router(
                     input_TD,
                     moe.expert_bias_E,
                     padding_mask_T=padding_mask_T,

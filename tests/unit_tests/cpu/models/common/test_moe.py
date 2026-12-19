@@ -41,7 +41,6 @@ from torchtitan.models.common.moe import (
     sharding as moe_sharding,
     TokenChoiceTopKRouter,
 )
-from torchtitan.models.common.moe.moe import MicrobatchWiseLoadBalanceLoss
 from torchtitan.models.common.moe.token_dispatcher import count_tokens_per_expert
 from torchtitan.models.common.nn_modules import RMSNorm
 from torchtitan.models.kimi_k3.moe import KimiLatentMoE
@@ -87,7 +86,6 @@ def _forward_with_routed_mask(
         router=lambda x, bias, padding_mask_T=None, **kwargs: (
             torch.zeros(x.shape[0], 2),
             torch.zeros(x.shape[0], 2, dtype=torch.int64),
-            torch.zeros(x.shape[0], 4, dtype=torch.bool),
         ),
         expert_bias_E=None,
         routed_experts=experts,
@@ -186,7 +184,7 @@ class TestMoE(unittest.TestCase):
             top_k=2,
         ).build()
 
-        _, topk_expert_ids_TK, _ = router(torch.randn(4, 4))
+        _, topk_expert_ids_TK = router(torch.randn(4, 4))
 
         torch.testing.assert_close(
             topk_expert_ids_TK,
@@ -277,7 +275,6 @@ class TestMoE(unittest.TestCase):
                 (
                     actual_topk_scores_TK,
                     actual_topk_expert_ids_TK,
-                    _,
                 ) = router(x_TD, expert_bias_E=expert_bias_E)
                 actual_scores_TE = torch.zeros_like(x_TD).scatter(
                     dim=-1,
@@ -324,7 +321,6 @@ class TestMoE(unittest.TestCase):
                 (
                     actual_topk_scores_TK,
                     actual_topk_expert_ids_TK,
-                    _,
                 ) = router(x_TD)
                 actual_scores_TE = torch.zeros_like(expected_scores_TE).scatter(
                     dim=-1,
@@ -434,18 +430,20 @@ class TestMoE(unittest.TestCase):
         router.train()
 
         padding_mask_T = torch.tensor([False, False, True, True])
-        _, _, routing_map_TE = router(
+        _, topk_expert_ids_TK = router(
             torch.randn(4, 4),
             padding_mask_T=padding_mask_T,
             aux_loss_denominator=torch.tensor(2),
         )
 
-        self.assertTrue(routing_map_TE[padding_mask_T].any())
+        expected_map_TE = torch.zeros((4, 2), dtype=torch.bool).scatter_(
+            -1, topk_expert_ids_TK, True
+        )
         self.assertIsNotNone(aux_loss.routing_map_TE)
         self.assertFalse(aux_loss.routing_map_TE[padding_mask_T].any())
         torch.testing.assert_close(
             aux_loss.routing_map_TE[~padding_mask_T],
-            routing_map_TE[~padding_mask_T],
+            expected_map_TE[~padding_mask_T],
         )
         torch.testing.assert_close(
             router.tokens_per_expert_E,
@@ -722,70 +720,6 @@ class TestMoE(unittest.TestCase):
                 grouped_linear.sharding_config.state_shardings["weight"],
                 dense_param_placement(tp=spmd.R),
             )
-
-    def test_router_skips_routing_map_in_eval_when_not_requested(self):
-        router = TokenChoiceTopKRouter.Config(
-            gate=HiMidLoLinear.Config(in_features=8, out_features=16, bias=False),
-            num_experts=16,
-            top_k=4,
-            score_func=Softmax.Config(dim=-1),
-            route_norm=True,
-        ).build()
-        x_TD = torch.randn(5, 8)
-        padding_mask_T = torch.tensor([False, True, False, False, True])
-
-        router.eval()
-        for mask in (None, padding_mask_T):
-            scores_full, ids_full, routing_map_full = router(
-                x_TD, padding_mask_T=mask, return_routing_map=True
-            )
-            scores_skip, ids_skip, routing_map_skip = router(
-                x_TD, padding_mask_T=mask, return_routing_map=False
-            )
-            self.assertIsNotNone(routing_map_full)
-            self.assertIsNone(routing_map_skip)
-            self.assertTrue(torch.equal(scores_skip, scores_full))
-            self.assertTrue(torch.equal(ids_skip, ids_full))
-
-        # Training without aux_loss skips routing_map_TE and counts via scatter_add_.
-        router.train()
-        router.tokens_per_expert_E.zero_()
-        _, _, routing_map_skip_train = router(
-            x_TD, padding_mask_T=padding_mask_T, return_routing_map=False
-        )
-        self.assertIsNone(routing_map_skip_train)
-        counts_from_ids = router.tokens_per_expert_E.clone()
-
-        router.tokens_per_expert_E.zero_()
-        _, _, routing_map_full_train = router(
-            x_TD, padding_mask_T=padding_mask_T, return_routing_map=True
-        )
-        self.assertIsNotNone(routing_map_full_train)
-        self.assertTrue(torch.equal(counts_from_ids, router.tokens_per_expert_E))
-        self.assertEqual(int(counts_from_ids.sum().item()), 3 * 4)
-
-    def test_router_builds_routing_map_in_training_with_aux_loss(self):
-        """aux_loss builds routing_map_TE even when return_routing_map=False."""
-        router = TokenChoiceTopKRouter.Config(
-            gate=HiMidLoLinear.Config(in_features=8, out_features=16, bias=False),
-            num_experts=16,
-            top_k=4,
-            score_func=Softmax.Config(dim=-1),
-            route_norm=True,
-            aux_loss=MicrobatchWiseLoadBalanceLoss.Config(coeff=0.01),
-        ).build()
-        x_TD = torch.randn(5, 8, requires_grad=True)
-        router.train()
-        scores_TK, _, routing_map_TE = router(
-            x_TD,
-            aux_loss_denominator=torch.tensor(5.0),
-            return_routing_map=False,
-        )
-        self.assertIsNotNone(routing_map_TE)
-        self.assertEqual(int(router.tokens_per_expert_E.sum().item()), 5 * 4)
-        self.assertGreater(float(router.aux_loss.instance_acc.item()), 0.0)
-        scores_TK.sum().backward()
-        self.assertIsNotNone(x_TD.grad)
 
 
 if __name__ == "__main__":

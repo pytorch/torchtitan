@@ -285,23 +285,17 @@ class TokenChoiceTopKRouter(Module):
         *,
         padding_mask_T: torch.Tensor | None = None,
         aux_loss_denominator: torch.Tensor | None = None,
-        return_routing_map: bool = True,
         **router_kwargs,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         """
         Args:
             x_TD: Input ``(T, D)``.
             expert_bias_E: Optional load-balancing bias ``(E,)``.
             padding_mask_T: Boolean ``(T,)`` mask that is true for padding.
-            return_routing_map: If False, skips building the ``(T, E)`` one-hot
-                map unless training with ``aux_loss`` (load-balance counters
-                use sync-free ``scatter_add_`` on ``topk_expert_ids_TK``).
 
         Returns:
             topk_scores_TK: Routing scores ``(T, K)``.
             topk_expert_ids_TK: Expert indices ``(T, K)``.
-            routing_map_TE: One-hot boolean routing map ``(T, E)``, or ``None``
-                when ``not return_routing_map`` and no ``aux_loss`` needs it.
         """
         # HiMidLoLinear returns FP32, so configured scoring runs in FP32.
         gate_TE = self.gate(x_TD)
@@ -345,8 +339,8 @@ class TokenChoiceTopKRouter(Module):
         topk_scores_TK = topk_scores_TK * self.route_scale
 
         if self.training and not remat.is_recomputing():
-            # scatter_add_ produces an unannotated local (E,) count tensor;
-            # skip SPMD typechecking when accumulating into Partial tokens_per_expert_E.
+            # TODO: annotate scatter_add_ output placement instead of bypassing
+            # SPMD typechecking when updating Partial tokens_per_expert_E.
             with torch.no_grad(), spmd.no_typecheck():
                 counts_E = count_tokens_per_expert(
                     topk_expert_ids_TK,
@@ -355,21 +349,17 @@ class TokenChoiceTopKRouter(Module):
                 )
                 self.tokens_per_expert_E.add_(counts_E)
 
-        needs_map = return_routing_map or (self.training and self.aux_loss is not None)
-        if not needs_map:
-            return topk_scores_TK, topk_expert_ids_TK, None
-
-        # Build a one-hot boolean routing map (T, E) when requested or needed by
-        # aux_loss. scatter_ writes along the replicated expert dim and needs no
-        # redistribution under TP/SP; aux-loss grad injects via AuxLoss.inject.
-        routing_map_TE = torch.zeros_like(scores_TE, dtype=torch.bool).scatter_(
-            -1,
-            topk_expert_ids_TK,
-            True,
-        )
         if self.training and self.aux_loss is not None:
             if aux_loss_denominator is None:
                 raise ValueError("An auxiliary-loss denominator is required.")
+            # Build a one-hot boolean routing map (T, E) only for aux_loss;
+            # scatter_ writes along the replicated expert dim and needs no
+            # redistribution under TP/SP.
+            routing_map_TE = torch.zeros_like(scores_TE, dtype=torch.bool).scatter_(
+                -1,
+                topk_expert_ids_TK,
+                True,
+            )
             masked_routing_map_TE = (
                 routing_map_TE
                 if padding_mask_T is None
@@ -382,11 +372,7 @@ class TokenChoiceTopKRouter(Module):
                 padding_mask_T=padding_mask_T,
                 denominator=aux_loss_denominator,
             )
-        return (
-            topk_scores_TK,
-            topk_expert_ids_TK,
-            routing_map_TE,
-        )
+        return topk_scores_TK, topk_expert_ids_TK
 
 
 class RoundRobinTokenChoiceTopKRouter(TokenChoiceTopKRouter):
@@ -861,13 +847,11 @@ class MoE(FeedForward):
             routed_padding_mask_T,
         ) = self._maybe_shard_routed_branch_inputs_across_tp(x_TD, padding_mask_T)
 
-        # Dispatchers count tokens per expert from topk_expert_ids_TK directly.
-        topk_scores_TK, topk_expert_ids_TK, _ = self.router(
+        topk_scores_TK, topk_expert_ids_TK = self.router(
             routed_x_TD,
             self.expert_bias_E,
             padding_mask_T=routed_padding_mask_T,
             aux_loss_denominator=aux_loss_denominator,
-            return_routing_map=False,
             **router_kwargs,
         )
 

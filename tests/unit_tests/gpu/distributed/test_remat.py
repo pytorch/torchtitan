@@ -1047,8 +1047,8 @@ class TestRematRegions(unittest.TestCase):
         ).build()
 
         def forward(x_TD: torch.Tensor) -> torch.Tensor:
-            topk_scores_TK, _, routing_map_TE = router(x_TD)
-            return topk_scores_TK.sum() + routing_map_TE.sum()
+            topk_scores_TK, _ = router(x_TD)
+            return topk_scores_TK.sum()
 
         with patch.object(
             router,
@@ -1076,7 +1076,7 @@ class TestRematRegions(unittest.TestCase):
         expert_bias_E = torch.zeros(4)
 
         def forward(x_TD: torch.Tensor) -> torch.Tensor:
-            topk_scores_TK, _, _ = router(x_TD, expert_bias_E)
+            topk_scores_TK, _ = router(x_TD, expert_bias_E)
             return topk_scores_TK.sum()
 
         checkpointed_forward = remat.checkpoint(
@@ -1102,7 +1102,7 @@ class TestRematRegions(unittest.TestCase):
         router.train()
 
         def forward(x_TD: torch.Tensor) -> torch.Tensor:
-            topk_scores_TK, _, _ = router(x_TD)
+            topk_scores_TK, _ = router(x_TD)
             return topk_scores_TK.sum()
 
         checkpointed_forward = remat.checkpoint(

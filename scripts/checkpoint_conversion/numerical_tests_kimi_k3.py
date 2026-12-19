@@ -364,25 +364,20 @@ def _force_hf_routing(model, expert_indices, device) -> None:
         if not isinstance(moe, KimiLatentMoE):
             continue
         ids = expert_indices[int(layer_idx)].to(device)
-        router, original = moe.router, moe.router.forward
+        router = moe.router
 
         def forced_forward(
             x_TD,
             expert_bias_E=None,
             _router=router,
-            _original=original,
             _ids=ids,
         ):
-            _, _, scores_TE = _original(x_TD, expert_bias_E)
+            del expert_bias_E
+            scores_TE = _router.score_func(_router.gate(x_TD))
             weights = scores_TE.gather(dim=-1, index=_ids)
             if _router.route_norm:
                 weights = weights / (weights.sum(dim=-1, keepdim=True) + 1e-20)
-            routing_map_TE = torch.zeros_like(scores_TE, dtype=torch.bool).scatter_(
-                -1,
-                _ids,
-                True,
-            )
-            return weights * _router.route_scale, _ids, routing_map_TE
+            return weights * _router.route_scale, _ids
 
         router.forward = forced_forward
 

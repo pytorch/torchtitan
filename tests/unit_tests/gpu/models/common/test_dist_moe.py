@@ -451,7 +451,7 @@ class TestDistMoeNumerics(DTensorTestBase):
                 activation_fn=FusedSwiGLU.Config(),
             )
             with torch.no_grad(), set_current_spmd_mesh(mesh):
-                return stock(x_TD, routing[0], routing[1])
+                return stock(x_TD, *routing)
 
         error = _relative_error(eager_TD, stock_out(w13_E2FD, w2_EDF))
         assert error < _MXFP8_REL_TOL, error
