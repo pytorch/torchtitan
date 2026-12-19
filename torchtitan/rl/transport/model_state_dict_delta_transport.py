@@ -681,7 +681,7 @@ class ModelStateDictDeltaTransport(ModelStateDictTransport):
         *,
         stream: torch.Stream | None = None,
     ) -> int:
-        """Stage full snapshot or delta records; return bytes generators read."""
+        """Stage full snapshot or delta records; return the bytes this rank staged."""
         delta = self._trainer_delta
         assert delta is not None
         if not delta.has_baseline:

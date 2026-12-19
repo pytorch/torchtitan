@@ -1647,6 +1647,8 @@ class Controller(Configurable):
                             "timing/weight_sync/generator_pull_model_state_dict",
                             m.NoReduce(pull_s),
                         ),
+                        # Sums trainer ranks' staged/put bytes (counts HSDP replicas
+                        # once each; excludes generator reads and delta headers).
                         m.Metric(
                             "transport/weight_sync/push_bytes",
                             m.Sum(push_bytes),

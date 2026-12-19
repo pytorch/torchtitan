@@ -521,14 +521,13 @@ class Trainer(Configurable):
                     preserve_dtype_keys=preserve_dtype_keys,
                 )
             )
-        # Matches ts.put_state_dict's cast rule (float tensors outside preserve_dtype).
+        # TODO: ask TorchStore's put_state_dict to return the bytes it put so this
+        # does not mirror TorchStore's transfer_dtype cast rule.
         return sum(
             local_tensor(tensor).numel()
             * (
                 self._transfer_dtype.itemsize
-                if self._transfer_dtype is not None
-                and key not in preserve_dtype_keys
-                and tensor.is_floating_point()
+                if self._transfer_dtype is not None and key not in preserve_dtype_keys
                 else tensor.element_size()
             )
             for key, tensor in model_state_dict.items()
