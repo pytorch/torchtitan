@@ -12,7 +12,7 @@ native render is byte-identical to what the checkpoint's own ``chat_template.jin
 produces, so a template change upstream fails here first.
 
 Needs a Muse Glimmer tokenizer; point ``MUSE_GLIMMER_TOKENIZER`` at a local checkpoint
-directory or leave it unset to pull the public one from the Hub.
+directory. The tests skip when it is unset.
 
   pytest tests/unit_tests/cpu/models/muse_glimmer/test_muse_glimmer_renderer.py -v
 """
@@ -22,6 +22,7 @@ from __future__ import annotations
 import os
 
 import pytest
+import transformers
 from pydantic import ValidationError
 from renderers import CustomRendererConfig
 
@@ -36,7 +37,6 @@ from torchtitan.models.muse_glimmer.renderer import (
     START_ID,
 )
 
-DEFAULT_TOKENIZER = "meta-models/Muse-Glimmer-30B"
 MUSE_GLIMMER_RENDERER_PATH = (
     "torchtitan.models.muse_glimmer.renderer.MuseGlimmerRenderer"
 )
@@ -218,16 +218,16 @@ CONFIGS = [
 
 
 @pytest.fixture(scope="module")
-def tokenizer():
-    transformers = pytest.importorskip("transformers")
-    path = os.environ.get("MUSE_GLIMMER_TOKENIZER", DEFAULT_TOKENIZER)
-    try:
-        tok = transformers.AutoTokenizer.from_pretrained(path)
-    except Exception as exc:  # offline, or no access to the Hub
-        pytest.skip(f"Muse Glimmer tokenizer unavailable at {path!r}: {exc}")
-    if not tok.chat_template:
-        pytest.skip(f"tokenizer at {path!r} ships no chat template to compare against")
-    return tok
+def tokenizer_path():
+    path = os.environ.get("MUSE_GLIMMER_TOKENIZER")
+    if path is None:
+        pytest.skip("MUSE_GLIMMER_TOKENIZER is not set")
+    return path
+
+
+@pytest.fixture(scope="module")
+def tokenizer(tokenizer_path):
+    return transformers.AutoTokenizer.from_pretrained(tokenizer_path)
 
 
 def _renderer(tokenizer, **overrides):
@@ -255,15 +255,12 @@ def test_config_is_immutable():
         setattr(config, field_name, False)
 
 
-def test_config_build_matches_hf_tokenizer_path(tokenizer):
-    path = os.environ.get("MUSE_GLIMMER_TOKENIZER", DEFAULT_TOKENIZER)
-    if not os.path.isdir(path):
-        pytest.skip("HuggingFaceTokenizer needs a local tokenizer directory")
+def test_config_build_matches_hf_tokenizer_path(tokenizer_path, tokenizer):
     titan = from_renderers(
         CustomRendererConfig(
             import_path=MUSE_GLIMMER_RENDERER_PATH, reasoning_strength="low"
         )
-    ).build(tokenizer=HuggingFaceTokenizer(tokenizer_path=path))
+    ).build(tokenizer=HuggingFaceTokenizer(tokenizer_path=tokenizer_path))
     assert isinstance(titan, MuseGlimmerRenderer)
     assert titan._config == MuseGlimmerRendererConfig(reasoning_strength="low")
     hf = _renderer(tokenizer, reasoning_strength="low")
