@@ -157,9 +157,6 @@ class RoutedExperts(Module):
         # TODO(acisseJZhong): skip padding rows' dispatch, expert compute and
         # combine in the stock token dispatchers too, as Dist-MoE does.
         del padding_mask_T
-        if self.needs_routing_map and routing_map_TE is None:
-            dispatcher_name = type(self.token_dispatcher).__name__
-            raise ValueError(f"{dispatcher_name} requires routing_map_TE, got None")
         (
             routed_input_RD,
             num_global_tokens_per_local_expert_e,

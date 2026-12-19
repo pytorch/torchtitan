@@ -776,23 +776,6 @@ class TestMoE(unittest.TestCase):
         self.assertIsNotNone(moe.routed_experts.routing_map_TE)
         self.assertTrue(torch.equal(out_skip, out_full))
 
-    def test_local_routed_experts_rejects_missing_routing_map(self):
-        routed = make_routed_experts_config(
-            dim=4,
-            hidden_dim=8,
-            num_experts=2,
-            top_k=1,
-            param_init={},
-            enable_ep=False,
-        ).build()
-        with self.assertRaisesRegex(ValueError, "routing_map_TE"):
-            routed(
-                torch.randn(2, 4),
-                torch.ones(2, 1),
-                torch.zeros(2, 1, dtype=torch.int64),
-                routing_map_TE=None,
-            )
-
 
 if __name__ == "__main__":
     unittest.main()
