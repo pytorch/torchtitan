@@ -12,6 +12,8 @@ from torch import Tensor
 from torch.distributed.tensor import DTensor
 from torch.optim import Optimizer
 
+from torchtitan.distributed.offloading import local_numa_memory_policy
+
 from torchtitan.distributed.utils import as_dtensor_like, get_local_tensor
 
 # Rounding that wastes less pinned memory than this is accepted, e.g. for small
@@ -60,8 +62,13 @@ def _cuda_pinned_host_zeros_like(
     Returns the memory as a CUDA tensor and as the CPU tensor it aliases.
     ``local`` must not be empty.
     """
-    # The pages land on the NUMA node this process is bound to.
-    host = torch.zeros(local.shape, dtype=dtype, pin_memory=True)
+    # Pin pages to the local NUMA node even when checkpoint page cache fills it.
+    # Pass the power-of-two rounded size so the OOM guard accounts for default
+    # caching host allocator rounding.
+    nbytes = local.numel() * dtype.itemsize
+    rounded_nbytes = 1 << max(nbytes - 1, 0).bit_length()
+    with local_numa_memory_policy(rounded_nbytes, local.device.index):
+        host = torch.zeros(local.shape, dtype=dtype, pin_memory=True)
     # The CUDA Array Interface normally describes device memory. Pinned host
     # memory is also addressable by CUDA kernels (unified addressing), so the
     # tensor gets an explicit device.
