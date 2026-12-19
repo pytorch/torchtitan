@@ -1296,13 +1296,15 @@ def _scored_group(group_id: int, rewards: list[float | None]) -> RolloutGroup:
     [
         (1, [[1.0], [0.0]], 0.5, None),
         (2, [[1.0, 0.0], [0.0, 0.0]], 0.25, 0.5),
-        # Unscored rollouts (reward None) are skipped; the prompt with none scored is left out.
-        (2, [[None, 1.0], [None, None]], 1.0, 1.0),
+        # Unscored rollouts (reward None) are skipped from _mean; a prompt with none scored counts as 0.0 in best_of_n.
+        (2, [[None, 1.0], [None, None]], 1.0, 0.5),
+        # A prompt whose rollout group raises counts as 0.0 in best_of_n.
+        (4, [[1.0, 0.0, 0.0, 0.0], RuntimeError("boom")], 0.25, 0.5),
     ],
 )
 def test_validate_rolls_out_each_prompt_n_times(
     num_samples_per_prompt: int,
-    rewards: list[list[float | None]],
+    rewards: list[list[float | None] | BaseException],
     expected_mean: float,
     expected_best_of: float | None,
 ) -> None:
@@ -1326,8 +1328,8 @@ def test_validate_rolls_out_each_prompt_n_times(
     controller.rollout_recorder = SimpleNamespace(record=lambda **kwargs: None)
     run_group_rollouts = AsyncMock(
         side_effect=[
-            _scored_group(-(i + 1), group_rewards)
-            for i, group_rewards in enumerate(rewards)
+            item if isinstance(item, BaseException) else _scored_group(-(i + 1), item)
+            for i, item in enumerate(rewards)
         ]
     )
     controller._rollouter = SimpleNamespace(
