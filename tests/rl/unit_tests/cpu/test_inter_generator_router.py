@@ -450,41 +450,33 @@ def test_pull_logs_a_failure_while_a_slow_generator_still_loads(caplog):
         asyncio.run(_run())
 
 
-def test_sync_log_step_flushes_load_spread_pin_hit_rate_and_loop_lag():
+def test_flush_metrics_reports_load_reservations_and_pin_hit_rate():
     from torchtitan.rl.observability import metrics as m
 
-    async def _run():
-        actors = [_Actor("gen0"), _Actor("gen1")]
-        router = _router(
-            actors, strategy=StickySessionRoutingStrategy.Config(repin_load_ratio=None)
-        )
-        await router.start_engine_loop()
+    actors = [_Actor("gen0"), _Actor("gen1")]
+    router = _router(
+        actors, strategy=StickySessionRoutingStrategy.Config(repin_load_ratio=2.0)
+    )
 
-        # First session call misses (pins s0 -> gen0); next two hit s0.
-        # A sessionless call goes to gen1 and does not affect session_pin_hit_rate.
-        router.reserve("r0", routing_session_id="s0")
-        router.reserve("r1", routing_session_id="s0")
-        router.reserve("r2", routing_session_id="s0")
-        router.reserve("r3", routing_session_id=None)
+    # First call for s0 has no existing pin (excluded from pin_hit_rate).
+    # r1 hits s0 on gen0 (load 2 vs 0); r2 repins s0 to gen1 (ratio 2/0 >= 2.0).
+    router.reserve("r0", routing_session_id="s0")
+    router.reserve("r1", routing_session_id="s0")
+    router.reserve("r2", routing_session_id="s0")
+    router.reserve("r3", routing_session_id=None)
 
-        step_metrics = await router.sync_log_step(1)
-        reduced = m.MetricsProcessor._aggregate_metrics(step_metrics)
-        assert reduced["router/reserved_load/min"] == 1.0
-        assert reduced["router/reserved_load/max"] == 3.0
-        assert reduced["router/reserved_load_spread"] == 2.0
-        assert reduced["router/reserves/sum"] == 4.0
-        assert reduced["router/session_pin_hit_rate"] == pytest.approx(2.0 / 3.0)
-        assert "router/event_loop_lag_ms/max" in reduced
+    reduced = m.MetricsProcessor._aggregate_metrics(router.flush_metrics())
+    assert reduced["router/reserved_load/min"] == 2.0
+    assert reduced["router/reserved_load/max"] == 2.0
+    assert reduced["router/reservations/sum"] == 4.0
+    # Two reservations had an existing pin: r1 hit gen0, r2 repinned to gen1 -> 0.5.
+    assert reduced["router/session_pin_hit_rate"] == pytest.approx(0.5)
 
-        # Second sync with no new reserves resets counters and omits pin_hit_rate.
-        router.release_reservation("r0")
-        step2_metrics = await router.sync_log_step(2)
-        reduced2 = m.MetricsProcessor._aggregate_metrics(step2_metrics)
-        assert reduced2["router/reserved_load/max"] == 2.0
-        assert reduced2["router/reserves/sum"] == 0.0
-        assert "router/session_pin_hit_rate" not in reduced2
-
-        await router.close_generators()
-        assert router._event_loop_lag is None
-
-    asyncio.run(_run())
+    # Second flush with only a new unpinned session omits session_pin_hit_rate.
+    router.release_reservation("r0")
+    router.reserve("r4", routing_session_id="s1")
+    reduced2 = m.MetricsProcessor._aggregate_metrics(router.flush_metrics())
+    assert reduced2["router/reserved_load/min"] == 2.0
+    assert reduced2["router/reserved_load/max"] == 2.0
+    assert reduced2["router/reservations/sum"] == 1.0
+    assert "router/session_pin_hit_rate" not in reduced2

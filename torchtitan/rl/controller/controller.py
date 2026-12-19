@@ -1483,9 +1483,7 @@ class Controller(Configurable):
             sl.set_step(step)  # propagate the step counter to the actors
             with sl.log_trace_span("sync_log_step"):
                 await self.trainer.all_ranks.sync_log_step.call(step)
-                router_metrics = await self.generator_router.sync_log_step.call_one(
-                    step
-                )
+                await self.generator_router.sync_log_step.call_one(step)
                 # Not awaited: it would wait behind an in-flight add_group.
                 self.training_batch_builder.sync_log_step.broadcast(step)
                 await self._rollouter.sync_log_step(step)
@@ -1618,6 +1616,7 @@ class Controller(Configurable):
             # TODO(metrics): See if metrics are being computed at the right place. E.g. should we put all
             # rollout related metrics here, or move all of them to the rollouter.
             time_metrics = step_timer.flush()
+            router_metrics = await self.generator_router.flush_metrics.call_one()
             with sl.log_trace_span("metrics_log"):
                 self.metrics_processor.log(
                     step=step,

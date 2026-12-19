@@ -50,8 +50,12 @@ class _InterGeneratorRouterActorEndpoints:
         await super().wait_engine_loop()
 
     @concurrent_endpoint
-    async def sync_log_step(self, step: int) -> list[m.Metric]:
-        return await super().sync_log_step(step)
+    async def sync_log_step(self, step: int) -> None:
+        await super().sync_log_step(step)
+
+    @concurrent_endpoint
+    async def flush_metrics(self) -> list[m.Metric]:
+        return super().flush_metrics()
 
     @concurrent_endpoint
     async def release_session(self, routing_session_id: str) -> None:
