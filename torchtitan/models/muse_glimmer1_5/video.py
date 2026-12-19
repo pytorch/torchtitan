@@ -21,7 +21,7 @@
 import math
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Any, Literal
+from typing import Any, cast, Literal
 
 import torch
 
@@ -128,12 +128,16 @@ def render_video_placeholders(
             f"{len(timestamps)} timestamps cannot label {num_frame_pairs} frame pairs"
         )
     runs = [
+        # pyrefly: ignore [missing-attribute]
         f"Time: {time:.1f}s" + tokenizer.video_token * tokens_per_frame_pair
         for time in pair_times
     ]
     return (
+        # pyrefly: ignore [missing-attribute]
         tokenizer.video_start_token
+        # pyrefly: ignore [missing-attribute]
         + tokenizer.video_frame_separator_token.join(runs)
+        # pyrefly: ignore [missing-attribute]
         + tokenizer.video_end_token
     )
 
@@ -165,12 +169,13 @@ def process_video_text_sample(
         pool_size=config.video_resize.pool_size,
         tokenizer=tokenizer,
     )
-    tokens = tokenizer.encode(video_text + text + tokenizer.eos_token)
+    tokens = tokenizer.encode(video_text + text + cast(str, tokenizer.eos_token))
     if len(tokens) < 2:
         return None
     input_ids = torch.tensor(tokens[:-1])
     labels = torch.tensor(tokens[1:])
     # Targets up to and including <|vid_end|> are video, not caption.
+    # pyrefly: ignore [missing-attribute]
     video_end = tokens.index(tokenizer.video_end_id)
     labels[:video_end] = IGNORE_INDEX
     return {
