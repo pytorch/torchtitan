@@ -137,3 +137,126 @@ def test_norm_region_under_activation_checkpoint(region, norm_name, layer1_token
 
     for actual_tensor, expected_tensor in zip(actual, expected, strict=True):
         torch.testing.assert_close(actual_tensor, expected_tensor, atol=0, rtol=0)
+
+
+def test_norm_residual_norm_region_matches_eager():
+    from torchtitan.models.muse_spark.model import (
+        _fused_post_norm_residual,
+        _fused_post_norm_residual_next_norm,
+    )
+
+    torch.manual_seed(0)
+    block = build_model_config("debugmodel").layers[0].build().cuda()
+    block_fp32 = build_model_config("debugmodel").layers[0].build().cuda()
+    block_fp32.load_state_dict(block.state_dict())
+    for m in (
+        block.post_attention_norm,
+        block.ffn_norm,
+        block.post_ffn_norm,
+        block.attention_residual,
+        block.ffn_residual,
+    ):
+        m.to(torch.bfloat16)
+    dim = block.ffn_norm.normalized_shape[0]
+    stream_TD = torch.randn(64, dim, device="cuda", dtype=torch.float32)
+    branch_TD = torch.randn(64, dim, device="cuda", dtype=torch.bfloat16)
+
+    def _run_case(blk, regions, fn, inputs_):
+        LocalCompileConfig(regions=regions).apply()
+        blk.zero_grad()
+        outs = _run(fn, inputs_)
+        p_grads = [p.grad.clone() for p in blk.parameters() if p.grad is not None]
+        return [*outs, *p_grads]
+
+    try:
+        cases = (
+            lambda b: (
+                lambda s, x: _fused_post_norm_residual_next_norm(
+                    s, x, b.post_attention_norm, b.attention_residual, b.ffn_norm
+                )
+            ),
+            lambda b: (
+                lambda s, x: _fused_post_norm_residual(
+                    s, x, b.post_ffn_norm, b.ffn_residual
+                )
+            ),
+        )
+        for make_fn in cases:
+            # FP32 oracle with output_dtype=None on pre-norms (matches test_attention_region_matches_eager).
+            orig_dtype = block_fp32.ffn_norm.output_dtype
+            block_fp32.ffn_norm.output_dtype = None
+            reference = _run_case(
+                block_fp32, [], make_fn(block_fp32), (stream_TD, branch_TD.float())
+            )
+            block_fp32.ffn_norm.output_dtype = orig_dtype
+            expected = _run_case(block, [], make_fn(block), (stream_TD, branch_TD))
+            actual = _run_case(
+                block,
+                ["muse_spark_norm_residual_norm"],
+                make_fn(block),
+                (stream_TD, branch_TD),
+            )
+            for a, e, ref in zip(actual, expected, reference, strict=True):
+                actual_err = (a.float() - ref).norm()
+                eager_err = (e.float() - ref).norm()
+                assert actual_err <= 1.05 * eager_err + 1e-5, (actual_err, eager_err)
+    finally:
+        LocalCompileConfig().apply()
+
+
+def test_norm_residual_norm_region_under_activation_checkpoint():
+    from torchtitan.models.muse_spark.model import _fused_post_norm_residual_next_norm
+
+    torch.manual_seed(0)
+    blocks = [
+        layer.build().cuda() for layer in build_model_config("debugmodel").layers[:2]
+    ]
+    assert (
+        blocks[0].post_attention_norm.gain_center
+        != blocks[1].post_attention_norm.gain_center
+    )
+    for b in blocks:
+        torch.nn.init.normal_(b.post_attention_norm.weight, std=0.1)
+        torch.nn.init.normal_(b.ffn_norm.weight, std=0.1)
+    dim = blocks[0].ffn_norm.normalized_shape[0]
+    stream_TD = torch.randn(64, dim, device="cuda", dtype=torch.float32)
+    branch_TD = torch.randn(64, dim, device="cuda", dtype=torch.bfloat16)
+
+    def two_layers(s, b):
+        s0, b0 = _fused_post_norm_residual_next_norm(
+            s,
+            b,
+            blocks[0].post_attention_norm,
+            blocks[0].attention_residual,
+            blocks[0].ffn_norm,
+        )
+        return _fused_post_norm_residual_next_norm(
+            s0,
+            b0,
+            blocks[1].post_attention_norm,
+            blocks[1].attention_residual,
+            blocks[1].ffn_norm,
+        )
+
+    def two_layers_checkpointed(s, b):
+        return torch.utils.checkpoint.checkpoint(two_layers, s, b, use_reentrant=False)
+
+    def run_fn(fn):
+        torch._dynamo.reset()
+        for b in blocks:
+            b.zero_grad()
+        outs = _run(fn, (stream_TD, branch_TD))
+        p_grads = [
+            p.grad.clone() for b in blocks for p in b.parameters() if p.grad is not None
+        ]
+        return [*outs, *p_grads]
+
+    try:
+        LocalCompileConfig(regions=["muse_spark_norm_residual_norm"]).apply()
+        expected = run_fn(two_layers)
+        actual = run_fn(two_layers_checkpointed)
+    finally:
+        LocalCompileConfig().apply()
+
+    for a, e in zip(actual, expected, strict=True):
+        torch.testing.assert_close(a, e, atol=0, rtol=0)
