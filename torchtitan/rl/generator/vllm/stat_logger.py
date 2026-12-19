@@ -424,10 +424,7 @@ class MetricsStatLogger(StatLoggerBase):
     ``generator/engine/*``.
     """
 
-    def __init__(
-        self, vllm_config: VllmConfig | None = None, engine_index: int = 0
-    ) -> None:
-        del vllm_config, engine_index
+    def __init__(self) -> None:
         self._lock = threading.Lock()
         self._totals = _EngineWindowTotals()
 

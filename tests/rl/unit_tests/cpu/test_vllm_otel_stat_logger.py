@@ -429,8 +429,8 @@ def test_record_disables_on_extract_failure(
 def test_metrics_stat_logger_accumulates_resets_and_merges_across_dp_ranks() -> None:
     """Two DP leaders record uneven steps; MetricsProcessor merges sums, weighted
     means, and maxima across ranks, and a subsequent empty flush returns []."""
-    rank0 = MetricsStatLogger(_vllm_config(dp_rank=0))
-    rank1 = MetricsStatLogger(_vllm_config(dp_rank=1))
+    rank0 = MetricsStatLogger()
+    rank1 = MetricsStatLogger()
 
     # Empty step is ignored; idle flush returns [].
     rank0.record(None, None)

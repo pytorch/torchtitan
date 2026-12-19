@@ -324,7 +324,7 @@ class VLLMEngine(GenerationEngine):
             generator_name=generator_name,
         )
         tp_degree = parallelism.tensor_parallel_degree
-        self._metrics_stat_logger: MetricsStatLogger | None = None
+        self._metrics_stat_loggers: list[MetricsStatLogger] = []
         stat_loggers = None
         if rank % tp_degree == 0:
             stat_loggers = self._build_stat_loggers(
@@ -504,12 +504,11 @@ class VLLMEngine(GenerationEngine):
 
     def _build_stat_loggers(self, context: StatLoggerContext) -> list:
         """Build vLLM stat logger factories: MetricsStatLogger plus optional OTel."""
-        metrics_logger = MetricsStatLogger()
-        self._metrics_stat_logger = metrics_logger
 
         def build_metrics_stat_logger(vllm_config, engine_index):
-            del vllm_config
-            assert engine_index == 0, f"expected single engine, got {engine_index}"
+            del vllm_config, engine_index
+            metrics_logger = MetricsStatLogger()
+            self._metrics_stat_loggers.append(metrics_logger)
             return metrics_logger
 
         factories = [build_metrics_stat_logger]
@@ -726,9 +725,11 @@ class VLLMEngine(GenerationEngine):
 
     def flush_metrics(self) -> list[m.Metric]:
         """Return and reset accumulated per-step vLLM metrics on DP leader ranks."""
-        if self._metrics_stat_logger is None:
-            return []
-        return self._metrics_stat_logger.flush_metrics()
+        return [
+            metric
+            for stat_logger in self._metrics_stat_loggers
+            for metric in stat_logger.flush_metrics()
+        ]
 
     def log_stats(self, step: int) -> None:
         if self._session_kv_holder is not None:
