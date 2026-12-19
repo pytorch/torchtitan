@@ -345,12 +345,6 @@ class DistMoeRuntime(Configurable):
             activation_slot_id_by_stage_and_microbatch = (
                 plan.activation_slot_id_by_stage_and_microbatch
             )
-            logger.info(
-                "Dist-MoE PP activation slots: policy=%s slots=%d depth=%d",
-                config.pp_activation_slot_policy,
-                max_live_activation_slots,
-                max_moe_layers_per_activation_slot,
-            )
 
         activation_slot_ids_S = torch.arange(
             max_live_activation_slots,
@@ -383,27 +377,16 @@ class DistMoeRuntime(Configurable):
             device=device,
         )
         logger.info(
-            "Dist-MoE runtime initialized: inference=%s layers=%d ep_size=%d "
-            "max_local_tokens=%d num_experts=%d top_k=%d activation_slots=%d "
-            "layers_per_slot=%d scratch_cap=%.2f activation_cap=%s "
-            "activation_slot_bytes=%s vmm_cap=%s block_scaled=%s "
-            "bf16_preset=%s activation=%s wgrad_dtype=%s",
-            self.config.inference,
-            len(self._modules),
+            "Dist-MoE runtime initialized: ep_size=%d num_layers=%d "
+            "pp_activation_slot_policy=%s config=%s",
             ep_pg.size(),
-            max_num_local_input_tokens,
-            context_config.num_experts,
-            context_config.top_k,
-            max_live_activation_slots,
-            max_moe_layers_per_activation_slot,
-            self.config.scratch_capacity_factor,
-            self.config.activation_slot_capacity_factor,
-            self.config.activation_slot_bytes,
-            self.config.vmm_capacity_factor,
-            context_config.block_scaled,
-            context_config.bf16_grouped_gemm_preset,
-            context_config.activation,
-            wgrad_dtype,
+            len(self._modules),
+            (
+                self.config.pp_activation_slot_policy
+                if parallelism_context.pp_enabled
+                else None
+            ),
+            context_config,
         )
         self.forward_context = _DistMoeForwardContext(
             self.context,
