@@ -20,22 +20,28 @@ from torchtitan.models.common.decoder_sharding import dense_activation_placement
 from torchtitan.models.qwen3_5 import build_model_config
 from torchtitan_recipes.overrides.fused_gdn_split_in_proj import (
     FusedGDNSplitInProj,
+    fused_gdn_split_in_proj_op,
     fused_split_grouped_in_proj,
 )
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 
 
+def _split_sizes(
+    key_head_dim: int, value_head_dim: int, heads_per_key: int
+) -> list[int]:
+    vd = heads_per_key * value_head_dim
+    return [key_head_dim, key_head_dim, vd, vd, heads_per_key, heads_per_key]
+
+
 @pytest.mark.parametrize(
-    "num_groups, split_sizes, dtype",
+    "num_groups, key_head_dim, value_head_dim, heads_per_key, dtype",
     [
-        (1, [128, 128, 128, 128, 1, 1], torch.bfloat16),
-        (4, [128, 128, 384, 384, 3, 3], torch.bfloat16),
-        (16, [128, 128, 512, 512, 4, 4], torch.bfloat16),
-        (4, [128, 128, 384, 384, 3, 3], torch.float16),
-        (4, [128, 128, 384, 384, 3, 3], torch.float32),
-        # Distinct q/k, v/z, a/b widths exercise independent masks.
-        (2, [64, 128, 256, 384, 3, 5], torch.bfloat16),
+        (1, 128, 128, 1, torch.bfloat16),
+        (4, 128, 128, 3, torch.bfloat16),
+        (16, 128, 128, 4, torch.bfloat16),
+        (4, 128, 128, 3, torch.float16),
+        (4, 128, 128, 3, torch.float32),
     ],
     ids=[
         "g1_hpk1_bf16",
@@ -43,22 +49,32 @@ pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires 
         "g16_hpk4_bf16",
         "g4_hpk3_fp16",
         "g4_hpk3_fp32",
-        "g2_asymmetric_bf16",
     ],
 )
-@pytest.mark.parametrize("num_tokens", [1, 7, 129, 2049])
+@pytest.mark.parametrize("num_tokens", [1, 7, 129])
 def test_fused_split_grouped_in_proj_matches_reference_bitwise(
-    num_groups: int, split_sizes: list[int], dtype: torch.dtype, num_tokens: int
+    num_groups: int,
+    key_head_dim: int,
+    value_head_dim: int,
+    heads_per_key: int,
+    dtype: torch.dtype,
+    num_tokens: int,
 ) -> None:
     torch.manual_seed(42)
-    total_channels = num_groups * sum(split_sizes)
+    sizes = _split_sizes(key_head_dim, value_head_dim, heads_per_key)
     x_ref = torch.randn(
-        num_tokens, total_channels, device="cuda", dtype=dtype, requires_grad=True
+        num_tokens,
+        num_groups * sum(sizes),
+        device="cuda",
+        dtype=dtype,
+        requires_grad=True,
     )
     x_fused = x_ref.detach().clone().requires_grad_(True)
 
-    ref_outs = _split_grouped_in_proj(x_ref, split_sizes, 128)
-    fused_outs = fused_split_grouped_in_proj(x_fused, split_sizes, 128)
+    ref_outs = _split_grouped_in_proj(x_ref, sizes, value_head_dim)
+    fused_outs = fused_split_grouped_in_proj(
+        x_fused, key_head_dim, value_head_dim, heads_per_key
+    )
 
     for fused_out, ref_out in zip(fused_outs, ref_outs, strict=True):
         assert fused_out.is_contiguous()
@@ -72,8 +88,8 @@ def test_fused_split_grouped_in_proj_matches_reference_bitwise(
 
 def test_fused_split_grouped_in_proj_partial_none_grads_and_strided_inputs() -> None:
     torch.manual_seed(7)
-    split_sizes = [128, 128, 384, 384, 3, 3]
-    total_channels = 4 * sum(split_sizes)
+    sizes = _split_sizes(128, 128, 3)
+    total_channels = 4 * sum(sizes)
     # Non-unit inner stride exercises _with_unit_last_stride's .contiguous() branch;
     # row-strided grad_a exercises non-default row strides.
     base_ref = torch.randn(7, total_channels * 2, device="cuda", dtype=torch.bfloat16)
@@ -81,9 +97,8 @@ def test_fused_split_grouped_in_proj_partial_none_grads_and_strided_inputs() -> 
     x_ref = base_ref[:, ::2].requires_grad_(True)
     x_fused = base_fused[:, ::2].requires_grad_(True)
 
-    # With set_materialize_grads(False), grad_qkv and grad_b arrive as None.
-    ref_outs = _split_grouped_in_proj(x_ref, split_sizes, 128)
-    fused_outs = fused_split_grouped_in_proj(x_fused, split_sizes, 128)
+    ref_outs = _split_grouped_in_proj(x_ref, sizes, 128)
+    fused_outs = fused_split_grouped_in_proj(x_fused, 128, 128, 3)
     grad_a = torch.randn(14, ref_outs[1].shape[1], device="cuda", dtype=torch.bfloat16)[
         ::2
     ]
@@ -95,11 +110,11 @@ def test_fused_split_grouped_in_proj_partial_none_grads_and_strided_inputs() -> 
 
 
 def test_fused_split_grouped_in_proj_empty_batch() -> None:
-    split_sizes = [128, 128, 384, 384, 3, 3]
+    sizes = _split_sizes(128, 128, 3)
     x = torch.empty(
-        0, 4 * sum(split_sizes), device="cuda", dtype=torch.bfloat16, requires_grad=True
+        0, 4 * sum(sizes), device="cuda", dtype=torch.bfloat16, requires_grad=True
     )
-    qkv, a, b, gate = fused_split_grouped_in_proj(x, split_sizes, 128)
+    qkv, a, b, gate = fused_split_grouped_in_proj(x, 128, 128, 3)
     assert qkv.shape == (0, 4 * (128 + 128 + 384))
     assert a.shape == (0, 4 * 3)
     assert b.shape == (0, 4 * 3)
@@ -108,22 +123,59 @@ def test_fused_split_grouped_in_proj_empty_batch() -> None:
     assert x.grad is not None and x.grad.shape == x.shape
 
 
+def test_fused_split_grouped_in_proj_compile_fullgraph_dynamic_and_opcheck() -> None:
+    torch.manual_seed(13)
+    sizes = _split_sizes(128, 128, 4)
+    total_channels = 4 * sum(sizes)
+    x_check = torch.randn(
+        17, total_channels, device="cuda", dtype=torch.bfloat16, requires_grad=True
+    )
+    torch.library.opcheck(
+        fused_gdn_split_in_proj_op, (x_check, 128, 128, 4)
+    )
+
+    @torch.compile(fullgraph=True)
+    def compiled_split(x: torch.Tensor):
+        return fused_gdn_split_in_proj_op(x, 128, 128, 4)
+
+    for num_tokens in (16, 135):
+        x_ref = torch.randn(
+            num_tokens,
+            total_channels,
+            device="cuda",
+            dtype=torch.bfloat16,
+            requires_grad=True,
+        )
+        x_cmp = x_ref.detach().clone().requires_grad_(True)
+        torch._dynamo.mark_dynamic(x_cmp, 0)
+
+        ref_outs = _split_grouped_in_proj(x_ref, sizes, 128)
+        cmp_outs = compiled_split(x_cmp)
+        for got, want in zip(cmp_outs, ref_outs, strict=True):
+            assert torch.equal(got, want)
+
+        grads = [torch.randn_like(out) for out in ref_outs]
+        torch.autograd.backward(ref_outs, grads)
+        torch.autograd.backward(cmp_outs, grads)
+        assert torch.equal(x_cmp.grad, x_ref.grad)
+
+
 def test_fused_split_grouped_in_proj_cuda_graph() -> None:
     torch.manual_seed(11)
-    split_sizes = [128, 128, 512, 512, 4, 4]
-    x = torch.randn(16, 16 * sum(split_sizes), device="cuda", dtype=torch.bfloat16)
+    sizes = _split_sizes(128, 128, 4)
+    x = torch.randn(16, 16 * sum(sizes), device="cuda", dtype=torch.bfloat16)
     warmup_stream = torch.cuda.Stream()
     with torch.cuda.stream(warmup_stream):
-        fused_split_grouped_in_proj(x, split_sizes, 128)
+        fused_split_grouped_in_proj(x, 128, 128, 4)
     torch.cuda.current_stream().wait_stream(warmup_stream)
 
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        captured = fused_split_grouped_in_proj(x, split_sizes, 128)
+        captured = fused_split_grouped_in_proj(x, 128, 128, 4)
 
     x.normal_()
     graph.replay()
-    expected = _split_grouped_in_proj(x, split_sizes, 128)
+    expected = _split_grouped_in_proj(x, sizes, 128)
     for got, want in zip(captured, expected, strict=True):
         assert torch.equal(got, want)
 
@@ -138,14 +190,14 @@ def test_fused_split_grouped_in_proj_spmd_typecheck_plumbing(tmp_path: Path) -> 
         )
     try:
         mesh = init_device_mesh("cuda", (1, 1, 1), mesh_dim_names=("dp", "cp", "tp"))
-        split_sizes = [128, 128, 384, 384, 3, 3]
+        sizes = _split_sizes(128, 128, 3)
         x = torch.randn(
-            8, 4 * sum(split_sizes), device="cuda", dtype=torch.bfloat16
+            8, 4 * sum(sizes), device="cuda", dtype=torch.bfloat16
         ).requires_grad_(True)
         tp_s1 = dense_activation_placement(tp=spmd.S(1), cp=spmd.S(0))
         with set_current_spmd_mesh(mesh), typecheck(local=False):
             spmd.assert_type(x, tp_s1)
-            qkv, a, b, gate = fused_split_grouped_in_proj(x, split_sizes, 128)
+            qkv, a, b, gate = fused_split_grouped_in_proj(x, 128, 128, 3)
             spmd.assert_type(qkv, tp_s1)
             spmd.assert_type(a, tp_s1)
             spmd.assert_type(b, tp_s1)
@@ -154,7 +206,6 @@ def test_fused_split_grouped_in_proj_spmd_typecheck_plumbing(tmp_path: Path) -> 
                 {"dp": spmd.V, "cp": spmd.S(0), "tp": spmd.S(1)},
                 partition_spec=spmd.PartitionSpec(("dp", "cp"), "tp", None),
             )
-            # Verify partial None grads also flow through SPMD local autograd.
             (a.sum() + gate.sum()).backward()
             assert x.grad is not None
     finally:

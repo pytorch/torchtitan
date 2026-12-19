@@ -672,14 +672,6 @@ class GDN(LinearAttention):
         self.out_proj = config.out_proj.build()
         self.inner_attention = config.inner_attention.build()
 
-    def _split_projected(
-        self, projected_TC: torch.Tensor
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Split ``in_proj`` output into ``(mixed_qkv_TC, a_TH, b_TH, gate_THV)``."""
-        return _split_in_proj(
-            projected_TC, self.in_proj_split_sizes, self.value_head_dim
-        )
-
     def forward(
         self,
         x_TD: torch.Tensor,
@@ -689,9 +681,11 @@ class GDN(LinearAttention):
 
         num_tokens = x_TD.shape[0]
         projected_TC = self.in_proj(x_TD)
-        # Recompute needs projected_TC since _split_projected runs outside remat.
+        # The split copies the in_proj output with bare ops.
         remat.recompute_needs_tensor(projected_TC)
-        mixed_qkv_TC, a_TH, b_TH, gate_THV = self._split_projected(projected_TC)
+        mixed_qkv_TC, a_TH, b_TH, gate_THV = _split_in_proj(
+            projected_TC, self.in_proj_split_sizes, self.value_head_dim
+        )
 
         output_THV = remat.region(
             self.inner_attention,
