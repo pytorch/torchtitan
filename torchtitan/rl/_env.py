@@ -45,3 +45,13 @@ def apply_env_defaults() -> None:
         "PYTORCH_CUDA_ALLOC_CONF",
         os.environ["PYTORCH_ALLOC_CONF"],
     )
+
+
+def apply_cpu_proc_env_defaults() -> None:
+    """Default ``OMP_NUM_THREADS`` to 1 in a CPU proc; an explicit value wins.
+
+    unset:      torch starts one OpenMP thread per physical core for large elementwise ops
+    default 1:  torch and BLAS math stay on 1 core, leaving cores for co-located GPU actors
+    """
+    # Read once when torch or numpy loads: this module and its parent packages import neither.
+    os.environ.setdefault("OMP_NUM_THREADS", "1")
