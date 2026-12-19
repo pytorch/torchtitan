@@ -53,7 +53,15 @@ def init_logger() -> None:
     os.environ["KINETO_LOG_LEVEL"] = "5"
 
 
-_logged: set[str] = set()
+_logged: set[tuple[int, str]] = set()
+
+
+def info_once(logger: logging.Logger, msg: str) -> None:
+    """Log an info message only once per unique message."""
+    key = (logging.INFO, msg)
+    if key not in _logged:
+        logger.info(msg)
+        _logged.add(key)
 
 
 def warn_once(logger: logging.Logger, msg: str) -> None:
@@ -66,9 +74,10 @@ def warn_once(logger: logging.Logger, msg: str) -> None:
         logger (logging.Logger): The logger instance to use for warning.
         msg (str): The warning message to log.
     """
-    if msg not in _logged:
+    key = (logging.WARNING, msg)
+    if key not in _logged:
         logger.warning(msg)
-        _logged.add(msg)
+        _logged.add(key)
 
 
 @dataclass(frozen=True)
