@@ -197,9 +197,18 @@ def _process_video_text_sample(
     processed_text = insert_vision_placeholders(
         [None, text],
         [num_video_tokens],
-        vision_start_token=tokenizer.vision_start_token,
-        vision_token=tokenizer.video_token,
-        vision_end_token=tokenizer.vision_end_token,
+        vision_start_token=cast(
+            str,
+            tokenizer.vision_start_token,  # pyrefly: ignore [missing-attribute]
+        ),
+        vision_token=cast(
+            str,
+            tokenizer.video_token,  # pyrefly: ignore [missing-attribute]
+        ),
+        vision_end_token=cast(
+            str,
+            tokenizer.vision_end_token,  # pyrefly: ignore [missing-attribute]
+        ),
         eos_token=cast(str, tokenizer.eos_token),
     )
     text_fields = _tokenize_mm_text(processed_text, tokenizer)
@@ -263,8 +272,11 @@ def _process_mm_sample(
     processed_text = insert_vision_placeholders(
         texts,
         num_image_tokens,
+        # pyrefly: ignore [missing-attribute]
         vision_start_token=tokenizer.vision_start_token,
+        # pyrefly: ignore [missing-attribute]
         vision_token=tokenizer.image_token,
+        # pyrefly: ignore [missing-attribute]
         vision_end_token=tokenizer.vision_end_token,
         # pyrefly: ignore [bad-argument-type]
         eos_token=tokenizer.eos_token,
@@ -447,8 +459,11 @@ class MultiModalChatProcessor(SampleProcessor):
             rendered.token_ids,
             [bool(target) for target in rendered.loss_mask],
             num_image_tokens,
+            # pyrefly: ignore [missing-attribute]
             image_id=tokenizer.image_id,
+            # pyrefly: ignore [missing-attribute]
             image_start_id=tokenizer.vision_start_id,
+            # pyrefly: ignore [missing-attribute]
             image_end_id=tokenizer.vision_end_id,
         )
         tokens = torch.tensor(token_ids)

@@ -589,18 +589,6 @@ class MultiModalTokenizer(HuggingFaceTokenizer):
         "vision_end",
     )
 
-    # Set by __init__ for each TOKEN_FIELDS entry.
-    image_token: str
-    image_id: int
-    video_token: str
-    video_id: int
-    vision_start_token: str
-    vision_start_id: int
-    vision_end_token: str
-    vision_end_id: int
-    pad_token: str
-    pad_id: int
-
     def __init__(self, config: Config, *, tokenizer_path: str):
         super().__init__(config, tokenizer_path=tokenizer_path)
 
