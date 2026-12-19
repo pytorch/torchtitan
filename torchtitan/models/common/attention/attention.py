@@ -12,7 +12,6 @@
 #       the variable name xq/xk/xv disambiguates),
 #   K = query/key head dimension, V = value head dimension.
 
-import logging
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from typing import Any, ClassVar, Generic, Literal, TYPE_CHECKING, TypeAlias
@@ -45,7 +44,6 @@ from torchtitan.models.base.module import Module
 from torchtitan.models.common.linear import Linear
 from torchtitan.models.common.nn_modules import RMSNorm
 from torchtitan.models.common.rope import RoPE
-from torchtitan.observability.logging import info_once
 from torchtitan.ops.varlen_attn import deterministic_varlen_attn
 from torchtitan.tools.utils import (
     activate_cuda_flash_attention_impl,
@@ -55,8 +53,6 @@ from torchtitan.tools.utils import (
 
 if TYPE_CHECKING:
     from . import AttentionMetadata
-
-logger = logging.getLogger(__name__)
 
 __all__ = [
     "Attention",
@@ -434,11 +430,6 @@ class VarlenInnerAttention(InnerAttention, Generic[_VarlenMetadataT]):
         ]
 
         activate_cuda_flash_attention_impl()
-        info_once(
-            logger,
-            f"VarlenInnerAttention configured: sdpa_backends={config.sdpa_backends} "
-            f"flash_attention_impl={current_flash_attention_impl()}",
-        )
 
     def forward(
         self,
