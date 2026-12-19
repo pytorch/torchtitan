@@ -27,8 +27,8 @@ from torchtitan.models.common.aux_loss import collect_aux_loss_metrics
 from torchtitan.observability import structured_logger as sl
 from torchtitan.observability.logging import init_logger
 from torchtitan.observability.metrics import compute_training_performance_metrics
-from torchtitan.rl.observability import metrics as m
 from torchtitan.rl.controller.metrics import combine_microbatch_metrics
+from torchtitan.rl.observability import metrics as m
 from torchtitan.rl.trainer.training_batch_builder import TrainingMicrobatch
 from torchtitan.rl.transport.model_state_dict import (
     ModelStateDictTransport,
