@@ -12,16 +12,16 @@ import torch
 from spmd_types.checker import typecheck
 from torch.distributed.device_mesh import init_device_mesh
 
-from torchtitan.config import OverrideConfig, apply_overrides
+from torchtitan.config import apply_overrides, OverrideConfig
 from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.distributed.spmd_types import set_current_spmd_mesh
-from torchtitan.models.common.attention.gdn import GDN, _split_grouped_in_proj
+from torchtitan.models.common.attention.gdn import _split_grouped_in_proj, GDN
 from torchtitan.models.common.decoder_sharding import dense_activation_placement
 from torchtitan.models.qwen3_5 import build_model_config
 from torchtitan_recipes.overrides.fused_gdn_split_in_proj import (
-    FusedGDNSplitInProj,
     fused_gdn_split_in_proj_op,
     fused_split_grouped_in_proj,
+    FusedGDNSplitInProj,
 )
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
@@ -130,9 +130,7 @@ def test_fused_split_grouped_in_proj_compile_fullgraph_dynamic_and_opcheck() -> 
     x_check = torch.randn(
         17, total_channels, device="cuda", dtype=torch.bfloat16, requires_grad=True
     )
-    torch.library.opcheck(
-        fused_gdn_split_in_proj_op, (x_check, 128, 128, 4)
-    )
+    torch.library.opcheck(fused_gdn_split_in_proj_op, (x_check, 128, 128, 4))
 
     @torch.compile(fullgraph=True)
     def compiled_split(x: torch.Tensor):

@@ -298,9 +298,7 @@ def fused_gdn_split_in_proj_backward_op(
     heads_per_key: int,
 ) -> torch.Tensor:
     """Backward merge for ``torchtitan::fused_gdn_split_in_proj``."""
-    present = next(
-        g for g in (grad_qkv, grad_a, grad_b, grad_gate) if g is not None
-    )
+    present = next(g for g in (grad_qkv, grad_a, grad_b, grad_gate) if g is not None)
     num_tokens = present.shape[0]
     grad_projected_TC = present.new_empty((num_tokens, total_channels))
     if num_tokens == 0:
@@ -367,9 +365,7 @@ def _fused_gdn_split_in_proj_backward_op_fake(
     heads_per_key: int,
 ) -> torch.Tensor:
     del key_head_dim, value_head_dim, heads_per_key
-    present = next(
-        g for g in (grad_qkv, grad_a, grad_b, grad_gate) if g is not None
-    )
+    present = next(g for g in (grad_qkv, grad_a, grad_b, grad_gate) if g is not None)
     return present.new_empty((present.shape[0], total_channels))
 
 
