@@ -89,9 +89,11 @@ class FluxTrainer(Trainer):
         super().__init__(config)
 
         # Flux samples diffusion noise and timesteps during each model step, so
-        # data-parallel ranks need distinct model RNG streams. Dataset
-        # transformations such as prompt dropout use Grain's separate RNG.
-        distinct_seed_mesh_axes = ["cp", "dp_shard", "dp_replicate"]
+        # data-parallel ranks need distinct model RNG streams while CP peers
+        # share the same RNG to draw matching noise and timesteps for each
+        # image before sequence sharding. Dataset transformations such as
+        # prompt dropout use Grain's separate RNG.
+        distinct_seed_mesh_axes = ["dp_shard", "dp_replicate"]
         dist_utils.set_determinism(
             self.engine.parallelism_context,
             self.engine.device,
