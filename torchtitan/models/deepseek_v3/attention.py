@@ -46,17 +46,15 @@ class DeepSeekMLAAttention(Attention):
         v_head_dim: int = 128
         rope: RoPE.Config
         inner_attention: MLAAttention.Config  # pyrefly: ignore[bad-override]
-        mscale: float = 1.0
 
         @property
         def softmax_scale(self) -> float:
             qk_head_dim = self.qk_nope_head_dim + self.qk_rope_head_dim
-            scale = qk_head_dim**-0.5
-            mscale = self.rope.attention_factor(mscale=self.mscale)
-            return scale * mscale * mscale
+            return (qk_head_dim**-0.5) * self.rope.softmax_scale_factor()
 
         def __post_init__(self) -> None:
             Attention.Config.__post_init__(self)
+
             if not isinstance(self.inner_attention, MLAAttention.Config):
                 raise ValueError(
                     "DeepSeekMLAAttention requires an MLAAttention.Config, "

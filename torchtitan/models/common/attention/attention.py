@@ -236,6 +236,13 @@ class GQAttention(Attention):
                     f"n_kv_heads ({n_kv_heads})"
                 )
 
+            if self.rope is not None and self.rope.softmax_scale_factor() != 1.0:
+                raise ValueError(
+                    "GQAttention does not apply softmax_scale_factor; set "
+                    "mscale_all_dim=0.0 on rope, got "
+                    f"softmax_scale_factor={self.rope.softmax_scale_factor()}."
+                )
+
         def flops(self, positions: torch.Tensor) -> int:
             from torchtitan.models.common.flops import quadratic_attention_flops
 
