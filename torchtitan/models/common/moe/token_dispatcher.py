@@ -108,6 +108,8 @@ class LocalTokenDispatcher(Module):
     and policy state.
     """
 
+    # TODO: remove needs_routing_map once stock dispatchers count tokens per
+    # expert directly from topk_expert_ids_TK instead of routing_map_TE.sum(0).
     needs_routing_map: bool = True
 
     @dataclass(kw_only=True, slots=True)
