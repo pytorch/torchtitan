@@ -67,7 +67,7 @@ class KimiLatentMoE(MoE):
             routed_padding_mask_T,
         ) = self._maybe_shard_routed_branch_inputs_across_tp(x_TD, padding_mask_T)
 
-        weights_TK, expert_ids_TK, routing_map_TE = self.router(
+        weights_TK, expert_ids_TK = self.router(
             routed_x_TD,
             self.expert_bias_E,
             padding_mask_T=routed_padding_mask_T,
@@ -81,7 +81,6 @@ class KimiLatentMoE(MoE):
             routed_down_TD,
             weights_TK,
             expert_ids_TK,
-            routing_map_TE,
             padding_mask_T=routed_padding_mask_T,
         )
         # routed_norm reads the routed experts' combined output with bare ops.
