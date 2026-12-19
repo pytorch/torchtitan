@@ -382,6 +382,29 @@ class DistMoeRuntime(Configurable):
             config=context_config,
             device=device,
         )
+        logger.info(
+            "Dist-MoE runtime initialized: inference=%s layers=%d ep_size=%d "
+            "max_local_tokens=%d num_experts=%d top_k=%d activation_slots=%d "
+            "layers_per_slot=%d scratch_cap=%.2f activation_cap=%s "
+            "activation_slot_bytes=%s vmm_cap=%s block_scaled=%s "
+            "bf16_preset=%s activation=%s wgrad_dtype=%s",
+            self.config.inference,
+            len(self._modules),
+            ep_pg.size(),
+            max_num_local_input_tokens,
+            context_config.num_experts,
+            context_config.top_k,
+            max_live_activation_slots,
+            max_moe_layers_per_activation_slot,
+            self.config.scratch_capacity_factor,
+            self.config.activation_slot_capacity_factor,
+            self.config.activation_slot_bytes,
+            self.config.vmm_capacity_factor,
+            context_config.block_scaled,
+            context_config.bf16_grouped_gemm_preset,
+            context_config.activation,
+            wgrad_dtype,
+        )
         self.forward_context = _DistMoeForwardContext(
             self.context,
             active_stage_indices=active_stage_indices,
