@@ -264,7 +264,7 @@ class InterGeneratorRouter(Configurable):
         await self._fanout("start_engine_loop")
 
     async def sync_log_step(self, step: int) -> None:
-        """Set the step counter for structured logging on the router and generators."""
+        """Set the step counter in this process and in every generator rank."""
         sl.set_step(step)
         await self._fanout("sync_log_step", step)
 

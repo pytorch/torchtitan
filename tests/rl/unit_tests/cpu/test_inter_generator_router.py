@@ -56,9 +56,6 @@ class _Actor:
         )
         self.load_model_state_dict = _Endpoint(wait=wait_pull, raises=raises_pull)
         self.release_sessions = _Endpoint()
-        self.start_engine_loop = _Endpoint()
-        self.sync_log_step = _Endpoint()
-        self.close = _Endpoint()
 
 
 def _router(actors, *, strategy=None, hot_swap=False) -> InterGeneratorRouter:
