@@ -108,8 +108,14 @@ def _controller(
     controller.trainer = TrainerHandle(
         all_ranks=trainer, rank0=trainer, by_dp_rank=[trainer]
     )
+
+    async def flush_generator_metrics():
+        return [m.Metric("generator/engine_steps", m.Sum(1.0))]
+
     controller.generator_router = SimpleNamespace(
-        sync_log_step=_Endpoint(), pull_model_state_dict=_Endpoint(pull)
+        sync_log_step=_Endpoint(),
+        flush_generator_metrics=_Endpoint(flush_generator_metrics),
+        pull_model_state_dict=_Endpoint(pull),
     )
     controller.training_batch_builder = SimpleNamespace(
         sync_log_step=SimpleNamespace(broadcast=lambda step: None),
@@ -237,6 +243,7 @@ def test_push_time_is_logged_at_its_step_and_pull_time_one_step_late() -> None:
     # Step 1 logs its own push; it has no previous pull.
     assert first[TRAINER_PUSH_KEY].value.value > 0.0
     assert first[GENERATOR_PULL_KEY].value.value == 0.0
+    assert first["generator/engine_steps"].value.value == 1.0
     # Step 2 logs step 1's pull, which has run by then.
     assert second[GENERATOR_PULL_KEY].value.value > 0.0
 

@@ -20,6 +20,7 @@ import logging
 import os
 import re
 import socket
+import threading
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
@@ -28,6 +29,7 @@ from vllm import envs
 from vllm.v1.metrics.loggers import StatLoggerBase
 
 from torchtitan.config import Configurable
+from torchtitan.rl.observability import metrics as m
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
@@ -390,3 +392,147 @@ class VllmOtelStatLogger(Configurable, StatLoggerBase):
                 type(self).__name__,
                 envs.VLLM_LOG_STATS_INTERVAL,
             )
+
+
+class MetricsStatLogger(StatLoggerBase):
+    """Aggregate vLLM per-step stats in memory for RL ``MetricsProcessor``.
+
+    ``record()`` runs on the engine-loop thread and updates plain scalars under
+    a lock (zero ``Metric`` allocations per engine step). ``flush_metrics()``
+    atomically snapshots and resets those counters once per training step.
+    """
+
+    def __init__(self, vllm_config: VllmConfig, engine_index: int = 0) -> None:
+        del vllm_config, engine_index
+        self._lock = threading.Lock()
+        self._reset_locked()
+
+    def _reset_locked(self) -> None:
+        """Reset accumulators; caller must hold ``self._lock``."""
+        self._num_steps = 0
+        self._kv_sum = 0.0
+        self._kv_max = 0.0
+        self._kv_count = 0
+        self._running_sum = 0.0
+        self._running_max = 0.0
+        self._running_count = 0
+        self._waiting_sum = 0.0
+        self._waiting_max = 0.0
+        self._waiting_count = 0
+        self._preemptions = 0
+        self._prompt_tokens = 0
+        self._generation_tokens = 0
+        self._cached_prompt_tokens = 0
+        self._prefix_hits = 0
+        self._prefix_queries = 0
+
+    def record(
+        self,
+        scheduler_stats: SchedulerStats | None,
+        iteration_stats: IterationStats | None,
+        mm_cache_stats: MultiModalCacheStats | None = None,
+        engine_idx: int = 0,
+    ) -> None:
+        """Accumulate one vLLM engine step's scheduler and iteration stats."""
+        del mm_cache_stats, engine_idx
+        if scheduler_stats is None and iteration_stats is None:
+            return
+        step = _extract_step_stats(scheduler_stats, iteration_stats)
+        with self._lock:
+            self._num_steps += 1
+            if step.kv_cache_usage is not None:
+                self._kv_sum += step.kv_cache_usage
+                if self._kv_count == 0 or step.kv_cache_usage > self._kv_max:
+                    self._kv_max = step.kv_cache_usage
+                self._kv_count += 1
+            if step.num_running_reqs is not None:
+                running = float(step.num_running_reqs)
+                self._running_sum += running
+                if self._running_count == 0 or running > self._running_max:
+                    self._running_max = running
+                self._running_count += 1
+            if step.num_waiting_reqs is not None:
+                waiting = float(step.num_waiting_reqs)
+                self._waiting_sum += waiting
+                if self._waiting_count == 0 or waiting > self._waiting_max:
+                    self._waiting_max = waiting
+                self._waiting_count += 1
+            self._preemptions += step.num_preempted_reqs
+            self._prompt_tokens += step.num_prompt_tokens
+            self._generation_tokens += step.num_generation_tokens
+            self._cached_prompt_tokens += step.num_cached_prompt_tokens
+            self._prefix_hits += step.prefix_hits
+            self._prefix_queries += step.prefix_queries
+
+    def log(self) -> None:
+        """No-op: counters are flushed once per training step by the controller."""
+
+    def log_engine_initialized(self) -> None:
+        """No-op: counters are flushed once per training step by the controller."""
+
+    def flush_metrics(self) -> list[m.Metric]:
+        """Atomically snapshot and reset accumulated per-engine-step metrics."""
+        with self._lock:
+            if self._num_steps == 0:
+                return []
+            num_steps = self._num_steps
+            kv_sum, kv_max, kv_count = self._kv_sum, self._kv_max, self._kv_count
+            running_sum, running_max, running_count = (
+                self._running_sum,
+                self._running_max,
+                self._running_count,
+            )
+            waiting_sum, waiting_max, waiting_count = (
+                self._waiting_sum,
+                self._waiting_max,
+                self._waiting_count,
+            )
+            preemptions = self._preemptions
+            prompt_tokens = self._prompt_tokens
+            generation_tokens = self._generation_tokens
+            cached_prompt_tokens = self._cached_prompt_tokens
+            prefix_hits = self._prefix_hits
+            prefix_queries = self._prefix_queries
+            self._reset_locked()
+
+        out: list[m.Metric] = [
+            m.Metric("generator/engine_steps", m.Sum(float(num_steps))),
+            m.Metric("generator/num_preemptions", m.Sum(float(preemptions))),
+            m.Metric("generator/prompt_tokens", m.Sum(float(prompt_tokens))),
+            m.Metric("generator/generation_tokens", m.Sum(float(generation_tokens))),
+            m.Metric(
+                "generator/cached_prompt_tokens", m.Sum(float(cached_prompt_tokens))
+            ),
+            m.Metric("generator/prefix_cache_hits", m.Sum(float(prefix_hits))),
+            m.Metric("generator/prefix_cache_queries", m.Sum(float(prefix_queries))),
+        ]
+        # Mean over all engine steps pooled across DP leaders, and max.
+        # num_running_reqs / num_waiting_reqs are per-engine-replica values.
+        if kv_count > 0:
+            out.extend(
+                [
+                    m.Metric("generator/kv_cache_usage", m.Mean(kv_sum, kv_count)),
+                    m.Metric("generator/kv_cache_usage", m.Max(kv_max)),
+                ]
+            )
+        if running_count > 0:
+            out.extend(
+                [
+                    m.Metric(
+                        "generator/num_running_reqs",
+                        m.Mean(running_sum, running_count),
+                    ),
+                    m.Metric("generator/num_running_reqs", m.Max(running_max)),
+                ]
+            )
+        if waiting_count > 0:
+            out.extend(
+                [
+                    m.Metric(
+                        "generator/num_waiting_reqs",
+                        m.Mean(waiting_sum, waiting_count),
+                    ),
+                    m.Metric("generator/num_waiting_reqs", m.Max(waiting_max)),
+                ]
+            )
+        return out
