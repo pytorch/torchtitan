@@ -455,7 +455,7 @@ def test_sync_log_step_flushes_load_spread_pin_hit_rate_and_loop_lag():
 
     async def _run():
         actors = [_Actor("gen0"), _Actor("gen1")]
-        router = _router(actors)
+        router = _router(actors, strategy=StickySessionRoutingStrategy.Config())
         await router.start_engine_loop()
 
         # First session call misses (pins s0 -> gen0); next two hit s0.
