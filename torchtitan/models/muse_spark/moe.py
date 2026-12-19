@@ -121,9 +121,11 @@ class MuseSparkMoE(MoE):
             self.expert_bias_E,
             padding_mask_T=padding_mask_T,
             aux_loss_denominator=aux_loss_denominator,
+            return_routing_map=self.routed_experts.needs_routing_map,
             **router_kwargs,
         )
-        remat.recompute_needs_tensor(routing_map_TE)
+        if routing_map_TE is not None:
+            remat.recompute_needs_tensor(routing_map_TE)
 
         expert_input_TC = self.pooler(x_TD)
         expert_input_TC = remat.region(
@@ -139,7 +141,7 @@ class MuseSparkMoE(MoE):
             expert_input_TC,
             topk_scores_TK,
             topk_expert_ids_TK,
-            routing_map_TE,
+            routing_map_TE=routing_map_TE,
             padding_mask_T=padding_mask_T,
         )
         output_TD = self.unpooler(out_TC)
