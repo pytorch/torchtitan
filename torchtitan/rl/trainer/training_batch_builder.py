@@ -77,6 +77,8 @@ class TrainingMicrobatch(TokenizedTrainingMicrobatch):
     """Whether the top-k rows are kept sets (top-k/top-p sampling), padded with -inf, which the
     loss replays: it receives them as ``generator_kept_token_ids`` and
     ``generator_kept_logprobs``."""
+    include_sequence_ids: bool = False
+    """True when the trainer loss consumes per-token ``sequence_ids`` (set by the controller)."""
     vision_processor: VisionProcessor.Config | None = None
     """How `preprocess_images` turns ``model_kwargs["image_files"]`` into
     ``pixel_values``. None without images."""
@@ -130,6 +132,12 @@ class TrainingMicrobatch(TokenizedTrainingMicrobatch):
             "loss_mask": self.loss_mask,
             "advantages": self.advantages,
         }
+        if self.include_sequence_ids:
+            # TODO(#6818): switch to positions[1:] <= positions[:-1] (or share
+            # get_shared_prefix_starts) once shared-prefix packing lands.
+            loss_kwargs["sequence_ids"] = (self.positions == 0).cumsum(
+                dim=0, dtype=torch.int32
+            )
         if self.generator_topk_token_ids is not None:
             token_ids_key, logprobs_key = self._row_keys()
             loss_kwargs[token_ids_key] = self.generator_topk_token_ids
@@ -361,6 +369,7 @@ class TrainingBatchBuilder(Configurable):
         replays_kept_sets: bool,
         vision_processor: VisionProcessor.Config | None = None,
         build_mrope_positions: bool = False,
+        include_sequence_ids: bool = False,
     ) -> None:
         """``build_mrope_positions``: give microbatches with images 3D M-RoPE positions
         (``mrope_positions``), for a trainer model whose image tokens take them
@@ -382,6 +391,7 @@ class TrainingBatchBuilder(Configurable):
         self._max_num_documents = config.max_num_documents
         self._num_mtp_layers = config.num_mtp_layers
         self._build_mrope_positions = build_mrope_positions
+        self._include_sequence_ids = include_sequence_ids
         self._num_prompts_per_train_step = num_prompts_per_train_step
         self._dp_degree = dp_degree
         # Trainer PP runs this many consecutive microbatches per pipeline step.
@@ -1065,6 +1075,7 @@ class TrainingBatchBuilder(Configurable):
             generator_topk_token_ids=topk_token_ids,
             generator_topk_logprobs=topk_logprobs,
             replays_kept_sets=self._replays_kept_sets,
+            include_sequence_ids=self._include_sequence_ids,
         )
 
     def _pack_image_inputs(
