@@ -14,6 +14,7 @@ import heapq
 import itertools
 import logging
 import math
+import time
 from collections import deque
 from dataclasses import dataclass, field, replace
 from typing import Any
@@ -441,9 +442,25 @@ class TrainingBatchBuilder(Configurable):
     ) -> tuple[TrainingBatch | None, bool]:
         """Build one rollout group's training samples and add them; see `add_training_samples`."""
         with sl.log_trace_span("training_sample_builder"):
+            sample_build_start = time.perf_counter()
             training_sample_group = self._training_sample_builder.build_from_group(
                 rollout_group=rollout_group
             )
+            sample_build_ms = (time.perf_counter() - sample_build_start) * 1e3
+        training_sample_group = replace(
+            training_sample_group,
+            metrics=[
+                *training_sample_group.metrics,
+                m.Metric(
+                    "training_batch_builder/sample_build_ms",
+                    m.Mean(sample_build_ms),
+                ),
+                m.Metric(
+                    "training_batch_builder/sample_build_ms",
+                    m.Max(sample_build_ms),
+                ),
+            ],
+        )
         with sl.log_trace_span("training_batch_builder_pack"):
             return self.add_training_samples(
                 training_sample_group=training_sample_group
@@ -508,12 +525,22 @@ class TrainingBatchBuilder(Configurable):
         )
         if num_trainable_groups < self._num_prompts_per_train_step:
             return None, group_is_trainable  # accumulate until one full batch is ready
+        pack_start = time.perf_counter()
         batch = self._pack_one_training_batch()
+        pack_ms = (time.perf_counter() - pack_start) * 1e3
+        batch = replace(
+            batch,
+            metrics=[
+                *batch.metrics,
+                m.Metric("training_batch_builder/pack_ms", m.NoReduce(pack_ms)),
+            ],
+        )
         if self._rdma_min_tensor_bytes is None:
             return batch, group_is_trainable
 
         # Trainer ranks read these tensors from this process. Microbatch indices
         # count rows across groups, in training order.
+        rdma_register_start = time.perf_counter()
         microbatch_indices = itertools.count()
         rdma_microbatch_groups = [
             [
@@ -531,10 +558,21 @@ class TrainingBatchBuilder(Configurable):
             ]
             for group in batch.microbatch_groups
         ]
+        rdma_register_ms = (time.perf_counter() - rdma_register_start) * 1e3
         self._num_batches_registered += 1
         self._batches_being_read.append(rdma_microbatch_groups)
         return (
-            replace(batch, microbatch_groups=rdma_microbatch_groups),
+            replace(
+                batch,
+                microbatch_groups=rdma_microbatch_groups,
+                metrics=[
+                    *batch.metrics,
+                    m.Metric(
+                        "training_batch_builder/rdma_register_ms",
+                        m.NoReduce(rdma_register_ms),
+                    ),
+                ],
+            ),
             group_is_trainable,
         )
 
@@ -1211,6 +1249,23 @@ class TrainingBatchBuilder(Configurable):
             num_microbatches=len(assignments),
             training_samples=training_samples,
         )
+        # Sum over microbatches of busiest rank's packed tokens divided by sum over
+        # microbatches of mean packed tokens across ranks (1.0 = balanced, dp_degree =
+        # one rank holds every token). DP ranks sync every microbatch, so skew that
+        # alternates between ranks must not cancel out.
+        per_microbatch_tokens = [
+            [
+                sum(self.num_tokens_to_pack(sample) for sample in bin_)
+                for bin_ in row
+            ]
+            for row in assignments
+        ]
+        total_tokens = sum(sum(row) for row in per_microbatch_tokens)
+        dp_rank_token_skew = (
+            sum(max(row) for row in per_microbatch_tokens)
+            * self._dp_degree
+            / total_tokens
+        )
         image_metrics = []
         if self._vision_processor is not None:
             # Images the trainer encodes (once per microbatch) vs images the samples show.
@@ -1236,6 +1291,10 @@ class TrainingBatchBuilder(Configurable):
             m.Metric(
                 "train_batch/padding_frac",
                 m.NoReduce(padding_frac),
+            ),
+            m.Metric(
+                "train_batch/dp_rank_token_skew",
+                m.NoReduce(dp_rank_token_skew),
             ),
             m.Metric(
                 "train_batch/num_microbatches",
