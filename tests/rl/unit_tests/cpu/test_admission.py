@@ -124,3 +124,29 @@ def test_late_releases_are_no_ops_and_late_calls_raise():
     with pytest.raises(ValueError, match="session 's1'"):
         admission.start_call("r3", session_id="s1", group_id=1, num_prompt_tokens=4000)
     assert list(admission._first_prompts) == [40, 60]
+
+
+def test_cpu_offload_dual_pool_admits_idle_groups_but_caps_gpu_running_blocks():
+    # GPU holds 40 blocks (95% = 38), lazy CPU offload adds 100 blocks (total 95% = 133).
+    cap = KVCacheCapacity(
+        num_blocks=40,
+        num_cpu_blocks=100,
+        attention_block_sizes=(16,),
+        blocks_per_state=3,
+        num_idle_states=1,
+        num_running_states=3,
+    )
+    admission = _admission(cap)
+    # Group 0: 2 sessions, each takes ceil(160/16) + 9 = 19 running -> 38 running blocks.
+    assert admission.place(0, num_sessions=2) == 0
+    admission.start_call("r0", session_id="s0", group_id=0, num_prompt_tokens=160)
+    admission.start_call("r1", session_id="s1", group_id=0, num_prompt_tokens=160)
+    # While group 0 is running, GPU running blocks (38) leave no room for group 1.
+    assert admission.charged_fractions() == [pytest.approx(38 / 140)]
+    assert admission.charged_gpu_fractions() == [pytest.approx(38 / 40)]
+    assert admission.place(1, num_sessions=2) is None
+    # Once group 0 goes idle, its blocks (26) can sit in CPU offload while GPU running = 0.
+    admission.end_call("r0", num_reply_tokens=0)
+    admission.end_call("r1", num_reply_tokens=0)
+    assert admission.charged_gpu_fractions() == [0.0]
+    assert admission.place(1, num_sessions=2) == 0

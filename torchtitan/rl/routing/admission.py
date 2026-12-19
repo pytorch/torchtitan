@@ -43,9 +43,10 @@ class KVRoomAdmission(Configurable):
         has not called yet     the mean first prompt + the mean reply, running
 
     The means are over the last 64 first prompts and replies, 0 before any. A group fits a
-    generator that has no placed group, or, once a first prompt was seen, one where
+    generator that has no placed group, or, once a first prompt was seen, one where both:
 
-        charged blocks + the group's  <= 95% x num_blocks
+        total charged + new group    <= 95% x (num_blocks + num_cpu_blocks)
+        running charged + new group  <= 95% x num_blocks
 
     Args:
         capacities: Each generator's KV cache capacity, by generator index.
@@ -73,16 +74,26 @@ class KVRoomAdmission(Configurable):
         for index, (capacity, charge) in enumerate(
             zip(self._capacities, self._charges(), strict=True)
         ):
-            room = (
-                _ADMIT_FRACTION * capacity.num_blocks
+            new_group_blocks = num_sessions * capacity.session_blocks(
+                num_new_session_tokens, running=True
+            )
+            total_room = (
+                _ADMIT_FRACTION * capacity.num_total_blocks
                 - charge.num_blocks
-                - num_sessions
-                * capacity.session_blocks(num_new_session_tokens, running=True)
+                - new_group_blocks
+            )
+            # Active running sessions must still fit on GPU HBM even with CPU offload.
+            gpu_running_room = (
+                _ADMIT_FRACTION * capacity.num_blocks
+                - charge.num_running_blocks
+                - new_group_blocks
             )
             # Before any first prompt, the charge of a group that has not called is 0.
-            fits = charge.num_groups == 0 or (bool(self._first_prompts) and room >= 0)
-            if fits and (best_room is None or room > best_room):
-                best, best_room = index, room
+            fits = charge.num_groups == 0 or (
+                bool(self._first_prompts) and total_room >= 0 and gpu_running_room >= 0
+            )
+            if fits and (best_room is None or total_room > best_room):
+                best, best_room = index, total_room
 
         if best is not None:
             self._groups[group_id] = _PlacedGroup(
@@ -164,14 +175,21 @@ class KVRoomAdmission(Configurable):
                 del self._session_groups[session_id]
 
     def charged_fractions(self) -> list[float]:
-        """Per generator, its charged blocks over its blocks."""
+        """Per generator, its charged blocks over its total (GPU + CPU) blocks."""
         return [
-            charge.num_blocks / capacity.num_blocks
+            charge.num_blocks / capacity.num_total_blocks
+            for capacity, charge in zip(self._capacities, self._charges(), strict=True)
+        ]
+
+    def charged_gpu_fractions(self) -> list[float]:
+        """Per generator, its running (and uncalled) blocks over its GPU blocks."""
+        return [
+            charge.num_running_blocks / capacity.num_blocks
             for capacity, charge in zip(self._capacities, self._charges(), strict=True)
         ]
 
     def _charges(self) -> list[_Charge]:
-        """Each generator's placed groups, and the blocks they charge."""
+        """Each generator's placed groups, and the total and GPU-running blocks they charge."""
         mean_reply = _mean(self._replies)
         num_new_session_tokens = _mean(self._first_prompts) + mean_reply
         charges = [_Charge() for _ in self._capacities]
@@ -182,15 +200,18 @@ class KVRoomAdmission(Configurable):
             for session in group.sessions.values():
                 running = bool(session.running_request_ids)
                 num_tokens = session.num_tokens + (mean_reply if running else 0)
-                charge.num_blocks += capacity.session_blocks(
-                    num_tokens, running=running
-                )
+                blocks = capacity.session_blocks(num_tokens, running=running)
+                charge.num_blocks += blocks
+                if running:
+                    charge.num_running_blocks += blocks
 
             # Sessions that have not called yet; retried attempts can open more than the group.
             num_not_called = max(0, group.num_sessions - group.num_started)
-            charge.num_blocks += num_not_called * capacity.session_blocks(
+            uncalled_blocks = num_not_called * capacity.session_blocks(
                 num_new_session_tokens, running=True
             )
+            charge.num_blocks += uncalled_blocks
+            charge.num_running_blocks += uncalled_blocks
         return charges
 
 
@@ -231,6 +252,7 @@ class _Charge:
 
     num_groups: int = 0
     num_blocks: int = 0
+    num_running_blocks: int = 0
 
 
 def _mean(values: deque[int]) -> int:
