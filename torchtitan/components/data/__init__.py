@@ -26,6 +26,10 @@ from torchtitan.components.data.packing import (
     ConcatThenSplitPackingConfig,
     FirstFitPackingConfig,
 )
+from torchtitan.components.data.pretokenized import (
+    PretokenizedDatasetConfig,
+    write_pretokenized,
+)
 from torchtitan.components.data.sources import (
     HuggingFaceRandomAccessSource,
     HuggingFaceStreamingSource,
@@ -58,6 +62,7 @@ __all__ = [
     "LocalBalancer",
     "MicrobatchBalancer",
     "packed_attention_cost",
+    "PretokenizedDatasetConfig",
     "RandomAccessDataSource",
     "SampleProcessor",
     "SingleDatasetConfig",
@@ -67,4 +72,5 @@ __all__ = [
     "TokenizedTrainingMicrobatch",
     "TrainingMicrobatch",
     "WeightedDataset",
+    "write_pretokenized",
 ]

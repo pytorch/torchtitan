@@ -155,75 +155,113 @@ quota. A token does not remove the need to pre-download on large clusters.
 Debug recipes already use `DATASETS["c4_test"]` (local JSON under
 `tests/assets/c4_test/`) and do not hit the Hub.
 
-## Adding your own source -- Example: Pretokenized data
+## Pretokenized data
 
-This example uses token offsets to expose one pretokenized document per index, then reuses the normal processing and packing configs.
+Tokenize a corpus once, then train from the token files. This skips the tokenizer during training, and it changes what the shuffle moves. On-the-fly datasets shuffle documents, so the sequences of a document longer than the context are packed back to back. Pretokenized files are read one sequence per index, so the shuffle spreads them over the epoch:
+
+```text
+on the fly:    [doc 7][book, sequence 1][book, sequence 2] ... [book, sequence 11][doc 3]
+pretokenized:  [book, sequence 4][doc 7][doc 3] ... [book, sequence 9][doc 12] ...
+
+A 90,000-token book, context of 8,192, 524,288 tokens per training step:
+on the fly it is 17% of one step; pretokenized, each of its 11 sequences is 1.6% of some step.
+```
+
+Write the files with `scripts/pretokenize.py`. It runs the dataset's own filters and processor, so the files hold the tokens that training would see on the fly. Run one process per shard to tokenize in parallel:
+
+```bash
+python scripts/pretokenize.py --dataset c4 --hf-assets-path ./assets/hf/Llama-3.1-8B \
+    --output-prefix /datasets/c4_llama3/c4 --num-shards 64 --shard-index 0
+```
+
+`--dataset` is a key of `DATASETS` in `text_datasets.py`, or `module:attribute` of your own `SingleDatasetConfig`. To mix or concatenate datasets, pretokenize each one on its own and combine the `PretokenizedDatasetConfig`s. For a Hugging Face stream, pick a shard count that divides the dataset's file count (1,024 for C4 `en`): otherwise each process reads every file and keeps one document in `--num-shards`. Each shard is two files:
+
+```text
+c4-00000-of-00064.tokens.bin             uint32 tokens of every document, back to back
+c4-00000-of-00064.document_offsets.npy   int64 index of each document's first token, then the token count
+```
+
+For tokens from another pipeline, call `write_pretokenized` with one array of token ids per document:
+
+```python
+import numpy as np
+
+from torchtitan.components.data import write_pretokenized
+
+write_pretokenized(
+    [np.array([1, 5, 6, 7, 2]), np.array([1, 8, 9, 2])],
+    output_prefix="/datasets/books/part0",
+)
+```
+
+Train on all shards:
+
+```python
+from torchtitan.components.data import (
+    FirstFitPackingConfig,
+    GrainDataLoader,
+    PretokenizedDatasetConfig,
+)
+
+config.dataloader = GrainDataLoader.Config(
+    dataset=FirstFitPackingConfig(
+        dataset=PretokenizedDatasetConfig(
+            patterns=("/datasets/c4_llama3/*.tokens.bin",),
+        ),
+    ),
+)
+```
+
+A sequence is at most `max_context_length` inputs of one document, cut when the files are read, so the same files serve any context length. `FirstFitPackingConfig` keeps each sequence whole and pads the end of each row: about 3.6% of the tokens with rows of one context and 0.3% with rows of eight, for documents of about 660 tokens. `ConcatThenSplitPackingConfig` cuts a sequence in two wherever a row ends. It pads nothing when `max_num_documents` is unset; with it set, it pads as well (3.4% and 0.2% in the same measurement).
+
+The files hold plain text: every label is the next token. The script rejects a dataset that masks labels, such as chat data.
+
+Limitations:
+
+- Nothing checks which tokenizer wrote the files. Keep one output folder per tokenizer.
+- The reader takes every shard the glob matches. A shard that was never written is not noticed: check that all of them exist before training.
+- Each shard keeps two files open in every rank. Raise the open-file limit (`ulimit -n`) for more than a few hundred shards.
+- In `DatasetMixConfig`, a pretokenized child is weighted by sequence, where an on-the-fly child is weighted by document.
+
+## Adding your own source
+
+A random-access source is a class with `__len__` and `__getitem__`. This one serves one line of a text file per index and reuses the normal processing and packing configs:
 
 ```python
 from dataclasses import dataclass
 
-import numpy as np
-
 from torchtitan.components.data import (
     ConcatThenSplitPackingConfig,
-    DatasetBuildContext,
-    DatasetIterationPolicy,
     RandomAccessDataSource,
-    SampleProcessor,
     SingleDatasetConfig,
-    TextSequence,
 )
+from torchtitan.components.data.text_datasets import TextProcessor
 from torchtitan.config import Configurable
 
 
-class PretokenizedMemmapSource(Configurable, RandomAccessDataSource):
+class TextLinesSource(Configurable, RandomAccessDataSource):
     @dataclass(kw_only=True, slots=True)
     class Config(Configurable.Config):
-        tokens_path: str
-        document_offsets_path: str
+        path: str
 
     def __init__(self, config: Config):
-        self.tokens = np.memmap(config.tokens_path, dtype=np.uint32, mode="r")
-        self.offsets = np.load(config.document_offsets_path)
+        with open(config.path) as text_file:
+            self.lines = text_file.read().splitlines()
 
     def __len__(self):
-        return len(self.offsets) - 1
+        return len(self.lines)
 
     def __getitem__(self, index):
-        start, end = self.offsets[index : index + 2]
-        return np.asarray(self.tokens[start:end], dtype=np.int64)
+        return {"text": self.lines[index]}
 
 
-class TokensToTextSequence(SampleProcessor):
-    @dataclass(kw_only=True, slots=True)
-    class Config(SampleProcessor.Config):
-        pass
-
-    def __init__(self, config: Config, *, context: DatasetBuildContext):
-        del config, context
-
-    def __call__(self, token_ids, rng):
-        del rng
-        if len(token_ids) < 2:
-            return None
-        return TextSequence(
-            input_ids=token_ids[:-1],
-            labels=token_ids[1:],
-        )
-
-
-token_documents_ds = SingleDatasetConfig(
-    source=PretokenizedMemmapSource.Config(
-        tokens_path="tokens.bin",
-        document_offsets_path="document_offsets.npy",
-    ),
-    processor=TokensToTextSequence.Config(),
+lines_ds = SingleDatasetConfig(
+    source=TextLinesSource.Config(path="corpus.txt"),
+    processor=TextProcessor.Config(),
     post_filters=(lambda sample: sample is not None,),
 )
 
-packed_tokens_ds = ConcatThenSplitPackingConfig(
-    dataset=token_documents_ds,
-)
+packed_lines_ds = ConcatThenSplitPackingConfig(dataset=lines_ds)
 ```
 
 # SFT
@@ -455,6 +493,8 @@ config.dataloader = GrainDataLoader.Config(
     num_prefetch_microbatches=2,
 )
 ```
+
+`shuffle` moves documents. The sequences of a document longer than the context stay back to back, unless the data is [pretokenized](#pretokenized-data).
 
 ### Reading indexed datasets
 
