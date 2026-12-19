@@ -93,6 +93,7 @@ For all training modes:
   forward/backward. The field is ignored when `semi_sync_method` is set, because
   semi-sync training always uses a synchronous quorum. The default (`True`) runs
   the quorum in the background of the step.
+- `config.fault_tolerance.native_process_group = NativeProcessGroup.Config(store="host:port")` gives the Manager a native PyTorch process group instead of a torchft one; `process_group` must then stay at its default (`"gloo"`), and any other value raises a `ValueError`. See [Native process group](#native-process-group).
 
 [Optional] Only for semi-synchronous training:
 
@@ -100,6 +101,14 @@ For all training modes:
 - `config.fault_tolerance.semi_sync_method`: Synchronization method (e.g., "local_sgd", "diloco")
 
 For more semi-synchronous configuration options, see [config/job_config.py](config/job_config.py).
+
+### Native process group
+
+`NativeProcessGroup` creates a PyTorch process group with `enable_reconfigure=True` (PyTorch 2.14 or newer) across the replica groups, for torchft's [native reconfiguration](https://github.com/meta-pytorch/torchft/blob/main/docs/source/process_group.rst). It uses private c10d APIs until PyTorch has a public constructor for such a group.
+
+* `store` is the `host:port` of a TCPStore that every replica group reaches, started by the launcher before the replica groups. It must stay up for the whole job, through replica group failures, so it cannot be the store of a replica group's own launch. One store serves one job and one Lighthouse: a backend may refuse a quorum ID already used on it (Gloo does).
+* `backend` defaults to the default c10d backend of the available accelerator, or `"gloo"` without one. On CUDA that is `"nccl"`, which is PyTorch's reconfigurable NCCL (with NCCL 2.28 or newer) from PyTorch 2.15 on. On 2.14 unless `TORCH_DIST_USE_NCCL2=1`, and on 2.15 with `TORCH_DIST_USE_NCCL2=0`, it is the legacy `ProcessGroupNCCL`, which cannot reconfigure: set `backend="nccl2"`.
+* A TCPStore server has no authentication and by default listens on all interfaces. Start it on the cluster's private network only: bind a socket to a private address and pass it with `TCPStore(..., master_listen_fd=sock.detach())`.
 
 ### Timeout configuration
 
