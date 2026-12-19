@@ -339,14 +339,17 @@ class TokenChoiceTopKRouter(Module):
         topk_scores_TK = topk_scores_TK * self.route_scale
 
         if self.training and not remat.is_recomputing():
-            # TODO: annotate scatter_add_ output placement instead of bypassing
-            # SPMD typechecking when updating Partial tokens_per_expert_E.
+            # scatter_add_ yields an untyped count; type it like the Partial
+            # buffer it accumulates into.
             with torch.no_grad(), spmd.no_typecheck():
                 counts_E = count_tokens_per_expert(
                     topk_expert_ids_TK,
                     self.num_experts,
                     padding_mask_T=padding_mask_T,
                 )
+            if spmd.is_type_checking():
+                spmd.assert_type_like(counts_E, self.tokens_per_expert_E)
+            with torch.no_grad():
                 self.tokens_per_expert_E.add_(counts_E)
 
         if self.training and self.aux_loss is not None:

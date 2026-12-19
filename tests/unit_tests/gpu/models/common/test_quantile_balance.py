@@ -164,16 +164,11 @@ class TestQuantileBalancingDistributed(DTensorTestBase):
                 input_TD,
                 topk_scores_TK,
                 topk_expert_ids_TK,
-                routing_map_TE,
             )
             self.assertEqual(routed_input_RD.shape, (8, 4))
 
             histogram_EB = router.quantile_balancer.required_bias_histogram_EB
             histograms.append(histogram_EB)
-            torch.testing.assert_close(
-                routing_map_TE.sum(dim=-1),
-                torch.full((4,), 2, dtype=torch.int64, device=device),
-            )
             torch.testing.assert_close(
                 histogram_EB.sum(dim=-1),
                 torch.full((4,), 3, dtype=torch.int64, device=device),

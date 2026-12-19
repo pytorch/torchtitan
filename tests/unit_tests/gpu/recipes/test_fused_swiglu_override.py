@@ -78,14 +78,14 @@ class TestFusedSwiGLUNumerics(unittest.TestCase):
             activation_fn=FusedSwiGLU.Config(),
         )
         num_tokens = 8
-        routing_args = (
+        routing = (
             torch.ones(num_tokens, 1, device=_DEVICE),
             torch.zeros(num_tokens, 1, device=_DEVICE, dtype=torch.long),
         )
         for config, extra_args in (
             (dense, ()),
-            (routed_experts(GroupedLinear), routing_args),
-            (routed_experts(GptOssGroupedLinear), routing_args),
+            (routed_experts(GroupedLinear), routing),
+            (routed_experts(GptOssGroupedLinear), routing),
         ):
             module = config.build().to(device=_DEVICE, dtype=torch.bfloat16)
             for parameter in module.parameters():
