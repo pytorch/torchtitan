@@ -706,7 +706,20 @@ def test_packing_metrics_dp_rank_token_skew_respects_pp_step_boundary() -> None:
     assignments = [[[long_a], [short_a]], [[short_b], [long_b]]]
     samples = [long_a, long_b, short_a, short_b]
 
-    builder_pp1 = _make_builder(dp_degree=2, num_pp_microbatches=1)
+    def _build(num_pp_microbatches: int) -> TrainingBatchBuilder:
+        return TrainingBatchBuilder.Config(rdma_min_tensor_bytes=None).build(
+            num_tokens_per_microbatch_per_dp_rank=10,
+            max_context_length=10,
+            num_prompts_per_train_step=2,
+            dp_degree=2,
+            num_pp_microbatches=num_pp_microbatches,
+            pad_id=0,
+            temperature=1.0,
+            num_topk_logprobs=0,
+            replays_kept_sets=False,
+        )
+
+    builder_pp1 = _build(num_pp_microbatches=1)
     metrics_pp1 = {
         metric.key: metric.value.value
         for metric in builder_pp1._packing_metrics(
@@ -719,7 +732,7 @@ def test_packing_metrics_dp_rank_token_skew_respects_pp_step_boundary() -> None:
     # Separate steps ([9, 3] and [3, 9]): (9 + 9) * 2 / 24 = 1.5.
     assert metrics_pp1["train_batch/dp_rank_token_skew"] == pytest.approx(1.5)
 
-    builder_pp2 = _make_builder(dp_degree=2, num_pp_microbatches=2)
+    builder_pp2 = _build(num_pp_microbatches=2)
     metrics_pp2 = {
         metric.key: metric.value.value
         for metric in builder_pp2._packing_metrics(
