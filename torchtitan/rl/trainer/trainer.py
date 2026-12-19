@@ -94,6 +94,9 @@ class Trainer(Configurable):
         model: BaseModel.Config
         """Trainer model config, built for ``parallelism``."""
 
+    # Host wall seconds accumulated in forward_backward since the last optim_step.
+    _step_fwd_bwd_s: float = 0.0
+
     def __init__(
         self,
         config: Config,
