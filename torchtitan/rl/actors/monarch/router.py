@@ -16,6 +16,7 @@ from monarch.actor import concurrent_endpoint, current_size
 
 from torchtitan.rl.actors.monarch.actor import Actor
 from torchtitan.rl.actors.system import ServiceHandle
+from torchtitan.rl.observability import metrics as m
 from torchtitan.rl.routing.inter_generator import InterGeneratorRouter
 
 
@@ -49,8 +50,8 @@ class _InterGeneratorRouterActorEndpoints:
         await super().wait_engine_loop()
 
     @concurrent_endpoint
-    async def sync_log_step(self, step: int) -> None:
-        await super().sync_log_step(step)
+    async def sync_log_step(self, step: int) -> list[m.Metric]:
+        return await super().sync_log_step(step)
 
     @concurrent_endpoint
     async def release_session(self, routing_session_id: str) -> None:

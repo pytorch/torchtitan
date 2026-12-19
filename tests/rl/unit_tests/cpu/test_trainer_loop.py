@@ -108,8 +108,13 @@ def _controller(
     controller.trainer = TrainerHandle(
         all_ranks=trainer, rank0=trainer, by_dp_rank=[trainer]
     )
+
+    async def router_sync_log_step(step):
+        return []
+
     controller.generator_router = SimpleNamespace(
-        sync_log_step=_Endpoint(), pull_model_state_dict=_Endpoint(pull)
+        sync_log_step=_Endpoint(router_sync_log_step),
+        pull_model_state_dict=_Endpoint(pull),
     )
     controller.training_batch_builder = SimpleNamespace(
         sync_log_step=SimpleNamespace(broadcast=lambda step: None),

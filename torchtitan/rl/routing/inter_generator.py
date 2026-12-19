@@ -17,6 +17,7 @@ from typing import Any
 from torchtitan.config import Configurable
 from torchtitan.observability import structured_logger as sl
 from torchtitan.rl.actors.system import ServiceHandle
+from torchtitan.rl.observability import metrics as m
 from torchtitan.rl.routing.strategies import (
     RoutingStrategy,
     StickySessionRoutingStrategy,
@@ -121,6 +122,10 @@ class InterGeneratorRouter(Configurable):
 
         self._strategy = config.strategy.build()
         self._reservations: dict[str, _GeneratorHandle] = {}
+        self._num_reserves = 0
+        self._num_session_reserves = 0
+        self._num_pinned_hits = 0
+        self._event_loop_lag: m.EventLoopLag | None = None
 
     def reserve(self, request_id: str, *, routing_session_id: str | None) -> Any:
         """Pick a generator for one generate call, reserve one load unit on it, and
@@ -147,6 +152,11 @@ class InterGeneratorRouter(Configurable):
         #   generator-reported KV usage, and stop sending to nearly full generators.
         h.reserved_load += 1
         self._reservations[request_id] = h
+        self._num_reserves += 1
+        if routing_session_id is not None:
+            self._num_session_reserves += 1
+            if pinned is not None and h is pinned:
+                self._num_pinned_hits += 1
         # Returning the handle keeps callers simple. If router CPU becomes a bottleneck,
         #   return the generator index and have callers keep the handle list.
         return h.rank0_actor
@@ -252,12 +262,43 @@ class InterGeneratorRouter(Configurable):
 
     async def start_engine_loop(self) -> None:
         """Start the engine loop on every rank of every generator."""
+        if self._event_loop_lag is None:
+            self._event_loop_lag = m.EventLoopLag("router")
         await self._fanout("start_engine_loop")
 
-    async def sync_log_step(self, step: int) -> None:
-        """Set the step counter in this process and in every generator rank."""
+    async def sync_log_step(self, step: int) -> list[m.Metric]:
+        """Set the step counter on the router and generators; flush router metrics."""
         sl.set_step(step)
         await self._fanout("sync_log_step", step)
+        return self._flush_metrics()
+
+    def _flush_metrics(self) -> list[m.Metric]:
+        """Snapshot reserved load and flush inter-sync routing counters."""
+        loads = [float(g.reserved_load) for g in self._generators]
+        num_reserves = self._num_reserves
+        num_session_reserves = self._num_session_reserves
+        num_pinned_hits = self._num_pinned_hits
+        self._num_reserves = 0
+        self._num_session_reserves = 0
+        self._num_pinned_hits = 0
+        out: list[m.Metric] = [
+            m.Metric("router/reserved_load", m.Min.from_list(loads)),
+            m.Metric("router/reserved_load", m.Max.from_list(loads)),
+            m.Metric(
+                "router/reserved_load_spread", m.NoReduce(max(loads) - min(loads))
+            ),
+            m.Metric("router/reserves", m.Sum(float(num_reserves))),
+        ]
+        if num_session_reserves > 0:
+            out.append(
+                m.Metric(
+                    "router/session_pin_hit_rate",
+                    m.NoReduce(num_pinned_hits / num_session_reserves),
+                )
+            )
+        if self._event_loop_lag is not None:
+            out.extend(self._event_loop_lag.flush())
+        return out
 
     async def release_session(self, routing_session_id: str) -> None:
         """Forget a routing session after its rollout's last generation call, and tell its
@@ -282,4 +323,7 @@ class InterGeneratorRouter(Configurable):
 
     async def close_generators(self) -> list[Any | BaseException]:
         """Close every generator, returning each one's result or exception."""
+        if self._event_loop_lag is not None:
+            self._event_loop_lag.close()
+            self._event_loop_lag = None
         return await self._fanout("close", return_exceptions=True)

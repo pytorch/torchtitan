@@ -1483,7 +1483,9 @@ class Controller(Configurable):
             sl.set_step(step)  # propagate the step counter to the actors
             with sl.log_trace_span("sync_log_step"):
                 await self.trainer.all_ranks.sync_log_step.call(step)
-                await self.generator_router.sync_log_step.call_one(step)
+                router_metrics = await self.generator_router.sync_log_step.call_one(
+                    step
+                )
                 # Not awaited: it would wait behind an in-flight add_group.
                 self.training_batch_builder.sync_log_step.broadcast(step)
                 await self._rollouter.sync_log_step(step)
@@ -1631,6 +1633,7 @@ class Controller(Configurable):
                             for key, value in optimizer_result.metrics.items()
                         ],
                         *self._group_buffer.metrics(),
+                        *router_metrics,
                         *time_metrics,
                         # The event loop's longest delay, and how many ms late it ran per second
                         *self._event_loop_lag.flush(),
