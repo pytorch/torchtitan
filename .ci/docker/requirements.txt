@@ -16,7 +16,9 @@ safetensors
 einops
 pillow
 spmd_types == 0.3.1
-attn-gym[linear]==0.0.21
+# TODO: pin a release once attn-gym publishes v0.0.22 with the short-conv and
+# warpdrive GDN speedups (meta-pytorch/attention-gym#1111, #1147, #1148).
+attn-gym[linear] @ git+https://github.com/meta-pytorch/attention-gym.git@423e20772c2a6c49b7aa8c1106b0ebee7af0db08
 # TODO: pin a release once torch_remat publishes one with SavedTensorInfo.region
 # (meta-pytorch/remat 6c05e8d), which per-region activation offload needs.
 torch_remat @ git+https://github.com/meta-pytorch/remat.git@6c05e8d8d6895a60dcc02674af0774b28155b5af
