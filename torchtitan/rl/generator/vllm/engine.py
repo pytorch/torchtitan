@@ -518,7 +518,8 @@ class VLLMEngine(GenerationEngine):
             logger.info(
                 "VllmOtelStatLogger inactive because stat_logger=None. To export "
                 "vLLM metrics to OTel, set VLLMEngine.Config.stat_logger to "
-                "VllmOtelStatLogger.Config() and set OTEL_METRICS_EXPORTER=jsonl or otlp"
+                "VllmOtelStatLogger.Config() and set OTEL_METRICS_EXPORTER "
+                "to jsonl or otlp"
             )
             return factories
 
