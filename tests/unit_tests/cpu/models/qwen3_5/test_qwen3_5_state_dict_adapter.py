@@ -87,7 +87,7 @@ def test_text_only_flavor_loads_multimodal_checkpoint(tmp_path) -> None:
     }
     hf_state_dict["model.visual.merger.norm.weight"] = torch.randn(3)
     restored = adapter.from_hf(hf_state_dict)
-    assert restored.keys() == native.keys() | {"lm_head.weight"}
+    assert restored.keys() == native.keys()
 
     # Without an index, a text-only flavor assumes a text-only checkpoint.
     adapter = Qwen35StateDictAdapter(config, hf_assets_path=None)
@@ -113,8 +113,13 @@ def test_from_hf_pipeline_middle_stage_without_embed_or_lm_head() -> None:
         native["layers.0.attention_norm.weight"],
     )
 
-    # Weight-tied models still fail when both lm_head and embed_tokens are absent.
+    # Weight-tied models still copy embed_tokens into lm_head when present,
+    # and fail when both are absent.
     config.enable_weight_tying = True
     tied_adapter = Qwen35StateDictAdapter(config, hf_assets_path=None)
+    embed = torch.randn(2, 3)
+    tied_restored = tied_adapter.from_hf({"model.embed_tokens.weight": embed})
+    assert tied_restored.keys() == {"tok_embeddings.weight", "lm_head.weight"}
+    assert torch.equal(tied_restored["lm_head.weight"], embed)
     with pytest.raises(ValueError, match="missing both 'lm_head.weight'"):
         tied_adapter.from_hf(dict(hf_state_dict))

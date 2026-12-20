@@ -287,14 +287,16 @@ class Qwen35StateDictAdapter(StateDictAdapter):
         tt_state_dict = {}
 
         # HF ties lm_head with embed_tokens — copy if missing
-        if "lm_head.weight" not in hf_state_dict:
+        if (
+            self.model_config.enable_weight_tying
+            and "lm_head.weight" not in hf_state_dict
+        ):
             embed_key = f"{self.hf_language_model_prefix}.embed_tokens.weight"
-            if embed_key in hf_state_dict:
-                hf_state_dict["lm_head.weight"] = hf_state_dict[embed_key]
-            elif getattr(self.model_config, "enable_weight_tying", False):
+            if embed_key not in hf_state_dict:
                 raise ValueError(
                     f"HF checkpoint missing both 'lm_head.weight' and '{embed_key}'"
                 )
+            hf_state_dict["lm_head.weight"] = hf_state_dict[embed_key]
 
         for hf_key, value in hf_state_dict.items():
             if re.search(r"\.\d+\.", hf_key):
