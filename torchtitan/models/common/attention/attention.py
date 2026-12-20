@@ -729,23 +729,10 @@ class FlexInnerAttention(InnerAttention):
         ) -> FlexAttentionMetadata:
             """Build the standard document-causal FlexAttention BlockMask."""
             del padding_mask, max_num_documents, max_context_length
-            seq_len = positions.shape[0]
-            return create_attention_mask(
-                and_masks(
-                    get_causal_mask_mod(),
-                    get_efficient_causal_mask_mod_for_packed_document(positions),
-                ),
-                1,
-                None,
-                seq_len,
-                seq_len,
-                device=positions.device,
-                BLOCK_SIZE=self.block_size,
-                # when separate_full_blocks = True, kernel iterates through
-                # full blocks first (blocks where all elements are unmasked)
-                # but which blocks are "full" vs "partial" changes depending
-                # on the particular batch
-                # for batch invariance, we disable this optimization
+            return _packed_causal_block_mask(
+                positions,
+                block_size=self.block_size,
+                # Separating full blocks changes iteration order across batches.
                 separate_full_blocks=not is_in_batch_invariant_mode(),
                 compute_dq_write_order=_needs_dq_write_order(self.kernel_options),
             )
@@ -911,24 +898,11 @@ class SlidingWindowFlexInnerAttention(FlexInnerAttention):
         ) -> FlexAttentionMetadata:
             """Build the document-causal sliding-window FlexAttention BlockMask."""
             del padding_mask, max_num_documents, max_context_length
-            seq_len = positions.shape[0]
-            return create_attention_mask(
-                and_masks(
-                    get_causal_mask_mod(),
-                    get_efficient_causal_mask_mod_for_packed_document(positions),
-                    get_sliding_window_mask_mod(self.sliding_window_size),
-                ),
-                1,
-                None,
-                seq_len,
-                seq_len,
-                device=positions.device,
-                BLOCK_SIZE=self.block_size,
-                # when separate_full_blocks = True, kernel iterates through
-                # full blocks first (blocks where all elements are unmasked)
-                # but which blocks are "full" vs "partial" changes depending
-                # on the particular batch
-                # for batch invariance, we disable this optimization
+            return _packed_causal_block_mask(
+                positions,
+                window_size=self.sliding_window_size,
+                block_size=self.block_size,
+                # Separating full blocks changes iteration order across batches.
                 separate_full_blocks=not is_in_batch_invariant_mode(),
                 compute_dq_write_order=_needs_dq_write_order(self.kernel_options),
             )
@@ -1116,6 +1090,60 @@ _compiled_create_block_mask = compile(create_block_mask)
 def create_attention_mask(*args, **kwargs):
     """Create an attention mask using compiled create_block_mask."""
     return _compiled_create_block_mask(*args, **kwargs)
+
+
+def _packed_causal_block_mask(
+    positions: torch.Tensor,
+    *,
+    block_size: int | tuple[int, int],
+    separate_full_blocks: bool,
+    compute_dq_write_order: bool,
+    window_size: int | None = None,
+) -> BlockMask:
+    """Classify blocks before CP permutation, when tokens are in document order."""
+    mods = [
+        get_causal_mask_mod(),
+        get_efficient_causal_mask_mod_for_packed_document(positions),
+    ]
+    if window_size is not None:
+        mods.append(get_sliding_window_mask_mod(window_size))
+    mask_mod = and_masks(*mods)
+    seq_len = positions.shape[0]
+    q_size, kv_size = (
+        (block_size, block_size) if isinstance(block_size, int) else block_size
+    )
+    aligned = q_size == kv_size and q_size > 2 and seq_len > 0 and seq_len % q_size == 0
+
+    # Each row sees [max(document start, window start), query]. Both ends
+    # are nondecreasing. Below the diagonal, the top-right corner tells us
+    # if any entry is visible and the bottom-left if all are. Diagonal
+    # tiles contain self attention and a masked future corner. Tiles above
+    # the diagonal are empty. This argument requires aligned square tiles.
+    def corners(b, h, q, kv):
+        def endpoint(i):
+            return (i // 2) * q_size + (i % 2) * (q_size - 1)
+
+        return mask_mod(b, h, endpoint(q), endpoint(kv))
+
+    # Preserve the block grid, ordering and deterministic dQ metadata.
+    # Only classification sees the four corners of each tile.
+    length = 2 * (seq_len // q_size) if aligned else seq_len
+    result = create_attention_mask(
+        corners if aligned else mask_mod,
+        1,
+        None,
+        length,
+        length,
+        device=positions.device,
+        BLOCK_SIZE=2 if aligned else block_size,
+        separate_full_blocks=separate_full_blocks,
+        compute_dq_write_order=compute_dq_write_order,
+    )
+    if aligned:
+        result.seq_lengths = (seq_len, seq_len)
+        result.BLOCK_SIZE = (q_size, kv_size)
+        result.mask_mod = mask_mod
+    return result
 
 
 def create_varlen_metadata_for_document(
