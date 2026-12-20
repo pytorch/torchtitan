@@ -163,6 +163,9 @@ class Trainer(Configurable):
         )
 
         engine.load_checkpoint()
+        # (start, end) device events of each forward_backward since the last
+        # optim_step; optim_step reads them once the stream has passed them.
+        self._fwd_bwd_events: list[tuple[torch.Event, torch.Event]] = []
         if engine.device.type == "cpu":
             self._push_model_state_dict_stream = None
         else:
@@ -335,11 +338,22 @@ class Trainer(Configurable):
                 [microbatch.preprocess_images() for microbatch in group]
                 for group in microbatch_groups
             ]
+        # Device time without a hot-path sync. Includes host gaps and FSDP/TP
+        # collective waits, so cross-rank max - min is a lower bound on skew.
+        if engine.device.type != "cpu":
+            start_event = torch.Event(device=engine.device, enable_timing=True)
+            end_event = torch.Event(device=engine.device, enable_timing=True)
+            start_event.record()
+        else:
+            start_event = end_event = None
         result = engine.forward_backward(
             microbatch_groups=microbatch_groups,
             global_loss_token_counts=global_loss_token_counts,
             global_routing_token_counts=global_routing_token_counts,
         )
+        if start_event is not None:
+            end_event.record()
+            self._fwd_bwd_events.append((start_event, end_event))
         self._num_flops = result.num_flops
         if not engine.pp_has_last_stage:
             return None
@@ -455,6 +469,35 @@ class Trainer(Configurable):
                 [
                     m.Metric("trainer/memory/num_ooms", m.Max(ooms)),
                     m.Metric("trainer/memory/num_ooms", m.Sum(ooms)),
+                ]
+            )
+
+        # TODO: report per-rank GPU clock/power and slowest rank id for full
+        # straggler attribution even when FSDP/TP barriers couple rank times.
+        fwd_bwd_events = self._fwd_bwd_events
+        self._fwd_bwd_events = []
+        if fwd_bwd_events:
+            # Events on one stream finish in order: once the last end event is
+            # done, all prior pairs are done too.
+            _, last_end_event = fwd_bwd_events[-1]
+            last_end_event.synchronize()
+            device_fwd_bwd_s = (
+                sum(start.elapsed_time(end) for start, end in fwd_bwd_events) / 1000.0
+            )
+            per_rank_metrics.extend(
+                [
+                    m.Metric(
+                        "timing/trainer/device_forward_backward",
+                        m.Min(device_fwd_bwd_s),
+                    ),
+                    m.Metric(
+                        "timing/trainer/device_forward_backward",
+                        m.Max(device_fwd_bwd_s),
+                    ),
+                    m.Metric(
+                        "timing/trainer/device_forward_backward",
+                        m.Mean(device_fwd_bwd_s),
+                    ),
                 ]
             )
 
