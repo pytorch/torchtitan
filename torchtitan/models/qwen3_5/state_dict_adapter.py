@@ -288,6 +288,7 @@ class Qwen35StateDictAdapter(StateDictAdapter):
 
         # HF ties lm_head with embed_tokens — copy if missing
         if (
+            # pyrefly: ignore [missing-attribute]
             self.model_config.enable_weight_tying
             and "lm_head.weight" not in hf_state_dict
         ):
