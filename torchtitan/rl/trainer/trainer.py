@@ -163,9 +163,9 @@ class Trainer(Configurable):
         )
 
         engine.load_checkpoint()
-        # (start, end) device events of each forward_backward since the last
-        # optim_step; optim_step reads them once the stream has passed them.
-        self._fwd_bwd_events: list[tuple[torch.Event, torch.Event]] = []
+        # (start, end) device events of the step's forward_backward; optim_step
+        # reads them once the stream has passed them.
+        self._fwd_bwd_events: tuple[torch.Event, torch.Event] | None = None
         if engine.device.type == "cpu":
             self._push_model_state_dict_stream = None
         else:
@@ -353,7 +353,7 @@ class Trainer(Configurable):
         )
         if start_event is not None:
             end_event.record()
-            self._fwd_bwd_events.append((start_event, end_event))
+            self._fwd_bwd_events = (start_event, end_event)
         self._num_flops = result.num_flops
         if not engine.pp_has_last_stage:
             return None
@@ -475,15 +475,11 @@ class Trainer(Configurable):
         # TODO: report per-rank GPU clock/power and slowest rank id for full
         # straggler attribution even when FSDP/TP barriers couple rank times.
         fwd_bwd_events = self._fwd_bwd_events
-        self._fwd_bwd_events = []
-        if fwd_bwd_events:
-            # Events on one stream finish in order: once the last end event is
-            # done, all prior pairs are done too.
-            _, last_end_event = fwd_bwd_events[-1]
-            last_end_event.synchronize()
-            device_fwd_bwd_s = (
-                sum(start.elapsed_time(end) for start, end in fwd_bwd_events) / 1000.0
-            )
+        self._fwd_bwd_events = None
+        if fwd_bwd_events is not None:
+            start_event, end_event = fwd_bwd_events
+            end_event.synchronize()
+            device_fwd_bwd_s = start_event.elapsed_time(end_event) / 1000.0
             per_rank_metrics.extend(
                 [
                     m.Metric(

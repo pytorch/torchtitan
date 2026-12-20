@@ -572,7 +572,10 @@ def test_optim_step_advances_profiler_and_reports_aux_loss_metrics() -> None:
         trainer._step_compute_start = 0.0
         trainer._step_num_tokens_per_dp_rank = 10
         trainer._num_flops = 2000
-        trainer._fwd_bwd_events = []
+        start_event = MagicMock()
+        start_event.elapsed_time.return_value = 500.0  # milliseconds
+        end_event = MagicMock()
+        trainer._fwd_bwd_events = (start_event, end_event)
         trainer._push_model_state_dict_stream = MagicMock()
         compute_stream = MagicMock()
 
@@ -629,7 +632,13 @@ def test_optim_step_advances_profiler_and_reports_aux_loss_metrics() -> None:
             "trainer/memory/num_alloc_retries/sum": 0.0,
             "trainer/memory/num_ooms/max": 0.0,
             "trainer/memory/num_ooms/sum": 0.0,
+            "timing/trainer/device_forward_backward/min": 0.5,
+            "timing/trainer/device_forward_backward/max": 0.5,
+            "timing/trainer/device_forward_backward/mean": 0.5,
         }
+        end_event.synchronize.assert_called_once_with()
+        start_event.elapsed_time.assert_called_once_with(end_event)
+        assert trainer._fwd_bwd_events is None
         engine.optim_step.assert_called_once_with()
         assert trainer._resume_state.value == {"next_index": 3}
         engine.save_checkpoint.assert_called_once_with(last_step=False)
@@ -644,113 +653,5 @@ def test_optim_step_advances_profiler_and_reports_aux_loss_metrics() -> None:
         )
         device_memory_monitor.get_peak_stats.assert_called_once_with()
         device_memory_monitor.reset_peak_stats.assert_called_once_with()
-
-    asyncio.run(run())
-
-
-def test_trainer_records_and_flushes_device_forward_backward_events() -> None:
-    """forward_backward records device events; optim_step reports their total once."""
-
-    async def run() -> None:
-        class _FakeEvent:
-            def __init__(self, *, device: torch.device, enable_timing: bool) -> None:
-                assert device.type == "cuda"
-                assert enable_timing is True
-                self.recorded = False
-                self.synced = False
-
-            def record(self) -> None:
-                self.recorded = True
-
-            def synchronize(self) -> None:
-                self.synced = True
-
-            def elapsed_time(self, end: "_FakeEvent") -> float:
-                assert self.recorded and end.recorded
-                return 250.0  # milliseconds
-
-        trainer = object.__new__(Trainer)
-        device_memory_monitor = MagicMock()
-        device_memory_monitor.get_peak_stats.return_value = SimpleNamespace(
-            max_active_gib=1.0,
-            max_active_pct=1.0,
-            max_reserved_gib=2.0,
-            max_reserved_pct=2.0,
-            num_alloc_retries=0,
-            num_ooms=0,
-        )
-        engine = SimpleNamespace(
-            device=torch.device("cuda", 0),
-            pp_has_last_stage=False,
-            optim=SimpleNamespace(
-                lr_schedulers=SimpleNamespace(get_metrics=lambda: {})
-            ),
-            parallelism_context=SimpleNamespace(
-                dp_enabled=False,
-                non_data_parallel_size=1,
-                get_optional_mesh=lambda _: None,
-            ),
-            num_completed_steps=0,
-            ntokens_seen=0,
-            has_quantization=False,
-            device_memory_monitor=device_memory_monitor,
-            forward_backward=MagicMock(
-                return_value=ForwardBackwardResult(
-                    loss=torch.tensor(0.0), loss_metrics=[], num_flops=0
-                )
-            ),
-            optim_step=MagicMock(return_value=torch.tensor(1.0)),
-            save_checkpoint=MagicMock(),
-            step_profiler=MagicMock(),
-        )
-        trainer.engine = engine
-        trainer.config = Trainer.Config(model=MagicMock())
-        trainer._resume_state = MirroredState()
-        trainer.gpu_peak_flops = None
-        trainer._step_compute_start = 0.0
-        trainer._step_num_tokens_per_dp_rank = 1
-        trainer._num_flops = 0
-        trainer._fwd_bwd_events = []
-        trainer._push_model_state_dict_stream = MagicMock()
-
-        with (
-            patch("torchtitan.rl.trainer.trainer.torch.Event", _FakeEvent),
-            patch(
-                "torchtitan.rl.trainer.trainer.torch.accelerator.current_stream",
-                return_value=MagicMock(),
-            ),
-            patch(
-                "torchtitan.rl.trainer.trainer.collect_aux_loss_metrics",
-                return_value={},
-            ),
-            patch(
-                "torchtitan.rl.trainer.trainer.compute_training_performance_metrics",
-                return_value={"tokens_per_second": 1.0, "tflops": 0.0},
-            ),
-        ):
-            # Two forward_backward calls before one optim_step -> 2 * 250 ms = 0.5 s.
-            await Trainer.forward_backward(
-                trainer, [], torch.tensor([1]), torch.tensor([1])
-            )
-            await Trainer.forward_backward(
-                trainer, [], torch.tensor([1]), torch.tensor([1])
-            )
-            assert len(trainer._fwd_bwd_events) == 2
-            last_end = trainer._fwd_bwd_events[-1][1]
-
-            out = await Trainer.optim_step(trainer, resume_state={})
-
-        assert last_end.synced is True
-        assert trainer._fwd_bwd_events == []
-        reduced = MetricsProcessor._aggregate_metrics(out.per_rank_metrics)
-        assert reduced["timing/trainer/device_forward_backward/min"] == pytest.approx(
-            0.5
-        )
-        assert reduced["timing/trainer/device_forward_backward/max"] == pytest.approx(
-            0.5
-        )
-        assert reduced["timing/trainer/device_forward_backward/mean"] == pytest.approx(
-            0.5
-        )
 
     asyncio.run(run())
