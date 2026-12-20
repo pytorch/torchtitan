@@ -39,6 +39,7 @@ Geometry3K (`rl_grpo_qwen3_5_0_8b_geometry3k`) and Muse Spark 816B-A42B on SLAKE
 |---|---|
 | Llama 3 | ✅ Supported |
 | Muse Glimmer | ✅ Supported |
+| Muse Glimmer 1.5 | ✅ Supported (text and image) |
 | Muse Spark | ✅ Supported (text and image) |
 | Qwen 3 | ✅ Supported |
 | Qwen 3.5/3.6/3.8 | ✅ Supported (text and image) |
