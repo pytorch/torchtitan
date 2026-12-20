@@ -8,10 +8,76 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import pytest
 import torch
-from torch.nn.attention.flex_attention import create_block_mask
+from torch.nn.attention.flex_attention import create_block_mask, create_mask
 
-from torchtitan.models.common.attention import FlexInnerAttention
+from torchtitan.models.common.attention import (
+    attention,
+    FlexInnerAttention,
+    SlidingWindowFlexInnerAttention,
+)
+
+
+@pytest.mark.parametrize(
+    "length,block_size,window,separate,dq_order",
+    [
+        (32, 4, None, True, False),
+        (32, (4, 4), 1, True, True),
+        (32, 4, 4, False, False),
+        (32, 4, 5, False, True),
+        (32, 4, 9, True, True),
+        (32, (4, 2), 8, True, False),
+        (31, 4, None, True, False),
+    ],
+)
+def test_packed_causal_block_mask(length, block_size, window, separate, dq_order):
+    # Singleton documents, boundaries around a tile edge, then several full tiles.
+    token = torch.arange(length)
+    starts = torch.tensor([0, 1, 3, 4, 5, 11, 13])
+    doc = torch.searchsorted(starts, token, right=True) - 1
+    positions = token - starts[doc]
+
+    def reference(b, h, q, kv):
+        visible = (q >= kv) & (doc[q] == doc[kv])
+        return visible if window is None else visible & (q - kv < window)
+
+    expected = create_block_mask(
+        reference,
+        1,
+        None,
+        length,
+        length,
+        device="cpu",
+        BLOCK_SIZE=block_size,
+        separate_full_blocks=separate,
+        compute_dq_write_order=dq_order,
+    )
+    options = {"BACKEND": "FLASH"} if dq_order else {}
+    config = (
+        FlexInnerAttention.Config(block_size=block_size, kernel_options=options)
+        if window is None
+        else SlidingWindowFlexInnerAttention.Config(
+            block_size=block_size, kernel_options=options, sliding_window_size=window
+        )
+    )
+    with (
+        patch.object(attention, "create_attention_mask", create_block_mask),
+        patch.object(
+            attention, "is_in_batch_invariant_mode", return_value=not separate
+        ),
+        patch("torch.are_deterministic_algorithms_enabled", return_value=True),
+    ):
+        actual = config.build_attention_metadata(positions)
+
+    # Compare all metadata including the dQ schedule, then the final mask callable by value.
+    torch.testing.assert_close(
+        actual.as_tuple()[:-1], expected.as_tuple()[:-1], rtol=0, atol=0
+    )
+    torch.testing.assert_close(
+        create_mask(actual.mask_mod, 1, None, length, length, device="cpu"),
+        create_mask(reference, 1, None, length, length, device="cpu"),
+    )
 
 
 class TestFlexInnerAttentionLayouts(unittest.TestCase):

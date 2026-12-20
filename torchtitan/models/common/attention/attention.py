@@ -1112,7 +1112,8 @@ def _packed_causal_block_mask(
     q_size, kv_size = (
         (block_size, block_size) if isinstance(block_size, int) else block_size
     )
-    aligned = q_size == kv_size and q_size > 2 and seq_len > 0 and seq_len % q_size == 0
+    # Sampling two endpoints per axis only saves work for tiles larger than 2.
+    use_corners = q_size == kv_size and q_size > 2 and seq_len % q_size == 0
 
     # Each row sees [max(document start, window start), query]. Both ends
     # are nondecreasing. Below the diagonal, the top-right corner tells us
@@ -1125,25 +1126,40 @@ def _packed_causal_block_mask(
 
         return mask_mod(b, h, endpoint(q), endpoint(kv))
 
-    # Preserve the block grid, ordering and deterministic dQ metadata.
-    # Only classification sees the four corners of each tile.
-    length = 2 * (seq_len // q_size) if aligned else seq_len
+    length = 2 * (seq_len // q_size) if use_corners else seq_len
     result = create_attention_mask(
-        corners if aligned else mask_mod,
+        corners if use_corners else mask_mod,
         1,
         None,
         length,
         length,
         device=positions.device,
-        BLOCK_SIZE=2 if aligned else block_size,
+        BLOCK_SIZE=2 if use_corners else block_size,
         separate_full_blocks=separate_full_blocks,
         compute_dq_write_order=compute_dq_write_order,
     )
-    if aligned:
-        result.seq_lengths = (seq_len, seq_len)
-        result.BLOCK_SIZE = (q_size, kv_size)
-        result.mask_mod = mask_mod
-    return result
+    if not use_corners:
+        return result
+
+    # The block grid and ordering are unchanged, so the dQ schedule still
+    # applies. Partial blocks need the original token-level predicate.
+    return BlockMask(
+        seq_lengths=(seq_len, seq_len),
+        kv_num_blocks=result.kv_num_blocks,
+        kv_indices=result.kv_indices,
+        full_kv_num_blocks=result.full_kv_num_blocks,
+        full_kv_indices=result.full_kv_indices,
+        q_num_blocks=result.q_num_blocks,
+        q_indices=result.q_indices,
+        full_q_num_blocks=result.full_q_num_blocks,
+        full_q_indices=result.full_q_indices,
+        BLOCK_SIZE=(q_size, kv_size),
+        mask_mod=mask_mod,
+        dq_write_order=result.dq_write_order,
+        dq_write_order_full=result.dq_write_order_full,
+        dq_kv_order=result.dq_kv_order,
+        dq_kv_order_spt=result.dq_kv_order_spt,
+    )
 
 
 def create_varlen_metadata_for_document(
