@@ -701,7 +701,8 @@ def compute_kept_set_logprobs(
         kept_mask: [T, k] True on the kept tokens; a row with none (e.g. a token the loss drops
             for a non-finite generator logprob) gets a finite placeholder label logprob, which
             callers mask.
-        labels: [T] sampled tokens; each must be in its kept set where the loss uses it.
+        labels: [T] sampled tokens. In each scored row the label must occur exactly once
+            among the unmasked kept tokens.
         vocab_parallel_group: TP group when ``logits`` hold a vocab shard, else None.
         global_vocab_size: full vocabulary size; required under TP.
         temperature: [T] temperature each token was sampled at.
@@ -722,19 +723,22 @@ def compute_kept_set_logprobs(
         global_vocab_size=global_vocab_size,
         temperature=temperature,
     )
-    # Empty rows use finite placeholders so their backward stays finite.
+    # Avoid log_softmax over all -inf on empty rows, even if the padding logits are -inf.
     has_kept = kept_mask.any(-1, keepdim=True)
-    kept = torch.where(kept_mask | ~has_kept, scaled, -torch.inf)
-    # Restrict fp64 to the small kept set. In fp32 a confident label can
-    # round to probability 1, losing its logprob and gradient.
-    kept = kept.double()
-    logprobs = kept - kept.logsumexp(-1, keepdim=True)
+    kept = torch.where(kept_mask, scaled, -torch.inf)
+    kept = torch.where(has_kept, kept, 0.0)
+    # Differentiating through the shift recovers the maximum's gradient
+    # from the other tokens even when its probability rounds to one.
+    logprobs = torch.log_softmax(kept - kept.amax(-1, keepdim=True), dim=-1)
 
     # The label occurs once in each scored row. Read that slot so the
     # gradients combine before the cast back to the logits dtype.
     is_label = kept_mask & (kept_token_ids == labels.unsqueeze(-1))
-    sampled = torch.where(is_label, logprobs, 0.0).sum(-1)
-    return sampled.float(), torch.where(kept_mask, logprobs.float(), -torch.inf)
+    # The batch-invariant sum uses mean times width, which can round the selected value.
+    sampled = torch.where(is_label, logprobs, -torch.inf).amax(-1)
+    return torch.where(is_label.any(-1), sampled, 0.0), torch.where(
+        kept_mask, logprobs, -torch.inf
+    )
 
 
 class _VocabParallelGather(torch.autograd.Function):

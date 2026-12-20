@@ -1141,12 +1141,15 @@ class TestLossParallelCrossEntropy(DTensorTestBase):
                         for t in range(num_tokens)
                     ]
                     # One confident label and its runner-up on opposite shards.
-                    # Adding back 32 rounds away the fp32 logprob. At a gap
-                    # of 7 the label probability rounds to 1 in bf16.
-                    kept_rows[1] = torch.tensor([vocab_size - 1, 0])
-                    temperature[1] = 1.0
-                    global_logits[1, -1] = 32.0
-                    global_logits[1, 0] = 18.0 if dtype == torch.float32 else 25.0
+                    # The label probability rounds to 1 at a gap of 20 in
+                    # fp32 or 7 in bf16, but its gradient is still nonzero.
+                    confident_row = 1
+                    kept_rows[confident_row] = torch.tensor([vocab_size - 1, 0])
+                    temperature[confident_row] = 1.0
+                    global_logits[confident_row, -1] = 32.0
+                    global_logits[confident_row, 0] = (
+                        12.0 if dtype == torch.float32 else 25.0
+                    )
                     labels = torch.stack([row[0] for row in kept_rows])
                     kept_token_ids = torch.zeros(num_tokens, width, dtype=torch.long)
                     kept_mask = torch.zeros(num_tokens, width, dtype=torch.bool)
@@ -1158,6 +1161,7 @@ class TestLossParallelCrossEntropy(DTensorTestBase):
                         num_tokens // dp_size
                     ) == (num_tokens // dp_size - 1)
                     kept_mask[no_kept_set] = False
+                    global_logits[no_kept_set] = -torch.inf
 
                     reference_logits = global_logits.clone().requires_grad_(True)
                     reference_label, reference_kept = [], []
@@ -1179,8 +1183,10 @@ class TestLossParallelCrossEntropy(DTensorTestBase):
                     kept_weights = torch.randn(
                         len(reference_kept_flat), generator=generator
                     ).to(self.device_type)
-                    # Leave this row with just the sampled logprob's gradient.
-                    kept_weights[1:3] = 0
+                    # Isolate the sampled logprob's gradient on the confident row.
+                    start = int(kept_mask[:confident_row].sum())
+                    stop = start + int(kept_mask[confident_row].sum())
+                    kept_weights[start:stop] = 0
                     (
                         reference_label.sum()
                         + (reference_kept_flat * kept_weights).sum()
@@ -1233,10 +1239,9 @@ class TestLossParallelCrossEntropy(DTensorTestBase):
                         spmd.get_axis_local_type(label_logprobs, tp_group), spmd.I
                     )
                     has_kept = local_kept_mask.any(-1)
-                    kept_begin = sum(
-                        len(kept_rows[t]) for t in range(begin) if not no_kept_set[t]
-                    )
+                    kept_begin = int(kept_mask[:begin].sum())
                     num_kept = int(local_kept_mask.sum())
+                    self.assertTrue(torch.isfinite(label_logprobs).all())
                     torch.testing.assert_close(
                         label_logprobs[has_kept],
                         reference_label[local_slice][has_kept].detach(),
@@ -1267,10 +1272,14 @@ class TestLossParallelCrossEntropy(DTensorTestBase):
                     torch.testing.assert_close(
                         local_logits.grad, expected_grad, **tolerance
                     )
-                    if dp_rank == 0:
+                    if confident_row in tokens:
                         # The absolute tolerance above would accept zero.
+                        local_row = confident_row - begin
                         torch.testing.assert_close(
-                            local_logits.grad[1], expected_grad[1], rtol=0.01, atol=0
+                            local_logits.grad[local_row],
+                            expected_grad[local_row],
+                            rtol=0.01,
+                            atol=0,
                         )
 
 
