@@ -116,7 +116,7 @@ and [`torchtitan_recipes`](torchtitan_recipes/README.md) for the verified recipe
 | [Kimi K2.7](torchtitan/models/kimi_k2_7) | Moonlight-16B-A3B, Kimi-VL-A3B, K2.5 | Text, vision | | |
 | [Kimi K3](torchtitan/models/kimi_k3) | K3 | Text, vision | | ✅ |
 | [Muse Glimmer](torchtitan/models/muse_glimmer) | 30B | Text, vision | `muse_glimmer_30b` | ✅ |
-| [Muse Glimmer 1.5](torchtitan/models/muse_glimmer1_5) | 30B | Text, vision, video | | ✅ |
+| [Muse Glimmer 1.5](torchtitan/models/muse_glimmer1_5) | 30B | Text, vision | | ✅ text, image |
 | [Muse-Spark-Open](torchtitan/models/muse_spark) | 816B-A42B | Text, vision, audio | `muse_spark_816b_a42b_dist_moe_bf16_spmd_256` | ✅ text |
 | [FLUX](torchtitan/models/flux) | dev, schnell | Text-to-image | `flux_dev`, `flux_schnell` | |
 
