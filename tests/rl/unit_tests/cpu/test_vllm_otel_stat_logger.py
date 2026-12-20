@@ -427,14 +427,18 @@ def test_record_disables_on_extract_failure(
 
 
 def test_metrics_stat_logger_accumulates_resets_and_merges_across_dp_ranks() -> None:
-    """Two DP leaders record uneven steps; MetricsProcessor merges sums, weighted
-    means, and maxima across ranks, and a subsequent empty flush returns []."""
+    """DP leaders record uneven and idle steps; MetricsProcessor merges sums,
+    weighted means, minima, and maxima across ranks, then resets to zeros."""
     rank0 = MetricsStatLogger()
     rank1 = MetricsStatLogger()
+    idle_rank = MetricsStatLogger()
 
-    # Empty step is ignored; idle flush returns [].
+    # Empty step is ignored; idle flush reports zeros so /min catches starved leaders.
     rank0.record(None, None)
-    assert rank0.flush_metrics() == []
+    idle_reduced = MetricsProcessor._aggregate_metrics(rank0.flush_metrics())
+    assert idle_reduced["generator/engine/steps/sum"] == 0.0
+    assert idle_reduced["generator/engine/steps/min"] == 0.0
+    assert "generator/engine/kv_cache_usage/mean" not in idle_reduced
 
     def _sched(
         kv: float,
@@ -465,15 +469,17 @@ def test_metrics_stat_logger_accumulates_resets_and_merges_across_dp_ranks() -> 
 
     # Distinct values for cached_prompt_tokens vs prefix_cache_hits and
     # prompt_tokens vs prefix_cache_queries guard against swapped field mappings.
-    # rank0 runs 2 steps (kv 0.2 and 0.6), rank1 runs 1 step (kv 0.8).
+    # rank0 runs 2 steps (kv 0.2 and 0.6, gen 30), rank1 runs 1 step (kv 0.8, gen 40).
     rank0.record(_sched(0.2, 4, 0, 0, 110, 210), _iter(200, 100, 10))
     rank0.record(_sched(0.6, 8, 2, 1, 55, 105), _iter(100, 50, 20))
-    rank1.record(_sched(0.8, 12, 4, 2, 85, 115), _iter(100, 80, 30))
+    rank1.record(_sched(0.8, 12, 4, 2, 85, 115), _iter(100, 80, 40))
 
     reduced = MetricsProcessor._aggregate_metrics(
         [*rank0.flush_metrics(), *rank1.flush_metrics()]
     )
     assert reduced["generator/engine/steps/sum"] == 3.0
+    assert reduced["generator/engine/steps/min"] == 1.0
+    assert reduced["generator/engine/steps/max"] == 2.0
     assert reduced["generator/engine/kv_cache_usage/mean"] == pytest.approx(1.6 / 3.0)
     assert reduced["generator/engine/kv_cache_usage/max"] == pytest.approx(0.8)
     assert reduced["generator/engine/num_running_reqs/mean"] == pytest.approx(
@@ -484,11 +490,22 @@ def test_metrics_stat_logger_accumulates_resets_and_merges_across_dp_ranks() -> 
     assert reduced["generator/engine/num_waiting_reqs/max"] == 4.0
     assert reduced["generator/engine/num_preemptions/sum"] == 3.0
     assert reduced["generator/engine/prompt_tokens/sum"] == 400.0
-    assert reduced["generator/engine/generation_tokens/sum"] == 60.0
+    assert reduced["generator/engine/prompt_tokens/min"] == 100.0
+    assert reduced["generator/engine/prompt_tokens/max"] == 300.0
+    assert reduced["generator/engine/generation_tokens/sum"] == 70.0
+    assert reduced["generator/engine/generation_tokens/min"] == 30.0
+    assert reduced["generator/engine/generation_tokens/max"] == 40.0
     assert reduced["generator/engine/cached_prompt_tokens/sum"] == 230.0
     assert reduced["generator/engine/prefix_cache_hits/sum"] == 250.0
     assert reduced["generator/engine/prefix_cache_queries/sum"] == 430.0
 
-    # Counters reset after flush.
-    assert rank0.flush_metrics() == []
-    assert rank1.flush_metrics() == []
+    # Counters reset to zero; an idle DP leader drags /min to 0 while sums stay intact.
+    rank0.record(_sched(0.5, 2, 0, 0, 10, 20), _iter(50, 10, 15))
+    with_idle = MetricsProcessor._aggregate_metrics(
+        [*rank0.flush_metrics(), *idle_rank.flush_metrics()]
+    )
+    assert with_idle["generator/engine/steps/sum"] == 1.0
+    assert with_idle["generator/engine/steps/min"] == 0.0
+    assert with_idle["generator/engine/steps/max"] == 1.0
+    assert with_idle["generator/engine/generation_tokens/min"] == 0.0
+    assert with_idle["generator/engine/generation_tokens/max"] == 15.0

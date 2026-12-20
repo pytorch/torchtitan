@@ -471,23 +471,27 @@ class MetricsStatLogger(StatLoggerBase):
     def flush_metrics(self) -> list[m.Metric]:
         """Atomically swap and reset accumulated per-engine-step metrics."""
         with self._lock:
-            if self._totals.num_steps == 0:
-                return []
             totals = self._totals
             self._totals = _EngineWindowTotals()
 
+        # Min and max over DP leaders expose an idle or overloaded replica;
+        # an idle leader reports zeros so /min does not hide a starved replica.
+        steps = float(totals.num_steps)
+        prompt_tokens = float(totals.prompt_tokens)
+        generation_tokens = float(totals.generation_tokens)
         out: list[m.Metric] = [
-            m.Metric("generator/engine/steps", m.Sum(float(totals.num_steps))),
+            m.Metric("generator/engine/steps", m.Sum(steps)),
+            m.Metric("generator/engine/steps", m.Min(steps)),
+            m.Metric("generator/engine/steps", m.Max(steps)),
             m.Metric(
                 "generator/engine/num_preemptions", m.Sum(float(totals.preemptions))
             ),
-            m.Metric(
-                "generator/engine/prompt_tokens", m.Sum(float(totals.prompt_tokens))
-            ),
-            m.Metric(
-                "generator/engine/generation_tokens",
-                m.Sum(float(totals.generation_tokens)),
-            ),
+            m.Metric("generator/engine/prompt_tokens", m.Sum(prompt_tokens)),
+            m.Metric("generator/engine/prompt_tokens", m.Min(prompt_tokens)),
+            m.Metric("generator/engine/prompt_tokens", m.Max(prompt_tokens)),
+            m.Metric("generator/engine/generation_tokens", m.Sum(generation_tokens)),
+            m.Metric("generator/engine/generation_tokens", m.Min(generation_tokens)),
+            m.Metric("generator/engine/generation_tokens", m.Max(generation_tokens)),
             m.Metric(
                 "generator/engine/cached_prompt_tokens",
                 m.Sum(float(totals.cached_prompt_tokens)),
