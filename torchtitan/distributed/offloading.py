@@ -87,9 +87,9 @@ def _physical_gpus_on_numa_node(
 @cache
 def _cached_numa_topology(device_index: int) -> tuple[tuple[int, ...], int, int] | None:
     """Return ``(all_nodes, numa_node, devices_on_node)`` for ``device_index``."""
-    # TODO: replace private torch.numa.binding helpers and raw Linux mempolicy
-    # syscalls once PyTorch exposes a public NUMA memory-binding API in
-    # torch.numa (pending maintainer decision on torch.numa vs torchtitan home).
+    # TODO: delete this workaround once torch.numa gains a memory-policy mode next
+    # to its CPU affinity modes (upstream issue not filed yet); it uses private
+    # torch.numa.binding helpers and raw Linux mempolicy syscalls.
     from torch.numa.binding import (
         _get_device_indices_for_numa_node,
         _get_numa_node_index_for_device_index,
