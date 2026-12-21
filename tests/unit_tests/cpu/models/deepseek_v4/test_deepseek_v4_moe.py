@@ -4,15 +4,85 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
+import tempfile
 import unittest
 from unittest.mock import patch
 
 import spmd_types as spmd
 import torch
+import torch.distributed as dist
+import torch.multiprocessing as mp
 
+from torchtitan.config.configs import DebugConfig
+from torchtitan.distributed import utils as dist_utils
+from torchtitan.distributed.parallelism_context import ParallelismContext
 from torchtitan.models.common.activation import Sigmoid
 from torchtitan.models.common.linear.hi_mid_lo_linear import HiMidLoLinear
 from torchtitan.models.deepseek_v4.moe import DeepSeekV4Router
+
+
+_DP_WORLD = 2
+_HASH_TABLE_VOCAB_SIZE = 1024
+
+
+def _hash_table_worker(rank: int, rendezvous: str) -> None:
+    dist.init_process_group(
+        "gloo", init_method=rendezvous, rank=rank, world_size=_DP_WORLD
+    )
+    try:
+        context = ParallelismContext(
+            dp_replicate=1,
+            dp_shard=_DP_WORLD,
+            cp=1,
+            tp=1,
+            pp=1,
+            ep=1,
+            world_size=_DP_WORLD,
+            enable_sequence_parallel=False,
+        )
+        with patch("torchtitan.distributed.parallelism_context.device_type", "cpu"):
+            context.build_mesh()
+        # FSDP CPU offloading requires dp_shard in distinct_seed_mesh_axes, so
+        # the two ranks receive different RNG streams before model init.
+        distinct_seed_mesh_axes = ["dp_shard"]
+        dist_utils.set_determinism(
+            context,
+            torch.device("cpu"),
+            DebugConfig(seed=0, distinct_seed_mesh_axes=distinct_seed_mesh_axes),
+            distinct_seed_mesh_axes=distinct_seed_mesh_axes,
+        )
+        router_config = DeepSeekV4Router.Config(
+            num_experts=4,
+            gate=HiMidLoLinear.Config(in_features=8, out_features=4),
+            score_func=Sigmoid.Config(),
+            top_k=2,
+            vocab_size=_HASH_TABLE_VOCAB_SIZE,
+            n_hash_layers=1,
+            layer_id=0,
+        )
+        with context.activate_spmd(), torch.device("meta"):
+            router = router_config.build()
+        router.to_empty(device="cpu")
+        with context.activate_spmd(), torch.no_grad():
+            router.init_states(buffer_device=torch.device("cpu"))
+
+        tables = [None] * _DP_WORLD
+        dist.all_gather_object(tables, router.tid2eid.clone())
+        for table in tables[1:]:
+            assert torch.equal(tables[0], table)
+    finally:
+        dist.destroy_process_group()
+
+
+class TestDeepSeekV4HashRouterSync(unittest.TestCase):
+    def test_hash_table_is_replicated_across_dp_shards(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            mp.spawn(
+                _hash_table_worker,
+                args=(f"file://{tmp}/init",),
+                nprocs=_DP_WORLD,
+                join=True,
+            )
 
 
 class TestDeepSeekV4Router(unittest.TestCase):
