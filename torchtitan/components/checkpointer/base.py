@@ -53,12 +53,12 @@ def _completion_file_to_manager() -> dict[str, str]:
     Imports ``torch_checkpointing`` lazily so DCP-only runs keep zero import cost.
     """
     from torch_checkpointing.metadata_serialization import (
-        METADATA_FILE_NAME as TC_METADATA_FILE_NAME,
+        METADATA_FILE_NAME as TORCH_CHECKPOINTING_METADATA_FILE_NAME,
     )
 
     return {
         DCP_COMPLETION_FILE: "CheckpointManager",
-        TC_METADATA_FILE_NAME: "TorchCheckpointingManager",
+        TORCH_CHECKPOINTING_METADATA_FILE_NAME: "TorchCheckpointingManager",
     }
 
 
