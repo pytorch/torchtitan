@@ -16,6 +16,7 @@ from renderers import PlaceholderRange
 from torchtitan.rl.rollout import Rollout, RolloutGroup, RolloutStatus, RolloutTurn
 from torchtitan.rl.rollout.types import Prompt, PromptImage, RolloutTurnID, split_prompt
 
+from torchtitan.rl.trainer.training_batch_builder import TrainingBatchBuilder
 from torchtitan.rl.trainer.training_sample_builder import TrainingSampleBuilder
 
 _GROUP_ID = "step=1/group=0"
@@ -639,7 +640,7 @@ def test_topk_rows_follow_loss_tokens_across_turns() -> None:
     )
 
 
-def test_drop_overlong_rollouts() -> None:
+def test_overlong_rollout_policy() -> None:
     def _rollout(
         rollout_id: int, status: RolloutStatus, reward: float, advantage: float
     ) -> Rollout:
@@ -721,7 +722,6 @@ def test_drop_overlong_rollouts() -> None:
     assert masked.training_samples[1].topk_token_ids.shape == (0, 2)
     assert masked.training_samples[1].topk_logprobs.shape == (0, 2)
     # Packing both samples together exercises np.concatenate over (2, 2) + (0, 2) top-k arrays.
-    from torchtitan.rl.trainer.training_batch_builder import TrainingBatchBuilder
 
     batch_builder = TrainingBatchBuilder.Config(rdma_min_tensor_bytes=None).build(
         num_tokens_per_microbatch_per_dp_rank=16,

@@ -10,12 +10,11 @@ RolloutGroup -> rollout filter -> group filters -> rollout_to_training_samples -
     -> TrainingSampleGroup
 """
 
-import dataclasses
 import logging
 import math
 import statistics
 from collections import Counter
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Literal
 
 import numpy as np
@@ -24,7 +23,7 @@ from renderers import PlaceholderRange
 from torchtitan.config import Configurable
 from torchtitan.rl.observability import metrics as m
 from torchtitan.rl.rollout import Rollout, RolloutGroup
-from torchtitan.rl.rollout.types import PromptImage, RolloutStatus, RolloutTurnID
+from torchtitan.rl.rollout.types import PromptImage, RolloutTurnID
 
 logger = logging.getLogger(__name__)
 
@@ -307,7 +306,7 @@ class TrainingSampleBuilder(Configurable):
             ):
                 num_rollouts_masked_overlong += 1
                 kept = [
-                    dataclasses.replace(
+                    replace(
                         sample,
                         loss_mask=np.zeros_like(sample.loss_mask),
                         advantage=np.zeros_like(sample.advantage),
