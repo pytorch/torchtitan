@@ -10,6 +10,7 @@ wrapper; the wrappers replace the attention layers before the build."""
 
 import logging
 from collections.abc import Callable, Iterable, Iterator
+from contextlib import nullcontext
 from typing import Any
 
 import spmd_types as spmd
@@ -40,7 +41,11 @@ from torchtitan.models.common.moe.token_dispatcher import (
 from torchtitan.quantization._fsdp_tensor import _ShardedFSDPTensor
 from torchtitan.rl.generator.engine import ModelStateDictLoadMode
 from torchtitan.rl.generator.parallelism import InferenceParallelismConfig
-from torchtitan.rl.transport.model_state_dict import shard_layout, TensorShard
+from torchtitan.rl.transport.model_state_dict import (
+    local_tensor,
+    shard_layout,
+    TensorShard,
+)
 from torchtitan.tools.utils import set_default_dtype
 
 logger = logging.getLogger(__name__)
@@ -540,6 +545,32 @@ class ModelStateDictLoader:
             if isinstance(module, FSDPModule):
                 _unshard_and_free_sharded_params(module)
 
+        # Per FSDP group at FSDP degree 1 (each trainable parameter's one shard is its
+        # whole weight), for GPU fetch: the unsharded weights CUDA graphs read, as
+        # DTensors laid out like the sharded parameters, which a load fills in place.
+        # None for the other groups.
+        self._in_place_params: list[dict[str, DTensor] | None] = [
+            (
+                {
+                    key: DTensor.from_local(
+                        local_tensor(fsdp_param._unsharded_param),
+                        fsdp_param.sharded_param.device_mesh,
+                        fsdp_param.sharded_param.placements,
+                        shape=fsdp_param.sharded_param.shape,
+                        stride=fsdp_param.sharded_param.stride(),
+                    )
+                    for key, fsdp_param in trainable_params
+                }
+                if model_state_dict_load_mode != "cpu_prefetch"
+                and all(
+                    fsdp_param.mesh_info.shard_mesh_size == 1
+                    for _, fsdp_param in trainable_params
+                )
+                else None
+            )
+            for _, trainable_params, _ in self._fsdp_load_groups
+        ]
+
     def load(self, fetch: Callable[[dict[str, torch.Tensor]], Iterable[str]]) -> None:
         """Fetch new weights into the model, allocating one FSDP group's sharded buffers at a time.
 
@@ -550,7 +581,9 @@ class ModelStateDictLoader:
             fetch:          emb   | l0   |     | lN   | norm, lm_head   | buffers
             unshard, free:  emb   | l0   |     | lN   | norm, lm_head   |
 
-        With tied embeddings the group is [tok_embeddings, norm, lm_head].
+        With tied embeddings the group is [tok_embeddings, norm, lm_head]. With GPU fetch,
+        a group at FSDP degree 1 skips allocate and unshard: `fetch` fills its unsharded
+        weights in place.
 
         Why this shape:
           - Memory: allocating every sharded buffer first adds a second copy of the weights at
@@ -577,31 +610,44 @@ class ModelStateDictLoader:
                 it returns: the unshard that follows runs on the same stream.
         """
         error = None
-        for module, trainable_params, frozen_params in self._fsdp_load_groups:
-            # unshard() is a no-op while the group is unsharded. Resharding registers
-            # the sharded parameters and keeps the unsharded storage CUDA graphs read.
-            _reshard(module)
-            _restore_sharded_params(
-                module,
-                refill_params=(
-                    [*frozen_params, *(param for _, param in trainable_params)]
-                    if self._gpu_fetch_delta
-                    else frozen_params
-                ),
-            )
+        for (module, trainable_params, frozen_params), in_place_params in zip(
+            self._fsdp_load_groups, self._in_place_params, strict=True
+        ):
+            in_place = in_place_params is not None
+            if not in_place:
+                # unshard() is a no-op while the group is unsharded. Resharding
+                # registers the sharded parameters and keeps the unsharded storage
+                # CUDA graphs read.
+                _reshard(module)
+                _restore_sharded_params(
+                    module,
+                    refill_params=(
+                        [*frozen_params, *(param for _, param in trainable_params)]
+                        if self._gpu_fetch_delta
+                        else frozen_params
+                    ),
+                )
             # After a failed fetch, keep unsharding the remaining groups: unshard()
             # all-gathers across the FSDP group and the other ranks are still loading.
             if error is None:
                 try:
                     # The trainer sends each parameter in the dtype the generator
-                    # holds it in, so fetch fills the sharded parameters in place.
-                    params = {
-                        key: fsdp_param.sharded_param
-                        for key, fsdp_param in trainable_params
-                    }
+                    # holds it in, so fetch fills the sharded parameters in place, or
+                    # at FSDP degree 1 the unsharded weights, with no unshard (the
+                    # engine is paused for the load either way).
+                    params = (
+                        in_place_params
+                        if in_place_params is not None
+                        else {
+                            key: fsdp_param.sharded_param
+                            for key, fsdp_param in trainable_params
+                        }
+                    )
                     # An unfilled parameter would load its just-reallocated,
-                    # uninitialized storage.
-                    missing = params.keys() - fetch(params)
+                    # uninitialized storage. The unsharded weights are inference
+                    # tensors (unsharded in inference mode): write them in it.
+                    with torch.inference_mode() if in_place else nullcontext():
+                        missing = params.keys() - fetch(params)
                     if missing:
                         raise RuntimeError(
                             f"fetch did not fill {len(missing)} weights, e.g. "
@@ -609,7 +655,8 @@ class ModelStateDictLoader:
                         )
                 except Exception as e:
                     error = e
-            _unshard_and_free_sharded_params(module)
+            if not in_place:
+                _unshard_and_free_sharded_params(module)
         if error is not None:
             raise error
         # Parameters that no FSDP group manages already own persistent storage
