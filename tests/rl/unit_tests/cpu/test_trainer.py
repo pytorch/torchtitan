@@ -115,18 +115,20 @@ def test_push_model_state_dict_carries_the_trainable_params_and_the_buffers() ->
     """A push leaves out the frozen parameters, which generators load from the
     checkpoint: the LoRA base, or a router gate with freeze_gate."""
 
-    async def push(model_part: Module) -> set[str]:
+    async def push(
+        model_part: Module, transfer_dtype: torch.dtype | None = None
+    ) -> tuple[set[str], int]:
         model_part.register_buffer("expert_bias", torch.zeros(2))
         trainer = object.__new__(Trainer)
         trainer.engine = SimpleNamespace(model_parts=[model_part])
-        trainer._transfer_dtype = None
+        trainer._transfer_dtype = transfer_dtype
         trainer._push_model_state_dict_stream = None
         trainer._model_state_dict_transport = None
         with patch(
             "torchtitan.rl.trainer.trainer.ts.put_state_dict", new_callable=AsyncMock
         ) as put:
-            await trainer.push_model_state_dict()
-        return set(put.await_args.args[0])
+            pushed_bytes = await trainer.push_model_state_dict()
+        return set(put.await_args.args[0]), pushed_bytes
 
     lora_part = (
         LoRATransform(rank=1, alpha=1.0)
@@ -136,12 +138,17 @@ def test_push_model_state_dict_carries_the_trainable_params_and_the_buffers() ->
     frozen_part = Module()
     frozen_part.gate = torch.nn.Parameter(torch.ones(2, 2), requires_grad=False)
 
-    assert asyncio.run(push(lora_part)) == {
+    lora_keys, lora_bytes = asyncio.run(push(lora_part, transfer_dtype=torch.bfloat16))
+    assert lora_keys == {
         "lora_a.weight",
         "lora_b.weight",
         "expert_bias",
     }
-    assert asyncio.run(push(frozen_part)) == {"expert_bias"}
+    # lora_a (2) + lora_b (2) cast to bf16 (2 B each) + preserved fp32 buffer (2 * 4 B).
+    assert lora_bytes == 4 * 2 + 2 * 4
+    frozen_keys, frozen_bytes = asyncio.run(push(frozen_part))
+    assert frozen_keys == {"expert_bias"}
+    assert frozen_bytes == 2 * 4
 
 
 def test_push_model_state_dict_stages_on_push_stream() -> None:
@@ -167,6 +174,7 @@ def test_push_model_state_dict_stages_on_push_stream() -> None:
             threading.get_ident()
         )
         transport = object.__new__(ModelStateDictTransport)
+        transport._staged_nbytes = 0
         trainer._model_state_dict_transport = transport
         with patch.object(transport, "_stage", side_effect=stage):
             await trainer.push_model_state_dict()

@@ -414,7 +414,7 @@ def test_full_sync_reads_every_push_whole(monkeypatch):
     )
     assert len(trainer._transport.registered) == 1
 
-    asyncio.run(trainer.prepare_transfer(initial))
+    assert asyncio.run(trainer.prepare_transfer(initial)) == initial["w"].nbytes
     generator = config.build()
     generator.connect_generator(
         prefetched,
@@ -426,7 +426,7 @@ def test_full_sync_reads_every_push_whole(monkeypatch):
     asyncio.run(generator.read())
 
     target = {"w": initial["w"] + 10}
-    asyncio.run(trainer.prepare_transfer(target))
+    assert asyncio.run(trainer.prepare_transfer(target)) == target["w"].nbytes
     asyncio.run(generator.read())
     assert len(generator._transport.reads) == 2
     torch.testing.assert_close(prefetched["w"], target["w"], rtol=0, atol=0)
@@ -522,7 +522,8 @@ def test_delta_reads_only_changed_pieces(monkeypatch, compression):
     )
     # One dense staging buffer and one delta buffer.
     assert len(trainer._transport.registered) == 2
-    asyncio.run(trainer.prepare_transfer(initial))
+    full_nbytes = sum(tensor.nbytes for tensor in initial.values())
+    assert asyncio.run(trainer.prepare_transfer(initial)) == full_nbytes
     assert not _has_delta(trainer)
 
     load_groups = [["unchanged", "changed"], ["many_changes"]]
@@ -546,7 +547,8 @@ def test_delta_reads_only_changed_pieces(monkeypatch, compression):
     target = {key: value.clone() for key, value in initial.items()}
     target["changed"][3] += 1
     target["many_changes"][:125].neg_()
-    asyncio.run(trainer.prepare_transfer(target))
+    delta_nbytes = asyncio.run(trainer.prepare_transfer(target))
+    assert 0 < delta_nbytes < full_nbytes
     assert _has_delta(trainer)
 
     asyncio.run(generator.read())
@@ -641,7 +643,7 @@ def test_delta_reads_whole_past_capacity(monkeypatch):
         transfer_dtype=None,
         preserve_dtype_keys=frozenset(),
     )
-    asyncio.run(trainer.prepare_transfer(initial))
+    assert asyncio.run(trainer.prepare_transfer(initial)) == initial["w"].nbytes
     generator = config.build()
     generator.connect_generator(
         prefetched,
@@ -653,7 +655,7 @@ def test_delta_reads_whole_past_capacity(monkeypatch):
     asyncio.run(generator.read())
     target = {"w": initial["w"].clone()}
     target["w"][:9] += 1
-    asyncio.run(trainer.prepare_transfer(target))
+    assert asyncio.run(trainer.prepare_transfer(target)) == target["w"].nbytes
     assert not _has_delta(trainer)
     asyncio.run(generator.read())
     torch.testing.assert_close(prefetched["w"], target["w"], rtol=0, atol=0)
@@ -662,7 +664,8 @@ def test_delta_reads_whole_past_capacity(monkeypatch):
     # next delta; a full transfer does not reset the trainer's baseline.
     next_target = {"w": target["w"].clone()}
     next_target["w"][-1] += 1
-    asyncio.run(trainer.prepare_transfer(next_target))
+    delta_nbytes = asyncio.run(trainer.prepare_transfer(next_target))
+    assert 0 < delta_nbytes < next_target["w"].nbytes
     assert _has_delta(trainer)
     asyncio.run(generator.read())
     torch.testing.assert_close(

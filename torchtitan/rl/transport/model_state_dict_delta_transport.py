@@ -160,18 +160,23 @@ class _TrainerDelta:
 
     async def prepare_transfer(
         self, local_tensors: dict[str, torch.Tensor], *, stream: torch.Stream | None
-    ) -> None:
+    ) -> int | None:
+        """Encode delta records; return packed record bytes or None on overflow."""
         encoded = await self._record_codec.encode(
             local_tensors,
             executor=self._executor,
             compress=None if self._compression is None else self._compression.compress,
             stream=stream,
         )
-        self.write_header(
+        records = (
             None
             if encoded is None
             else await asyncio.to_thread(self._pack_records, encoded)
         )
+        self.write_header(records)
+        if records is None:
+            return None
+        return sum(record.nbytes for record in records.values())
 
     def write_header(self, records: dict[int, DeltaRecord] | None) -> None:
         """Write the next push's header of each generator rank, with the part of
@@ -675,21 +680,26 @@ class ModelStateDictDeltaTransport(ModelStateDictTransport):
         model_state_dict: dict[str, torch.Tensor],
         *,
         stream: torch.Stream | None = None,
-    ) -> None:
-        """Stage a full snapshot and any delta records for this push, and its
-        header."""
+    ) -> int:
+        """Stage full snapshot or delta records; return the bytes this rank staged."""
         delta = self._trainer_delta
         assert delta is not None
         if not delta.has_baseline:
-            await super().prepare_transfer(model_state_dict, stream=stream)
+            staged_bytes = await super().prepare_transfer(
+                model_state_dict, stream=stream
+            )
             delta.has_baseline = True
             delta.write_header(None)
-            return
+            return staged_bytes
         with torch.no_grad():
             local_tensors = {
                 key: local_tensor(model_state_dict[key]) for key in self._staging_plan
             }
-        await delta.prepare_transfer(local_tensors, stream=stream)
+        delta_bytes = await delta.prepare_transfer(local_tensors, stream=stream)
+        if delta_bytes is None:
+            # Delta overflowed: generators read the full staged buffer.
+            return self._staged_nbytes
+        return delta_bytes
 
     def connect_generator(
         self,
