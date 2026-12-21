@@ -324,6 +324,7 @@ def test_trainer_loop_skips_final_pull_for_penultimate_validation() -> None:
     controller.config.async_loop.num_training_steps = 2
     controller.config.async_loop.validation = ValidationConfig(
         steps=4,
+        num_samples_per_prompt=4,
         validate_after_training=True,
         penultimate_stop_target=PenultimateStopTarget(
             metric="validation_reward/best_of_4/mean", threshold=0.69

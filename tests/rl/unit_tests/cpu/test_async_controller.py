@@ -1361,6 +1361,14 @@ def test_validation_config_rejects_bad_sampling() -> None:
         ValidationConfig(num_samples_per_prompt=0)
     with pytest.raises(ValueError, match="greedy"):
         ValidationConfig(temperature=0.0, num_samples_per_prompt=4)
+    with pytest.raises(ValueError, match="typo/metric"):
+        ValidationConfig(
+            num_samples_per_prompt=4,
+            validate_after_training=True,
+            penultimate_stop_target=PenultimateStopTarget(
+                metric="typo/metric", threshold=0.69
+            ),
+        )
 
 
 def test_run_cancels_the_in_flight_pull_when_the_trainer_loop_fails() -> None:
@@ -1416,7 +1424,6 @@ def test_release_session_fn_logs_a_failed_release(caplog, monkeypatch) -> None:
         (11, 0.72, "validation_reward/best_of_4/mean", [10], False, False),
         (11, 0.65, "validation_reward/best_of_4/mean", [10, 11], True, False),
         (None, 0.72, "validation_reward/best_of_4/mean", [11], False, False),
-        (11, 0.72, "typo/metric", [], False, True),
     ],
 )
 def test_maybe_validate_after_training_penultimate_early_stop(
@@ -1433,6 +1440,7 @@ def test_maybe_validate_after_training_penultimate_early_stop(
             async_loop=SimpleNamespace(
                 validation=ValidationConfig(
                     steps=4,
+                    num_samples_per_prompt=4,
                     validate_after_training=True,
                     penultimate_stop_target=PenultimateStopTarget(
                         metric=target_metric, threshold=0.69

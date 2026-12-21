@@ -160,7 +160,8 @@ class PenultimateStopTarget:
     """
 
     metric: str
-    """Aggregated validation key, e.g. ``"validation_reward/best_of_4/mean"``."""
+    """``"validation_reward/_mean"``, or ``"validation_reward/best_of_{n}/mean"`` when
+    ``num_samples_per_prompt = n > 1``."""
 
     threshold: float
     """Skip step ``N`` pull and validation when ``metric >= threshold`` at step ``N - 1``."""
@@ -237,13 +238,22 @@ class ValidationConfig:
                 "greedy validation (temperature=0) repeats the same rollout; set "
                 f"num_samples_per_prompt=1, got {self.num_samples_per_prompt}"
             )
-        if (
-            self.penultimate_stop_target is not None
-            and not self.validate_after_training
-        ):
-            raise ValueError(
-                "penultimate_stop_target requires validate_after_training=True"
-            )
+        if self.penultimate_stop_target is not None:
+            if not self.validate_after_training:
+                raise ValueError(
+                    "penultimate_stop_target requires validate_after_training=True"
+                )
+            # Catch a typo at config time, not after the whole run.
+            reward_keys = ["validation_reward/_mean"]
+            if self.num_samples_per_prompt > 1:
+                reward_keys.append(
+                    f"validation_reward/best_of_{self.num_samples_per_prompt}/mean"
+                )
+            if self.penultimate_stop_target.metric not in reward_keys:
+                raise ValueError(
+                    f"penultimate_stop_target.metric must be one of {reward_keys}, "
+                    f"got {self.penultimate_stop_target.metric!r}"
+                )
 
 
 @dataclass(kw_only=True, slots=True)
@@ -1672,7 +1682,6 @@ class Controller(Configurable):
                 validation = self.config.async_loop.validation
                 if (
                     step == num_training_steps
-                    and validation.validate_after_training
                     and validation.penultimate_stop_target is not None
                 ):
                     self._skipped_final_pull_step = step
