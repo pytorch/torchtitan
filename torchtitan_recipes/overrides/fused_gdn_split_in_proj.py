@@ -20,9 +20,10 @@ trigger read-modify-write cache-line bounces and scalar stores. Grouping all
 six segments of one ``(token, key_head)`` into one program writes every group
 row contiguously once in native dtype.
 
-TODO: Revisit deprecating this override once PyTorch Inductor fuses grouped
-``cat`` backward into a single per-group pass without horizontal slice
-partitioning or unnecessary FP32 casts.
+TODO(https://github.com/pytorch/pytorch/issues/210603): Revisit deprecating
+this override once PyTorch Inductor fuses grouped ``cat`` backward into a
+single per-group pass without horizontal slice partitioning or unnecessary
+FP32 casts.
 
 Tensor shape letters: ``T`` tokens, ``D`` model dim, ``C`` channels, ``H`` value
 heads, ``V`` value head dim.
