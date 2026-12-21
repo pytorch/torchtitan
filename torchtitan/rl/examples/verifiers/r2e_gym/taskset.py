@@ -230,8 +230,10 @@ class R2EGymTask(vf.Task[R2EGymTaskData, State, R2EGymTaskConfig]):
     ) -> None:
         super().__init__(data, config)
         # Keyed by trace.id because Verifiers shares one Task instance across a group's N rollouts.
-        # TODO: drop the entry of a rollout that fails or skips scoring once Verifiers has a
-        # per-trace Task cleanup hook; in 0.5.0 only `resolved` pops it, so those entries stay.
+        # TODO(https://github.com/felipemello1/verifiers/issues/7): drop the
+        # entry of a rollout that fails or skips scoring once Verifiers has a
+        # per-trace Task cleanup hook; in 0.5.0 only `resolved` pops it, so
+        # those entries stay.
         self._hidden_tests_by_trace: dict[str, bytes] = {}
 
     @property
