@@ -1480,13 +1480,118 @@ MODEL_FLAVORS = {
 }
 
 
+def _build_from_hf_config(
+    hf_config: Any,
+    *,
+    parallelism: ParallelismConfig,
+    seq_len: int | None,
+    attn_backend: str,
+) -> Qwen35Model.Config:
+    text = hf_config.get_text_config()
+    n_layers = text.num_hidden_layers
+    if type(n_layers) is not int or n_layers < 1:
+        raise ValueError(f"Invalid num_hidden_layers {n_layers!r}")
+    max_context_len = text.max_position_embeddings
+    context_len = seq_len or max_context_len
+    if context_len > max_context_len:
+        raise ValueError(
+            f"Requested seq_len {context_len} exceeds max_position_embeddings "
+            f"{max_context_len}"
+        )
+
+    dim = text.hidden_size
+    vocab_size = text.vocab_size
+    head_dim = text.head_dim
+    rope_params = text.rope_parameters
+    rotary_dim = round(head_dim * rope_params["partial_rotary_factor"])
+    enable_sp = parallelism.enable_sequence_parallel
+    common = dict(
+        rope=MRoPE.Config(
+            dim=rotary_dim,
+            max_context_length=context_len,
+            theta=float(rope_params["rope_theta"]),
+            mrope_section=list(rope_params["mrope_section"]),
+        ),
+        attn_backend=attn_backend,
+        n_layers=n_layers,
+        dim=dim,
+        n_heads=text.num_attention_heads,
+        n_kv_heads=text.num_key_value_heads,
+        head_dim=head_dim,
+        rotary_dim=rotary_dim,
+        n_key_heads=text.linear_num_key_heads,
+        n_value_heads=text.linear_num_value_heads,
+        key_head_dim=text.linear_key_head_dim,
+        value_head_dim=text.linear_value_head_dim,
+        full_attention_interval=getattr(text, "full_attention_interval", 4),
+        enable_sp=enable_sp,
+    )
+    num_experts = getattr(text, "num_experts", None)
+    if num_experts is not None:
+        top_k = text.num_experts_per_tok
+        if type(num_experts) is not int or num_experts <= top_k:
+            raise ValueError(
+                f"Invalid num_experts {num_experts!r} for num_experts_per_tok={top_k}"
+            )
+        if num_experts % parallelism.expert_parallel_degree != 0:
+            raise ValueError(
+                f"num_experts {num_experts} must be divisible by "
+                f"expert_parallel_degree {parallelism.expert_parallel_degree}"
+            )
+        layers = _build_qwen35_moe_layers(
+            **common,
+            moe_hidden_dim=text.moe_intermediate_size,
+            num_experts=num_experts,
+            top_k=top_k,
+            shared_expert_hidden_dim=text.shared_expert_intermediate_size,
+            enable_ep=parallelism.expert_parallel_degree > 1,
+        )
+    else:
+        layers = _build_qwen35_layers(**common, hidden_dim=text.intermediate_size)
+
+    return _model_config(
+        max_context_length=context_len,
+        vocab_size=vocab_size,
+        dim=dim,
+        enable_weight_tying=bool(
+            getattr(text, "tie_word_embeddings", getattr(hf_config, "tie_word_embeddings", False))
+        ),
+        norm=_offset_norm(
+            dim,
+            sharding_config=norm_sharding_config(enable_sp=enable_sp),
+        ),
+        tok_embeddings=VocabParallelEmbedding.Config(
+            num_embeddings=vocab_size,
+            embedding_dim=dim,
+            param_init=_EMBEDDING_INIT,
+            sharding_config=token_embedding_sharding_config(enable_sp=enable_sp),
+        ),
+        lm_head=Linear.Config(
+            in_features=dim,
+            out_features=vocab_size,
+            param_init=_output_linear_init(dim),
+            sharding_config=lm_head_sharding_config(),
+        ),
+        layers=layers,
+        vision_encoder=None,
+    )
+
+
 def build_model_config(
     flavor: str,
     *,
     parallelism: ParallelismConfig,
     seq_len: int | None = None,
     attn_backend: str = "varlen",
+    hf_config: Any | None = None,
 ) -> Qwen35Model.Config:
+    if hf_config is not None:
+        return _build_from_hf_config(
+            hf_config,
+            parallelism=parallelism,
+            seq_len=seq_len,
+            attn_backend=attn_backend,
+        )
     get_config, max_context_len = MODEL_FLAVORS[flavor]
     context_len = seq_len or max_context_len
     if context_len > max_context_len:
