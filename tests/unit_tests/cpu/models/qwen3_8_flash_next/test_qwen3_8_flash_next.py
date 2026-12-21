@@ -16,6 +16,7 @@ import torch.nn.functional as F
 import torch_remat as remat
 
 from torchtitan.config.parallelism import ParallelismConfig
+from torchtitan.config.transform import LoRATransform
 from torchtitan.distributed.activation_remat import (
     DefaultActivationRematConfig,
     FullActivationRematConfig,
@@ -125,6 +126,40 @@ def test_split_projection_preserves_head_order_and_parameter_gradients(
         1,
     ).flatten(0, 1)
     torch.testing.assert_close(weight_grad, reference_weight.grad, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("layer_id", [0, 3])
+def test_lora_trains_both_split_projections(config, layer_id):
+    torch.manual_seed(42)
+    config = LoRATransform().transform(config)
+    attention = config.layers[layer_id].attention
+    linear_config = attention.in_proj if layer_id == 0 else attention.wq
+    linear = linear_config.build()
+    linear.init_states()
+    x = torch.randn(8, linear_config.in_features, requires_grad=True)
+    # GDN and QSA call the two projections directly.
+    loss = linear.projection(x).square().sum() + linear.gates(x).square().sum()
+    loss.backward()
+    for child in (linear.projection, linear.gates):
+        assert not child.weight.requires_grad
+        assert child.lora_b.weight.grad is not None
+        assert child.lora_b.weight.grad.norm() > 0
+    assert all(p.grad is not None for p in linear.parameters() if p.requires_grad)
+
+
+@pytest.mark.parametrize("target", ["wq", "layers.0.attention.in_proj"])
+def test_lora_rejects_split_parent(target):
+    # "wq" also matches an ordinary vision projection in the multimodal model.
+    config = build_model_config("125B-A6B", seq_len=16, parallelism=ParallelismConfig())
+    with pytest.raises(ValueError, match=rf"{target}.*projection.*gates"):
+        LoRATransform(target_modules=[target]).transform(config)
+
+
+def test_lora_targets_one_split_child(config):
+    config = LoRATransform(target_modules=["wq.projection"]).transform(config)
+    wq = config.layers[3].attention.wq.build()
+    assert wq.projection.lora_b.weight.requires_grad
+    assert not any(p.requires_grad for p in wq.gates.parameters())
 
 
 def test_ngram_hashes_reset_at_eos_and_packed_document_boundaries(config):

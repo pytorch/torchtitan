@@ -95,9 +95,30 @@ model_config = build_model_config(
     "0.6B", attn_backend="varlen", parallelism=ParallelismConfig()
 )
 model_config = transform_model_config_(
-    model_config, [LoRATransform(handlers=(LinearLoRAHandler(),))]
+    model_config, [LoRATransform(target_modules=["wqkv", "wo"])]
 )
 ```
+
+### LoRA targets
+
+Dense LoRA adds the adapter in `Linear._linear`. The default transform targets
+the individual linears that run this computation. For example, Flash-Next's
+`wq` and `in_proj` delegate to `projection` and `gates`. To adapt only the
+query projection, use `LoRATransform(target_modules=["wq.projection"])`.
+
+DeepSeek V4 reads `wo_a` and `attn_sink` weights directly. Kimi K3 does the
+same for `attention_res_proj`, `ffn_res_proj` and `output_res_proj`. The
+default transform skips these weights. To train one in full alongside LoRA,
+use its config path, e.g. `LoRATransform(trainable_modules=["output_res_proj"])`.
+
+An explicit target matching a composite or a directly read weight raises
+before conversion, even if the suffix also matches a supported projection.
+Use a more specific path to select only the supported projection.
+
+Model authors can declare `linear_components` on a composite linear config
+to name its child projections, or `weight_only_linears` on a consumer config
+to name the children whose weights it reads directly. Both declarations are
+class variables containing direct field names.
 
 ## What belongs here
 

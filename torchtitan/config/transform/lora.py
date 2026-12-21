@@ -29,24 +29,16 @@ logger = logging.getLogger(__name__)
 _frozen_config_class_cache: dict[type, type] = {}
 
 
-def _matches_fqn(fqn: str, target: str) -> bool:
-    return fqn == target or fqn.endswith(f".{target}")
-
-
-def _is_target(fqn: str, target_module_names: set[str] | None) -> bool:
-    return target_module_names is None or any(
-        _matches_fqn(fqn, target) for target in target_module_names
-    )
-
-
 def _in_subtree(fqn: str, root: str) -> bool:
     return fqn == root or fqn.startswith(f"{root}.")
 
 
 def _validate_trainable_modules(
     configs: list[tuple[str, Module.Config, object | None, str | int | None]],
+    *,
     trainable_modules: list[str],
-    target_module_names: set[str] | None,
+    targets: set[str],
+    target_all: bool,
 ) -> None:
     matched: set[str] = set()
     occurrences: dict[int, tuple[list[str], list[str]]] = {}
@@ -55,14 +47,10 @@ def _validate_trainable_modules(
         # A root matches when any config is at or under it. A list container
         # such as "layers" has no config of its own.
         matched.update(roots)
-        if (
-            roots
-            and isinstance(cfg, (Linear.Config, GroupedLinear.Config))
-            and _is_target(fqn, target_module_names)
-        ):
+        if roots and fqn in targets:
             hint = (
                 " target_modules=None targets every supported projection."
-                if target_module_names is None
+                if target_all
                 else ""
             )
             raise ValueError(
@@ -84,15 +72,48 @@ def _validate_trainable_modules(
             )
 
 
-def _validate_shared_projection_target_consistency(
+def _resolve_targets(
     configs: list[tuple[str, Module.Config, object | None, str | int | None]],
-    target_module_names: set[str] | None,
-) -> None:
+    *,
+    target_modules: list[str] | None,
+) -> set[str]:
+    """Resolve each projection once before rewriting any shared configs."""
+    targets: set[str] = set()
+    unmatched = set(target_modules or ())
+    skipped: set[str] = set()
     projection_occurrences: dict[int, tuple[Module.Config, list[str], list[str]]] = {}
-    for fqn, cfg, _parent, _attr in configs:
+    for fqn, cfg, parent, attr in configs:
         if not isinstance(cfg, (Linear.Config, GroupedLinear.Config)):
             continue
-        is_target = _is_target(fqn, target_module_names)
+        is_target = target_modules is None
+        for target in target_modules or ():
+            if fqn == target or fqn.endswith(f".{target}"):
+                unmatched.discard(target)
+                is_target = True
+
+        # Dense LoRA runs in _linear. A composite calls its children instead,
+        # and some parents consume a projection's weight without calling it.
+        if is_target and isinstance(cfg, Linear.Config):
+            components = getattr(cfg, "linear_components", ())
+            weight_only = attr in getattr(parent, "weight_only_linears", ())
+            if target_modules is not None and components:
+                children = [f"{fqn}.{name}" if fqn else name for name in components]
+                raise ValueError(
+                    f"LoRA cannot target composite projection {fqn!r}. "
+                    f"Target its children individually: {children}."
+                )
+            if target_modules is not None and weight_only:
+                raise ValueError(
+                    f"LoRA cannot target {fqn!r} because its parent reads "
+                    "the weight directly. Use trainable_modules to train "
+                    "the full weight instead."
+                )
+            if components or weight_only:
+                skipped.add(fqn.rsplit(".", 1)[-1] or type(cfg).__qualname__)
+                is_target = False
+
+        if is_target:
+            targets.add(fqn)
         _, lora_fqns, frozen_fqns = projection_occurrences.setdefault(
             id(cfg), (cfg, [], [])
         )
@@ -107,10 +128,22 @@ def _validate_shared_projection_target_consistency(
                 "target these paths independently."
             )
 
+    if skipped:
+        logger.info(
+            f"LoRA skipped projections that bypass Linear._linear: {sorted(skipped)}"
+        )
+    if unmatched:
+        logger.warning(
+            f"LoRA target_modules {sorted(unmatched)} did not match any "
+            f"supported projection config in the model config tree."
+        )
+    return targets
+
 
 def _validate_weight_tied_lm_head_target(
     configs: list[tuple[str, Module.Config, object | None, str | int | None]],
-    target_module_names: set[str] | None,
+    *,
+    targets: set[str],
     trainable_modules: list[str],
 ) -> None:
     for fqn, cfg, parent, attr in configs:
@@ -118,7 +151,7 @@ def _validate_weight_tied_lm_head_target(
             continue
         if not getattr(parent, "enable_weight_tying", False):
             continue
-        if _is_target(fqn, target_module_names):
+        if fqn in targets:
             raise ValueError(
                 f"LoRA cannot target {fqn!r} while weight tying is "
                 "enabled because tok_embeddings and lm_head share their base "
@@ -309,8 +342,10 @@ class LoRATransform(ModelConfigTransform):
     - ``"w2"``: every supported projection named w2.
     - ``"*.w2"``: no matches; glob patterns are not supported.
 
-    ``None`` means all supported projection layers. An empty list means no
-    layers.
+    ``None`` means all supported projection layers. It selects the children
+    of composite projections and skips linears used only for their weights.
+    Explicitly targeting either kind of bypassed linear raises an error.
+    An empty list means no layers.
     """
 
     trainable_modules: list[str] = field(default_factory=list)
@@ -362,21 +397,16 @@ class LoRATransform(ModelConfigTransform):
         are trainable.
         """
         transformed_root = model
-        target_module_names = (
-            set(self.target_modules) if self.target_modules is not None else None
-        )
-
-        matched_targets = set()
         configs = list(model.traverse(Module.Config, recurse=True))
-        _validate_shared_projection_target_consistency(
-            configs,
-            target_module_names,
-        )
+        targets = _resolve_targets(configs, target_modules=self.target_modules)
         _validate_weight_tied_lm_head_target(
-            configs, target_module_names, self.trainable_modules
+            configs, targets=targets, trainable_modules=self.trainable_modules
         )
         _validate_trainable_modules(
-            configs, self.trainable_modules, target_module_names
+            configs,
+            trainable_modules=self.trainable_modules,
+            targets=targets,
+            target_all=self.target_modules is None,
         )
 
         # Walk the traversal backward so Dist-MoE parents observe converted
@@ -384,14 +414,7 @@ class LoRATransform(ModelConfigTransform):
         for fqn, cfg, parent, attr in reversed(configs):
             if any(_in_subtree(fqn, root) for root in self.trainable_modules):
                 continue
-            is_target = _is_target(fqn, target_module_names)
-            if is_target and isinstance(cfg, (Linear.Config, GroupedLinear.Config)):
-                matched_targets.update(
-                    target
-                    for target in target_module_names or ()
-                    if _matches_fqn(fqn, target)
-                )
-
+            is_target = fqn in targets
             if isinstance(cfg, DistMoeRoutedExperts.Config):
                 # The fused path bypasses child forwards. Wrap the parent only
                 # when it must materialize an adapted child's effective weight.
@@ -432,10 +455,4 @@ class LoRATransform(ModelConfigTransform):
                 assert isinstance(attr, str)
                 setattr(parent, attr, new_cfg)
 
-        unmatched_targets = (target_module_names or set()) - matched_targets
-        if unmatched_targets:
-            logger.warning(
-                f"LoRA target_modules {sorted(unmatched_targets)} did not match any "
-                f"supported projection config in the model config tree."
-            )
         return transformed_root
