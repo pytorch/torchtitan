@@ -467,6 +467,7 @@ def rl_grpo_qwen3_5_397b_a17b_r2e_gym() -> Controller.Config:
             num_samples_per_prompt=4,
             temperature=0.1,
             # TODO(#6813): set top_p=0.95 once ValidationConfig.top_p lands.
+            # TODO(#6815): set penultimate_stop_target to best_of_4/mean >= 0.69 once it lands.
             validate_at_step_0=False,
             validate_after_training=True,
         ),
