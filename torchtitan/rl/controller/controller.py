@@ -1373,9 +1373,9 @@ class Controller(Configurable):
             assert target is not None
             aggregated = m.MetricsProcessor.aggregate_metrics(penultimate_metrics)
             if target.metric not in aggregated:
-                raise ValueError(
-                    f"penultimate_stop_target.metric {target.metric!r} not in "
-                    f"validation metrics: {sorted(aggregated)}"
+                raise RuntimeError(
+                    f"step {penultimate_step} validation logged no {target.metric!r} "
+                    f"(e.g. no rollout was scored); got {sorted(aggregated)}"
                 )
             metric_val = aggregated[target.metric]
             if metric_val >= target.threshold:

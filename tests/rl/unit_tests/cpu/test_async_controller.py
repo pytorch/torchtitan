@@ -1415,24 +1415,20 @@ def test_release_session_fn_logs_a_failed_release(caplog, monkeypatch) -> None:
     (
         "skipped_final_pull_step",
         "penultimate_score",
-        "target_metric",
         "expected_steps",
         "expect_pull",
-        "expect_raises",
     ),
     [
-        (11, 0.72, "validation_reward/best_of_4/mean", [10], False, False),
-        (11, 0.65, "validation_reward/best_of_4/mean", [10, 11], True, False),
-        (None, 0.72, "validation_reward/best_of_4/mean", [11], False, False),
+        (11, 0.72, [10], False),
+        (11, 0.65, [10, 11], True),
+        (None, 0.72, [11], False),
     ],
 )
 def test_maybe_validate_after_training_penultimate_early_stop(
     skipped_final_pull_step: int | None,
     penultimate_score: float,
-    target_metric: str,
     expected_steps: list[int],
     expect_pull: bool,
-    expect_raises: bool,
 ) -> None:
     async def run() -> None:
         controller = object.__new__(Controller)
@@ -1443,7 +1439,7 @@ def test_maybe_validate_after_training_penultimate_early_stop(
                     num_samples_per_prompt=4,
                     validate_after_training=True,
                     penultimate_stop_target=PenultimateStopTarget(
-                        metric=target_metric, threshold=0.69
+                        metric="validation_reward/best_of_4/mean", threshold=0.69
                     ),
                 )
             )
@@ -1467,11 +1463,6 @@ def test_maybe_validate_after_training_penultimate_early_stop(
         controller.generator_router = SimpleNamespace(
             pull_model_state_dict=SimpleNamespace(call_one=pull_mock)
         )
-
-        if expect_raises:
-            with pytest.raises(ValueError, match=target_metric):
-                await Controller._maybe_validate_after_training(controller, step=11)
-            return
 
         await Controller._maybe_validate_after_training(controller, step=11)
         assert validated_steps == expected_steps
