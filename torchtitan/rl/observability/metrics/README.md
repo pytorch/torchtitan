@@ -173,7 +173,8 @@ keys):
   `generator/engine/prefix_cache_queries/sum`.
 - Minimum and maximum over DP leaders, to spot an idle or overloaded replica:
   `generator/engine/steps/{min,max}`, `generator/engine/prompt_tokens/{min,max}`,
-  and `generator/engine/generation_tokens/{min,max}`. An idle leader reports 0.
+  and `generator/engine/generation_tokens/{min,max}`. A leader with no requests
+  records no engine step, so it reports 0 for all three.
 - Per-engine-replica means (pooled over engine steps across DP leaders) and
   maxima: `generator/engine/kv_cache_usage/{mean,max}`,
   `generator/engine/num_running_reqs/{mean,max}`, and
