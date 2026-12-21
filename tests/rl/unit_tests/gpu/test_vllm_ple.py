@@ -73,9 +73,7 @@ def test_ple_chunked_history_reordering_eos_and_page_reuse(monkeypatch, regions)
 def _build_cached_ple(monkeypatch, context):
     """Build a trainer PLE layer and its vLLM copy reading ``context`` as attn_metadata."""
     config = SimpleNamespace(
-        cache_config=SimpleNamespace(
-            enable_prefix_caching=False, mamba_cache_mode="none"
-        ),
+        cache_config=SimpleNamespace(enable_prefix_caching=False),
         model_config=SimpleNamespace(dtype=torch.bfloat16),
         speculative_config=None,
         compilation_config=SimpleNamespace(static_forward_context={}),

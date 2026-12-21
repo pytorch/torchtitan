@@ -1139,6 +1139,8 @@ def _full_mode_graph_manager(monkeypatch) -> TorchTitanCudaGraphManager:
         max_num_batched_tokens=16,
         is_encoder_decoder=False,
     )
+    # vLLM's manager drops capture sizes above max_num_seqs * max_model_len.
+    config.model_config = SimpleNamespace(max_model_len=64)
     manager = TorchTitanCudaGraphManager(
         config, torch.device("cpu"), CUDAGraphMode.FULL, decode_query_lens={1: 4}
     )

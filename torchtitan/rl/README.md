@@ -39,6 +39,7 @@ Geometry3K (`rl_grpo_qwen3_5_0_8b_geometry3k`) and Muse Spark 816B-A42B on SLAKE
 |---|---|
 | Llama 3 | ✅ Supported |
 | Muse Glimmer | ✅ Supported |
+| Muse Glimmer 1.5 | ✅ Supported (text and image) |
 | Muse Spark | ✅ Supported (text and image) |
 | Qwen 3 | ✅ Supported |
 | Qwen 3.5/3.6/3.8 | ✅ Supported (text and image) |
@@ -236,9 +237,9 @@ GPUs such as A100. Flags documented in the script header select another CUDA
 tag (`--cuda`), force Flash Attention versions (`--flash-attn`), or install
 `nvcc` for FlashInfer's JIT when no CUDA toolkit is present (`--nvcc`).
 
-Gated DeltaNet (Qwen3.5) runs Attention Gym's warpdrive chunk kernels on Blackwell
-(SM100/SM103) and its fused kernels elsewhere. TorchTitan's pinned
-`attn-gym[linear]` dependency installs them.
+Gated DeltaNet (Qwen3.5) runs Attention Gym's warpdrive chunk kernels on the
+GPUs where Attention Gym selects them, and its fused kernels elsewhere.
+TorchTitan's pinned `attn-gym[linear]` dependency installs them.
 
 **NOTE:** The pinned vLLM release (`vllm_version` in `scripts/install_rl_env.sh`)
 is a CUDA 13 wheel. It pins an older PyTorch, but its compiled kernels use only
