@@ -6,7 +6,9 @@ datasets >= 5.2.0
 pyarrow < 26
 tensorboard
 wandb
-tokenizers >= 0.15.0
+# TODO: tokenizers 1.0 moved encode/decode/token_to_id to Tokenizer.compile();
+# lift the cap once torchtitan/components/tokenizer.py supports it.
+tokenizers >= 0.15.0, < 1.0
 renderers == 0.1.12
 # TODO: renderers 0.1.12 imports httpx without declaring it
 httpx == 0.28.1

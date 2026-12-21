@@ -318,7 +318,8 @@ run_torchft_tests() {
   local lighthouse_pid
   local status=0
 
-  python -m pip install torchft==0.2.0
+  # torchft imports opentelemetry.sdk._logs.LoggingHandler, removed in 1.46.2.
+  python -m pip install torchft==0.2.0 "opentelemetry-sdk<1.46.2"
 
   RUST_BACKTRACE=1 torchft_lighthouse \
     --min_replicas 1 \
