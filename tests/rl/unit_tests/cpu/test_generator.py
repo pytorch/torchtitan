@@ -718,7 +718,7 @@ def test_reset_kv_cache_on_model_state_dict_load_controls_cache_reset(
     assert fake.reset_encoder_cache_calls == int(reset_kv_cache and serves_images)
 
 
-def test_sampling_config_needs_top_k_with_top_p_below_one():
+def test_top_p_below_one_needs_top_k_only_with_topk_logprobs():
     # The trainer replays each token's kept set, which top_k bounds and the top-k rows hold.
     with pytest.raises(ValueError, match="needs top_k"):
         SamplingConfig(top_p=0.95)
@@ -731,8 +731,6 @@ def test_sampling_config_needs_top_k_with_top_p_below_one():
     ).filters_vocab
     assert not SamplingConfig().filters_vocab
 
-
-def test_request_sampling_without_topk_logprobs_allows_top_p_without_top_k():
     # No top-k rows (e.g. a validation request): no kept set to replay, so no top_k needed.
     assert RequestSampling(
         top_p=0.95, stop_token_ids=[], num_topk_logprobs=0, seed=None

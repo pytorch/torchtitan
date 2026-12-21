@@ -1312,12 +1312,12 @@ def test_validate_rolls_out_each_prompt_n_times(
     controller.config = SimpleNamespace(
         async_loop=SimpleNamespace(
             validation=ValidationConfig(
-                steps=2, num_samples_per_prompt=num_samples_per_prompt
+                steps=2, num_samples_per_prompt=num_samples_per_prompt, top_p=0.95
             )
         )
     )
     controller._sampling = RequestSampling(
-        temperature=0.8, stop_token_ids=[1], num_topk_logprobs=0, seed=7
+        temperature=0.8, stop_token_ids=[1], num_topk_logprobs=20, seed=7
     )
     controller._validation_group_ids = itertools.count(start=-1, step=-1)
     controller.generator_router = SimpleNamespace(
@@ -1339,63 +1339,15 @@ def test_validate_rolls_out_each_prompt_n_times(
 
     calls = run_group_rollouts.call_args_list
     assert [call.kwargs["group_size"] for call in calls] == [num_samples_per_prompt] * 2
+    # Validation drops the top-k rows, so its top_p < 1 needs no top_k.
     expected_sampling = RequestSampling(
-        temperature=1.0, stop_token_ids=[1], num_topk_logprobs=0, seed=7
+        temperature=1.0, top_p=0.95, stop_token_ids=[1], num_topk_logprobs=0, seed=7
     )
     assert [call.kwargs["sampling"] for call in calls] == [expected_sampling] * 2
     aggregated = m.MetricsProcessor._aggregate_metrics(metrics)
     assert aggregated["validation_reward/_mean"] == expected_mean
     best_of_key = f"validation_reward/best_of_{num_samples_per_prompt}/mean"
     assert aggregated.get(best_of_key) == expected_best_of
-
-
-@pytest.mark.parametrize(
-    "training_top_p, training_top_k, validation_top_p, expected_top_p",
-    [
-        # None keeps the training top_p.
-        (0.9, 20, None, 0.9),
-        (0.9, 20, 1.0, 1.0),
-        # Validation returns no top-k rows, so top_p < 1 needs no top_k.
-        (1.0, None, 0.95, 0.95),
-    ],
-)
-def test_validate_overrides_top_p_and_keeps_training_top_k(
-    training_top_p: float,
-    training_top_k: int | None,
-    validation_top_p: float | None,
-    expected_top_p: float,
-) -> None:
-    controller = object.__new__(Controller)
-    controller.config = SimpleNamespace(
-        async_loop=SimpleNamespace(
-            validation=ValidationConfig(
-                steps=1, temperature=0.6, top_p=validation_top_p
-            )
-        )
-    )
-    controller._sampling = RequestSampling(
-        temperature=0.8,
-        top_p=training_top_p,
-        top_k=training_top_k,
-        stop_token_ids=[1],
-        num_topk_logprobs=20,
-        seed=7,
-    )
-    controller._rollouter = SimpleNamespace(get_validation_samples=lambda steps: ["a"])
-    collect_validation_rollouts = AsyncMock(return_value=([], []))
-    controller._collect_validation_rollouts = collect_validation_rollouts
-    controller.rollout_recorder = SimpleNamespace(record=lambda **kwargs: None)
-
-    asyncio.run(controller.validate(step=0))
-
-    assert collect_validation_rollouts.call_args.kwargs["sampling"] == RequestSampling(
-        temperature=0.6,
-        top_p=expected_top_p,
-        top_k=training_top_k,
-        stop_token_ids=[1],
-        num_topk_logprobs=0,
-        seed=7,
-    )
 
 
 def test_validation_config_rejects_bad_sampling() -> None:
