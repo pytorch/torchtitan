@@ -12,7 +12,10 @@ import torch
 
 from torchtitan.rl.transport import model_state_dict_delta_encoding as encoding
 from torchtitan.rl.transport.model_state_dict import StagingCopy
-from torchtitan.rl.transport.model_state_dict_delta_encoding import SparseXorRecordCodec
+from torchtitan.rl.transport.model_state_dict_delta_encoding import (
+    PieceWords,
+    SparseXorRecordCodec,
+)
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 
@@ -72,33 +75,56 @@ def test_sparse_xor_round_trip_on_cuda_side_stream(monkeypatch):
             )
             # The staging buffer now holds the new values.
             torch.testing.assert_close(words.cuda(), training, rtol=0, atol=0)
-            batches[0].on_device(previous.device)("w", previous)
+            batches[0].xor_into_({"w": previous}, {})
             torch.testing.assert_close(previous, training, rtol=0, atol=0)
 
 
 def test_device_sparse_xor_decodes_on_cuda_without_host_sync():
-    """Records in device memory decode and apply there with no host sync."""
+    """Records in device memory decode and apply there with no host sync, into a
+    contiguous key and into a key whose two column pieces are packed when staged."""
     generator = torch.Generator().manual_seed(0)
-    previous = torch.randint(-(1 << 15), 1 << 15, (300000,), dtype=torch.int16)
-    changed = previous.clone()
+    previous = {
+        "w": torch.randint(-(1 << 15), 1 << 15, (300000,), dtype=torch.int16),
+        "packed": torch.randint(-(1 << 15), 1 << 15, (600, 500), dtype=torch.int16),
+    }
+    changed = {key: tensor.clone() for key, tensor in previous.items()}
+    # "packed" stages its [600, 250] column pieces one after the other.
+    columns = {0: slice(0, 250), 150000: slice(250, 500)}
     records = []
-    for word_offset, num_words, num_changes in [(0, 1000, 9), (1000, 299000, 7)]:
+    for key, word_offset, num_words, num_changes in [
+        ("w", 0, 1000, 9),
+        ("w", 1000, 299000, 7),
+        ("packed", 0, 150000, 50),
+        ("packed", 150000, 150000, 3),
+    ]:
         positions = torch.randperm(num_words, generator=generator)[:num_changes]
         positions = positions.sort().values
         xors = torch.randint(1, 1 << 15, (num_changes,), generator=generator)
         xors = xors.to(torch.int16)
-        changed[word_offset + positions] ^= xors
+        if key == "w":
+            changed[key][word_offset + positions] ^= xors
+        else:
+            piece = changed[key][:, columns[word_offset]].flatten()
+            piece[positions] ^= xors
+            changed[key][:, columns[word_offset]] = piece.view(600, 250)
         record = encoding._encode_record([positions.numpy()], [xors.numpy()])
         records.append(
-            (0, "w", 2 * word_offset, torch.from_numpy(record).cuda(), num_changes)
+            (0, key, 2 * word_offset, torch.from_numpy(record).cuda(), num_changes)
         )
-    weights = previous.cuda()
+    weights = {key: tensor.cuda() for key, tensor in previous.items()}
+    layouts = {
+        "packed": {
+            0: PieceWords(first=0, rows=600, cols=250, block_stride=0, row_stride=500),
+            150000: PieceWords(250, 600, 250, 0, 500),
+        }
+    }
     codec = SparseXorRecordCodec.Config().build(decode_on_device=True)
     torch.cuda.synchronize()
     torch.cuda.set_sync_debug_mode("error")
     try:
         batch = codec.decode(records, executor=None, allocate=torch.empty)[0]
-        batch.on_device(weights.device)("w", weights)
+        batch.xor_into_(weights, layouts)
     finally:
         torch.cuda.set_sync_debug_mode("default")
-    torch.testing.assert_close(weights.cpu(), changed, rtol=0, atol=0)
+    for key, tensor in weights.items():
+        torch.testing.assert_close(tensor.cpu(), changed[key], rtol=0, atol=0)

@@ -13,6 +13,7 @@ See ``MODEL_STATE_DICT_DELTA_TRANSPORT.md``.
 from __future__ import annotations
 
 import asyncio
+import math
 from collections.abc import Callable, Iterable, Iterator
 from concurrent.futures import Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
@@ -27,7 +28,6 @@ from torchtitan.rl.transport._double_buffered_reader import (
 from torchtitan.rl.transport.model_state_dict import (
     local_tensor,
     ModelStateDictTransport,
-    packed_views,
     pinned_buffer,
     Read,
     TensorShard,
@@ -37,8 +37,59 @@ from torchtitan.rl.transport.model_state_dict import (
 from torchtitan.rl.transport.model_state_dict_delta_compression import DeltaCompression
 from torchtitan.rl.transport.model_state_dict_delta_encoding import (
     DeltaRecordCodec,
+    PieceWords,
     SparseXorRecordCodec,
 )
+
+
+def _piece_words(read: Read, shard: TensorShard) -> PieceWords:
+    """Where the words of ``read``'s piece are in its (contiguous) shard.
+
+    E.g. a ``[4, 2]`` bf16 piece at column 2 of a ``[4, 6]`` shard has 4 rows of
+    2 words, 6 words apart: ``PieceWords(2, 4, 2, 0, 6)``.
+
+    Raises:
+        ValueError: if the piece is not a box of at most three dims of whole
+            16-bit words.
+    """
+    itemsize = shard.dtype.itemsize
+    # Each dim in bytes, outer to inner: piece start, piece extent, shard size.
+    starts = [index.start for index in read.index]
+    extents = list(read.shape)
+    sizes = list(shard.shape)
+    starts[-1] *= itemsize
+    extents[-1] *= itemsize
+    sizes[-1] *= itemsize
+    strides = [math.prod(sizes[d + 1 :]) for d in range(len(sizes))]
+    first = sum(start * stride for start, stride in zip(starts, strides))
+    # (extent, stride) of each dim, merging a dim into the next inner one when
+    # its stride spans that dim exactly, e.g. rows of whole rows.
+    dims: list[tuple[int, int]] = []
+    for extent, stride in zip(extents, strides):
+        if extent == 1:
+            continue
+        if dims and dims[-1][1] == extent * stride:
+            extent *= dims.pop()[0]
+        dims.append((extent, stride))
+    if not dims or dims[-1][1] != 1:
+        dims.append((1, 1))
+    if len(dims) > 3:
+        raise ValueError(f"{read.key}: unsupported piece {read.index} of {shard}")
+    dims = [(1, 0)] * (3 - len(dims)) + dims
+    (blocks, block_stride), (rows, row_stride), (cols, _) = dims
+    if (first | cols | block_stride | row_stride) % 2:
+        raise ValueError(f"{read.key}: piece {read.index} splits 16-bit words")
+    return PieceWords(first // 2, rows, cols // 2, block_stride // 2, row_stride // 2)
+
+
+def _warm_up(record_codec: DeltaRecordCodec) -> None:
+    """Warm the codec up on this generator rank's accelerator, if any."""
+    if torch.accelerator.is_available():
+        accelerator = torch.accelerator.current_accelerator()
+        assert accelerator is not None
+        record_codec.warm_up(
+            torch.device(accelerator.type, torch.accelerator.current_device_index())
+        )
 
 
 class DeltaRecord(NamedTuple):
@@ -677,9 +728,9 @@ class _GeneratorDelta:
 
     def _write_back(self, group: DeltaRecordCodec.Batch) -> None:
         """Apply one group's changes to its CPU prefetch buffers."""
-        apply_ = group.on_device(torch.device("cpu"))
-        for key in group.keys:
-            apply_(key, local_tensor(self._prefetched[key]))
+        group.xor_into_(
+            {key: local_tensor(self._prefetched[key]) for key in group.keys}, {}
+        )
 
     def close(self) -> None:
         try:
@@ -725,7 +776,7 @@ class _GpuGeneratorDelta:
         # The current load's record reader and, per load group, each changed
         # piece's read and record size; None while the load reads the push whole.
         self.planned: tuple[
-            DoubleBufferedReader, list[tuple[Read, int, int, int, int]]
+            DoubleBufferedReader, list[list[tuple[Read, int, int, int]]]
         ] | None = None
         # The push the GPU weights hold, or are loading; None before the first
         # load.
@@ -740,13 +791,13 @@ class _GpuGeneratorDelta:
 
     def plan_pull(
         self, headers: list[_DeltaHeader]
-    ) -> tuple[DoubleBufferedReader, list[tuple[Read, int, int, int, int]]] | None:
+    ) -> tuple[DoubleBufferedReader, list[list[tuple[Read, int, int, int]]]] | None:
         """Plan this push's record reads from the headers this rank just read.
 
         Returns (reader, records): one read per run of records of one load group
         adjacent in a trainer's delta buffer, through the two GPU staging buffers
-        in load order, and each record's piece with its load group and its bytes
-        in that group's buffer, to decode once the group's reads land. Returns
+        in load order, and per load group, each record's piece with its bytes in
+        the group's buffer, to decode once the group's reads land. Returns
         None to read the push whole: a header says so, or the weights don't hold
         the preceding push.
 
@@ -758,8 +809,8 @@ class _GpuGeneratorDelta:
                               16: DeltaRecord(offset=317, nbytes=33, num_changes=8)}
             reads:           [RemoteRead(delta buffer[300 : 350], group 3 [0 : 50])]
                              # adjacent in the delta buffer: one read
-            records:         [(Read for byte 0, 3, 0, 17, 4),
-                              (Read for byte 16, 3, 17, 33, 8)]
+            records[3]:      [(Read for byte 0, 0, 17, 4),
+                              (Read for byte 16, 17, 33, 8)]
 
         A run never spans two load groups, so each ``read_into`` waits only for
         its own group's records.
@@ -770,9 +821,11 @@ class _GpuGeneratorDelta:
         # Each RDMA read as (load group, destination: bytes of the group's GPU
         # buffer, source: bytes of the trainer rank's delta buffer).
         reads = []
-        # Per record, for decode: its piece's Read, its load group, its bytes in the
+        # Per load group, per record, for decode: its piece's Read, its bytes in the
         # group's buffer, and its number of changes.
-        records = []
+        records: list[list[tuple[Read, int, int, int]]] = [
+            [] for _ in range(self._num_groups)
+        ]
         # Where each load group's next record goes in its buffer.
         receive_offsets = [0] * self._num_groups
         for plan, needed in zip(self.header_reader.plans, changes, strict=True):
@@ -780,16 +833,10 @@ class _GpuGeneratorDelta:
             runs, offsets = _merge_runs(
                 needed, receive_offsets, lambda read: self._key_groups[read.key]
             )
-            records += [
-                (
-                    read,
-                    self._key_groups[read.key],
-                    offset,
-                    delta_record.nbytes,
-                    delta_record.num_changes,
+            for (read, delta_record), offset in zip(needed, offsets, strict=True):
+                records[self._key_groups[read.key]].append(
+                    (read, offset, delta_record.nbytes, delta_record.num_changes)
                 )
-                for (read, delta_record), offset in zip(needed, offsets, strict=True)
-            ]
             reads += [
                 (
                     group,
@@ -891,6 +938,9 @@ class ModelStateDictDeltaTransport(ModelStateDictTransport):
         self._trainer_delta: _TrainerDelta | None = None
         self._generator_delta: _GeneratorDelta | None = None
         self._gpu_generator_delta: _GpuGeneratorDelta | None = None
+        # Per packed key: where each piece's words are in its shard, by the piece's
+        # first word in the staged layout.
+        self._gpu_piece_words: dict[str, dict[int, PieceWords]] = {}
 
     def register_trainer_source(
         self,
@@ -990,6 +1040,7 @@ class ModelStateDictDeltaTransport(ModelStateDictTransport):
             compression=self._compression,
             codec_threads=self._codec_threads,
         )
+        _warm_up(self._record_codec)
 
     async def read(self) -> None:
         """Read this rank's header from every trainer rank. If the prefetch buffers hold the
@@ -1057,9 +1108,11 @@ class ModelStateDictDeltaTransport(ModelStateDictTransport):
         if entry is None:
             return super().copy_prefetched_(state_dict)
         group_id, group = entry
-        device = local_tensor(state_dict[next(iter(group.keys))]).device
-        apply_ = group.on_device(device)
         unchanged = {}
+        # Each changed key's tensor in the staged layout, and the copies that load
+        # the updated copies of packed or subclass tensors.
+        targets = {}
+        unpack = []
         with torch.no_grad():
             for key, tensor in state_dict.items():
                 if key not in group.keys:
@@ -1075,14 +1128,14 @@ class ModelStateDictDeltaTransport(ModelStateDictTransport):
                 ):
                     # The prefetch buffer has the tensor's layout: update in place.
                     local.copy_(prefetched, non_blocking=True)
-                    apply_(key, local)
+                    targets[key] = local
                     continue
                 # Packed, or a tensor subclass (e.g. a quantized parameter): update a
                 # contiguous copy.
                 source = prefetched.to(local.device, non_blocking=True, copy=True)
-                apply_(key, source)
+                targets[key] = source
                 if pieces is None:
-                    local.copy_(source)
+                    unpack.append((local, source))
                     continue
                 # Unpack from the copy as ModelStateDictTransport.copy_prefetched_
                 # does from the prefetch buffer: each piece's view of the prefetch
@@ -1090,10 +1143,15 @@ class ModelStateDictDeltaTransport(ModelStateDictTransport):
                 source = source.view(-1)
                 for index, view in pieces:
                     offset = view.storage_offset() - prefetched.storage_offset()
-                    local[index].copy_(
-                        source[offset : offset + view.numel()].view(view.shape),
-                        non_blocking=True,
+                    unpack.append(
+                        (
+                            local[index],
+                            source[offset : offset + view.numel()].view(view.shape),
+                        )
                     )
+            group.xor_into_(targets, {})
+            for destination, updated in unpack:
+                destination.copy_(updated, non_blocking=True)
         super().copy_prefetched_(unchanged)
         delta.finish_group_load(group_id)
         return state_dict.keys()
@@ -1119,6 +1177,15 @@ class ModelStateDictDeltaTransport(ModelStateDictTransport):
         )
         # Records are read into GPU staging: decode them there.
         self._record_codec = self._record_codec_config.build(decode_on_device=True)
+        _warm_up(self._record_codec)
+        shards = {key: shard for group in load_groups for key, shard in group.items()}
+        self._gpu_piece_words = {
+            key: {
+                read.local_byte_offset // 2: _piece_words(read, shards[key])
+                for read in reads
+            }
+            for key, reads in self._gpu_packed.items()
+        }
         self._gpu_generator_delta = _GpuGeneratorDelta(
             self._transport,
             self._read_plan,
@@ -1164,11 +1231,7 @@ class ModelStateDictDeltaTransport(ModelStateDictTransport):
                 # there.
                 reader, records = planned
                 group = None
-                group_records = [
-                    (read, receive_offset, nbytes, num_changes)
-                    for read, group, receive_offset, nbytes, num_changes in records
-                    if group == group_id
-                ]
+                group_records = records[group_id]
                 if group_records:
                     _, receive_offset, nbytes, _ = group_records[-1]
                     buffer = torch.empty(
@@ -1188,30 +1251,14 @@ class ModelStateDictDeltaTransport(ModelStateDictTransport):
                         ]
                     )[group_id]
                 if group is not None:
-                    device = local_tensor(state_dict[next(iter(group.keys))]).device
-                    apply_ = group.on_device(device)
+                    # Update the shards in place, packed pieces where they sit in
+                    # their shards. The shards of keys without changes hold the
+                    # preceding push.
                     with torch.no_grad():
-                        for key, tensor in state_dict.items():
-                            # The shards of keys without changes hold the preceding push.
-                            if key not in group.keys:
-                                continue
-                            local = local_tensor(tensor)
-                            pieces = self._gpu_packed.get(key)
-                            if pieces is None:
-                                # The shard has the staged layout: update in place.
-                                apply_(key, local)
-                                continue
-                            # Packed: update a contiguous copy with the pieces back to
-                            # back, as staged, then unpack it.
-                            source = torch.empty(
-                                local.numel(), dtype=local.dtype, device=device
-                            )
-                            views = packed_views(pieces, {key}, {key: source})[key]
-                            for index, view in views:
-                                view.copy_(local[index])
-                            apply_(key, source)
-                            for index, view in views:
-                                local[index].copy_(view, non_blocking=True)
+                        group.xor_into_(
+                            {key: local_tensor(state_dict[key]) for key in group.keys},
+                            self._gpu_piece_words,
+                        )
                 self._gpu_next_group = (self._gpu_next_group + 1) % len(
                     self._gpu_load_groups
                 )
