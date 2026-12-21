@@ -4,7 +4,7 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-"""CPU tests for DeepSeek-V4 CSA top-k selection and packed-document handling."""
+"""CPU tests for DeepSeek V4 sparse attention and its projections."""
 
 import contextlib
 import unittest
@@ -13,6 +13,7 @@ from unittest.mock import patch
 
 import torch
 
+from torchtitan.config.transform import LoRATransform
 from torchtitan.models.common.aux_loss import AuxLoss
 from torchtitan.models.deepseek_v4.attention import (
     CompressedSparseAttention,
@@ -23,6 +24,44 @@ from torchtitan.models.deepseek_v4.compressor import (
     InnerIndexer,
 )
 from torchtitan_recipes.tests.models import deepseek_v4 as config_registry
+
+
+def test_wo_a_lora_matches_merged_weight():
+    """Each group uses the same A and its own rows of B, including in backward."""
+    torch.manual_seed(42)
+    config = config_registry.deepseek_v4_debugmodel(seq_len=128)
+    attention_config = config.model.layers[0].attention
+    reference = attention_config.build()
+    reference.init_states()
+    transform = LoRATransform(target_modules=["wo_a"], rank=4, alpha=6.0)
+    attention = transform.transform(attention_config).build()
+    attention.init_states()
+    missing, unexpected = attention.load_state_dict(
+        reference.state_dict(), strict=False
+    )
+    assert set(missing) == {"wo_a.lora_a.weight", "wo_a.lora_b.weight"}
+    assert not unexpected
+    assert not attention.wo_a.weight.requires_grad
+
+    positions = torch.arange(16)
+    metadata = attention_config.inner_attention.build_attention_metadata(positions)
+    x = torch.randn(16, attention_config.dim, requires_grad=True)
+    args = (x, metadata, positions)
+    torch.testing.assert_close(attention(*args), reference(*args), rtol=0, atol=0)
+
+    a, b = attention.wo_a.lora_a.weight, attention.wo_a.lora_b.weight
+    torch.nn.init.normal_(b, std=0.02)
+    scale = transform.alpha / transform.rank
+    merged = reference.wo_a.weight + scale * (b @ a)
+    expected = torch.func.functional_call(reference, {"wo_a.weight": merged}, args)
+    actual = attention(*args)
+    torch.testing.assert_close(actual, expected)
+    grad = torch.randn_like(expected)
+    inputs = (x, a, b)
+    torch.testing.assert_close(
+        torch.autograd.grad(actual, inputs, grad),
+        torch.autograd.grad(expected, inputs, grad),
+    )
 
 
 class TestIndexerSelect(unittest.TestCase):

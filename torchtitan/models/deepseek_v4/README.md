@@ -26,6 +26,16 @@ shipped for them.
   `spmd_types`.
 - `state_dict_adapter.py`: checkpoint key mapping for DeepSeek V4.
 
+## LoRA
+
+`LoRATransform()` includes the grouped output projection `wo_a`. To adapt
+only that projection, use `LoRATransform(target_modules=["wo_a"], rank=8, alpha=16)`.
+
+The groups share A and each group uses the rows of B corresponding to its
+base weight. The adapter rank is independent of the model's `o_lora_rank`
+(output width per group). Under TP, A is replicated and B is sharded by
+output group with the base weight.
+
 ## Smoke Test
 
 Run the DistMuon + AdamW debug model on 4 GPUs with FSDP4 and EP4:
