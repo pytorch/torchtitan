@@ -19,6 +19,7 @@ from concurrent.futures import Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
 from typing import Any, NamedTuple
 
+import numpy as np
 import torch
 
 from torchtitan.rl.transport._double_buffered_reader import (
@@ -281,17 +282,24 @@ class _TrainerDelta:
         next push must not overwrite those buffers until every thread is done.
         """
         records = {}
-        buffer = self._delta
+        buffer = self._delta.numpy()
         offset = sum(self.header_nbytes)
+        # Copy on the codec threads (after the encodes queued before them): one
+        # thread copies at a fraction of the host's memory bandwidth.
+        copies = []
         for record in encoded:
             if record is None:
                 continue
             start, data, num_changes = record
             end = offset + data.nbytes
             if end <= buffer.nbytes:
-                buffer[offset:end].copy_(data)
+                copies.append(
+                    self._executor.submit(np.copyto, buffer[offset:end], data.numpy())
+                )
                 records[start] = DeltaRecord(offset, data.nbytes, num_changes)
             offset = end
+        for copy in copies:
+            copy.result()
         if offset > buffer.nbytes:
             return None
         # Empty, not None, for a rank with no changes (including no pieces).
