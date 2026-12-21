@@ -104,6 +104,10 @@ uv pip install --no-deps \
 uv pip install --no-deps "mooncake-transfer-engine-cuda13==0.3.14" \
   "nixl==1.5.0" "nixl-cu13==1.5.0"
 
+# This vLLM wheel pins CuTe DSL 4.7.1, but Attention Gym 0.0.21's default
+# GDN/KDA kernels on SM100 need 4.8.0 (the version vLLM 0.34 uses).
+uv pip install "nvidia-cutlass-dsl[cu13]==4.8.0"
+
 if [[ "$flash_attn" == "auto" ]]; then
   flash_attn=$(python - <<'PY'
 import torch
