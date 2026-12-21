@@ -65,7 +65,10 @@ _EXIT_DIR = 4
 _EXIT_TOO_LARGE = 5
 _EXIT_EXISTS = 6
 _STAT_SIZE_EXPR = '$(stat -L -c%s -- "$1")'
+# Consecutive non-tool assistant replies before ending the rollout.
 _MAX_TEXT_ONLY_TURNS = 3
+# HTTP timeout for one model completion request to the interception server.
+_MODEL_CALL_TIMEOUT_SECONDS = 1800.0
 _SNIPPET_LINES = 4
 _CWD_MARKER_PREFIX = "__OH_CWD_"
 _CWD_MARKER_SUFFIX = "__"
@@ -160,8 +163,9 @@ def _local_endpoint(endpoint: str, runtime: Runtime) -> str:
     `172.17.0.1`, or Docker's `/.vf-host/<token>` proxy path). An in-process
     harness runs on the host and connects directly to loopback.
     """
-    # Verifiers 0.5.0 passes container-routable proxy URLs to Harness.launch and does
-    # not yet expose the host loopback target publicly; unwrap the callback entry here.
+    # TODO: use a public host-side interception URL once Harness.launch gets one (upstream
+    # Verifiers issue not filed yet); 0.5.0 passes only container-routable proxy URLs, so
+    # this reads the private runtime.backend._proxy._callbacks.
     parsed = urlsplit(endpoint)
     if parsed.path.startswith("/.vf-host/"):
         _, _, token, *rest = parsed.path.split("/", 3)
@@ -575,10 +579,6 @@ class OpenHandsCodeActHarnessConfig(HarnessConfig):
     dialect: Literal["chat_completions"] = "chat_completions"
     command_timeout: int = Field(default=60, ge=1)
     """Hard timeout (seconds) for one `execute_bash` tool call (MLPerf reference: 60)."""
-    max_text_only_turns: int = Field(default=_MAX_TEXT_ONLY_TURNS, ge=1)
-    """Consecutive non-tool assistant replies before ending the rollout."""
-    model_call_timeout: float = Field(default=1800.0, gt=0)
-    """HTTP timeout (seconds) for one model completion request to the interception server."""
 
 
 class OpenHandsCodeActHarness(Harness[OpenHandsCodeActHarnessConfig]):
@@ -634,7 +634,7 @@ class OpenHandsCodeActHarness(Harness[OpenHandsCodeActHarnessConfig]):
         client = AsyncOpenAI(
             base_url=_local_endpoint(endpoint, runtime),
             api_key=secret,
-            timeout=httpx.Timeout(self.config.model_call_timeout, connect=10.0),
+            timeout=httpx.Timeout(_MODEL_CALL_TIMEOUT_SECONDS, connect=10.0),
             max_retries=0,
         )
         consecutive_text_turns = 0
@@ -678,7 +678,7 @@ class OpenHandsCodeActHarness(Harness[OpenHandsCodeActHarnessConfig]):
 
                 if not assistant.tool_calls:
                     consecutive_text_turns += 1
-                    if consecutive_text_turns >= self.config.max_text_only_turns:
+                    if consecutive_text_turns >= _MAX_TEXT_ONLY_TURNS:
                         return ProgramResult(exit_code=0, stdout="", stderr="")
                     messages.append({"role": "user", "content": _CONTINUE_MSG})
                     continue
