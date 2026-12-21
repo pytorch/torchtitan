@@ -173,6 +173,9 @@ class InnerKDA(InnerAttention):
 
     def __init__(self, config: Config):
         # Every attn_gym export this module calls; keep the list in sync.
+        # TODO: causal_conv1d imports without its CuTeDSL backend, so on NVIDIA
+        # without cutlass this passes and the first forward raises. Check the
+        # backend here once attn-gym exposes an availability check.
         require_attn_gym(causal_conv1d)
         super().__init__()
         self.head_dim = config.head_dim
