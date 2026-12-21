@@ -521,8 +521,9 @@ class Trainer(Configurable):
                     preserve_dtype_keys=preserve_dtype_keys,
                 )
             )
-        # Local bytes put via TorchStore, matching register_trainer_source's cast rule
-        # (TorchStore's put_state_dict does not return a byte count).
+        # TODO: use put_state_dict's byte count once TorchStore returns one (needs an
+        # upstream issue); until then this mirrors the transfer_dtype cast rule in
+        # register_trainer_source and counts each rank's local shard.
         return sum(
             local_tensor(tensor).numel()
             * (
