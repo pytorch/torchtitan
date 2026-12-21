@@ -327,7 +327,9 @@ class TrainingBatchBuilder(Configurable):
         """Pack each GRPO prompt once per microbatch; its samples attend to that copy.
 
         Requires varlen full attention (and GDN on Qwen3.5) with ``max_num_documents=None``
-        and ``per_sample_pad_multiple=1``.
+        and ``per_sample_pad_multiple=1``, on a model that uses ``Decoder.preprocess_inputs``
+        or Qwen3.5's (Kimi K2.7, Kimi K3, Muse Glimmer and Muse Spark don't), without
+        context parallelism.
         """
         rdma_min_tensor_bytes: int | None = 1024
         """Send microbatch tensors of at least this many bytes as RDMA buffers (`RDMAMicrobatch`),
@@ -792,6 +794,7 @@ class TrainingBatchBuilder(Configurable):
             ffd_bins[destination].extend(chunk)
             ffd_bin_num_tokens[destination] += num_tokens
         return ffd_bins
+
     def _attention_workload(self, training_samples: list[TrainingSample]) -> int:
         """Estimate document and tail-padding attention as squared lengths.
 
@@ -817,10 +820,13 @@ class TrainingBatchBuilder(Configurable):
                 self.num_tokens_to_pack(sample) ** 2 - shared**2
                 for sample in prompt_group
             )
-        num_full_pad, rem_pad = divmod(
-            max(self._num_tokens_per_microbatch - packed_tokens, 0), self.seq_len
+        # No documents: packed_attention_cost then returns just the padding tail's cost.
+        padding_workload = packed_attention_cost(
+            [],
+            num_tokens=max(self._num_tokens_per_microbatch - packed_tokens, 0),
+            max_context_length=self.seq_len,
         )
-        return documents_workload + num_full_pad * self.seq_len**2 + rem_pad**2
+        return documents_workload + padding_workload
 
     def _pack_with_lpt(
         self,

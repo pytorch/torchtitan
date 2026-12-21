@@ -605,7 +605,12 @@ class InnerGDN(InnerAttention):
             max_context_length: int | None = None,
         ) -> LinearAttentionMetadata:
             """Build GDN metadata with shared-prefix root/completion state handoff."""
-            if max_num_documents is None and get_shared_prefix_starts(positions).any():
+            reuses_prefix = get_shared_prefix_starts(positions)
+            if max_num_documents is not None:
+                # The fixed-size builder cuts documents only at positions == 0, so it
+                # can't hand state to a sibling; match VarlenInnerAttention's check.
+                torch._assert_async(~reuses_prefix.any())
+            elif reuses_prefix.any():
                 return LinearAttentionMetadata(
                     varlen=None,
                     num_conv_history_tokens=self.conv_kernel_size - 1,
