@@ -87,7 +87,7 @@ def test_training_batch_builder_actor_returns_the_in_process_batch(tmp_path) -> 
     ]
 
     async def run() -> tuple[list, list, list]:
-        mesh = this_host().spawn_procs(per_host={"cpus": 1})
+        mesh = spawn_cpu_procs(1)
         try:
             spawn_kwargs = dict(
                 **_TRAINING_BATCH_BUILDER_KWARGS,
