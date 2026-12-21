@@ -18,7 +18,7 @@ if TYPE_CHECKING:
     from torchtitan.config.parallelism import ParallelismConfig
     from torchtitan.rl.generator.generator import Generator
     from torchtitan.rl.generator.parallelism import InferenceParallelismConfig
-    from torchtitan.rl.rollout.rollouter import BaseRolloutWorker
+    from torchtitan.rl.rollout.rollouter import BaseRolloutWorker, RolloutWorkerHost
     from torchtitan.rl.routing.inter_generator import InterGeneratorRouter
     from torchtitan.rl.trainer.trainer import Trainer
     from torchtitan.rl.transport.model_state_dict import ModelStateDictTransport
@@ -123,9 +123,26 @@ class ActorSystem(Configurable, abc.ABC):
         *,
         num_workers: int,
         num_threads: int,
+        colocate_with: tuple[RolloutWorkerHost, ...],
+        exclude_controller_node: bool,
     ) -> Any:
-        """Spawn a pool of ``num_workers`` rollout worker processes on the
-        controller host, each running ``num_threads`` rollout threads."""
+        """Spawn the rollout worker pool on the nodes ``colocate_with`` names, with equal
+        workers per node (at least ``num_workers`` total, fewer than
+        ``num_workers + workers_per_host``) and ``num_threads`` threads per worker for
+        ``asyncio.to_thread``.
+
+        When ``exclude_controller_node`` is True on a multi-node job, the controller's node
+        runs no workers; raises ``ValueError`` if that leaves no node.
+
+        Example: nodes h0..h5; h0 and h1 run the trainer, h2..h5 run the generators, and h0
+        also runs the controller::
+
+            colocate_with=("trainer", "generators"), exclude=True,  num_workers=5  -> h1..h5: 1 each
+            colocate_with=("trainer", "generators"), exclude=True,  num_workers=2  -> h4..h5: 1 each
+            colocate_with=("trainer", "generators"), exclude=False, num_workers=6  -> h0..h5: 1 each
+            colocate_with=("generators",),           exclude=True,  num_workers=5  -> h3..h5: 2 each
+            colocate_with=("trainer",),              exclude=True,  num_workers=2  -> h1: 2
+        """
 
     @abc.abstractmethod
     async def stop_rollout_workers(self) -> None:

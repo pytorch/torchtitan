@@ -7,10 +7,14 @@
 """Monarch proc meshes for the RL roles: GPU meshes for the trainer and generators,
 CPU meshes on the controller host, and the Monarch client's shutdown."""
 
+from __future__ import annotations
+
 import logging
+import math
 import os
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 import torch
 from monarch.actor import (
@@ -23,8 +27,12 @@ from monarch.actor import (
 
 from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.rl._env import apply_env_defaults
+from torchtitan.rl.actors.monarch.actor import BootIdActor, read_boot_id
 from torchtitan.rl.generator.parallelism import InferenceParallelismConfig
 from torchtitan.tools.utils import get_visible_devices_env_var
+
+if TYPE_CHECKING:
+    from torchtitan.rl.rollout.rollouter import RolloutWorkerHost
 
 logger = logging.getLogger(__name__)
 
@@ -113,6 +121,9 @@ class HostMeshes:
     trainer: HostMesh
     generators: list[HostMesh]
     gpus_per_node: int
+    all_hosts: HostMesh
+    """Every host of the job, each host once, as one mesh: the trainer's hosts first, the
+    generators' hosts last. If the controller runs on one of them, it is host 0."""
 
 
 def generator_role_names(num_generators: int) -> list[str]:
@@ -321,6 +332,89 @@ def spawn_proc_mesh(
 def spawn_cpu_procs(num_procs: int) -> ProcMesh:
     """Spawn ``num_procs`` CPU procs on the controller host."""
     return this_host().spawn_procs(per_host={"cpus": num_procs})
+
+
+async def is_this_machine(host: HostMesh) -> bool:
+    """Whether one-host mesh ``host`` is the machine this process runs on.
+
+    Example: both sides read ``/proc/sys/kernel/random/boot_id`` (shared across containers
+    on the same kernel even when hostnames differ)::
+
+        this process        boot id 3f2a9c1e-...
+        proc on ``host``    boot id 3f2a9c1e-...  -> True (same machine)
+    """
+    procs = host.spawn_procs()
+    try:
+        boot_id = await procs.spawn("boot_id", BootIdActor).boot_id.call_one()
+    finally:
+        # Nothing else holds this temporary proc mesh, so stop it on error too.
+        await procs.stop()
+    return boot_id == read_boot_id()
+
+
+async def rollout_worker_hosts(
+    *,
+    host_meshes: HostMeshes | None,
+    colocate_with: tuple[RolloutWorkerHost, ...],
+    exclude_controller_node: bool,
+    num_workers: int,
+) -> HostMesh:
+    """Return the hosts that run rollout workers as one mesh of at most ``num_workers`` hosts.
+
+    Example: nodes h0..h5; h0 and h1 run the trainer, h2..h5 run the generators, and h0 also
+    runs the controller::
+
+        no launcher (`host_meshes` is None)                              -> this_host()
+        ("trainer", "generators"), exclude=True,  num_workers=5          -> h1..h5
+        ("trainer", "generators"), exclude=True,  num_workers=2          -> h4..h5
+        ("trainer", "generators"), exclude=False, num_workers=6          -> h0..h5
+        ("generators",),           exclude=True,  num_workers=5          -> h3..h5 (2 each = 6)
+        ("trainer",),              exclude=True,  num_workers=2          -> h1
+        1-node job (h0 only),      exclude=True,  num_workers=2          -> h0
+    """
+    if host_meshes is None:
+        return this_host()
+
+    # `flatten` names the axis "hosts", whatever shape the launcher gave the mesh.
+    all_hosts = host_meshes.all_hosts.flatten("hosts")
+    num_hosts = len(all_hosts)
+
+    # The trainer's hosts come first in `all_hosts`, the generators' last (`HostMeshes.all_hosts`).
+    # Packed roles smaller than a node share the trainer's 1-node mesh object at index 0.
+    generators_share_trainer_mesh = any(
+        gen_mesh is host_meshes.trainer for gen_mesh in host_meshes.generators
+    )
+    first_generator_host = (
+        0 if generators_share_trainer_mesh else len(host_meshes.trainer)
+    )
+    first_host = 0 if "trainer" in colocate_with else first_generator_host
+    end_host = num_hosts if "generators" in colocate_with else len(host_meshes.trainer)
+
+    # Fewer workers than hosts: one worker on each of the last hosts (also skips host 0's probe).
+    first_host = max(first_host, end_host - num_workers)
+
+    # Keep the controller's node free on multi-node jobs; if it runs in the job, it is host 0.
+    if (
+        exclude_controller_node
+        and first_host == 0
+        and num_hosts > 1
+        and await is_this_machine(all_hosts.slice(hosts=slice(0, 1)))
+    ):
+        first_host = 1
+        if first_host == end_host:
+            raise ValueError(
+                "rollouter.exclude_controller_node=True leaves no node for the rollout workers: "
+                f"rollouter.colocate_workers_with={colocate_with} names only the controller's "
+                "node. Include 'generators' in rollouter.colocate_workers_with or set "
+                "rollouter.exclude_controller_node=False."
+            )
+
+    # Equal workers per host, using only as many hosts as that needs:
+    # 33 workers on 32 hosts -> 2 per host on the last 17 hosts (34), not all 32 (64).
+    workers_per_host = math.ceil(num_workers / (end_host - first_host))
+    first_host = end_host - math.ceil(num_workers / workers_per_host)
+
+    return all_hosts.slice(hosts=slice(first_host, end_host))
 
 
 def shutdown() -> None:
