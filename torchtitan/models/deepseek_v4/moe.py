@@ -8,9 +8,14 @@ from dataclasses import dataclass
 
 import spmd_types as spmd
 import torch
+import torch.distributed as dist
 
 from torchtitan.distributed.parallelism_context import MeshAxisName
-from torchtitan.distributed.spmd_types import spmd_mesh_group, spmd_sparse_mesh
+from torchtitan.distributed.spmd_types import (
+    spmd_dense_mesh,
+    spmd_mesh_group,
+    spmd_sparse_mesh,
+)
 from torchtitan.models.common.moe import TokenChoiceTopKRouter
 
 
@@ -73,6 +78,21 @@ class DeepSeekV4Router(TokenChoiceTopKRouter):
                 self.top_k,
                 device=buffer_device,
             )
+            # The routing table is replicated across data-parallel ranks. With
+            # distinct seeds along dp_shard (required for CPU offload), local
+            # draws differ per rank, so replicate rank 0's table across the DP
+            # group after initialization.
+            dp_group = spmd_mesh_group(MeshAxisName.DP)
+            if (
+                dp_group is not None
+                and dist.is_initialized()
+                and spmd_dense_mesh().device_type == torch.device(buffer_device).type
+            ):
+                dist.broadcast(
+                    self.tid2eid,
+                    src=dist.get_global_rank(dp_group, 0),
+                    group=dp_group,
+                )
 
     def _select_experts(
         self,
