@@ -46,6 +46,7 @@ from torchtitan.config import ConfigLoader, Configurable
 from torchtitan.observability import structured_logger as sl
 from torchtitan.observability.logging import init_logger
 from torchtitan.rl.controller.controller import Controller
+from torchtitan.rl.observability import metrics as rl_metrics
 
 if TYPE_CHECKING:
     from torchtitan.rl.actors.system import ActorSystem
@@ -422,15 +423,13 @@ class MLPerfRun(Configurable):
             step=step, metrics=metrics, is_validation=True
         )
 
-        from torchtitan.rl.observability import metrics as rl_metrics
-
         best_of_4 = next(
             metric.value
             for metric in metrics
             if metric.key == "validation_reward/best_of_4"
         )
         if not isinstance(best_of_4, rl_metrics.Mean):
-            raise TypeError(
+            raise RuntimeError(
                 f"Expected Mean for validation_reward/best_of_4, got {type(best_of_4).__name__}"
             )
         if best_of_4.count != eval_samples:
