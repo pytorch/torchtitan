@@ -406,7 +406,7 @@ def test_tool_arguments_round_trip_unescaped(tokenizer):
             },
         }
     ]
-    command = 'grep -c "&amp;" i.html && curl "http://x/?a=1&not=2&copy=3" <a>'
+    command = 'grep -c "&amp;" i.html && curl "http://localhost:8000/?a=1&not=2&copy=3" <a>'
     history = [{"role": "user", "content": "run"}]
     prompt = renderer._render_text(history, tools=tools, add_generation_prompt=True)
     call_message = {
