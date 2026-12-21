@@ -7,6 +7,7 @@ ARG OS_VERSION
 ENV DEBIAN_FRONTEND noninteractive
 
 # Install common dependencies
+ARG INSTALL_RL_DEPS=0
 COPY ./common/install_base.sh install_base.sh
 RUN bash ./install_base.sh && rm install_base.sh
 
@@ -27,7 +28,6 @@ RUN bash ./install_user.sh && rm install_user.sh
 # Install conda and other dependencies
 ARG MINICONDA_VERSION
 ARG PYTHON_VERSION
-ARG INSTALL_RL_DEPS=0
 ENV PYTHON_VERSION=$PYTHON_VERSION
 ENV PATH /opt/conda/envs/py_$PYTHON_VERSION/bin:/opt/conda/bin:$PATH
 COPY requirements-dev.txt /opt/conda/
