@@ -461,9 +461,10 @@ class ModelStateDictTransport(Configurable):
                 )
 
     def __init__(self, config: Config, *, is_trainer: bool = False):
-        # TODO: remove this env-var override once torch.distributed._transport's
-        # NIXL backend selects the NUMA-local NIC automatically (no upstream
-        # NIXL issue yet; Mooncake's equivalent is pytorch/pytorch#204113).
+        # TODO(https://github.com/pytorch/pytorch/issues/210605): remove this
+        # env-var override once torch.distributed._transport's NIXL backend
+        # selects the NUMA-local NIC automatically (Mooncake's equivalent is
+        # https://github.com/pytorch/pytorch/issues/204113).
         devices = config.trainer_ucx_net_devices_per_gpu if is_trainer else ()
         if devices:
             logical_idx = torch.accelerator.current_device_index()
