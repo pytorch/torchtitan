@@ -160,7 +160,7 @@ class KVCacheCapacity:
     """
 
     num_blocks: int
-    """KV cache blocks admission may fill."""
+    """GPU KV cache blocks admission may fill, summed over all DP replicas."""
 
     attention_block_sizes: tuple[int, ...]
     """Tokens per block of each KV cache group that takes a block per that many tokens."""
@@ -173,6 +173,15 @@ class KVCacheCapacity:
 
     num_running_states: int
     """GDN states a session takes while a call of it runs."""
+
+    num_cpu_blocks: int = 0
+    """CPU KV offload blocks available for idle sessions (lazy CPU offload only), summed over
+    all DP replicas; 0 when off."""
+
+    @property
+    def num_total_blocks(self) -> int:
+        """Total GPU + CPU KV blocks available to hold live sessions."""
+        return self.num_blocks + self.num_cpu_blocks
 
     def session_blocks(self, num_tokens: int, *, running: bool) -> int:
         """Blocks a session of ``num_tokens`` tokens takes: while a call runs, or between calls."""

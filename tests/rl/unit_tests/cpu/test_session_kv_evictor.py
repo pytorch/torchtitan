@@ -15,6 +15,7 @@ import pytest
 import torch
 
 from torchtitan.rl.generator.engine import KVCacheCapacity
+from torchtitan.rl.generator.vllm.config import SimpleCPUKVOffloadConfig
 from torchtitan.rl.generator.vllm.engine import VLLMEngine
 from torchtitan.rl.generator.vllm.session_kv_evictor import VLLMSessionKVEvictor
 from vllm.sampling_params import SamplingParams
@@ -991,14 +992,21 @@ def test_with_mtp_drafts_a_state_in_use_at_the_turns_last_sweep_goes_once_free()
     assert evictor._sessions_to_sweep == {}
 
 
-def _vllm_engine(kv_cache_config: KVCacheConfig, scheduler=None) -> VLLMEngine:
-    """A `VLLMEngine` with only what `kv_cache_capacity` reads: DP size and the KV cache config."""
+def _vllm_engine(
+    kv_cache_config: KVCacheConfig,
+    scheduler=None,
+    *,
+    data_parallel_size: int = 1,
+    kv_offload=None,
+) -> VLLMEngine:
+    """A `VLLMEngine` with only what `kv_cache_capacity` reads: DP size, config, and KV cache config."""
     scheduler = scheduler or SimpleNamespace()
     scheduler.kv_cache_config = kv_cache_config
     engine = VLLMEngine.__new__(VLLMEngine)
+    engine.config = SimpleNamespace(kv_offload=kv_offload)
     engine._engine = SimpleNamespace(
         vllm_config=SimpleNamespace(
-            parallel_config=SimpleNamespace(data_parallel_size=1)
+            parallel_config=SimpleNamespace(data_parallel_size=data_parallel_size),
         ),
         engine_core=SimpleNamespace(engine_core=SimpleNamespace(scheduler=scheduler)),
     )
@@ -1085,3 +1093,42 @@ def test_vllm_kv_cache_capacity_raises_for_a_sliding_window_kv_cache_group():
     )
     with pytest.raises(ValueError, match="SlidingWindowSpec KV cache group"):
         _vllm_engine(config).kv_cache_capacity()
+
+
+def test_vllm_kv_cache_capacity_dp_and_lazy_cpu_offload():
+    attention = FullAttentionSpec(
+        block_size=BLOCK, num_kv_heads=1, head_size=8, dtype=torch.float16
+    )
+    config = KVCacheConfig(
+        num_blocks=120,
+        kv_cache_tensors=[],
+        kv_cache_groups=[KVCacheGroupSpec(["full"], attention)],
+    )
+    scheduler = SimpleNamespace(
+        connector=SimpleNamespace(scheduler_manager=SimpleNamespace(num_cpu_blocks=51))
+    )
+    lazy_cap = _vllm_engine(
+        config,
+        scheduler,
+        data_parallel_size=2,
+        kv_offload=SimpleCPUKVOffloadConfig(
+            cpu_bytes_per_rank=1 << 30, lazy_offload=True
+        ),
+    ).kv_cache_capacity()
+    assert lazy_cap == KVCacheCapacity(
+        num_blocks=119 * 2,
+        num_cpu_blocks=50 * 2,
+        attention_block_sizes=(BLOCK,),
+        blocks_per_state=0,
+        num_idle_states=0,
+        num_running_states=0,
+    )
+    eager_cap = _vllm_engine(
+        config,
+        scheduler,
+        data_parallel_size=2,
+        kv_offload=SimpleCPUKVOffloadConfig(
+            cpu_bytes_per_rank=1 << 30, lazy_offload=False
+        ),
+    ).kv_cache_capacity()
+    assert eager_cap.num_cpu_blocks == 0

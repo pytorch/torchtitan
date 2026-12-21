@@ -701,16 +701,14 @@ class VLLMEngine(GenerationEngine):
                                                        running: vLLM's state blocks per
                                                        request, plus that one
             other (sliding window, chunked local)      raises
-        """
-        if self.data_parallel_size > 1:
-            raise ValueError(
-                f"Admission needs vLLM's data_parallel_size at 1, got "
-                f"{self.data_parallel_size}: IntraGeneratorRouter spreads a group's sessions "
-                "over the DP replicas without looking at their KV."
-            )
 
+        Under data parallelism (`data_parallel_size > 1`), per-replica GPU and lazy CPU
+        block counts scale by `data_parallel_size`.
+        """
         # Private: see the vllm#69786 TODO in `_has_unfinished_local_requests`.
-        kv_cache_config = self._engine.engine_core.engine_core.scheduler.kv_cache_config
+        scheduler = self._engine.engine_core.engine_core.scheduler
+        kv_cache_config = scheduler.kv_cache_config
+        dp_size = self.data_parallel_size
         attention_block_sizes, blocks_per_state, num_running_states = [], 0, 0
         for kv_cache_group in kv_cache_config.kv_cache_groups:
             spec = kv_cache_group.kv_cache_spec
@@ -729,9 +727,23 @@ class VLLMEngine(GenerationEngine):
                     f"(layers {kv_cache_group.layer_names}); it counts full attention and "
                     "align-mode Mamba"
                 )
+        # Lazy CPU KV offload (SimpleCPUOffloadConnector) extends the idle-session pool
+        # into host RAM; eager offload mirrors GPU blocks and adds no extra capacity.
+        num_cpu_blocks_per_rank = 0
+        kv_offload = self.config.kv_offload
+        if isinstance(kv_offload, SimpleCPUKVOffloadConfig) and kv_offload.lazy_offload:
+            # TODO: private connector state; vLLM exposes no public CPU KV block count:
+            #   https://github.com/vllm-project/vllm/issues/69786
+            # Block 0 is the CPU pool's null block.
+            num_cpu_blocks_per_rank = (
+                scheduler.connector.scheduler_manager.num_cpu_blocks - 1
+            )
+        # TODO: track per-replica charges (requires admission to know each session's DP rank)
+        # so skewed DP loads cannot exceed one replica's 95% GPU limit.
         return KVCacheCapacity(
             # Block 0 is vLLM's null block.
-            num_blocks=kv_cache_config.num_blocks - 1,
+            num_blocks=(kv_cache_config.num_blocks - 1) * dp_size,
+            num_cpu_blocks=num_cpu_blocks_per_rank * dp_size,
             attention_block_sizes=tuple(attention_block_sizes),
             blocks_per_state=blocks_per_state,
             num_idle_states=1 if blocks_per_state else 0,
