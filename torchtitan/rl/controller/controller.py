@@ -123,7 +123,6 @@ from torchtitan.models.qwen3_5.rope import get_mrope_config
 from torchtitan.observability import structured_logger as sl
 from torchtitan.rl.actors.system import ActorSystem, TrainerHandle
 from torchtitan.rl.controller.metrics import (
-    combine_microbatch_metrics,
     compute_perf_ratio_metrics,
     compute_policy_age_metrics,
     compute_rollout_metrics,
@@ -1567,6 +1566,7 @@ class Controller(Configurable):
                                     for group in packed.microbatch_groups
                                 ],
                                 call_aux_loss_denominators,
+                                ends_step=packed.ends_step,
                             )
                             for dp_rank, trainer_at_dp_rank in enumerate(
                                 self.trainer.by_dp_rank
@@ -1595,14 +1595,12 @@ class Controller(Configurable):
                 wait_s, forward_backward_s = forward_backward_wait_and_busy_seconds(
                     step_start_s, [times_s for _, times_s in forward_backward_results]
                 )
-                # Losses and their mean/frac metrics are sums over the step's calls; divide once.
+                # Losses and their mean/frac metrics are reduced once on the step's last call.
                 step_num_loss_tokens = sum(
                     batch.num_loss_tokens for batch in step_batches
                 )
                 fwd_bwd_metrics = divide_token_sum_metrics(
-                    combine_microbatch_metrics(
-                        [metrics for metrics, _ in forward_backward_results]
-                    ),
+                    forward_backward_results[-1][0],
                     step_num_loss_tokens,
                 )
                 if not math.isfinite(fwd_bwd_metrics["loss/mean"]):

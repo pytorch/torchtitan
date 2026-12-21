@@ -11,11 +11,9 @@
 
 import contextlib
 import logging
-import operator
 import time
 from collections import Counter, defaultdict
 
-from torchtitan.components.loss import loss_metric_reduce_op
 from torchtitan.rl.observability import metrics as m
 from torchtitan.rl.rollout.types import Rollout, RolloutStatus
 
@@ -78,31 +76,6 @@ def forward_backward_wait_and_busy_seconds(
         busy_s += finished_s - start_s
         previous_end_s = finished_s
     return wait_s, busy_s
-
-
-_REDUCE_FNS = {"sum": operator.add, "max": max, "min": min}
-
-
-def combine_microbatch_metrics(
-    microbatch_metrics: list[dict[str, float]],
-) -> dict[str, float]:
-    """Combine per-microbatch loss metrics over the grad-accumulation with `loss_metric_reduce_op`:
-    mean/frac keys are token sums, so they add up (`divide_token_sum_metrics` turns them into means);
-    max/min keys take the max/min.
-
-    Example:
-        combine_microbatch_metrics([{"loss/ratio_clipped_frac": 1.0, "x/max": 2.0},
-                                    {"loss/ratio_clipped_frac": 2.0, "x/max": 5.0}])
-        # -> {"loss/ratio_clipped_frac": 3.0, "x/max": 5.0}
-    """
-    combined: dict[str, float] = {}
-    for microbatch in microbatch_metrics:
-        for key, value in microbatch.items():
-            reduce = _REDUCE_FNS[loss_metric_reduce_op(key)]
-            combined[key] = (
-                value if key not in combined else reduce(combined[key], value)
-            )
-    return combined
 
 
 def compute_perf_ratio_metrics(

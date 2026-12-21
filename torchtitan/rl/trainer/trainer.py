@@ -19,6 +19,7 @@ from torch.distributed.checkpoint.stateful import Stateful
 from torchstore import RankRole
 
 from torchtitan.components.checkpointer.utils import canonical_fqn
+from torchtitan.components.loss import combine_loss_metrics
 from torchtitan.config import Configurable, PrecisionConfig, TORCH_DTYPE_MAP
 from torchtitan.config.validation import validate_model_training_config
 from torchtitan.distributed import utils as dist_utils
@@ -27,7 +28,6 @@ from torchtitan.models.common.aux_loss import collect_aux_loss_metrics
 from torchtitan.observability import structured_logger as sl
 from torchtitan.observability.logging import init_logger
 from torchtitan.observability.metrics import compute_training_performance_metrics
-from torchtitan.rl.controller.metrics import combine_microbatch_metrics
 from torchtitan.rl.trainer.batcher import TrainingMicrobatch
 from torchtitan.rl.transport.model_state_dict import (
     ModelStateDictTransport,
@@ -191,6 +191,7 @@ class Trainer(Configurable):
         self._step_num_tokens_per_dp_rank = 0
         self._step_num_flops = 0
         self._step_read_microbatches_s = 0.0
+        self._step_loss_metrics: dict[str, torch.Tensor] = {}
 
     @property
     def policy_version(self) -> int:
@@ -229,40 +230,6 @@ class Trainer(Configurable):
         """Sync the structured-logger step counter from the controller."""
         sl.set_step(step, relative_step=relative_step)
 
-    def _reduce_forward_backward_metrics(
-        self,
-        *,
-        sum_reduced_metrics: dict[str, torch.Tensor],
-        max_reduced_metrics: dict[str, torch.Tensor],
-    ) -> dict[str, float]:
-        """Reduce forward/backward metrics across the loss mesh.
-
-        Args:
-            sum_reduced_metrics: Per-rank token sums (mean/frac keys) to be
-                SUM-reduced; the controller divides them by the step's
-                loss-token count.
-            max_reduced_metrics: Per-rank values to be MAX-reduced.
-
-        Returns:
-            {key: float} after collective reduction.
-        """
-        # TODO: switch from plain tensors to DTensor / spmd_types so the
-        # reduction op is encoded in the placement instead of split across
-        # `sum_reduced_metrics` / `max_reduced_metrics` dicts.
-        loss_mesh = self.engine.parallelism_context.get_optional_mesh("loss")
-
-        out: dict[str, float] = {
-            key: dist_utils.dist_sum(value.detach(), loss_mesh)
-            for key, value in sum_reduced_metrics.items()
-        }
-        out.update(
-            {
-                key: dist_utils.dist_max(value.detach(), loss_mesh)
-                for key, value in max_reduced_metrics.items()
-            }
-        )
-        return out
-
     @sl.log_trace_span("forward_backward")
     async def forward_backward(
         self,
@@ -270,6 +237,8 @@ class Trainer(Configurable):
             list[list[TrainingMicrobatch]] | list[list[RDMAMicrobatch]]
         ),
         aux_loss_denominators: torch.Tensor,
+        *,
+        ends_step: bool,
     ) -> dict[str, float] | None:
         """Run one optimizer step's forward/backward microbatches, or part of them when the batcher
         streams microbatches.
@@ -282,12 +251,15 @@ class Trainer(Configurable):
             aux_loss_denominators: R / N (routed tokens per loss token, over every DP rank) of
                 the step's batches sent so far, this one included, one per routing depth
                 (`aux_loss.aux_loss_denominators`), computed by the controller.
+            ends_step: True on the optimizer step's last call. Calls with False defer gradient
+                reductions and metric all-reduces to the step's last call so the GPU does not
+                drain between streamed batches.
 
         Returns:
-            dict[str, float] | None: Globally-reduced metrics, or ``None`` on
-                ranks without the last pipeline stage, which compute no loss.
-                /mean and /frac metrics are token sums: the caller divides them
-                by the step's loss-token count.
+            dict[str, float] | None: Globally-reduced step metrics on ``ends_step=True``,
+                an empty dict on ``ends_step=False``, or ``None`` on ranks without the last
+                pipeline stage, which compute no loss. /mean and /frac metrics are token sums:
+                the caller divides them by the step's loss-token count.
 
         Example:
             # dp_degree=2, tp=2, one microbatch per group,
@@ -342,53 +314,57 @@ class Trainer(Configurable):
         result = engine.forward_backward(
             microbatch_groups=microbatch_groups,
             aux_loss_denominators=aux_loss_denominators,
+            ends_step=ends_step,
         )
         self._step_num_flops += result.num_flops
+        if uses_rdma:
+            self._step_read_microbatches_s += microbatch_groups.read_s
+
         if not engine.pp_has_last_stage:
-            # Ranks with the last stage wait for the GPU when they reduce the loss metrics below.
-            # Wait here too, so this call's busy time includes its GPU work.
-            torch.accelerator.current_stream(engine.device).synchronize()
+            if ends_step:
+                # Ranks with the last stage wait for the GPU when they reduce the loss metrics below.
+                # Wait here too at step end, so the step's last call ends when its GPU work does.
+                torch.accelerator.current_stream(engine.device).synchronize()
             self._step_forward_backward_s += (
                 time.perf_counter() - forward_backward_start
             )
             return None
-        microbatch_metrics: list[dict[str, float]] = []
-        # TODO: pick the cross-rank reduce with loss_metric_reduce_op, so /min keys take
-        # the min across ranks too (no RL loss emits /min today).
-        for group_metrics in result.loss_metrics:
-            for loss_metrics in group_metrics:
-                microbatch_metrics.append(
-                    self._reduce_forward_backward_metrics(
-                        sum_reduced_metrics={
-                            key: value
-                            for key, value in loss_metrics.items()
-                            if not key.endswith("/max")
-                        },
-                        max_reduced_metrics={
-                            key: value
-                            for key, value in loss_metrics.items()
-                            if key.endswith("/max")
-                        },
-                    )
-                )
 
-        metrics = combine_microbatch_metrics(microbatch_metrics)
+        # Accumulate per-microbatch metrics on device so streamed calls reduce once at step end
+        # instead of draining the GPU stream after every microbatch and batch.
+        self._step_loss_metrics = combine_loss_metrics(
+            [
+                self._step_loss_metrics,
+                *(
+                    loss_metrics
+                    for group_metrics in result.loss_metrics
+                    for loss_metrics in group_metrics
+                ),
+            ]
+        )
+
+        if not ends_step:
+            self._step_forward_backward_s += (
+                time.perf_counter() - forward_backward_start
+            )
+            return {}
+
+        loss_metrics = self._step_loss_metrics
+        self._step_loss_metrics = {}
+        metric_dicts: list[dict[str, torch.Tensor]] = [loss_metrics]
         if uses_rdma:
-            # The slowest rank's read time this step so far, hidden or not (max over the loss mesh).
-            # Each call reports the step's running total, so the controller's max over the step's calls
-            # (`combine_microbatch_metrics`) is the step total.
-            self._step_read_microbatches_s += microbatch_groups.read_s
-            read_microbatches_s = torch.tensor(
-                self._step_read_microbatches_s, device=engine.device
+            metric_dicts.append(
+                {
+                    "timing/trainer/read_microbatches/max": torch.tensor(
+                        self._step_read_microbatches_s,
+                        dtype=torch.float64,
+                        device=engine.device,
+                    ),
+                }
             )
-            metrics.update(
-                self._reduce_forward_backward_metrics(
-                    sum_reduced_metrics={},
-                    max_reduced_metrics={
-                        "timing/trainer/read_microbatches/max": read_microbatches_s
-                    },
-                )
-            )
+        loss_mesh = engine.parallelism_context.get_optional_mesh("loss")
+        reduced = combine_loss_metrics(metric_dicts, mesh=loss_mesh)
+        metrics = {key: value.item() for key, value in reduced.items()}
         self._step_forward_backward_s += time.perf_counter() - forward_backward_start
         return metrics
 
@@ -420,6 +396,9 @@ class Trainer(Configurable):
             ).item()
 
         # Busy time only: the forward_backward calls plus this update, not the waits between them.
+        # TODO: with stream_microbatches, an ends_step=False call returns before its last device
+        # kernels finish, so any tail that runs during a gap before the next batch counts as wait
+        # instead of forward/backward. Time each call with device events to attribute that tail.
         performance = compute_training_performance_metrics(
             num_tokens=self._step_num_tokens_per_dp_rank,
             elapsed_time=(
