@@ -140,6 +140,9 @@ class GenerationEngine(Configurable, abc.ABC):
     def release_sessions(self, session_ids: list[str], group_ids: list[int]) -> None:
         """Release the held KV of ``session_ids`` and of every session of ``group_ids``."""
 
+    # TODO: fold log_stats (console lines) into flush_metrics so each engine has one
+    # per-step stats hook; that moves vLLM's session-KV log into MetricsProcessor,
+    # a change to an existing log outside this PR.
     def flush_metrics(self) -> list[m.Metric]:
         """Return and reset accumulated per-step engine metrics, if supported."""
         return []
