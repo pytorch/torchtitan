@@ -8,13 +8,19 @@
 
 Wraps ``Controller`` outside core TorchTitan so no MLPerf code sits in
 ``TrainingEngine``, ``Controller``, or ``torchtitan/rl/train.py``. Requires the
-optional ``mlperf-logging`` package (``pip install mlperf-logging==4.1.69``) only
-when ``MLPerfRun.Config`` is instantiated.
+optional ``mlperf-logging`` package (``pip install -r
+torchtitan_recipes/rl/mlperf_requirements.txt``) only when ``MLPerfRun.Config`` is
+instantiated.
 
 Command to run::
 
     python3 -m torchtitan_recipes.rl.mlperf_runner \\
         --module my_mlperf_configs --config my_mlperf_run_config
+
+``--output-dir``, ``--override``, ``--comm-backend`` and ``--resume-step`` raise
+here: they look for top-level fields (``dump_folder``, ``override``, ``trainer``)
+that ``MLPerfRun.Config`` doesn't have. Set them on its ``controller_config`` in
+the recipe instead.
 """
 
 from __future__ import annotations
