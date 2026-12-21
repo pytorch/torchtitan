@@ -380,7 +380,8 @@ class TorchCheckpointingManagerTest(unittest.TestCase):
     @unittest.skipUnless(hasattr(os, "O_DIRECT"), "O_DIRECT is Linux-only")
     def test_file_write_direct_io_false_opens_files_without_o_direct(self) -> None:
         # The library asks for O_DIRECT at open time on every filesystem, then falls
-        # back on ext4 and XFS, so the open flags show the setting on any disk.
+        # back on ext4 and XFS (torch_checkpointing/storage/filesystem.py, the
+        # O_DIRECT writer's EINVAL fallback), so the open flags show the setting.
         for file_write_direct_io in (True, False):
             with (
                 self.subTest(file_write_direct_io=file_write_direct_io),
