@@ -522,8 +522,9 @@ class Trainer(Configurable):
                 )
             )
         # TODO: use put_state_dict's byte count once TorchStore returns one (needs an
-        # upstream issue); until then this mirrors the transfer_dtype cast rule in
-        # register_trainer_source and counts each rank's local shard.
+        # upstream issue). Its own tracker uses value.numel(), the global DTensor size,
+        # so this mirrors register_trainer_source's transfer_dtype cast rule and counts
+        # each rank's local shard instead.
         return sum(
             local_tensor(tensor).numel()
             * (
