@@ -27,10 +27,6 @@ from torchtitan.rl.transport.rdma_microbatch import RDMAMicrobatch
 
 class _TrainerActorEndpoints:
     @concurrent_endpoint
-    async def initialize_torchstore_client(self) -> None:
-        await super().initialize_torchstore_client()
-
-    @concurrent_endpoint
     async def register_model_state_dict_source(
         self,
         config: ModelStateDictTransport.Config,

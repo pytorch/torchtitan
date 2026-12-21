@@ -8,19 +8,16 @@
 
 from __future__ import annotations
 
-import asyncio
 import logging
 import math
 import os
 import time
-from collections.abc import Callable, Iterable
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
 import torch
 import torch.distributed as dist
-import torchstore as ts
-from torchstore import RankRole
 
 from torchtitan.components.checkpointer import CheckpointManager
 from torchtitan.components.data.multimodal.vision_processor import VisionProcessor
@@ -76,8 +73,7 @@ class Generator(Configurable):
     engine loop reads on a load: the router awaits it before `load_model_state_dict`, and the
     controller awaits that load before the trainer's next push, so the two never overlap.
     With ``model_state_dict_load_mode="gpu_fetch"``, the prefetch is a no-op and the load reads
-    the trainer's staging buffers (with a ``ModelStateDictTransport``) or the StorageVolume
-    snapshot directly into the engine's weights; it resolves only after every
+    the trainer's staging buffers directly into the engine's weights; it resolves only after every
     rank finishes reading, so the trainer's next push cannot overwrite it mid-read.
 
     Args:
@@ -284,8 +280,6 @@ class Generator(Configurable):
         mooncake_master_address: str | None = None,
     ):
         init_logger()
-        # TODO: Quiet torchstore's per-op transport-resolve INFO spam (very noisy in CI).
-        logging.getLogger("torchstore.transport").setLevel(logging.WARNING)
         sl.init_structured_logger(
             source="rl_generator",
             output_dir=output_dir,
@@ -336,8 +330,8 @@ class Generator(Configurable):
                     output_dir=output_dir,
                 )
             )
-            # The prefetch buffers below and each prefetch's TorchStore read pin memory through
-            # the CUDA runtime, on the calling thread's device. Both run on this thread, which
+            # The model state dict transport is connected, and prefetches read, on this
+            # thread, through the CUDA runtime on the calling thread's device. This thread
             # would otherwise use device 0, rank 0's GPU.
             torch.accelerator.set_device_index(
                 self._engine_loop_thread.call(torch.accelerator.current_device_index)
@@ -370,10 +364,8 @@ class Generator(Configurable):
 
         self._prefetched_model_state_dict = engine.prefetched_model_state_dict
         self._model_state_dict_load_groups = engine.model_state_dict_load_groups
-        # Set by `connect_model_state_dict_transport`; None reads from TorchStore.
+        # Set by `connect_model_state_dict_transport`.
         self._model_state_dict_transport: ModelStateDictTransport | None = None
-        # Set by `initialize_torchstore_client`: the event loop TorchStore reads run on.
-        self._torchstore_loop: asyncio.AbstractEventLoop | None = None
 
         broadcast_group = dist.new_group(backend="gloo")  # for LoopDecisions
         # The engine loop owns the engine from here on and releases it on exit, so this
@@ -511,15 +503,6 @@ class Generator(Configurable):
         """
         self._engine_loop.release_sessions(session_ids)
 
-    async def initialize_torchstore_client(self, requester_index: int) -> None:
-        """Initialize this process as a TorchStore routing requester.
-
-        Args:
-            requester_index: Index used to namespace this generator mesh.
-        """
-        await ts.client(role=RankRole.REQUESTER, group=requester_index)
-        self._torchstore_loop = asyncio.get_running_loop()
-
     async def model_state_dict_layout(self) -> tuple[int, dict[str, TensorShard]]:
         """Return this rank and the layout of the model state dict its loads fill."""
         return self._rank, {
@@ -586,57 +569,28 @@ class Generator(Configurable):
         """
         if self.config.model_state_dict_load_mode == "gpu_fetch":
             return
-        if self._model_state_dict_transport is not None:
-            await self._model_state_dict_transport.read()
-            return
-        # Async RL uses a StorageVolume snapshot so generators do not read
-        # live trainer GPU tensors while optimizer steps may be mutating them.
-        await ts.get_state_dict(
-            "model_state_dict",
-            user_state_dict=self._prefetched_model_state_dict,
-            strict=False,
-            direct_rdma=False,
-        )
+        assert self._model_state_dict_transport is not None
+        await self._model_state_dict_transport.read()
 
     def _copy_prefetched_model_state_dict(
         self, state_dict: dict[str, torch.Tensor]
-    ) -> Iterable[str]:
+    ) -> None:
         """Copy `state_dict`'s weights in place from the prefetched pinned CPU buffers.
 
         Called on the engine loop thread during a load.
         """
-        if self._model_state_dict_transport is not None:
-            return self._model_state_dict_transport.copy_prefetched_(state_dict)
-        with torch.no_grad():
-            for key, tensor in state_dict.items():
-                tensor.copy_(self._prefetched_model_state_dict[key])
-        return state_dict.keys()
+        assert self._model_state_dict_transport is not None
+        self._model_state_dict_transport.copy_prefetched_(state_dict)
 
     def _fetch_model_state_dict_into_gpu(
         self, state_dict: dict[str, torch.Tensor]
-    ) -> Iterable[str]:
-        """Read `state_dict`'s weights in place from the trainer's staging buffers with a
-        ``ModelStateDictTransport``, else from the StorageVolume snapshot.
+    ) -> None:
+        """Read `state_dict`'s weights in place from the trainer's staging buffers.
 
-        Returns the keys read; TorchStore's strict=False skips unpublished keys.
-
-        Called on the engine loop thread during a load; a TorchStore read blocks it while
-        the read runs on the TorchStore client's event loop.
+        Called on the engine loop thread during a load.
         """
-        if self._model_state_dict_transport is not None:
-            return self._model_state_dict_transport.read_into(state_dict)
-        # The read writes outside the current stream; wait for queued work that
-        # still uses state_dict's storage, e.g. its reallocation.
-        torch.accelerator.current_stream().synchronize()
-        return asyncio.run_coroutine_threadsafe(
-            ts.get_state_dict(
-                "model_state_dict",
-                user_state_dict=state_dict,
-                strict=False,
-                direct_rdma=False,
-            ),
-            self._torchstore_loop,
-        ).result()
+        assert self._model_state_dict_transport is not None
+        self._model_state_dict_transport.read_into(state_dict)
 
     async def close(self) -> None:
         """Stop the engine loop and close this rank's weight transport."""
