@@ -636,8 +636,9 @@ def test_optim_step_advances_profiler_and_reports_aux_loss_metrics() -> None:
 def test_trainer_warmup_preserves_weights_buffers_and_respects_max_num_documents() -> (
     None
 ):
-    """Warmup compiles forward/backward/clip without mutating parameters, buffers, optimizer
-    state, or ntokens_seen, and pads documents past max_num_documents."""
+    """Warmup runs forward/backward/clip without mutating parameters, buffers or
+    ntokens_seen, materializes optimizer state at step 0, and pads documents past
+    max_num_documents."""
 
     class _BufferMutatingModule(torch.nn.Module):
         def __init__(self) -> None:
