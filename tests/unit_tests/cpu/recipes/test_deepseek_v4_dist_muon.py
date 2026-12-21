@@ -225,20 +225,20 @@ def test_deepseek_v4_recipe_configures_per_step_ns_coefficients() -> None:
     assert muon_config.ns_coefficients == coefficients
 
 
-def test_deepseek_v4_tp_pp_guards_apply_only_to_dist_muon() -> None:
-    for degree_field in ("tensor_parallel_degree", "pipeline_parallel_degree"):
-        config = deepseek_v4_debugmodel(
-            parallelism=ParallelismConfig(expert_parallel_degree=2)
-        )
-        config.optim.optimizer = OptimizersContainer.Config(
-            optimizers=[AdamW.Config(pattern=r".*", fused=False)]
-        )
-        setattr(config.parallelism, degree_field, 2)
+def test_deepseek_v4_dist_muon_mtp_requires_tp1() -> None:
+    parallelism = ParallelismConfig(tensor_parallel_degree=2, expert_parallel_degree=2)
+    with pytest.raises(ValueError, match="tensor_parallel_degree=1"):
+        deepseek_v4_mtp_debugmodel(parallelism=parallelism)
+
+
+def test_deepseek_v4_pp_guard_applies_only_to_dist_muon() -> None:
+    config = deepseek_v4_debugmodel(
+        parallelism=ParallelismConfig(expert_parallel_degree=2)
+    )
+    config.parallelism.pipeline_parallel_degree = 2
+    with pytest.raises(ValueError, match="pipeline_parallel_degree=1"):
         replace(config)
-        config.optim.optimizer = deepseek_v4_debugmodel().optim.optimizer
-        try:
-            replace(config)
-        except ValueError as error:
-            assert f"{degree_field}=1" in str(error)
-        else:
-            raise AssertionError(f"DistMuon with {degree_field}=2 must be rejected")
+    config.optim.optimizer = OptimizersContainer.Config(
+        optimizers=[AdamW.Config(pattern=r".*", fused=False)]
+    )
+    replace(config)
