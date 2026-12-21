@@ -327,6 +327,26 @@ def _default_actor_system_config() -> ActorSystem.Config:
     return MonarchActorSystem.Config()
 
 
+def _check_teacher_token_ids(
+    student: HuggingFaceTokenizer, teacher: HuggingFaceTokenizer
+) -> None:
+    """The teacher scores the student's token ids, so each id must name the same token.
+    Equal vocab sizes don't imply that (e.g. Qwen2.5 and Qwen3 differ in added tokens)."""
+    student_vocab, teacher_vocab = (
+        t.tokenizer.get_vocab(with_added_tokens=True) for t in (student, teacher)
+    )
+    mismatched = sorted(
+        token
+        for token in student_vocab.keys() | teacher_vocab.keys()
+        if student_vocab.get(token) != teacher_vocab.get(token)
+    )
+    if mismatched:
+        raise ValueError(
+            f"The teacher's tokenizer maps {len(mismatched)} tokens to different ids "
+            f"than the student's, e.g. {mismatched[:5]}."
+        )
+
+
 class Controller(Configurable):
     """Top-level RL async training orchestrator.
 
@@ -558,16 +578,39 @@ class Controller(Configurable):
             # e.g. rollout max length cannot be larger than the model max_seq_len
             # or the packing len, etc.
 
+            loss = self.trainer.loss
+            if isinstance(loss, ChunkedLossWrapper.Config):
+                loss = loss.loss_fn
+            distillation = (
+                loss.distillation
+                if isinstance(loss, PolicyGradientLoss.Config)
+                else None
+            )
             if self.generator.sampling.filters_vocab:
-                loss = self.trainer.loss
-                if isinstance(loss, ChunkedLossWrapper.Config):
-                    loss = loss.loss_fn
                 if not isinstance(loss, PolicyGradientLoss.Config):
                     raise ValueError(
                         "top-k/top-p sampling (generator.sampling.top_k or top_p < 1) needs a "
                         "PolicyGradientLoss, which replays each token's kept set; got "
                         f"{type(loss).__qualname__}."
                     )
+                if distillation is not None:
+                    # The loss renormalizes the student's logprobs over each kept set, but
+                    # the teacher's are over the full vocabulary.
+                    raise ValueError(
+                        "On-policy distillation does not support top-k/top-p sampling: set "
+                        "generator.sampling.top_k=None and top_p=1.0."
+                    )
+
+            if (
+                distillation is not None
+                and distillation.kl_coef != 0
+                and self.async_loop.training_batch_builder.training_sample_builder.drop_zero_std_reward_groups
+            ):
+                # Equal-reward groups still carry the teacher's per-token signal.
+                raise ValueError(
+                    "On-policy distillation needs async_loop.training_batch_builder."
+                    "training_sample_builder.drop_zero_std_reward_groups=False."
+                )
 
             top_k = self.generator.sampling.top_k
             vocab_size = self.generator.model.vocab_size
@@ -683,6 +726,13 @@ class Controller(Configurable):
             job_config=config.to_dict(),
         )
         self.tokenizer = config.tokenizer.build(tokenizer_path=config.hf_assets_path)
+        if config.trainer.teacher is not None:
+            _check_teacher_token_ids(
+                self.tokenizer,
+                config.tokenizer.build(
+                    tokenizer_path=config.trainer.teacher.hf_assets_path
+                ),
+            )
         vision_processor = (
             config.vision_processor.build()
             if config.vision_processor is not None

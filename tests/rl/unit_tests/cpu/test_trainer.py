@@ -13,11 +13,16 @@ import pytest
 
 import torch
 from torchstore import RankRole
+from torchtitan.components.loss import ChunkedLossWrapper
 from torchtitan.config import PrecisionConfig, TrainingConfig
+from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.config.transform import LoRATransform
 from torchtitan.models.base.module import Module
 from torchtitan.models.common.linear import Linear
 from torchtitan.models.common.nn_modules import RMSNorm
+from torchtitan.models.qwen3 import build_model_config as build_qwen3_config
+from torchtitan.rl.trainer.losses import GRPOLoss, OnPolicyDistillation
+from torchtitan.rl.trainer.teacher import Teacher
 from torchtitan.rl.trainer.trainer import MirroredState, Trainer
 from torchtitan.rl.trainer.training_batch_builder import TrainingMicrobatch
 from torchtitan.rl.transport.model_state_dict import ModelStateDictTransport
@@ -211,6 +216,54 @@ def test_rl_trainer_validates_model_training_config_before_initialization(
         activation_remat=config.activation_remat,
         max_num_documents=None,
     )
+
+
+def _distillation_trainer_config(
+    *,
+    teacher_attn_backend: str | None = "varlen",
+    distillation: bool = True,
+    chunked: bool = True,
+    pipeline_parallel_degree: int = 1,
+    edit_teacher=lambda model: None,
+) -> Trainer.Config:
+    parallelism = ParallelismConfig(pipeline_parallel_degree=pipeline_parallel_degree)
+    policy_loss = GRPOLoss.Config(
+        distillation=OnPolicyDistillation.Config(kl_coef=1.0, reward_advantage_coef=0.0)
+        if distillation
+        else None
+    )
+    teacher_model = build_qwen3_config(
+        "debugmodel",
+        parallelism=parallelism,
+        attn_backend=teacher_attn_backend or "varlen",
+    )
+    edit_teacher(teacher_model)
+    return Trainer.Config(
+        model=build_qwen3_config("debugmodel", parallelism=parallelism),
+        teacher=None
+        if teacher_attn_backend is None
+        else Teacher.Config(model=teacher_model, hf_assets_path="teacher"),
+        loss=ChunkedLossWrapper.Config(loss_fn=policy_loss) if chunked else policy_loss,
+        parallelism=parallelism,
+        training=TrainingConfig(disable_accelerator_graphs=True),
+    )
+
+
+@pytest.mark.parametrize(
+    "kwargs, match",
+    [
+        ({"distillation": False}, "set both or neither"),
+        ({"teacher_attn_backend": None}, "set both or neither"),
+        ({"chunked": False}, "ChunkedLossWrapper"),
+        ({"pipeline_parallel_degree": 2}, "pipeline parallelism"),
+        ({"edit_teacher": lambda m: setattr(m, "vocab_size", 1)}, "vocab size"),
+        # The teacher would get no attention metadata for its flex layers.
+        ({"teacher_attn_backend": "flex"}, "attention backends"),
+    ],
+)
+def test_trainer_config_rejects_unsupported_distillation(kwargs, match) -> None:
+    with pytest.raises(ValueError, match=match):
+        _distillation_trainer_config(**kwargs)
 
 
 def test_forward_backward_uses_global_token_count() -> None:

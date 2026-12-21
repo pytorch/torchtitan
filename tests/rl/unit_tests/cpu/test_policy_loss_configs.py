@@ -4,9 +4,13 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-"""Check that RL recipes select the intended loss and compile configurations."""
+"""Check that RL recipes select the intended loss and compile configurations, and that
+the controller rejects unsupported ones."""
 
 import importlib
+import json
+import shutil
+from pathlib import Path
 
 import pytest
 
@@ -29,6 +33,7 @@ _BATCH_INVARIANT_CONFIGS = [
     [
         (_ALPHABET, "rl_grpo_qwen3_0_6b_varlen"),
         (_ALPHABET, "rl_grpo_qwen3_0_6b_flex"),
+        (_ALPHABET_TEST, "rl_opd_qwen3_0_6b_varlen"),
         (_ALPHABET_TEST, "rl_dppo_qwen3_0_6b_varlen"),
         (_ALPHABET_TEST, "rl_cispo_qwen3_0_6b_varlen"),
         (_ALPHABET_TEST, "rl_icepop_qwen3_0_6b_varlen"),
@@ -67,6 +72,54 @@ def test_policy_loss_vocab_size_matches_model_and_mode(module_name, factory_name
     assert isinstance(loss_config, PolicyGradientLoss.Config)
 
     assert loss_config.global_vocab_size == decoder_vocab_size(config.trainer.model)
+
+
+@pytest.mark.parametrize(
+    "break_config, match",
+    [
+        (
+            lambda config: setattr(
+                config.async_loop.training_batch_builder.training_sample_builder,
+                "drop_zero_std_reward_groups",
+                True,
+            ),
+            "drop_zero_std_reward_groups=False",
+        ),
+        (
+            lambda config: setattr(config.generator.sampling, "top_k", 20),
+            "does not support top-k/top-p",
+        ),
+    ],
+    ids=["drop_zero_std_reward_groups", "top_k"],
+)
+def test_distillation_recipe_rejects_unsupported_options(break_config, match):
+    pytest.importorskip("vllm")
+    pytest.importorskip("renderers")
+    from torchtitan_recipes.tests.rl.alphabet_sort import rl_opd_qwen3_0_6b_varlen
+
+    config = rl_opd_qwen3_0_6b_varlen()
+    break_config(config)
+    with pytest.raises(ValueError, match=match):
+        config.__post_init__()
+
+
+def test_controller_rejects_a_teacher_tokenizer_with_different_token_ids(tmp_path):
+    """Same vocabulary size, two ids swapped: the teacher would score the wrong tokens."""
+    from torchtitan.components.tokenizer import HuggingFaceTokenizer
+    from torchtitan.rl.controller.controller import _check_teacher_token_ids
+
+    student_path = Path("tests/assets/tokenizer")
+    tokenizer = json.loads((student_path / "tokenizer.json").read_text())
+    vocab = tokenizer["model"]["vocab"]
+    first, second = sorted(vocab, key=vocab.get)[:2]
+    vocab[first], vocab[second] = vocab[second], vocab[first]
+    (tmp_path / "tokenizer.json").write_text(json.dumps(tokenizer))
+    shutil.copy(student_path / "tokenizer_config.json", tmp_path)
+    with pytest.raises(ValueError, match="maps 2 tokens to different ids"):
+        _check_teacher_token_ids(
+            HuggingFaceTokenizer(tokenizer_path=str(student_path)),
+            HuggingFaceTokenizer(tokenizer_path=str(tmp_path)),
+        )
 
 
 @pytest.mark.parametrize(
