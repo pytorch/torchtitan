@@ -307,9 +307,8 @@ class TorchCheckpointingManager(BaseCheckpointManager):
             True:   O_DIRECT where the filesystem accepts it.
             False:  buffered writes, which are faster on NFS.
 
-        torch_checkpointing doesn't fsync, so with False a crash right after a
-        save can lose data still in the page cache. Remote paths (gs://...)
-        ignore it.
+        torch_checkpointing doesn't fsync, so a crash right after a save can lose
+        data. Remote paths (gs://...) ignore it.
         """
 
         def __post_init__(self) -> None:
