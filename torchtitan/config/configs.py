@@ -29,6 +29,7 @@ Configuration is provided by Python recipe functions. See
 from dataclasses import dataclass, field
 from typing import Literal
 
+from torchtitan.distributed.process_group_options import ProcessGroupOptions
 
 CommBackend = Literal["default", "fake", "real_pp_fake_spmd"]
 
@@ -153,6 +154,15 @@ class CommConfig:
     save_traces_file_prefix: str = "rank_"
     """Flight recorder trace files prefix"""
 
+    process_group_options: dict[str, ProcessGroupOptions] = field(default_factory=dict)
+    """Process-group options per mesh axis name, e.g.
+    ``{"dp_shard": NCCLProcessGroupOptions(min_ctas=16, max_ctas=16)}``; other
+    axes keep the backend's defaults. Under context parallelism FSDP shards over
+    the flattened ``dp_shard`` x ``cp`` group, named ``dp_shard_cp`` here. Raises
+    for any other name, for ``dp_shard_cp`` without context parallelism, and
+    with ``parallelism.storage_sharding.enable_cpu_offloading`` (an axis
+    override would drop the CPU gloo backend of that axis)."""
+
     backend: CommBackend = "default"
     """Communication topology used for training or distributed debugging.
 
@@ -170,6 +180,13 @@ class CommConfig:
     to ``"fake"``; ``"real_pp_fake_spmd"`` uses physical ``RANK`` as its PP
     coordinate. See ``docs/debugging.md`` for launch examples and limitations.
     """
+
+    def __post_init__(self) -> None:
+        if self.process_group_options and self.backend != "default":
+            raise ValueError(
+                "comm.process_group_options requires comm.backend='default', "
+                f"got {self.backend!r}"
+            )
 
 
 @dataclass(kw_only=True, slots=True)

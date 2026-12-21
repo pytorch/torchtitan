@@ -50,11 +50,6 @@ class VLLMPLELayer(PLELayer):
             raise ValueError(
                 "Flash-Next PLE request history requires enable_prefix_caching=False"
             )
-        if vllm_config.cache_config.mamba_cache_mode != "none":
-            raise ValueError(
-                "Flash-Next PLE request history follows its GDN state slot, which "
-                "requires mamba_cache_mode='none'"
-            )
         if vllm_config.speculative_config is not None:
             raise ValueError("Flash-Next PLE does not support speculative decoding")
         model_dtype = vllm_config.model_config.dtype

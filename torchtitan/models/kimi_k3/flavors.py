@@ -844,8 +844,8 @@ def _kimi_k3(
 MODEL_FLAVORS = {
     "debugmodel": (partial(_debugmodel, has_vision_encoder=False), 16384),
     "debugmodel_mm": (_debugmodel, 16384),
-    "Kimi-K3": (partial(_kimi_k3, has_vision_encoder=False), 262144),
-    "Kimi-K3_mm": (_kimi_k3, 262144),
+    "Kimi-K3": (partial(_kimi_k3, has_vision_encoder=False), 1_048_576),
+    "Kimi-K3_mm": (_kimi_k3, 1_048_576),
 }
 
 

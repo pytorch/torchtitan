@@ -143,11 +143,13 @@ class TorchTitanLinearAttentionMetadataBuilder(
             raise ValueError(
                 "Linear attention (GDN/KDA) FULL capture requires at least one kernel warmup"
             )
-        if vllm_config.cache_config.mamba_cache_mode == "all":
+
+        if vllm_config.cache_config.use_replayssm:
             raise ValueError(
-                "Attention Gym linear attention (GDN/KDA) does not support "
-                "intermediate prefix-cache checkpoints; use 'none' or 'align'"
+                "Linear attention (GDN/KDA) does not implement vLLM's ReplaySSM decode "
+                "kernels; leave use_replayssm off"
             )
+
         self.num_reqs_capacity = vllm_config.scheduler_config.max_num_seqs
         # Always allocate one extra interval in query_start_loc (cu_seqlens)
         # so any tokens left in the padded buffer belong to the last, null request.
@@ -167,7 +169,8 @@ class TorchTitanLinearAttentionMetadataBuilder(
         self.decode_state_indices = torch.zeros_like(self.state_indices)
         self.prefill_state_indices = torch.zeros_like(self.state_indices)
         self.prefill_query_start_loc = torch.zeros_like(self.query_start_loc)
-        # "none" mode's state column (always 0), built once instead of in every build().
+        # The state column without prefix caching (always 0), built once instead of in
+        # every build().
         self.zero_state_block_column = torch.zeros(
             self.num_reqs_capacity, 1, device=device, dtype=torch.long
         )
@@ -186,7 +189,7 @@ class TorchTitanLinearAttentionMetadataBuilder(
             raise ValueError(
                 "Linear attention (GDN/KDA) request count exceeds the batch's metadata capacity"
             )
-        if self.vllm_config.cache_config.mamba_cache_mode == "align":
+        if self.vllm_config.cache_config.enable_prefix_caching:
             max_state_seq_len = (
                 m.block_table_tensor.shape[1] * self.kv_cache_spec.block_size
             )
@@ -197,10 +200,10 @@ class TorchTitanLinearAttentionMetadataBuilder(
                     f"{max_state_seq_len}. A request is at most max_model_len long, "
                     "and vLLM splits a capture's tokens evenly over its requests."
                 )
-        # vLLM's `mamba_get_block_table_tensor`, one column: "align" keeps the
-        # running state in the request's last block, "none" in its only one.
+        # vLLM's `mamba_get_block_table_tensor`, one column: prefix caching keeps the
+        # running state in the request's last block, no prefix caching in its only one.
         seq_lens = m.seq_lens[: m.num_reqs]
-        if self.vllm_config.cache_config.mamba_cache_mode == "align":
+        if self.vllm_config.cache_config.enable_prefix_caching:
             state_block_column = (seq_lens - 1) // self.kv_cache_spec.block_size
             # 0-length requests in CUDA graph capture read column 0.
             state_block_column = state_block_column.clamp_(min=0).long().unsqueeze(1)

@@ -26,6 +26,7 @@ from torch.utils._pytree import (
 from torchtitan.config import PrecisionConfig, TORCH_DTYPE_MAP
 from torchtitan.distributed import ParallelismContext
 from torchtitan.distributed.fsdp import mixed_precision_policy
+from torchtitan.distributed.parallelism_context import MeshAxisName
 from torchtitan.experiments.graph_trainer.simple_fsdp import (
     data_parallel,
     FSDP_PARAM_FQNS_META,
@@ -585,7 +586,7 @@ def get_simple_fsdp_mesh(parallelism_context: ParallelismContext) -> DeviceMesh:
         ["dp_shard", "cp"], include_singleton_axes=True
     )
     assert fsdp_mesh is not None
-    return fsdp_mesh._flatten("dp_shard_cp")
+    return fsdp_mesh._flatten(MeshAxisName.DP_SHARD_CP.value)
 
 
 def apply_simple_fsdp(

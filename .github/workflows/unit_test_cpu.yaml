@@ -46,4 +46,20 @@ jobs:
         # Write coverage data/report to /tmp (world-writable): the mounted workspace and
         # RUNNER_TEMP are owned by the host uid, which the container user (ci-user) can't write.
         export COVERAGE_FILE=/tmp/.coverage
-        pytest tests/unit_tests/cpu --cov=. --cov-report=xml:/tmp/coverage.xml --durations=20 -vv
+
+        # The shared HF cache is read-only and lacks this tokenizer. Fetch only its
+        # tokenizer files (no model weights) into /tmp for the same reason as above.
+        MUSE_GLIMMER_TOKENIZER="$(python -c '
+        from huggingface_hub import snapshot_download
+
+        print(
+            snapshot_download(
+                "meta-models/Muse-Glimmer-30B",
+                cache_dir="/tmp/hf-tokenizer-cache",
+                allow_patterns=["config.json", "tokenizer*.json", "chat_template.jinja"],
+            )
+        )
+        ')"
+        export MUSE_GLIMMER_TOKENIZER
+
+        pytest tests/unit_tests/cpu --cov=. --cov-report=xml:/tmp/coverage.xml --durations=20 -vv -rs
