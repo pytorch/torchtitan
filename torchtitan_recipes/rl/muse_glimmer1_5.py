@@ -8,9 +8,10 @@
 
 The 1.5 text decoder is the 1.0 one, so the 30B text recipes are the released 1.0 RL
 recipes (``torchtitan_recipes/rl/``) with public muse_glimmer's 30B text model, this
-package's 1.5 renderer and the 1.5 checkpoint; data, loss, optimizer, parallelism and
-sampling are unchanged. The image recipe trains this package's ``30B_mm`` flavor on
-Geometry3K diagrams.
+package's 1.5 renderer and the 1.5 checkpoint; data, loss, optimizer and sampling are
+unchanged. The search_r1 recipe also drafts with the released DFlash 2 assistant
+(``./assets/hf/Muse-Glimmer-1.5-30B-assistant``) on two one-GPU generators. The image
+recipe trains this package's ``30B_mm`` flavor on Geometry3K diagrams.
 
 Run with, e.g.::
 
@@ -53,6 +54,7 @@ from torchtitan.rl.generator.parallelism import InferenceParallelismConfig
 from torchtitan.rl.generator.types import SamplingConfig
 from torchtitan.rl.generator.vllm.config import VLLMCudaGraphConfig
 from torchtitan.rl.generator.vllm.engine import VLLMEngine
+from torchtitan.rl.generator.vllm.speculative import DFlash2Drafter
 from torchtitan.rl.observability.metrics import MetricsProcessor
 from torchtitan.rl.rollout.data import IterableRolloutDataLoader
 from torchtitan.rl.rollout.rollouter import MessageEnvRolloutWorker, Rollouter
@@ -65,6 +67,7 @@ from torchtitan_recipes.rl.model_configs import build_rl_model_configs
 from torchtitan_recipes.rl.search_r1 import rl_grpo_muse_glimmer_30b_search_r1
 
 MUSE_GLIMMER1_5_HF_ASSETS_PATH = "./assets/hf/Muse-Glimmer-1.5-30B"
+MUSE_GLIMMER1_5_DRAFT_HF_ASSETS_PATH = "./assets/hf/Muse-Glimmer-1.5-30B-assistant"
 _RENDERER = "torchtitan.models.muse_glimmer1_5.renderer.MuseGlimmerRenderer"
 
 
@@ -75,10 +78,11 @@ def _with_glimmer_1_5(
     seq_len: int,
     hf_assets_path: str,
     renderer: CustomRendererConfig,
+    drafter: DFlash2Drafter.Config | None = None,
 ) -> Controller.Config:
     """``config`` with the 1.5 model, renderer and checkpoint, FULL vLLM CUDA graphs
-    (the 1.0 recipes run without) and its own dump folder, so 1.0 and 1.5 runs side by
-    side don't share checkpoints; the rest unchanged."""
+    (the 1.0 recipes run without), the generator's ``drafter`` and its own dump folder,
+    so 1.0 and 1.5 runs side by side don't share checkpoints; the rest unchanged."""
     trainer_model, generator_model = build_rl_model_configs(
         build_model_config,
         "30B",
@@ -99,26 +103,45 @@ def _with_glimmer_1_5(
         generator=dataclasses.replace(
             config.generator,
             model=generator_model,
-            engine=VLLMEngine.Config(cuda_graph=VLLMCudaGraphConfig(mode="FULL")),
+            engine=VLLMEngine.Config(
+                cuda_graph=VLLMCudaGraphConfig(mode="FULL"), drafter=drafter
+            ),
         ),
     )
 
 
 def rl_grpo_muse_glimmer1_5_30b_search_r1(
-    *, hf_assets_path: str = MUSE_GLIMMER1_5_HF_ASSETS_PATH
+    *,
+    hf_assets_path: str = MUSE_GLIMMER1_5_HF_ASSETS_PATH,
+    draft_hf_assets_path: str = MUSE_GLIMMER1_5_DRAFT_HF_ASSETS_PATH,
 ) -> Controller.Config:
-    """``rl_grpo_muse_glimmer_30b_search_r1`` for Muse Glimmer 1.5.
+    """``rl_grpo_muse_glimmer_30b_search_r1`` for Muse Glimmer 1.5, drafting with the
+    released DFlash 2 assistant.
 
-    8 GPUs: 6 trainer (FSDP=3 x TP=2) + 2 generator (TP=2). Reasoning effort "high"
-    (strength 256) is the 1.5 counterpart of 1.0's default "high"; the 1.5 template's
-    own default, "xhigh", spends more of the 4K response budget on reasoning.
+    8 GPUs: 6 trainer (FSDP=3 x TP=2) + 2 one-GPU generators (drafts need generator
+    TP 1), each holding the whole 30B target, so the generators need B200/GB300-class
+    memory. Each step drafts a block of 15 tokens. Reasoning effort "high" (strength
+    256) is the 1.5 counterpart of 1.0's default "high"; the 1.5 template's own
+    default, "xhigh", spends more of the 4K response budget on reasoning.
     """
+    config = rl_grpo_muse_glimmer_30b_search_r1()
+    config = dataclasses.replace(
+        config,
+        num_generators=2,
+        generator=dataclasses.replace(
+            config.generator,
+            parallelism=dataclasses.replace(
+                config.generator.parallelism, tensor_parallel_degree=1
+            ),
+        ),
+    )
     return _with_glimmer_1_5(
-        rl_grpo_muse_glimmer_30b_search_r1(),
+        config,
         dump_folder="outputs/rl/muse_glimmer1_5_30b_search_r1",
         seq_len=4096,
         hf_assets_path=hf_assets_path,
         renderer=CustomRendererConfig(import_path=_RENDERER, reasoning_effort="high"),
+        drafter=DFlash2Drafter.Config(hf_assets_path=draft_hf_assets_path),
     )
 
 
@@ -176,8 +199,9 @@ def rl_grpo_muse_glimmer1_5_30b_mm_geometry3k(
     6 trainer (FSDP=3 x TP=2) + 2 generator (TP=2, <= the 2 KV heads); the vision tower
     trains with the rest of the model. Diagrams resize to the released processor's grid
     (the closest-aspect-ratio multiple of the merged patch size, each side rounded up or
-    down, at most 4096 tokens; Geometry3K's are a few hundred), plus a short problem and up to 3072 response tokens at medium reasoning
-    effort. Validation runs all 601 test problems at the start and the end.
+    down, at most 4096 tokens; Geometry3K's are a few hundred), plus a short problem and
+    up to 3072 response tokens at medium reasoning effort. Validation runs all 601 test
+    problems at the start and the end.
     """
     seq_len = 4096
     trainer_parallelism = ParallelismConfig(

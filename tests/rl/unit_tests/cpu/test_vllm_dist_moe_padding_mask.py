@@ -71,6 +71,7 @@ def _wrapper(
     )
     wrapper._expert_sequence_parallel_size = expert_sequence_parallel_size
     wrapper._dist_moe_runtime = _RecordingRuntime() if dist_moe else None
+    wrapper._aux_hidden_states = None
     return wrapper
 
 

@@ -388,7 +388,7 @@ class VLLMMultimodalModelWrapper(VLLMModelWrapper, SupportsMultiModal, SupportsM
         positions: torch.Tensor | None = None,
         inputs_embeds: torch.Tensor | None = None,
         **kwargs,
-    ) -> torch.Tensor:
+    ) -> torch.Tensor | tuple[torch.Tensor, list[torch.Tensor]]:
         """vLLM required API. The decoder on precomputed embeddings.
 
         Args:
@@ -411,7 +411,7 @@ class VLLMMultimodalModelWrapper(VLLMModelWrapper, SupportsMultiModal, SupportsM
                 positions,
                 **self._prepare_step_kwargs(inputs_embeds.shape[0]),
             )
-        return h[:num_tokens]
+        return self._output_with_aux_hidden_states(h, num_tokens)
 
     def get_mrope_input_positions(
         self,

@@ -63,7 +63,7 @@ from torchtitan.rl.generator.vllm.registry import (
     vllm_attention_backend,
 )
 from torchtitan.rl.generator.vllm.session_kv_holder import VLLMSessionKVHolder
-from torchtitan.rl.generator.vllm.speculative import MTPDrafter
+from torchtitan.rl.generator.vllm.speculative import DFlash2Drafter, MTPDrafter
 from torchtitan.rl.generator.vllm.stat_logger import (
     StatLoggerContext,
     VllmOtelStatLogger,
@@ -227,10 +227,10 @@ class VLLMEngine(GenerationEngine):
         `VLLMSessionKVHolder`). With SimpleCPU offload configured, also send CPU
         cache release hints when sessions end. None disables both behaviors."""
 
-        drafter: MTPDrafter.Config | None = None
-        """Speculative decoding: the drafter proposes ``num_speculative_tokens`` tokens
-        per decode step, which the target verifies with rejection sampling, so the
-        output follows the target's distribution and the logprobs are the target's.
+        drafter: MTPDrafter.Config | DFlash2Drafter.Config | None = None
+        """Speculative decoding: the drafter proposes k tokens per decode step, which the
+        target verifies with rejection sampling, so the output follows the target's
+        distribution and the logprobs are the target's.
         ``None``: off. The config type selects the draft model (``speculative.py``).
 
         - CUDA graphs: steps where every row verifies replay decode graphs, other steps
@@ -361,6 +361,11 @@ class VLLMEngine(GenerationEngine):
             batch_invariant=debug.batch_invariant,
             model_state_dict_load_mode=model_state_dict_load_mode,
             vision_processor=vision_processor,
+            dflash2_hf_assets_path=(
+                config.drafter.hf_assets_path
+                if isinstance(config.drafter, DFlash2Drafter.Config)
+                else None
+            ),
         )
         self._vision_processor: VisionProcessor | None = (
             vision_processor.build() if vision_processor is not None else None
@@ -423,6 +428,7 @@ class VLLMEngine(GenerationEngine):
         batch_invariant: bool,
         model_state_dict_load_mode: ModelStateDictLoadMode,
         vision_processor: VisionProcessor.Config | None,
+        dflash2_hf_assets_path: str | None,
     ) -> None:
         """Process-wide vLLM setup before the engine build: register the TorchTitan model
         and config parser with vLLM, and in batch-invariant mode swap vLLM's sampler
@@ -435,6 +441,7 @@ class VLLMEngine(GenerationEngine):
             dist_moe_runtime=dist_moe_runtime,
             model_state_dict_load_mode=model_state_dict_load_mode,
             vision_processor=vision_processor,
+            dflash2_hf_assets_path=dflash2_hf_assets_path,
         )
         if batch_invariant:
             force_trainer_logprobs_for_batch_invariance()

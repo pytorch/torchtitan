@@ -25,6 +25,7 @@ from vllm.config import VllmConfig
 from vllm.distributed import tensor_model_parallel_all_reduce
 from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
+from vllm.model_executor.models.interfaces import SupportsEagle3
 from vllm.utils import torch_utils as _torch_utils
 
 from torchtitan.components.checkpointer import CheckpointManager
@@ -329,7 +330,7 @@ def _patch_vllm_all_reduce() -> None:
         "inputs_embeds": 0,
     }
 )
-class VLLMModelWrapper(Module):
+class VLLMModelWrapper(Module, SupportsEagle3):
     """
     Generic vLLM-compatible model wrapper for TorchTitan models. Implemented
     required interface required by vLLM Engine.
@@ -407,6 +408,7 @@ class VLLMModelWrapper(Module):
 
         # Give each gpt-oss attention's vLLM backend its sink rescale.
         self._inject_attention_sinks()
+        self._aux_hidden_states: list[torch.Tensor] | None = None
 
         # Route the TP all-reduce through vLLM's custom AR (off under
         # batch-invariant mode, where its size-dependent algorithm breaks). It sends
@@ -504,13 +506,40 @@ class VLLMModelWrapper(Module):
         Convert input token IDs to embeddings (deprecated vLLM interface)."""
         return self.embed_input_ids(input_ids)
 
+    def set_aux_hidden_state_layers(self, layers: tuple[int, ...]) -> None:
+        """vLLM API for speculators that read the target's hidden states (EAGLE-3,
+        DFlash): ``forward`` then also returns the output of each layer ``i - 1`` for
+        ``i`` in ``layers``, in layer order, as vLLM's models do."""
+        if self._aux_hidden_states is not None:
+            raise ValueError("Auxiliary hidden state layers are already set.")
+        num_layers = len(self.model.layers)
+        if not layers or not all(1 <= layer_id <= num_layers for layer_id in layers):
+            raise ValueError(
+                f"Auxiliary hidden state layers {layers} must be in [1, {num_layers}]."
+            )
+        states: list[torch.Tensor] = []
+        self._aux_hidden_states = states
+        self.model.layers["0"].register_forward_pre_hook(
+            lambda module, args: states.clear()
+        )
+        for layer_id in sorted(set(layers)):
+            self.model.layers[str(layer_id - 1)].register_forward_hook(
+                lambda module, args, output: states.append(output)
+            )
+
+    def get_eagle3_default_aux_hidden_state_layers(self) -> tuple[int, ...]:
+        raise ValueError(
+            "TorchTitan models have no default auxiliary hidden state layers; set them "
+            "in the draft model's config."
+        )
+
     def forward(
         self,
         input_ids: torch.Tensor | None = None,
         positions: torch.Tensor | None = None,
         inputs_embeds: torch.Tensor | None = None,
         **kwargs,
-    ) -> torch.Tensor:
+    ) -> torch.Tensor | tuple[torch.Tensor, list[torch.Tensor]]:
         """
         vLLM required API.
         Forward pass with vLLM interface.
@@ -522,7 +551,8 @@ class VLLMModelWrapper(Module):
             **kwargs: Additional vLLM kwargs
 
         Returns:
-            hidden_states: Final hidden states [total_tokens, hidden_size]
+            hidden_states: Final hidden states [total_tokens, hidden_size], and with
+            ``set_aux_hidden_state_layers`` the listed layers' outputs.
         """
         if inputs_embeds is not None:
             raise NotImplementedError("inputs_embeds not yet supported")
@@ -541,7 +571,18 @@ class VLLMModelWrapper(Module):
                 positions=positions,
                 **self._prepare_step_kwargs(input_ids.shape[0]),
             )
-        return h[:num_tokens]
+        return self._output_with_aux_hidden_states(h, num_tokens)
+
+    def _output_with_aux_hidden_states(
+        self, h: torch.Tensor, num_tokens: int
+    ) -> torch.Tensor | tuple[torch.Tensor, list[torch.Tensor]]:
+        """The first ``num_tokens`` rows of ``h``, and of the layer outputs captured for
+        ``set_aux_hidden_state_layers``."""
+        if self._aux_hidden_states is None:
+            return h[:num_tokens]
+        states = [state[:num_tokens] for state in self._aux_hidden_states]
+        self._aux_hidden_states.clear()
+        return h[:num_tokens], states
 
     def _pad_for_expert_sequence_parallel(
         self, tokens: torch.Tensor, positions: torch.Tensor
