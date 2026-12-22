@@ -869,7 +869,7 @@ def _build_from_hf_config(
         n_dense_layers=text.first_k_dense_replace,
         dim=dim,
         n_heads=text.num_attention_heads,
-        q_lora_rank=getattr(text, "q_lora_rank", None),
+        q_lora_rank=getattr(text, "q_lora_rank", None) or 0,
         kv_lora_rank=text.kv_lora_rank,
         qk_nope_head_dim=text.qk_nope_head_dim,
         qk_rope_head_dim=rope_dim,
