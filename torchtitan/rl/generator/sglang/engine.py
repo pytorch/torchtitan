@@ -276,10 +276,6 @@ class SGLangEngine(GenerationEngine):
                 "SGLangEngine does not support SGLang's hierarchical cache "
                 "(enable_hierarchical_cache) for KDA models yet"
             )
-        has_linear_attention = any(
-            isinstance(layer.attention, LinearAttention.Config)
-            for layer in model.layers
-        )
         validate_ep_token_dispatchers(
             model,
             parallelism=parallelism,
