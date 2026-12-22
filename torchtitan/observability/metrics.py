@@ -142,7 +142,7 @@ def _elapsed_seconds(start: torch.Event | float, end: torch.Event | float) -> fl
 
 
 @dataclass
-class _PendingLog:
+class _PendingTrainingLog:
     """A logged step whose device values are still being copied to the host."""
 
     step: int
@@ -156,6 +156,19 @@ class _PendingLog:
     # Python values and host copies of tensors, read at flush.
     values: dict[str, Any]
     trace_scalars: dict[str, Any]
+
+
+@dataclass
+class _PendingValidationLog:
+    """A validation pass whose device values are still being copied to the host."""
+
+    step: int
+    num_tokens: int
+    device_mem_stats: DeviceMemStats
+    window_start: torch.Event | float
+    window_end: torch.Event | float
+    # Python values and host copies of tensors, read at flush.
+    values: dict[str, Any]
 
 
 def _read(value: Any) -> Any:
@@ -565,7 +578,8 @@ class MetricsProcessor(Configurable):
         self.data_loading_times = []
         self._window_start = _record_time()
         self.step_last_log = None
-        self._pending: _PendingLog | None = None
+        # Queued logs, emitted in order by flush().
+        self._pending: list[_PendingTrainingLog | _PendingValidationLog] = []
         self.device_memory_monitor.reset_peak_stats()
 
         self.has_quantization = has_quantization
@@ -614,7 +628,7 @@ class MetricsProcessor(Configurable):
             **(extra_metrics or {}),
         }
         assert self.step_last_log is not None
-        self._pending = _PendingLog(
+        log = _PendingTrainingLog(
             step=step,
             relative_step=sl.get_relative_step(),
             num_steps=step - self.step_last_log,
@@ -629,13 +643,20 @@ class MetricsProcessor(Configurable):
             # Recorded after the copies on the same stream.
             window_end=_record_time(),
         )
+        self._pending.append(log)
         self.step_last_log = step
 
     def flush(self) -> None:
-        """Emit the metrics queued by ``log_async``, if any."""
-        pending, self._pending = self._pending, None
-        if pending is None:
-            return
+        """Emit the logs queued by ``log_async`` and ``log_validation_async`` in order."""
+        pending, self._pending = self._pending, []
+        for log in pending:
+            if isinstance(log, _PendingValidationLog):
+                self._emit_validation(log)
+            else:
+                self._emit_training(log)
+
+    def _emit_training(self, pending: _PendingTrainingLog) -> None:
+        """Emit a training log queued by ``log_async``."""
         # Waits for window_end, which is after the copies to the host.
         time_delta = _elapsed_seconds(pending.window_start, pending.window_end)
         values = {k: _read(v) for k, v in pending.values.items()}
@@ -717,15 +738,48 @@ class MetricsProcessor(Configurable):
         self._window_start = _record_time()
         self.device_memory_monitor.reset_peak_stats()
 
-    def log_validation(
-        self, loss: float, step: int, extra_metrics: dict[str, Any] | None = None
-    ):
-        time_delta = _elapsed_seconds(self._window_start, _record_time())
+    def log_validation_async(
+        self,
+        step: int,
+        *,
+        loss: torch.Tensor | float,
+        extra_metrics: dict[str, Any] | None = None,
+    ) -> None:
+        """Queue validation metrics of ``step``; the next ``flush()`` emits them.
 
-        device_mem_stats = self.device_memory_monitor.get_peak_stats()
+        Like ``log_async``, tensor values are copied to the host without waiting
+        for the device. Unlike it, this does not flush first: emitting a queued
+        training log would wait for the device. The validation window runs
+        from the validator's ``reset()`` to when the device reaches this call.
+
+        Args:
+            step: Training step the validation ran after.
+            loss: Global average validation loss.
+            extra_metrics: Additional validation metrics to log.
+        """
+        values = {"validation_metrics/loss": loss, **(extra_metrics or {})}
+        log = _PendingValidationLog(
+            step=step,
+            num_tokens=self.ntokens_since_last_log,
+            device_mem_stats=self.device_memory_monitor.get_peak_stats(),
+            values={k: _copy_to_host(v) for k, v in values.items()},
+            window_start=self._window_start,
+            # Recorded after the copies on the same stream.
+            window_end=_record_time(),
+        )
+        self._pending.append(log)
+        self.step_last_log = step
+
+    def _emit_validation(self, pending: _PendingValidationLog) -> None:
+        """Emit a validation log queued by ``log_validation_async``."""
+        # Waits for window_end, which is after the copies to the host.
+        time_delta = _elapsed_seconds(pending.window_start, pending.window_end)
+        values = {k: _read(v) for k, v in pending.values.items()}
+        loss = values.pop("validation_metrics/loss")
+        device_mem_stats = pending.device_mem_stats
 
         # tokens per second per device, abbreviated as tps
-        tps = self.ntokens_since_last_log / (
+        tps = pending.num_tokens / (
             time_delta * self.parallelism_context.non_data_parallel_size
         )
 
@@ -736,24 +790,20 @@ class MetricsProcessor(Configurable):
             "validation_metrics/memory/max_active(%)": device_mem_stats.max_active_pct,
             "validation_metrics/memory/max_reserved(GiB)": device_mem_stats.max_reserved_gib,
             "validation_metrics/memory/max_reserved(%)": device_mem_stats.max_reserved_pct,
+            **values,
         }
 
-        if extra_metrics:
-            metrics.update(extra_metrics)
-
         for metric_logger in self.loggers:
-            metric_logger.log(metrics, step)
+            metric_logger.log(metrics, pending.step)
 
         color = self.color
         logger.info(
-            f"{color.yellow}validate step: {step:2}  "
+            f"{color.yellow}validate step: {pending.step:2}  "
             f"{color.green}loss: {loss:7.4f}  "
             f"{color.turquoise}memory: {device_mem_stats.max_reserved_gib:5.2f}GiB"
             f"({device_mem_stats.max_reserved_pct:.2f}%)  "
             f"{color.blue}tps: {round(tps):,}{color.reset}"
         )
-
-        self.step_last_log = step
 
     def close(self):
         for metric_logger in self.loggers:

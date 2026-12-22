@@ -385,16 +385,13 @@ class FluxValidator(Validator):
         else:
             total_global_elements = total_local_elements
 
-        if parallelism_context.dp_cp_enabled:
-            global_loss_sum = dist_utils.dist_sum(
-                accumulated_loss, parallelism_context.get_optional_mesh("loss")
-            )
-        else:
-            global_loss_sum = float(accumulated_loss.item())
-
-        global_avg_loss = global_loss_sum / int(total_global_elements.item())
-
-        self.metrics_processor.log_validation(loss=global_avg_loss, step=step)
+        global_loss_sum = dist_utils.dist_sum_tensor(
+            accumulated_loss, parallelism_context.get_optional_mesh("loss")
+        )
+        # Divide in float64, as dividing the host values would.
+        self.metrics_processor.log_validation_async(
+            step, loss=global_loss_sum.double() / total_global_elements
+        )
 
         # Set model back to train mode
         model.train()

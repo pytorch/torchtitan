@@ -366,15 +366,6 @@ class FaultTolerantTrainer(Configurable):
         if config.validator is not None:
             if engine._forward_backward_accelerator_graph_enabled:
                 logger.warning("TorchFT validation runs without accelerator graphs.")
-            pp_schedule, pp_has_first_stage, pp_has_last_stage = (
-                (
-                    engine.pp_schedule,
-                    engine.pp_has_first_stage,
-                    engine.pp_has_last_stage,
-                )
-                if parallelism_context.pp_enabled
-                else (None, None, None)
-            )
 
             self.validator = config.validator.build(
                 accelerator_graph_enabled=False,
@@ -390,9 +381,11 @@ class FaultTolerantTrainer(Configurable):
                 metrics_processor=self.metrics_processor,
                 seq_len=config.model.max_context_length,
                 num_tokens_per_microbatch=num_tokens_per_microbatch,
-                pp_schedule=pp_schedule,
-                pp_has_first_stage=pp_has_first_stage,
-                pp_has_last_stage=pp_has_last_stage,
+                pp_schedule=(
+                    engine.pp_schedule if parallelism_context.pp_enabled else None
+                ),
+                pp_has_first_stage=engine.pp_has_first_stage,
+                pp_has_last_stage=engine.pp_has_last_stage,
             )
 
         logger.info(

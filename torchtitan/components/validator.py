@@ -96,8 +96,11 @@ class Validator(BaseValidator):
         loss_fn: Loss function to use for validation
         metrics_processor: Metrics processor
         pp_schedule: Pipeline schedule (optional)
-        pp_has_first_stage: Whether this rank has the first PP stage (optional)
-        pp_has_last_stage: Whether this rank has the last PP stage (optional)
+        pp_has_first_stage: Whether this rank has the first PP stage; True
+            without PP.
+        pp_has_last_stage: Whether this rank has the last PP stage, which
+            evaluates the loss; True without PP. Only these ranks reduce and
+            log the validation loss and metrics.
     """
 
     @dataclass(kw_only=True, slots=True)
@@ -165,8 +168,8 @@ class Validator(BaseValidator):
         accelerator_graph_enabled: bool = False,
         cuda_graph_annotation_config: dict[str, Any] | None = None,
         pp_schedule: _PipelineSchedule | None = None,
-        pp_has_first_stage: bool | None = None,
-        pp_has_last_stage: bool | None = None,
+        pp_has_first_stage: bool = True,
+        pp_has_last_stage: bool = True,
         **kwargs,
     ):
         super().__init__(config=config)
@@ -223,6 +226,8 @@ class Validator(BaseValidator):
         # Built on the first validation event, then rewound to its initial state.
         self._validation_dataloader: BaseDataLoader | None = None
         self._initial_dataloader_state: dict[str, Any] = {}
+        # The global valid-token count is fixed across events; checked once.
+        self._checked_valid_tokens = False
         self._run_eval = None
         self._cuda_graph_annotation_config = cuda_graph_annotation_config
         self._accelerator_graph_enabled = (
@@ -356,9 +361,8 @@ class Validator(BaseValidator):
             accumulated_metrics: dict[str, torch.Tensor] = {}
             evaluate = None
             device_type = utils.device_type
-            total_global_valid_tokens = torch.zeros(
-                (), dtype=torch.int64, device=device_type
-            )
+            # Counted on the host; reduced once after the loop, not per step.
+            total_local_valid_tokens = torch.zeros((), dtype=torch.int64)
             num_steps = 0
 
             # Rewind the retained loader through its checkpoint state, keeping
@@ -397,20 +401,13 @@ class Validator(BaseValidator):
                         self.metrics_processor.ntokens_since_last_log += (
                             microbatch.labels.numel()
                         )
-                        input_dict = microbatch.to_input_dict(device_type)
+                        input_dict = microbatch.to_input_dict(
+                            device_type, non_blocking=True
+                        )
                         microbatch_group.append(input_dict)
                 except StopIteration:
                     break
-
-                # All-reduce token count across DP ranks while keeping it on device.
-                local_loss_token_count = local_loss_token_count.to(device_type)
-                if parallelism_context.dp_enabled:
-                    dp_mesh = parallelism_context.get_mesh("dp")
-                    global_valid_tokens = dist_utils.dist_sum_tensor(
-                        local_loss_token_count, dp_mesh, None
-                    )
-                else:
-                    global_valid_tokens = local_loss_token_count
+                total_local_valid_tokens.add_(local_loss_token_count)
 
                 prepared = []
                 for input_dict in microbatch_group:
@@ -437,7 +434,6 @@ class Validator(BaseValidator):
                         *({k: v.clone() for k, v in m.items()} for m in step_metrics),
                     ]
                 )
-                total_global_valid_tokens.add_(global_valid_tokens)
                 num_steps += 1
 
             if accumulated_loss is None:
@@ -449,36 +445,62 @@ class Validator(BaseValidator):
                     "training.num_tokens_per_microbatch_per_dp_rank or use a larger "
                     "validation dataset."
                 )
-            num_global_valid_tokens = int(total_global_valid_tokens.item())
-            if num_global_valid_tokens == 0:
-                raise ValueError(
-                    "Validation ran on zero valid tokens; cannot compute an average "
-                    "validation loss. Ensure the validation batches contain unmasked "
-                    "labels."
+
+            # Only the loss stage needs the global count, but the zero check
+            # must fail on every rank: a rank that returned would block in its
+            # next collective. Each event rewinds the loader to its initial
+            # state, so the count is the same on every pass; check it once, on
+            # the first pass, where every rank joins the reduction and the host
+            # sync.
+            check_valid_tokens = not self._checked_valid_tokens
+            global_valid_tokens = None
+            if self.pp_has_last_stage or check_valid_tokens:
+                global_valid_tokens = total_local_valid_tokens.to(
+                    device_type, non_blocking=True
                 )
-            loss_mesh = parallelism_context.get_optional_mesh("loss")
-            if loss_mesh is not None:
-                global_loss_sum = dist_utils.dist_sum(accumulated_loss, loss_mesh)
+                if parallelism_context.dp_enabled:
+                    global_valid_tokens = dist_utils.dist_sum_tensor(
+                        global_valid_tokens, parallelism_context.get_mesh("dp")
+                    )
+            if check_valid_tokens:
+                assert global_valid_tokens is not None
+                if global_valid_tokens.item() == 0:
+                    raise ValueError(
+                        "Validation ran on zero valid tokens; cannot compute an "
+                        "average validation loss. Ensure the validation batches "
+                        "contain unmasked labels."
+                    )
+                self._checked_valid_tokens = True
+
+            if self.pp_has_last_stage:
+                assert global_valid_tokens is not None
+                loss_mesh = parallelism_context.get_optional_mesh("loss")
+                # Divide in float64, as dividing the host values would.
+                global_avg_loss = (
+                    dist_utils.dist_sum_tensor(accumulated_loss, loss_mesh).double()
+                    / global_valid_tokens
+                )
+                # The loss runs without token counts here, so /mean and /frac
+                # metrics are raw sums; normalize them like the loss above.
+                global_metrics = combine_loss_metrics(
+                    [accumulated_metrics], mesh=loss_mesh
+                )
+                extra_metrics = {
+                    f"validation_metrics/{key}": (
+                        value.double() / global_valid_tokens
+                        if loss_metric_reduce_op(key) == "sum"
+                        else value
+                    )
+                    for key, value in global_metrics.items()
+                }
             else:
-                global_loss_sum = float(accumulated_loss.item())
-            global_avg_loss = global_loss_sum / num_global_valid_tokens
+                # Ranks without the loss stage log the -1 loss sentinel that
+                # _validate_body returns for them. They reduce nothing, so their
+                # validation communicates only through the schedule's P2P.
+                global_avg_loss, extra_metrics = -1.0, {}
 
-            # The loss runs without token counts here, so /mean and /frac
-            # metrics are raw sums; normalize them like the loss above. Under
-            # PP, ranks without the last stage have none.
-            global_metrics = combine_loss_metrics([accumulated_metrics], mesh=loss_mesh)
-            extra_metrics = {
-                f"validation_metrics/{key}": value.item()
-                / (
-                    num_global_valid_tokens
-                    if loss_metric_reduce_op(key) == "sum"
-                    else 1
-                )
-                for key, value in global_metrics.items()
-            }
-
-            self.metrics_processor.log_validation(
-                loss=global_avg_loss, step=step, extra_metrics=extra_metrics
+            self.metrics_processor.log_validation_async(
+                step, loss=global_avg_loss, extra_metrics=extra_metrics
             )
         finally:
             for module, training in modes:
