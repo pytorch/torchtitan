@@ -327,6 +327,40 @@ class TestLRScheduler(unittest.TestCase):
             )
             lr_scheduler.step()
 
+    def test_zero_warmup_start_factor_matches_megatron_update_order(self):
+        """Updates 1-5 apply 0, 0.25, 0.5, 0.75 and 1 of the peak LR, as
+        Megatron's ``lr_warmup_init=0`` does, and a resume restores the LR."""
+        config = LRSchedulersContainer.Config(
+            warmup_steps=4,
+            warmup_start_factor=0.0,
+            total_steps=100,
+            decay_type="cosine",
+        )
+        lr_scheduler = config.build(
+            optimizers=self.optimizer_container, training_steps=100
+        )
+        for factor in (0.0, 0.25, 0.5, 0.75, 1.0):
+            self.assertAlmostEqual(
+                self.optimizer.param_groups[0]["lr"], 0.1 * factor, places=12
+            )
+            lr_scheduler.step()
+
+        # Resume inside the warmup: after two steps the next update applies
+        # 0.5 of the peak (the default warmup would give 0.75).
+        self.optimizer_container.__iter__.return_value = iter([self.optimizer])
+        lr_scheduler = config.build(
+            optimizers=self.optimizer_container, training_steps=100
+        )
+        lr_scheduler.step()
+        lr_scheduler.step()
+        state = lr_scheduler.state_dict()
+        self.optimizer.param_groups[0]["lr"] = 0.0
+        self.optimizer_container.__iter__.return_value = iter([self.optimizer])
+        config.build(
+            optimizers=self.optimizer_container, training_steps=100
+        ).load_state_dict(state)
+        self.assertAlmostEqual(self.optimizer.param_groups[0]["lr"], 0.05, places=12)
+
     def test_config_rejects_out_of_range_values(self):
         # Each of these used to build silently: a negative min_lr_factor drives
         # the LR below zero, and a negative decay_ratio or warmup_steps distorts
@@ -338,6 +372,10 @@ class TestLRScheduler(unittest.TestCase):
             {"decay_ratio": 1.5},
             {"min_lr_factor": -0.5},
             {"min_lr_factor": 1.5},
+            {"warmup_start_factor": -0.1},
+            {"warmup_start_factor": 1.1},
+            {"warmup_start_factor": float("nan")},
+            {"warmup_start_factor": 0.0, "warmup_steps": 0},
         ]
         for kwargs in invalid:
             with self.subTest(**kwargs):
