@@ -25,6 +25,13 @@ import torchtitan_recipes.models.deepseek_v3 as eager_production_recipes
 import torchtitan_recipes.perf_benchmark.pretrain as perf_benchmark_recipes
 import torchtitan_recipes.tests.models.deepseek_v3 as eager_test_recipes
 from torch.distributed.pipelining import PipelineStageInfo
+from torch.distributed.pipelining.schedules import (
+    _Action,
+    FORWARD,
+    FULL_BACKWARD,
+    PipelineScheduleMulti,
+    ScheduleInterleaved1F1B,
+)
 from torchtitan.components.data.text_datasets import TextProcessor
 from torchtitan.components.loss import CrossEntropyLoss
 from torchtitan.components.optim import AdamW
@@ -47,7 +54,10 @@ from torchtitan.models.common.dist_moe import (
     DistMoeRuntime,
     MXFP8DistMoeRoutedExperts,
 )
-from torchtitan.models.common.dist_moe.runtime import _DistMoeForwardContext
+from torchtitan.models.common.dist_moe.runtime import (
+    _DistMoeForwardContext,
+    _DistMoePipelineActivationPlan,
+)
 from torchtitan.models.common.linear import Linear
 from torchtitan.models.common.moe import RoutedExperts
 from torchtitan.models.common.moe.sharding import replicated_param_placement_sparse
@@ -148,7 +158,7 @@ def _runtime() -> DistMoeRuntime:
         active_stage_indices=frozenset({0}),
         activation_slot_id_by_stage_and_microbatch={},
         activation_slot_ids_S=torch.arange(1),
-        max_moe_layers_per_activation_slot=1,
+        num_moe_layers_in_slot_by_stage={0: 1},
     )
     return runtime
 
@@ -194,7 +204,7 @@ def test_runtime_selects_pp_activation_slot_from_forward_context() -> None:
         active_stage_indices=frozenset({3}),
         activation_slot_id_by_stage_and_microbatch={(3, 7): 2},
         activation_slot_ids_S=torch.arange(3),
-        max_moe_layers_per_activation_slot=5,
+        num_moe_layers_in_slot_by_stage={3: 5},
     )
 
     with runtime.forward_context(PipelineStageInfo(stage_index=3, microbatch_index=7)):
@@ -205,6 +215,192 @@ def test_runtime_selects_pp_activation_slot_from_forward_context() -> None:
         ).item()
         == 2
     )
+
+
+def _activation_plan(
+    order: list[_Action | None],
+    stage_depths: dict[int, int],
+    num_microbatches: int,
+    *,
+    graph_runtime: bool = False,
+    **config_kwargs: Any,
+) -> _DistMoePipelineActivationPlan:
+    """Plan one rank's schedule actions with real expert modules and planner."""
+    runtime = _runtime()
+    if graph_runtime:
+        runtime._set_forward_context = Mock()
+    runtime.config = DistMoeRuntime.Config(**config_kwargs)
+    parts = [
+        torch.nn.Sequential(
+            *[
+                DistMoeTransform().transform(_stock_config(dim=64)).build()
+                for _ in range(depth)
+            ]
+        )
+        for depth in stage_depths.values()
+    ]
+    runtime._modules = tuple(
+        module
+        for part in parts
+        for module in part.modules()
+        if isinstance(module, DistMoeRoutedExperts)
+    )
+    # Only the fields the liveness analysis reads; no stages or process groups.
+    schedule = object.__new__(PipelineScheduleMulti)
+    schedule._stages = [SimpleNamespace(stage_index=stage) for stage in stage_depths]
+    schedule._n_microbatches = num_microbatches
+    schedule.pipeline_order = {0: order}
+    return runtime._plan_pp_activation_slots(
+        schedule,
+        pp_rank=0,
+        model_parts=parts,
+        max_num_local_input_tokens=128,
+        ep_size=1,
+        wgrad_dtype=None,
+    )
+
+
+# Stage 0 forward, stage 2 forward and backward, then stage 0 backward.
+_NESTED_TWO_STAGE_ORDER = [
+    _Action(0, FORWARD, 0),
+    _Action(2, FORWARD, 0),
+    _Action(2, FULL_BACKWARD, 0),
+    _Action(0, FULL_BACKWARD, 0),
+]
+
+
+@pytest.mark.parametrize("capacity_factor", [None, 0.0, 1.0, 1.5])
+def test_depth_classes_can_use_more_slots_and_fewer_bytes(capacity_factor):
+    """Depth classes win with every capacity policy when they save bytes."""
+    # Stage 2's backward releases its state before stage 0's next forward, so
+    # the shallow stage peaks at two slots and the deep stage at one.
+    order = [
+        _Action(0, FORWARD, 0),
+        _Action(2, FORWARD, 0),
+        _Action(2, FULL_BACKWARD, 0),
+        _Action(0, FORWARD, 1),
+        _Action(0, FULL_BACKWARD, 0),
+        _Action(2, FORWARD, 1),
+        _Action(2, FULL_BACKWARD, 1),
+        _Action(0, FULL_BACKWARD, 1),
+    ]
+    plan = _activation_plan(
+        order,
+        {0: 1, 1: 0, 2: 4},
+        2,
+        activation_slot_capacity_factor=capacity_factor,
+    )
+    # Uniform would need 2 slots x 4 layers; the classes need 1 + 1 + 4.
+    assert plan.max_live_activation_slots == 3
+    assert plan.max_moe_layers_per_activation_slot == (1, 1, 4)
+    assert plan.num_moe_layers_in_slot_by_stage == {0: 1, 2: 4}
+    assert plan.activation_slot_id_by_stage_and_microbatch == {
+        (0, 0): 0,
+        (0, 1): 1,
+        (2, 0): 2,
+        (2, 1): 2,
+    }
+
+
+@pytest.mark.parametrize("same_depth", [False, True])
+def test_uniform_layout_wins_exact_byte_ties(same_depth):
+    """An exact per-slot byte request makes the extra classes cost the same."""
+    plan = _activation_plan(
+        _NESTED_TWO_STAGE_ORDER,
+        {0: 4 if same_depth else 1, 2: 4},
+        1,
+        activation_slot_bytes=2**20,
+    )
+    assert plan.max_live_activation_slots == 2
+    assert plan.max_moe_layers_per_activation_slot == 4
+
+
+def test_forward_context_uses_owner_depth_not_shared_slot_limit():
+    """Stages sharing one physical slot select their own owner depth."""
+    context = Mock()
+    forward = _DistMoeForwardContext(
+        context,
+        active_stage_indices=frozenset({0, 2}),
+        activation_slot_id_by_stage_and_microbatch={(0, 0): 0, (2, 0): 0},
+        activation_slot_ids_S=torch.arange(1),
+        num_moe_layers_in_slot_by_stage={0: 1, 2: 4},
+    )
+    for stage in (0, 2):
+        with forward(PipelineStageInfo(stage_index=stage, microbatch_index=0)):
+            pass
+    assert [call.args for call in context.select_activation_slot.call_args_list] == [
+        (0, 1),
+        (0, 4),
+    ]
+
+
+def test_microbatch_slots_keep_aggregate_owner_depth():
+    """A whole-microbatch owner spans every local Dist-MoE stage."""
+    plan = _activation_plan(
+        _NESTED_TWO_STAGE_ORDER,
+        {0: 1, 2: 4},
+        1,
+        pp_activation_slot_policy="microbatch",
+    )
+    assert plan.max_live_activation_slots == 1
+    assert plan.max_moe_layers_per_activation_slot == 5
+    assert plan.num_moe_layers_in_slot_by_stage == {0: 5, 2: 5}
+
+
+def test_graph_runtime_keeps_uniform_layout():
+    """GraphPP traces one slot depth per stage graph, so it stays uniform."""
+    plan = _activation_plan(
+        _NESTED_TWO_STAGE_ORDER, {0: 1, 2: 4}, 1, graph_runtime=True
+    )
+    assert plan.max_live_activation_slots == 2
+    assert plan.max_moe_layers_per_activation_slot == 4
+
+
+@pytest.mark.parametrize(
+    "pp_degree, pp_rank, expected_slot_limits",
+    [
+        # PP4/VPP4: stage 0 has one MoE layer, stages 4/8/12 four each.
+        (4, 0, (1,) * 8 + (4,) * 12),
+        (4, 1, 4),
+        (4, 2, 4),
+        # Stage 15 (layer 60 + MTP) keeps uniform: 13 x 4 = 52 beats 1 x 2 + 13 x 4 = 54.
+        (4, 3, 4),
+        (2, 0, (1,) * 4 + (4,) * 14),
+        (2, 1, 4),
+    ],
+)
+def test_dsv3_671b_mlperf_pipeline_ranks_choose_activation_layouts(
+    pp_degree, pp_rank, expected_slot_limits
+):
+    """The 16-stage MLPerf DeepSeek-V3 split under its Interleaved1F1B order.
+
+    Stages hold four decoder layers; layers 0-2 are dense and the last stage
+    adds the MTP layer. Two microbatches per rank reach the steady-state slot
+    counts of the recipes' 240 (PP4) and 120 (PP2) microbatches.
+    """
+    num_local_stages = 16 // pp_degree
+    num_microbatches = 2 * pp_degree
+    schedule = object.__new__(ScheduleInterleaved1F1B)
+    schedule.pp_group_size = pp_degree
+    schedule.n_local_stages = num_local_stages
+    schedule._n_microbatches = num_microbatches
+    schedule.number_of_rounds = num_microbatches // pp_degree
+    schedule.microbatches_per_round = pp_degree
+    depth_by_stage = {0: 1, 15: 2} | {stage: 4 for stage in range(1, 15)}
+    stage_depths = {
+        stage: depth_by_stage[stage] for stage in range(pp_rank, 16, pp_degree)
+    }
+    plan = _activation_plan(
+        schedule._calculate_single_rank_operations(pp_rank),
+        stage_depths,
+        num_microbatches,
+        activation_slot_capacity_factor=1.5,
+    )
+    assert plan.max_moe_layers_per_activation_slot == expected_slot_limits, (
+        f"PP{pp_degree} rank {pp_rank} chose "
+        f"{plan.max_moe_layers_per_activation_slot}"
+    )
+    assert plan.num_moe_layers_in_slot_by_stage == stage_depths
 
 
 def test_engine_builds_dist_moe_runtime_with_eager_pp_schedule() -> None:
