@@ -36,12 +36,11 @@ TORCHTITAN_ARCHITECTURE = "TorchTitanForCausalLM"
 # ``ServerArgs.model_config_parser`` value selecting the TorchTitan config parser.
 TORCHTITAN_CONFIG_PARSER = "torchtitan"
 
-# SGLang caps a request at context_len - 1 tokens and rejects prompts of
-# context_len - 6 tokens or more (max_req_len and max_req_input_len in its
-# TpModelWorker). SGLangEngine sets SGLang's context length this many tokens above
-# the model's max_context_length, so SGLang accepts the prompts vLLM accepts (up to
-# max_context_length - 1 tokens), and caps each request's output itself.
-CONTEXT_LENGTH_MARGIN = 6
+# SGLang accepts prompts of at most context_len - 6 tokens (max_req_input_len in
+# its TpModelWorker). SGLangEngine sets SGLang's context length this many tokens
+# above the model's max_context_length, so SGLang accepts the prompts vLLM accepts
+# (up to max_context_length - 1 tokens), and caps each request's output itself.
+CONTEXT_LENGTH_MARGIN = 5
 
 
 def _model_config_to_hf_config_dict(cfg: Decoder.Config) -> dict[str, Any]:
