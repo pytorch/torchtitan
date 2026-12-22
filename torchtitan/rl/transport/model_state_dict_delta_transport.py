@@ -613,14 +613,13 @@ class ModelStateDictDeltaTransport(ModelStateDictTransport):
         on hosts with more ranks per CPU."""
 
         def __post_init__(self) -> None:
-            ModelStateDictTransport.Config.__post_init__(self)
             if self.codec_threads < 1:
                 raise ValueError(
                     f"codec_threads must be at least 1, got {self.codec_threads}"
                 )
 
-    def __init__(self, config: Config, *, is_trainer: bool = False):
-        super().__init__(config, is_trainer=is_trainer)
+    def __init__(self, config: Config):
+        super().__init__(config)
         self._codec_threads = config.codec_threads
         self._record_codec = config.record_codec.build()
         self._compression = (

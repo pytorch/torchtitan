@@ -535,7 +535,7 @@ class Trainer(Configurable):
             generator_rank_layouts: The layout of each rank of a generator, in
                 rank order.
         """
-        self._model_state_dict_transport = config.build(is_trainer=True)
+        self._model_state_dict_transport = config.build()
         model_state_dict = self._trainable_model_state_dict()
         return self._model_state_dict_transport.register_trainer_source(
             model_state_dict,

@@ -13,9 +13,7 @@ See ``MODEL_STATE_DICT_TRANSPORT.md``.
 from __future__ import annotations
 
 import asyncio
-import logging
 import math
-import os
 import weakref
 from collections.abc import Iterable
 from contextlib import nullcontext
@@ -39,9 +37,7 @@ from torchtitan.rl.transport._double_buffered_reader import (
     DoubleBufferedReader,
     RemoteRead,
 )
-from torchtitan.tools.utils import get_visible_devices_env_var, round_up
-
-logger = logging.getLogger(__name__)
+from torchtitan.tools.utils import round_up
 
 # Byte alignment of each staged piece and prefetch buffer, so it can be viewed as
 # any dtype.
@@ -439,71 +435,14 @@ class ModelStateDictTransport(Configurable):
         """Slowest per-rank read speed that counts as progress: a rank's reads raise after 60s plus
         the time its bytes take at this speed. 100MB/s lets hundreds of ranks share one RDMA NIC."""
 
-        trainer_ucx_net_devices_per_gpu: tuple[str, ...] = ()
-        """Optional per-physical-GPU ``UCX_NET_DEVICES`` overrides applied on
-        trainer ranks only (generators keep all planes in ``UCX_NET_DEVICES``).
-        List one entry per physical GPU on the host so each trainer rank binds
-        a dedicated NUMA-local RDMA NIC plane."""
-
         def __post_init__(self) -> None:
             if self.gpu_staging_nbytes <= 0:
                 raise ValueError(
                     f"gpu_staging_nbytes must be positive, got {self.gpu_staging_nbytes}"
                 )
-            if self.trainer_ucx_net_devices_per_gpu and self.backend != "nixl":
-                raise ValueError(
-                    "trainer_ucx_net_devices_per_gpu only applies to backend='nixl', "
-                    f"got backend={self.backend!r}"
-                )
-            if any(not dev.strip() for dev in self.trainer_ucx_net_devices_per_gpu):
-                raise ValueError(
-                    "trainer_ucx_net_devices_per_gpu entries must be non-empty"
-                )
 
-    def __init__(self, config: Config, *, is_trainer: bool = False):
-        # TODO(https://github.com/pytorch/pytorch/issues/210605): remove this
-        # env-var override once torch.distributed._transport's NIXL backend
-        # selects the NUMA-local NIC automatically (Mooncake's equivalent is
-        # https://github.com/pytorch/pytorch/issues/204113).
-        devices = config.trainer_ucx_net_devices_per_gpu if is_trainer else ()
-        if devices:
-            logical_idx = torch.accelerator.current_device_index()
-            visible_env = get_visible_devices_env_var()
-            visible_raw = os.environ.get(visible_env)
-            if visible_raw is None:
-                physical_idx = logical_idx
-            else:
-                entry = visible_raw.split(",")[logical_idx].strip()
-                if not entry.isdigit():
-                    raise ValueError(
-                        "trainer_ucx_net_devices_per_gpu needs integer GPU ids in "
-                        f"{visible_env}, got {entry!r}"
-                    )
-                physical_idx = int(entry)
-            if physical_idx >= len(devices):
-                raise ValueError(
-                    f"trainer_ucx_net_devices_per_gpu has {len(devices)} entries "
-                    f"but this rank uses physical GPU {physical_idx}; list one entry "
-                    "per physical GPU on the host"
-                )
-            selected = devices[physical_idx]
-            previous = os.environ.get("UCX_NET_DEVICES")
-            os.environ["UCX_NET_DEVICES"] = selected
-            logger.info(
-                "ModelStateDictTransport trainer GPU %d (logical %d) -> UCX_NET_DEVICES=%s",
-                physical_idx,
-                logical_idx,
-                selected,
-            )
-            try:
-                self._transport = new_transport(config.backend)
-            finally:
-                if previous is None:
-                    os.environ.pop("UCX_NET_DEVICES", None)
-                else:
-                    os.environ["UCX_NET_DEVICES"] = previous
-        else:
-            self._transport = new_transport(config.backend)
+    def __init__(self, config: Config):
+        self._transport = new_transport(config.backend)
         self._min_read_bytes_per_s = config.min_read_bytes_per_s
         self._gpu_staging_nbytes = config.gpu_staging_nbytes
         # Group staging copies by key so full sync casts each local tensor once.

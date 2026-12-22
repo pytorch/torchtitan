@@ -16,6 +16,7 @@ import torch
 from monarch.actor import (
     default_bootstrap_cmd,
     HostMesh,
+    Point,
     ProcMesh,
     shutdown_context,
     this_host,
@@ -145,19 +146,50 @@ def _spawn_proc_mesh(
     provisioner: PerHostProvisioner,
     *,
     bootstrap: Callable[[], None],
+    ucx_net_devices_per_gpu: Sequence[str] = (),
 ) -> ProcMesh:
     """Spawn one role's proc mesh on ``host_mesh``, splitting ``role_world_size``
     evenly across the mesh's hosts.
 
     Assumes ``_check_gpus_per_host`` passed: the split is even and the GPUs fit.
+
+    Example: 2 GPUs per host, the provisioner's next GPUs are 4 and 5, and
+    ``ucx_net_devices_per_gpu`` is ``("mlx5_0:1", ..., "mlx5_7:1")``. On every host:
+        proc 0: CUDA_VISIBLE_DEVICES=4,5  UCX_NET_DEVICES=mlx5_4:1
+        proc 1: CUDA_VISIBLE_DEVICES=4,5  UCX_NET_DEVICES=mlx5_5:1
     """
     nodes = len(host_mesh)
     role_gpus_per_node = role_world_size // nodes
     env = provisioner.allocate(role_gpus_per_node)
+
+    if not ucx_net_devices_per_gpu:
+        bootstrap_command = default_bootstrap_cmd().with_env(env)
+    else:
+        gpu_ids = env[provisioner.env_var].split(",")
+        without_nic = [
+            gpu_id
+            for gpu_id in gpu_ids
+            if not gpu_id.isdigit() or int(gpu_id) >= len(ucx_net_devices_per_gpu)
+        ]
+        if without_nic:
+            raise ValueError(
+                f"No UCX net device for GPUs {without_nic}: the list is indexed by GPU id "
+                f"and has {len(ucx_net_devices_per_gpu)} entries"
+            )
+        ucx_net_devices = [ucx_net_devices_per_gpu[int(gpu_id)] for gpu_id in gpu_ids]
+        logger.info(
+            "UCX_NET_DEVICES by GPU id: %s", dict(zip(gpu_ids, ucx_net_devices))
+        )
+
+        def bootstrap_command(point: Point):
+            return default_bootstrap_cmd().with_env(
+                {**env, "UCX_NET_DEVICES": ucx_net_devices[point["gpus"]]}
+            )
+
     return host_mesh.spawn_procs(
         per_host={"gpus": role_gpus_per_node},
         bootstrap=bootstrap,
-        bootstrap_command=default_bootstrap_cmd().with_env(env),
+        bootstrap_command=bootstrap_command,
     )
 
 
@@ -216,6 +248,7 @@ def spawn_proc_mesh(
     host_meshes: HostMeshes | None = None,
     *,
     num_generators: int = 1,
+    trainer_ucx_net_devices_per_gpu: Sequence[str] = (),
 ) -> tuple[ProcMesh, list[ProcMesh]]:
     """Spawn the trainer and generator proc meshes.
 
@@ -228,6 +261,7 @@ def spawn_proc_mesh(
             both roles are spawned on ``this_host()`` by using non-overlapping
             GPU ranges.
         num_generators: Number of generator proc meshes to spawn.
+        trainer_ucx_net_devices_per_gpu: See ``MonarchActorSystem.Config``.
 
     Returns:
         The ``(trainer_mesh, generator_meshes)`` proc meshes.
@@ -264,6 +298,7 @@ def spawn_proc_mesh(
             trainer_world_size,
             provisioners[id(trainer_host_mesh)],
             bootstrap=_preimport_torch,
+            ucx_net_devices_per_gpu=trainer_ucx_net_devices_per_gpu,
         )
         generator_meshes = [
             _spawn_proc_mesh(
@@ -297,20 +332,19 @@ def spawn_proc_mesh(
                 f"visible ({env_var}={visible_devices!r})"
             )
         provisioner = PerHostProvisioner(device_ids)
-        trainer_mesh = host_mesh.spawn_procs(
-            per_host={"gpus": trainer_world_size},
+        trainer_mesh = _spawn_proc_mesh(
+            host_mesh,
+            trainer_world_size,
+            provisioner,
             bootstrap=_preimport_torch,
-            bootstrap_command=default_bootstrap_cmd().with_env(
-                provisioner.allocate(trainer_world_size)
-            ),
+            ucx_net_devices_per_gpu=trainer_ucx_net_devices_per_gpu,
         )
         generator_meshes = [
-            host_mesh.spawn_procs(
-                per_host={"gpus": per_generator_world_size},
+            _spawn_proc_mesh(
+                host_mesh,
+                per_generator_world_size,
+                provisioner,
                 bootstrap=_bootstrap_generator,
-                bootstrap_command=default_bootstrap_cmd().with_env(
-                    provisioner.allocate(per_generator_world_size)
-                ),
             )
             for _ in range(num_generators)
         ]
