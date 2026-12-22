@@ -239,9 +239,12 @@ def _exercise_multi_output_head(device, world_size):
     loss_fn.set_lm_head(model.lm_head)
 
     def two_output_loss(predictions, labels, count):
+        # ChunkedLossWrapper stacks both outputs' logits along rows.
         losses = [
             torch.nn.functional.cross_entropy(prediction, label, reduction="sum")
-            for prediction, label in zip(predictions, labels, strict=True)
+            for prediction, label in zip(
+                predictions.split(labels[0].shape[0]), labels, strict=True
+            )
         ]
         return (losses[0] + 0.25 * losses[1]) / count, {}
 
@@ -277,11 +280,12 @@ def _exercise_multi_output_head(device, world_size):
             loss, _ = loss_fn((hidden, hidden * 0.5), labels, count)
     finally:
         forward_hook.remove()
-    if events != ["unshard"] + ["forward"] * (2 * loss_fn.num_chunks) + ["reshard"]:
+    # One lm_head call per chunk for both outputs.
+    if events != ["unshard"] + ["forward"] * loss_fn.num_chunks + ["reshard"]:
         raise RuntimeError(f"Unexpected multi-output head pass order: {events}")
     ref_hidden = reference(inputs)
     expected_loss, _ = two_output_loss(
-        (reference.lm_head(ref_hidden), reference.lm_head(ref_hidden * 0.5)),
+        torch.cat((reference.lm_head(ref_hidden), reference.lm_head(ref_hidden * 0.5))),
         labels,
         count,
     )
