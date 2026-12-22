@@ -676,12 +676,33 @@ def _microbatch_load_balance_local_stats(
     scores_TE: torch.Tensor,
     routing_map_TE: torch.Tensor,
     padding_mask_T: torch.Tensor | None,
+    top_k: int | None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Compute local counts and score sums without a compiled ``[T, E]`` temporary."""
-    counts_E = routing_map_TE.to(scores_TE.dtype).sum(dim=0)
-    probs_TE = F.normalize(scores_TE, p=1, dim=-1)
+    """Compute local counts and score sums without a compiled ``[T, E]`` temporary.
+
+    ``top_k`` None counts ``routing_map_TE`` and normalizes scores with
+    ``F.normalize`` (clamped ``1e-12`` denominator). An int counts each token's
+    ``top_k`` largest scores instead and normalizes by ``sum + 1e-20``, as the
+    MLPerf reference does. The reference ranks the normalized scores; dividing
+    a row by its positive sum keeps their order, so ranking the raw scores
+    selects the same experts, except that it does not let normalization
+    rounding (which differs between eager and compiled code) break a near-tie.
+    """
+    if top_k is None:
+        probs_TE = F.normalize(scores_TE, p=1, dim=-1)
+    else:
+        probs_TE = scores_TE / (scores_TE.sum(dim=-1, keepdim=True) + 1e-20)
+        topk_ids_TK = scores_TE.topk(top_k, dim=-1, sorted=False).indices
+        routing_map_TE = torch.zeros_like(routing_map_TE).scatter_(
+            -1, topk_ids_TK, True
+        )
     if padding_mask_T is not None:
-        probs_TE = probs_TE * ~padding_mask_T.unsqueeze(-1)
+        valid_T1 = ~padding_mask_T.unsqueeze(-1)
+        probs_TE = probs_TE * valid_T1
+        if top_k is not None:
+            # The router already masks its own dispatch map.
+            routing_map_TE = routing_map_TE & valid_T1
+    counts_E = routing_map_TE.to(scores_TE.dtype).sum(dim=0)
     return counts_E, probs_TE.sum(dim=0)
 
 
@@ -723,13 +744,20 @@ class MicrobatchWiseLoadBalanceLoss(AuxLoss):
 
     @dataclass(kw_only=True, slots=True)
     class Config(AuxLoss.Config):
-        """Same fields as ``AuxLoss.Config``; this loss adds no knobs.
+        count_unbiased_top_k: bool = False
+        """Count each valid token's top-K scores, K being the router's top-k,
+        instead of the router's dispatch map. These are the unbiased
+        affinities of Eq. 18: no expert bias and no group limit, so the
+        objective does not depend on how tokens are dispatched (forced or
+        balanced routing included). NVIDIA's MLPerf DeepSeek-V3 reference
+        counts this way. It also normalizes the scores by ``sum + 1e-20``, as
+        the reference does, instead of the default ``F.normalize`` (clamped
+        ``1e-12`` denominator); the two differ only for rows summing below
+        ``1e-12``."""
 
-        A distinct Config is required even without new fields: ``Config.build()``
-        constructs the class that owns the config (``__init_subclass__`` sets
-        ``_owner``), so a router configured with ``AuxLoss.Config`` would
-        build a plain ``AuxLoss``, which has no ``forward``.
-        """
+    def __init__(self, config: Config):
+        super().__init__(config)
+        self.count_unbiased_top_k = config.count_unbiased_top_k
 
     def forward(
         self,
@@ -769,6 +797,7 @@ class MicrobatchWiseLoadBalanceLoss(AuxLoss):
                 scores_TE,
                 routing_map_TE,
                 padding_mask_T,
+                carrier.shape[-1] if self.count_unbiased_top_k else None,
             )
             counts_E = self._reduce_token_partials(local_counts_E)
             f_E = F.normalize(counts_E, p=1, dim=0) * E

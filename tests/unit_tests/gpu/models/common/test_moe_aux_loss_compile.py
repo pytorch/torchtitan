@@ -19,6 +19,14 @@ class TestMoEAuxLossLocalCompile(unittest.TestCase):
         torch._dynamo.reset()
 
     def test_forward_and_backward_match_eager(self):
+        """Both counting modes: the router's map, and the top-k of the
+        normalized scores (the MLPerf objective)."""
+        for top_k in (None, 8):
+            with self.subTest(top_k=top_k):
+                self._check_forward_and_backward_match_eager(top_k)
+
+    def _check_forward_and_backward_match_eager(self, top_k: int | None) -> None:
+        torch._dynamo.reset()
         generator = torch.Generator(device="cuda").manual_seed(0)
         scores_TE = torch.rand(
             128,
@@ -48,6 +56,7 @@ class TestMoEAuxLossLocalCompile(unittest.TestCase):
             scores_TE,
             routing_map_TE,
             padding_mask_T,
+            top_k,
         )
         eager_grad_TE = torch.autograd.grad(
             eager_prob_sums_E, scores_TE, grad_prob_sums_E
@@ -58,6 +67,7 @@ class TestMoEAuxLossLocalCompile(unittest.TestCase):
             scores_TE,
             routing_map_TE,
             padding_mask_T,
+            top_k,
         )
         compiled_grad_TE = torch.autograd.grad(
             compiled_prob_sums_E, scores_TE, grad_prob_sums_E
