@@ -27,11 +27,22 @@ def require_dist_moe() -> ModuleType:
         ) from error
 
 
-def dist_moe_runtime_config(*, scratch_capacity_factor: float) -> Configurable.Config:
-    """Build the rank-wide activation and scratch policy for Dist-MoE."""
+def dist_moe_runtime_config(
+    *,
+    scratch_capacity_factor: float,
+    activation_slot_capacity_factor: float = 1.0,
+) -> Configurable.Config:
+    """Build the rank-wide activation and scratch policy for Dist-MoE.
+
+    Args:
+        scratch_capacity_factor: Routing imbalance, relative to balanced
+            routing, that must fit in device scratch.
+        activation_slot_capacity_factor: Saved-activation capacity per slot,
+            relative to balanced routing; routing beyond it is recomputed.
+    """
     from torchtitan.models.common.dist_moe.runtime import DistMoeRuntime
 
     return DistMoeRuntime.Config(
-        activation_slot_capacity_factor=1.0,
+        activation_slot_capacity_factor=activation_slot_capacity_factor,
         scratch_capacity_factor=scratch_capacity_factor,
     )
