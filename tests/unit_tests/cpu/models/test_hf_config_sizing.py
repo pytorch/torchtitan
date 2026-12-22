@@ -86,6 +86,7 @@ def test_qwen3_5_builds_from_hf_config_without_flavor_match() -> None:
         hf_config=_qwen3_5_397b_hf(),
     )
     assert len(model.layers) == 4
+    assert model.vision_encoder is None
     assert len({type(layer.attention) for layer in model.layers[:3]}) == 1
     assert type(model.layers[3].attention) is not type(model.layers[0].attention)
     moe = model.layers[3].feed_forward
@@ -99,6 +100,34 @@ def test_qwen3_5_builds_from_hf_config_without_flavor_match() -> None:
         == moe.routed_experts.token_dispatcher.num_experts
         == 128
     )
+
+
+def test_qwen3_5_preserves_vision_encoder_from_hf_config() -> None:
+    text = _qwen3_5_397b_hf().get_text_config()
+    vision = SimpleNamespace(
+        hidden_size=1152,
+        intermediate_size=4304,
+        depth=27,
+        num_heads=16,
+        patch_size=16,
+        temporal_patch_size=2,
+        spatial_merge_size=2,
+        out_hidden_size=text.hidden_size,
+        num_position_embeddings=2304,
+    )
+    hf = SimpleNamespace(vision_config=vision, get_text_config=lambda: text)
+    model = qwen3_5.build_model_config(
+        "from-hf",
+        parallelism=ParallelismConfig(expert_parallel_degree=4),
+        seq_len=8192,
+        attn_backend="flex",
+        hf_config=hf,
+    )
+    assert model.vision_encoder is not None
+    assert model.vision_encoder.dim == 1152
+    assert model.vision_encoder.num_layers == 27
+    assert model.vision_encoder.num_heads == 16
+    assert model.vision_encoder.num_position_embeddings == 2304
 
 
 def test_deepseek_v3_builds_from_hf_config_without_flavor_match() -> None:
