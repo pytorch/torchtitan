@@ -26,8 +26,6 @@ from typing import Any, Generic, TypeAlias
 import torch
 from torch import Tensor
 
-from torchtitan.distributed.offloading import local_numa_memory_policy
-
 from ._optimizer_reshard_schedule import (
     _BucketPlan,
     _ItemT,
@@ -978,10 +976,7 @@ class _HostComputeStager:
         )
         for slot in self.slots:
             if slot.host_buffer is None or slot.host_buffer.numel() < size:
-                with local_numa_memory_policy(size, self._device.index):
-                    slot.host_buffer = torch.empty(
-                        size, dtype=torch.uint8, pin_memory=True
-                    )
+                slot.host_buffer = torch.empty(size, dtype=torch.uint8, pin_memory=True)
             slot.device_buffer = _reserve_tensor(
                 slot.device_buffer, numel=size, dtype=torch.uint8, device=self._device
             )

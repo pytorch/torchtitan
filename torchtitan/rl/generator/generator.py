@@ -25,6 +25,7 @@ from torchstore import RankRole
 from torchtitan.components.checkpointer import CheckpointManager
 from torchtitan.components.data.multimodal.vision_processor import VisionProcessor
 from torchtitan.config import Configurable, DebugConfig, PrecisionConfig
+from torchtitan.distributed import maybe_apply_numa_binding
 from torchtitan.distributed.batch_invariant import set_batch_invariance
 from torchtitan.models.common.decoder import Decoder
 from torchtitan.models.common.dist_moe import DistMoeRuntime
@@ -42,6 +43,7 @@ from torchtitan.rl.transport.model_state_dict import (
     TensorShard,
     TrainerSource,
 )
+from torchtitan.tools.utils import get_local_device
 
 logger = logging.getLogger(__name__)
 
@@ -308,6 +310,11 @@ class Generator(Configurable):
 
         max_num_seqs = config.resolve_max_num_seqs(avg_num_seqs_per_dp_rank)
         logger.info("max_num_seqs=%d per generator DP rank", max_num_seqs)
+
+        # Before the engine loop thread starts, so it inherits the memory policy: this thread and
+        # the engine loop thread both allocate pinned buffers.
+        device = get_local_device()
+        maybe_apply_numa_binding(device.index, device.type)
 
         with sl.log_trace_span("engine_init"):
             # The engine is built and used only on the engine loop thread (see `EngineLoop`).

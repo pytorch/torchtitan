@@ -23,7 +23,6 @@ from sglang.srt.runtime_context import get_parallel, get_schedule
 
 from torchtitan.components.checkpointer import CheckpointManager
 from torchtitan.config import PrecisionConfig
-from torchtitan.distributed import maybe_apply_numa_binding
 from torchtitan.distributed.batch_invariant import is_in_batch_invariant_mode
 from torchtitan.models.base.module import Module
 from torchtitan.models.common.attention import (
@@ -372,7 +371,6 @@ class SGLangModelWrapper(Module):
             device=device,
             max_num_tokens_per_step=max_num_tokens_per_step,
         )
-        maybe_apply_numa_binding(device_index, device_type)
         # Loads the initial weights, then unshards the model, so SGLang profiles GPU
         # memory with the model's representation during forward.
         self.model_state_dict_loader = ModelStateDictLoader(

@@ -33,10 +33,12 @@ from torch.distributed.elastic.multiprocessing.errors import record
 
 from torchtitan.components.checkpointer import CheckpointManager
 from torchtitan.config import apply_overrides, ConfigLoader
+from torchtitan.distributed import maybe_apply_numa_binding
 from torchtitan.distributed.batch_invariant import set_batch_invariance
 from torchtitan.rl.generator.types import EngineRequest, RequestSampling
 from torchtitan.rl.rollout.types import Prompt
 from torchtitan.tools import filesystem
+from torchtitan.tools.utils import get_local_device
 
 
 def _parse_args() -> tuple[argparse.Namespace, list[str]]:
@@ -81,6 +83,8 @@ def generate() -> None:
     is_rank0 = os.environ.get("RANK", "0") == "0"
 
     set_batch_invariance(gen_config.debug.batch_invariant)
+    device = get_local_device()
+    maybe_apply_numa_binding(device.index, device.type)
     engine = gen_config.engine.build(
         model=gen_config.model,
         parallelism=gen_config.parallelism,

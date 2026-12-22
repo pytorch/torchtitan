@@ -25,7 +25,7 @@ If you already set `PYTORCH_ALLOC_CONF`, append `pinned_max_round_threshold_mb:1
 
 ### NUMA binding
 
-`TrainingEngine` (`torchtitan/training_engine.py`) calls `maybe_apply_numa_binding` to bind each rank to its GPU's NUMA node before anything allocates pinned memory, so the moments land on the GPU's node. Without binding, on GB300 with four GPUs busy, copies in both directions at once dropped about 2-2.5x (86-111 GB/s to 44 GB/s). Host-to-device copies alone dropped 1.0-1.8x.
+`TrainingEngine` (`torchtitan/training_engine.py`) calls `maybe_apply_numa_binding` to bind each rank to its GPU's NUMA node before anything allocates pinned memory, so the moments land on the GPU's node. The rank can then use only that node's memory; to let it spill to other nodes, launch it under `numactl --membind=all`. Without binding, on GB300 with four GPUs busy, copies in both directions at once dropped about 2-2.5x (86-111 GB/s to 44 GB/s). Host-to-device copies alone dropped 1.0-1.8x.
 
 ### Choosing the fraction
 
