@@ -15,7 +15,10 @@ pytest.importorskip("torchao.prototype.moe_training.kernels.mxfp8")
 
 import torchtitan.quantization.mxfp8.linear as mxfp8_linear  # noqa: E402
 from torchtitan.quantization._fsdp_tensor import _UnshardedFSDPTensor  # noqa: E402
-from torchtitan.quantization.mxfp8.linear import MXFP8Linear  # noqa: E402
+from torchtitan.quantization.mxfp8.linear import (  # noqa: E402
+    _quantize_activation,
+    MXFP8Linear,
+)
 from torchtitan.quantization.mxfp8.tensor import (  # noqa: E402
     _LinearShardedTensorWithMXFP8Compute,
 )
@@ -104,6 +107,115 @@ def _install_unsharded_weight(linear: MXFP8Linear) -> MXFP8Linear:
     return linear
 
 
+def _cuda_activation_reference(
+    x_MK: torch.Tensor, *, rowwise: bool, colwise: bool
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """The CUDA cast plus scale rearrangement, independent of shape support."""
+    from torchao.prototype.mx_formats.kernels import (
+        mxfp8_quantize_cuda,
+        triton_mx_block_rearrange,
+    )
+
+    row_MK, col_MK, row_scale, col_scale = mxfp8_quantize_cuda(
+        x_MK, rowwise=rowwise, colwise=colwise, scaling_mode="rceil"
+    )
+    if rowwise:
+        row_scale = triton_mx_block_rearrange(row_scale)
+    if colwise:
+        col_scale = triton_mx_block_rearrange(col_scale)
+    return row_MK, col_MK, row_scale.flatten(), col_scale.flatten()
+
+
+@pytest.mark.parametrize(
+    ("rowwise", "colwise"), [(True, False), (False, True), (True, True)]
+)
+def test_cutedsl_activation_operands_match_cuda(rowwise, colwise):
+    """The CuTeDSL casts are bitwise equal to the CUDA cast in every layout."""
+    torch.manual_seed(0)
+    x_MK = torch.randn(256, 1536, device="cuda", dtype=torch.bfloat16)
+
+    actual = _quantize_activation(x_MK, rowwise=rowwise, colwise=colwise)
+    expected = _cuda_activation_reference(x_MK, rowwise=rowwise, colwise=colwise)
+
+    for name, actual_tensor, expected_tensor in zip(
+        ("row qdata", "col qdata", "row scale", "col scale"),
+        actual,
+        expected,
+        strict=True,
+    ):
+        assert actual_tensor.shape == expected_tensor.shape, name
+        assert actual_tensor.stride() == expected_tensor.stride(), name
+        assert torch.equal(
+            actual_tensor.view(torch.uint8), expected_tensor.view(torch.uint8)
+        ), name
+
+
+@pytest.mark.parametrize("shape", [(384, 128), (128, 576), (32, 128)])
+def test_activation_cast_fake_tensors_match_real_outputs(shape):
+    """Tracing sees the real output metadata on both the CuTeDSL and CUDA paths."""
+    from torch._subclasses.fake_tensor import FakeTensorMode
+
+    x_MK = torch.randn(shape, device="cuda", dtype=torch.bfloat16)
+    with FakeTensorMode() as mode:
+        fake = _quantize_activation(mode.from_tensor(x_MK), rowwise=True, colwise=True)
+    real = _quantize_activation(x_MK, rowwise=True, colwise=True)
+
+    for fake_tensor, real_tensor in zip(fake, real, strict=True):
+        assert fake_tensor.shape == real_tensor.shape
+        assert fake_tensor.stride() == real_tensor.stride()
+        assert fake_tensor.dtype == real_tensor.dtype
+
+
+@pytest.mark.parametrize("input_activation_format_for_backward", ["bf16", "mxfp8"])
+@pytest.mark.parametrize(
+    ("num_rows", "in_features", "out_features"),
+    # 128-aligned everywhere; DeepSeek-V3 KV-A, whose 576-wide output gradient
+    # takes the CUDA path; and a microbatch too short for CuTeDSL.
+    [(256, 128, 128), (128, 7168, 576), (32, 128, 128)],
+)
+def test_mxfp8_linear_matches_cuda_cast_reference(
+    monkeypatch,
+    input_activation_format_for_backward,
+    num_rows,
+    in_features,
+    out_features,
+):
+    """Kernel selection leaves forward outputs and every gradient bitwise unchanged."""
+    torch.manual_seed(0)
+    reference = _make_sharded_mxfp8_linear(
+        in_features,
+        out_features,
+        input_activation_format_for_backward=input_activation_format_for_backward,
+    )
+    linear = _make_sharded_mxfp8_linear(
+        in_features,
+        out_features,
+        input_activation_format_for_backward=input_activation_format_for_backward,
+    )
+    linear.load_state_dict(reference.state_dict())
+    reference = _install_unsharded_weight(reference)
+    linear = _install_unsharded_weight(linear)
+    x = torch.randn(num_rows, in_features, device="cuda", dtype=torch.bfloat16)
+    grad_output = torch.randn(
+        num_rows, out_features, device="cuda", dtype=torch.bfloat16
+    )
+    reference_x = x.clone().requires_grad_()
+    x.requires_grad_()
+
+    output = linear(x)
+    output.backward(grad_output)
+    monkeypatch.setattr(
+        mxfp8_linear, "_quantize_activation", _cuda_activation_reference
+    )
+    reference_output = reference(reference_x)
+    reference_output.backward(grad_output)
+
+    assert torch.equal(output, reference_output)
+    assert torch.equal(x.grad, reference_x.grad)
+    for name, parameter in linear.named_parameters():
+        assert torch.equal(parameter.grad, reference.get_parameter(name).grad), name
+
+
 @pytest.mark.parametrize("input_activation_format_for_backward", ["bf16", "mxfp8"])
 def test_mxfp8_linear_saves_selected_input_activation(
     input_activation_format_for_backward,
@@ -173,14 +285,14 @@ def test_mxfp8_input_activation_format_for_backward_controls_quantization_work(
     input_activation_format_for_backward,
     expected_quantize_calls,
 ):
-    original_quantize = mxfp8_linear.mxfp8_quantize_cuda
+    original_quantize = mxfp8_linear._quantize_activation
     quantize_calls = []
 
     def record_quantize(*args, **kwargs):
         quantize_calls.append((kwargs["rowwise"], kwargs["colwise"]))
         return original_quantize(*args, **kwargs)
 
-    monkeypatch.setattr(mxfp8_linear, "mxfp8_quantize_cuda", record_quantize)
+    monkeypatch.setattr(mxfp8_linear, "_quantize_activation", record_quantize)
     linear = _make_mxfp8_linear(
         bias=False,
         input_activation_format_for_backward=input_activation_format_for_backward,
@@ -320,11 +432,14 @@ def test_mxfp8_linear_gradient_reaches_the_unsharded_tensor():
     assert linear.weight.grad.dtype == torch.bfloat16
 
 
+# 128 rows put the forward input on the CuTeDSL path; 64 rows use CUDA.
+@pytest.mark.parametrize("num_rows", [64, 128])
 @pytest.mark.parametrize("input_activation_format_for_backward", ["bf16", "mxfp8"])
 @pytest.mark.parametrize("execution_mode", ["compile", "activation_checkpoint"])
 def test_mxfp8_linear_runs_outside_plain_eager(
     execution_mode,
     input_activation_format_for_backward,
+    num_rows,
 ):
     """Both non-eager entry points must reach the weight gradient.
 
@@ -338,7 +453,7 @@ def test_mxfp8_linear_runs_outside_plain_eager(
         input_activation_format_for_backward=input_activation_format_for_backward,
     )
     x = torch.randn(
-        64,
+        num_rows,
         linear.in_features,
         device="cuda",
         dtype=torch.bfloat16,
@@ -353,7 +468,7 @@ def test_mxfp8_linear_runs_outside_plain_eager(
         output = checkpoint(linear, x, use_reentrant=False)
     output.backward(torch.randn_like(output))
 
-    assert output.shape == (64, linear.out_features)
+    assert output.shape == (num_rows, linear.out_features)
     assert x.grad is not None
     assert linear.weight.grad is not None
     # The gradient is a plain tensor, not the unsharded wrapper.

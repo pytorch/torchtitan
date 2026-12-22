@@ -10,6 +10,7 @@ MXFP8 training can provide substantial training speedups for models where the ma
 - [How MXFP8 Works](#how-mxfp8-works)
   - [FSDP-Managed Dense Weights](#fsdp-managed-dense-weights)
 - [MXFP8 for Linear Modules](#mxfp8-for-linear-modules)
+  - [Activation Casts](#activation-casts)
   - [Input Activation Storage](#input-activation-storage)
   - [Usage](#usage)
 - [MXFP8 for Grouped GEMMs (MoE)](#mxfp8-for-grouped-gemms-moe)
@@ -26,7 +27,7 @@ MXFP8 training can provide substantial training speedups for models where the ma
 
 - NVIDIA B200 (SM100 or SM100a)
 - PyTorch nightly
-- TorchAO 0.18.0 or later, with `nvidia-cutlass-dsl` and `apache-tvm-ffi`
+- A TorchAO nightly with the [fused dual-axis MXFP8 quantizer](https://github.com/pytorch/ao/pull/4995), plus `nvidia-cutlass-dsl` and `apache-tvm-ffi` at the versions TorchAO's README lists. `MXFP8LinearTransform` raises an installation error when any of them is missing.
 
 ### How MXFP8 Works
 
@@ -85,6 +86,23 @@ recomputation.
 
 Dense weights always use square 32x32 scale tiles, and both local weight
 dimensions must be divisible by 32. Activations use standard 1D scaling.
+
+#### Activation Casts
+
+Each activation or output-gradient matrix is cast with RCEIL scale rounding,
+the mode the 32x32 weight cast hardcodes. When both of its axes are multiples
+of 128, TorchAO's CuTeDSL kernels write the scales directly in the blocked
+layout `scaled_mm` consumes; when both the rowwise and columnwise operands are
+needed, one fused kernel reads the input once. Other shapes use TorchAO's CUDA
+cast followed by a separate scale rearrangement, which pads only the scales to
+128 rows. Token rows themselves are padded only to the 32-row MX block, so a
+small microbatch does not run a larger GEMM.
+
+The kernel is chosen per operand, not per module, and there is no user-facing
+backend option. DeepSeek-V3's KV-A projection, for example, has 576 output
+features: with 128-aligned token rows its forward input uses CuTeDSL, while its
+576-wide output gradient uses the CUDA cast. Both produce the same MXFP8
+values and scales.
 
 #### Input Activation Storage
 
