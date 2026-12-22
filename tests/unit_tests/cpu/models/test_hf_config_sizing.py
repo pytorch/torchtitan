@@ -190,11 +190,22 @@ def test_reject_ep_indivisible_experts() -> None:
 
 
 def test_reject_deepseek_group_incompatible_experts() -> None:
-    with pytest.raises(ValueError, match="n_group"):
+    with pytest.raises(ValueError, match="num_expert_groups"):
         deepseek_v3.build_model_config(
             "from-hf",
             parallelism=ParallelismConfig(expert_parallel_degree=4),
             seq_len=8192,
             attn_backend="flex",
             hf_config=_wrap(_deepseek_v3_kwargs(n_routed_experts=12)),
+        )
+
+
+def test_reject_deepseek_insufficient_limited_groups() -> None:
+    with pytest.raises(ValueError, match="top_k"):
+        deepseek_v3.build_model_config(
+            "from-hf",
+            parallelism=ParallelismConfig(expert_parallel_degree=4),
+            seq_len=8192,
+            attn_backend="flex",
+            hf_config=_wrap(_deepseek_v3_kwargs(n_routed_experts=16, n_group=8, topk_group=2)),
         )

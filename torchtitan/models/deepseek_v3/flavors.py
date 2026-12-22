@@ -820,13 +820,6 @@ def _build_from_hf_config(
         )
     num_expert_groups = getattr(text, "n_group", None)
     num_limited_groups = getattr(text, "topk_group", None)
-    if num_expert_groups is not None and (
-        num_experts % num_expert_groups != 0 or num_experts // num_expert_groups < 2
-    ):
-        raise ValueError(
-            f"n_routed_experts {num_experts} is incompatible with "
-            f"n_group={num_expert_groups}"
-        )
 
     scoring_func = getattr(text, "scoring_func", "softmax")
     if scoring_func == "sigmoid":
