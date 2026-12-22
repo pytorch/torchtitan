@@ -332,11 +332,10 @@ def test_vllm_native_mla_decode_weights_follow_weight_sync(tmp_path) -> None:
         assert not attention.state_dict()
         assert {"W_UK_T", "W_UV"} <= {name for name, _ in attention.named_buffers()}
 
-        def copy(state_dict: dict[str, torch.Tensor]) -> list[str]:
+        def copy(state_dict: dict[str, torch.Tensor]) -> None:
             with torch.no_grad():
                 for key, tensor in state_dict.items():
                     tensor.copy_(new_state_dict[key])
-            return list(state_dict)
 
         loader.load(copy)
 

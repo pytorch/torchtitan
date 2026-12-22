@@ -485,7 +485,7 @@ def _load_trainer_weights(engine, model, precision) -> None:
     }
     param_dtype = TORCH_DTYPE_MAP[precision.param_dtype]
 
-    def fetch(state_dict: dict[str, torch.Tensor]) -> list[str]:
+    def fetch(state_dict: dict[str, torch.Tensor]) -> None:
         with torch.no_grad():
             for key, tensor in state_dict.items():
                 value = trainer_state_dict[key]
@@ -499,7 +499,6 @@ def _load_trainer_weights(engine, model, precision) -> None:
                         value, tensor.device_mesh, tensor.placements
                     )
                 tensor.copy_(value)
-        return list(state_dict)
 
     engine.load_model_state_dict(fetch)
 
@@ -655,8 +654,6 @@ class TestSGLangBitwiseParityGDN(SGLangBitwiseParityTestBase):
 
     __test__ = True
     config_fn = staticmethod(qwen3_5_debug_bitwise_config)
-    # SGLang cannot capture full prefill graphs of linear attention models.
-    cuda_graph = "breakable"
     sync_weights_from_trainer = True
     # Tests 4 and 5 then cover the reset path (retract, flush, continue).
     reset_kv_cache_on_model_state_dict_load = True
@@ -797,8 +794,6 @@ class TestSGLangBitwiseParityKDA(SGLangBitwiseParityTestBase):
 
     __test__ = True
     config_fn = staticmethod(kimi_k3_debug_bitwise_config)
-    # SGLang cannot capture full prefill graphs of linear attention models.
-    cuda_graph = "breakable"
     sync_weights_from_trainer = True
     # Chunked prefill off the 64-token grid: SGLang's prefix cache then snapshots KDA
     # states mid-chunk, with replay state (TorchTitanKDAAttnBackend).

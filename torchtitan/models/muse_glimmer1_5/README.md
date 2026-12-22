@@ -13,6 +13,16 @@ Flavors: `debugmodel` and `30B` (text only, the same as Muse Glimmer's),
 `debugmodel_mm` and `30B_mm` (with video). Parallelisms are the same as Muse
 Glimmer's (see `../muse_glimmer/README.md`).
 
+## SFT
+
+[`torchtitan_recipes/sft/slake.py`](../../../torchtitan_recipes/sft/slake.py) holds LoRA
+SFT recipes on SLAKE (medical image question answering):
+`muse_glimmer1_5_30b_slake_lora_decoder_sft` (LoRA on the language model) and
+`muse_glimmer1_5_30b_slake_lora_vision_decoder_sft` (LoRA on the language model and the
+vision tower). To train on your own image-chat data, replace `_slake_dataset` (source,
+filters and `messages_fn`; image parts are `{"type": "image", "image": <path>}`) and
+re-measure the recipe's `min_sample_tokens` and `validation_steps` for that data.
+
 ## RL
 
 [`torchtitan_recipes/rl/muse_glimmer1_5.py`](../../../torchtitan_recipes/rl/muse_glimmer1_5.py) holds the 1.5 RL configs, rendered with the

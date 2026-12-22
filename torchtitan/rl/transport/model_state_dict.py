@@ -15,7 +15,6 @@ from __future__ import annotations
 import asyncio
 import math
 import weakref
-from collections.abc import Iterable
 from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import Any, Literal, NamedTuple
@@ -674,9 +673,8 @@ class ModelStateDictTransport(Configurable):
             + nbytes / self._min_read_bytes_per_s,
         )
 
-    def read_into(self, state_dict: dict[str, torch.Tensor]) -> Iterable[str]:
-        """Read one load group's latest trainer values into its tensors. Returns its
-        keys.
+    def read_into(self, state_dict: dict[str, torch.Tensor]) -> None:
+        """Read one load group's latest trainer values into its tensors.
 
         Loads must fetch the groups in load order. The first chunk of a load is
         read here; every later chunk was read while the chunk before it was
@@ -695,7 +693,6 @@ class ModelStateDictTransport(Configurable):
                 {key: local_tensor(tensor) for key, tensor in state_dict.items()}
             )
         self._gpu_next_group = (group + 1) % len(self._gpu_load_groups)
-        return state_dict.keys()
 
     async def read(self) -> None:
         """Fill the prefetch buffers from the trainer's staging buffers.
@@ -717,12 +714,11 @@ class ModelStateDictTransport(Configurable):
         """Drain outstanding reads before releasing registered memory."""
         await self._transport.close_async()
 
-    def copy_prefetched_(self, state_dict: dict[str, torch.Tensor]) -> Iterable[str]:
+    def copy_prefetched_(self, state_dict: dict[str, torch.Tensor]) -> None:
         """Copy ``state_dict`` in place from the prefetch buffers, unpacking packed
-        keys. Returns its keys."""
+        keys."""
         unpacked = _copy_staged_(state_dict, self._prefetched, self._packed)
         # Packed copies are async; finish them before the next read reuses
         # the prefetch buffers.
         if unpacked and torch.accelerator.is_available():
             torch.accelerator.current_stream().synchronize()
-        return state_dict.keys()

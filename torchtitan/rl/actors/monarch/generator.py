@@ -52,10 +52,6 @@ class _GeneratorActorEndpoints:
         )
 
     @concurrent_endpoint
-    async def initialize_torchstore_client(self, requester_index: int) -> None:
-        await super().initialize_torchstore_client(requester_index)
-
-    @concurrent_endpoint
     async def model_state_dict_layout(self) -> tuple[int, dict[str, TensorShard]]:
         return await super().model_state_dict_layout()
 
