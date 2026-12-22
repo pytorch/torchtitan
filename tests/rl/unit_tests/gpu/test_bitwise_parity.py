@@ -317,11 +317,10 @@ def _sync_trainer_weights_to_vllm(trainer_model, engine) -> None:
             else:
                 vparam.copy_(full)
 
-    def fetch(state_dict: dict[str, torch.Tensor]) -> list[str]:
+    def fetch(state_dict: dict[str, torch.Tensor]) -> None:
         with torch.no_grad():
             for key, tensor in state_dict.items():
                 tensor.copy_(vllm_sd[key])
-        return list(state_dict)
 
     wrapper.model_state_dict_loader.load(fetch)
 

@@ -10,15 +10,11 @@ one-sided RDMA reads over a `torch.distributed._transport` backend
 config.model_state_dict_transport = ModelStateDictTransport.Config(backend="mooncake")
 ```
 
-It is a separate path rather than a TorchStore transport: the trainer and
-generator shardings are known at init, so it plans every read once and stages
-straight into registered memory, with no StorageVolume, key lookup or per-step
+The trainer and generator shardings are known at init, so it plans every read
+once and stages straight into registered memory, with no key lookup or per-step
 metadata exchange. The trainer stages a pinned CPU copy already resharded per
 generator rank, so the optimizer can step while generators read and the
 trainer keeps no persistent GPU copy.
-
-`None` uses TorchStore instead. TODO: delete the TorchStore path once
-this one has rolled out.
 
 Use a PyTorch nightly from 2026-12-04 or later that includes
 [batched transport reads](https://github.com/pytorch/pytorch/pull/205093).

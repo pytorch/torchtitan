@@ -523,8 +523,8 @@ class ModelStateDictLoader:
         ``model_state_dict_load_mode="gpu_fetch"``."""
         if model_state_dict_load_mode == "cpu_prefetch":
             # Built while the model is still sharded. The sharded state dict has the
-            # dtypes the trainer sends (see `Trainer._put_model_state_dict`);
-            # torchstore's RDMA transport copies bytes and asserts matching dtypes.
+            # dtypes the trainer sends (see `Trainer.register_model_state_dict_source`);
+            # `ModelStateDictTransport` copies bytes and rejects mismatched dtypes.
             # No buffers for the frozen parameters: they would pin a second
             # copy of them in host memory (~100 GB per GPU for an 816B model on 16
             # GPUs) that no load fills.
@@ -539,7 +539,7 @@ class ModelStateDictLoader:
             if isinstance(module, FSDPModule):
                 _unshard_and_free_sharded_params(module)
 
-    def load(self, fetch: Callable[[dict[str, torch.Tensor]], Iterable[str]]) -> None:
+    def load(self, fetch: Callable[[dict[str, torch.Tensor]], None]) -> None:
         """Fetch new weights into the model, allocating one FSDP group's sharded buffers at a time.
 
         Each group is allocated, filled by `fetch`, then unsharded and freed:
@@ -565,8 +565,8 @@ class ModelStateDictLoader:
         Args:
             fetch: Fills each tensor of the given subset of the model's state dict
                 (each in its own dtype, as the trainer sends it) in place with the
-                new weights and returns the keys it filled, e.g. a
-                copy from the generator's pinned CPU buffers or a TorchStore read. Each
+                new weights, e.g. a
+                copy from the generator's pinned CPU buffers or an RDMA read. Each
                 group's sharded storage is reallocated just before its fetch, so a
                 fetch writing outside the current stream (e.g. RDMA) must first wait
                 for queued device work, and must finish writing before it returns.
@@ -589,14 +589,7 @@ class ModelStateDictLoader:
                         key: fsdp_param.sharded_param
                         for key, fsdp_param in trainable_params
                     }
-                    # An unfilled parameter would load its just-reallocated,
-                    # uninitialized storage.
-                    missing = params.keys() - fetch(params)
-                    if missing:
-                        raise RuntimeError(
-                            f"fetch did not fill {len(missing)} weights, e.g. "
-                            f"{sorted(missing)[:5]}"
-                        )
+                    fetch(params)
                 except Exception as e:
                     error = e
             _unshard_and_free_sharded_params(module)
@@ -609,13 +602,9 @@ class ModelStateDictLoader:
                 key: self._model.get_parameter(key)
                 for key in self._persistent_param_keys
             }
-            missing = params.keys() - fetch(params)
-            if missing:
-                raise RuntimeError(
-                    f"fetch did not fill {len(missing)} weights, e.g. {sorted(missing)[:5]}"
-                )
+            fetch(params)
         # Buffers load after every FSDP collective, so a failure here cannot hang
-        # peers. A fetch that skips unpublished keys (gpu_fetch) leaves them as is.
+        # peers.
         if self._buffer_keys:
             fetch({key: self._model.get_buffer(key) for key in self._buffer_keys})
 

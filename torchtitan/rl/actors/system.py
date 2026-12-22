@@ -132,14 +132,6 @@ class ActorSystem(Configurable, abc.ABC):
         """Stop the rollout worker pool, if any."""
 
     @abc.abstractmethod
-    async def initialize_torchstore(self) -> None:
-        """Initialize TorchStore, with its storage colocated with the trainer, and the
-        TorchStore client of every trainer and generator actor.
-
-        TODO: delete once ``ModelStateDictTransport`` replaces TorchStore.
-        """
-
-    @abc.abstractmethod
     async def initialize_model_state_dict_transport(
         self, config: ModelStateDictTransport.Config
     ) -> None:
