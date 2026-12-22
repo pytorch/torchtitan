@@ -4,34 +4,49 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
+import json
 from contextlib import contextmanager, nullcontext
+from itertools import islice
 from types import SimpleNamespace
 from unittest import mock
 
 import pytest
 import torch
+import torch.distributed._functional_collectives as funcol
 import torch.nn as nn
 
 from torchtitan.components import validator as validator_module
-from torchtitan.components.data import GrainDataLoader
+from torchtitan.components.data import ConcatThenSplitPackingConfig, GrainDataLoader
+from torchtitan.components.data.dataset import SingleDatasetConfig
+from torchtitan.components.data.sources import IndexedJsonlSource
+from torchtitan.components.data.text_datasets import TextProcessor
 from torchtitan.components.data.types import TokenizedTrainingMicrobatch
 from torchtitan.components.loss import IGNORE_INDEX
+from torchtitan.components.tokenizer import HuggingFaceTokenizer
 from torchtitan.components.validator import Validator
 from torchtitan.models.flux import validator as flux_validator_module
 from torchtitan.models.flux.data import FluxTrainingMicrobatch
 from torchtitan.models.flux.validator import FluxValidator
+from torchtitan.observability.metrics import _read, HostRatio
 
 
 class _ClosableLoader:
     def __init__(self, rows):
         self.rows = rows
         self.closed = False
+        self.num_rewinds = 0
 
     def __iter__(self):
         return iter(self.rows)
 
     def close(self):
         self.closed = True
+
+    def state_dict(self):
+        return {}
+
+    def load_state_dict(self, state_dict):
+        self.num_rewinds += 1
 
 
 class _EchoModel(nn.Module):
@@ -81,12 +96,27 @@ def _generic_validator(loader):
     validator.metrics_processor = SimpleNamespace(
         ntokens_since_last_log=0,
         reset=mock.Mock(),
-        log_validation=mock.Mock(),
+        log_validation_async=mock.Mock(),
     )
     validator.loss_fn = lambda predictions, labels: (predictions.sum(), {})
     validator.parallelism = SimpleNamespace()
     validator._num_microbatches_per_step = 1
+    validator._validation_dataloader = None
+    validator._initial_dataloader_state = {}
+    validator._checked_valid_tokens = False
+    validator.pp_has_first_stage = True
+    validator.pp_has_last_stage = True
     return validator
+
+
+def _logged_validations(validator) -> list[tuple[int, dict[str, float]]]:
+    """Return the step and host values of each queued validation log."""
+    logs = []
+    for call in validator.metrics_processor.log_validation_async.call_args_list:
+        (step,) = call.args
+        values = {"loss": call.kwargs["loss"], **call.kwargs["extra_metrics"]}
+        logs.append((step, {key: float(_read(value)) for key, value in values.items()}))
+    return logs
 
 
 @pytest.mark.parametrize("num_groups", [1, 2])
@@ -125,18 +155,19 @@ def test_eval_wrapper_returns_each_real_run(monkeypatch, num_groups):
     rng_before = torch.random.get_rng_state()
     validator.validate([model], step=1)
     assert len(calls) == num_groups
-    validator.metrics_processor.log_validation.assert_called_once_with(
-        loss=(num_groups + 1) / 2, step=1, extra_metrics={}
-    )
+    assert _logged_validations(validator) == [(1, {"loss": (num_groups + 1) / 2})]
     assert not accelerator_graph_manager.capture_allowed
     validator.validate([model], step=2)
     assert len(calls) == 2 * num_groups
-    validator.metrics_processor.log_validation.assert_called_with(
-        loss=(3 * num_groups + 1) / 2, step=2, extra_metrics={}
+    assert _logged_validations(validator)[-1] == (
+        2,
+        {"loss": (3 * num_groups + 1) / 2},
     )
     torch.testing.assert_close(calls[-1], row.input, rtol=0, atol=0)
     assert model.training
     assert model.counter.item() == 2 * num_groups
+    assert not loader.closed and loader.num_rewinds == 1
+    validator.close()
     assert loader.closed
     assert not torch.equal(torch.random.get_rng_state(), rng_before)
     wrap.assert_called_once()
@@ -198,18 +229,20 @@ def test_validation_logs_loss_metrics(monkeypatch):
     monkeypatch.setattr(validator_module.utils, "device_type", "cpu")
     validator.validate([_EchoModel()], step=1)
     # 4 valid tokens; raw sums 1 + 9 = 10.
-    validator.metrics_processor.log_validation.assert_called_once_with(
-        loss=10 / 4,
-        step=1,
-        extra_metrics={
-            "validation_metrics/x/mean": 20 / 4,
-            "validation_metrics/x/max": 3.0,
-        },
-    )
+    assert _logged_validations(validator) == [
+        (
+            1,
+            {
+                "loss": 10 / 4,
+                "validation_metrics/x/mean": 20 / 4,
+                "validation_metrics/x/max": 3.0,
+            },
+        )
+    ]
 
 
 @pytest.mark.parametrize("raises", [False, True])
-def test_generic_validator_closes_temporary_loader(monkeypatch, raises):
+def test_generic_validator_retains_loader_and_restores_model_mode(monkeypatch, raises):
     def microbatch():
         return TokenizedTrainingMicrobatch(
             input=torch.ones(1, 1),
@@ -233,9 +266,12 @@ def test_generic_validator_closes_temporary_loader(monkeypatch, raises):
     else:
         validator.validate([model], step=1)
 
-    assert loader.closed
+    # Trainer.close() owns teardown; a failed event leaves the loader reusable.
+    assert not loader.closed
     assert [module.training for module in model.modules()] == modes
     validator.metrics_processor.reset.assert_called_once()
+    validator.close()
+    assert loader.closed
 
 
 @pytest.mark.parametrize("accelerator_graph_enabled", [False, True])
@@ -279,6 +315,7 @@ def _flux_validator(loader):
         cp_enabled=False,
         dp_cp_enabled=False,
         activate_spmd=lambda **kwargs: nullcontext(),
+        get_optional_mesh=lambda axes: None,
     )
     validator.dl_config = SimpleNamespace(
         build=mock.Mock(return_value=loader),
@@ -292,7 +329,7 @@ def _flux_validator(loader):
     validator.metrics_processor = SimpleNamespace(
         ntokens_since_last_log=0,
         reset=mock.Mock(),
-        log_validation=mock.Mock(),
+        log_validation_async=mock.Mock(),
     )
     validator.loss_fn = lambda predictions, labels: (predictions.sum(), None)
     validator.all_timesteps = False
@@ -422,10 +459,34 @@ def test_generic_validator_raises_on_zero_validation_batches(monkeypatch):
     with pytest.raises(ValueError, match="zero batches"):
         validator.validate([_EchoModel()], step=1)
 
-    assert loader.closed
+
+def _pipeline_validator(loader, *, has_loss_stage: bool) -> Validator:
+    """Return a PP2 x DP validator for one rank, with its stage's evaluation stubbed.
+
+    Under PP the loss stage returns the loss sum and metrics; other ranks
+    return the -1 loss sentinel and no metrics.
+    """
+    validator = _generic_validator(loader)
+    validator.parallelism_context.pp_enabled = True
+    validator.parallelism_context.dp_enabled = True
+    validator.parallelism_context.get_mesh = lambda axes: f"{axes} mesh"
+    validator.parallelism_context.get_optional_mesh = lambda axes: f"{axes} mesh"
+    validator.parallelism.num_pp_microbatches = 1
+    validator.pp_has_last_stage = has_loss_stage
+    validator._init_validate_fn = lambda model_parts: lambda prepared: (
+        (
+            torch.tensor(1.0),
+            [{"x/mean": torch.tensor(2.0), "x/max": torch.tensor(1.0)}],
+        )
+        if has_loss_stage
+        else (torch.full((1,), -1.0), [{}])
+    )
+    return validator
 
 
-def test_generic_validator_raises_on_zero_valid_tokens(monkeypatch):
+@pytest.mark.parametrize("has_loss_stage", [False, True])
+def test_zero_valid_tokens_raise_on_every_pipeline_rank(monkeypatch, has_loss_stage):
+    """Every pipeline rank raises, so none is left blocked in a collective."""
     microbatch = TokenizedTrainingMicrobatch(
         input=torch.ones(1, 1),
         labels=torch.full((1, 1), IGNORE_INDEX, dtype=torch.long),
@@ -435,12 +496,78 @@ def test_generic_validator_raises_on_zero_valid_tokens(monkeypatch):
         routing_token_counts=torch.tensor([1]),
     )
     loader = _ClosableLoader([microbatch])
-    validator = _generic_validator(loader)
+    validator = _pipeline_validator(loader, has_loss_stage=has_loss_stage)
+    monkeypatch.setattr(funcol, "all_reduce", lambda tensor, **kwargs: tensor * 2)
+    monkeypatch.setattr(funcol, "wait_tensor", lambda tensor: tensor)
     monkeypatch.setattr(validator_module.utils, "device_type", "cpu")
     with pytest.raises(ValueError, match="zero valid tokens"):
         validator.validate([_EchoModel()], step=1)
 
-    assert loader.closed
+
+@pytest.mark.parametrize("has_loss_stage", [False, True])
+def test_validation_reduces_and_syncs_only_where_needed(monkeypatch, has_loss_stage):
+    """Ranks without the loss stage run no collective or host sync after the
+    first pass, whose valid-token check every rank joins. Loss-stage ranks
+    reduce on the device and log device tensors."""
+    row = TokenizedTrainingMicrobatch(
+        input=torch.ones(1, 1),
+        labels=torch.ones(1, 1, dtype=torch.long),
+        positions=torch.zeros(1, 1, dtype=torch.long),
+        padding_mask=torch.zeros(1, 1, dtype=torch.bool),
+        loss_token_counts=torch.tensor(1),
+        routing_token_counts=torch.tensor([1]),
+    )
+    validator = _pipeline_validator(
+        _ClosableLoader([row]), has_loss_stage=has_loss_stage
+    )
+    collectives = []
+
+    def all_reduce(tensor, *, reduceOp, group):
+        collectives.append((reduceOp, group))
+        return tensor * 2  # two equal data-parallel ranks
+
+    monkeypatch.setattr(funcol, "all_reduce", all_reduce)
+    monkeypatch.setattr(funcol, "wait_tensor", lambda tensor: tensor)
+    host_syncs = []
+    for name in ("item", "tolist", "__bool__", "__float__", "__int__"):
+        sync = getattr(torch.Tensor, name)
+        monkeypatch.setattr(
+            torch.Tensor,
+            name,
+            lambda tensor, *, _name=name, _sync=sync: (
+                host_syncs.append(_name) or _sync(tensor)
+            ),
+        )
+    monkeypatch.setattr(validator_module.utils, "device_type", "cpu")
+
+    per_pass = []
+    for step in (1, 2):
+        validator.validate([_EchoModel()], step)
+        per_pass.append((collectives.copy(), host_syncs.copy()))
+        collectives.clear()
+        host_syncs.clear()
+    monkeypatch.undo()
+
+    count = ("SUM", "dp mesh")
+    loss_stage_collectives = [
+        count,
+        ("SUM", "loss mesh"),  # loss
+        ("MAX", "loss mesh"),  # x/max
+        ("SUM", "loss mesh"),  # x/mean
+    ]
+    assert per_pass == (
+        [(loss_stage_collectives, ["item"]), (loss_stage_collectives, [])]
+        if has_loss_stage
+        else [([count], ["item"]), ([], [])]
+    ), "unexpected collectives or host syncs per validation pass"
+    for call in validator.metrics_processor.log_validation_async.call_args_list:
+        assert isinstance(call.kwargs["loss"], HostRatio) == has_loss_stage
+    expected = (
+        {"loss": 1.0, "validation_metrics/x/mean": 2.0, "validation_metrics/x/max": 2.0}
+        if has_loss_stage
+        else {"loss": -1.0}
+    )
+    assert _logged_validations(validator) == [(1, expected), (2, expected)]
 
 
 def test_pipeline_validator_does_not_keep_outputs(monkeypatch):
@@ -494,6 +621,8 @@ def _validator_from_init(
         seq_len=4,
         num_tokens_per_microbatch=4,
         accelerator_graph_enabled=accelerator_graph_enabled,
+        pp_has_first_stage=True,
+        pp_has_last_stage=True,
     )
 
 
@@ -544,9 +673,7 @@ def test_validation_step_size_sets_non_pipeline_microbatches(monkeypatch):
     monkeypatch.setattr(validator_module.utils, "device_type", "cpu")
     validator.validate([_EchoModel()], step=1)
     # One step of two microbatches; the third row is not read.
-    validator.metrics_processor.log_validation.assert_called_once_with(
-        loss=1.0, step=1, extra_metrics={}
-    )
+    assert _logged_validations(validator) == [(1, {"loss": 1.0})]
     assert validator.metrics_processor.ntokens_since_last_log == 2
 
 
@@ -568,7 +695,85 @@ def test_finite_validation_warns_about_a_short_final_group(monkeypatch, caplog):
     with caplog.at_level("WARNING"):
         validator.validate([_EchoModel()], step=1)
     assert "skipped the final 1 of 2 microbatches" in caplog.text
-    validator.metrics_processor.log_validation.assert_called_once_with(
-        loss=1.0, step=1, extra_metrics={}
-    )
+    assert _logged_validations(validator) == [(1, {"loss": 1.0})]
     assert validator.metrics_processor.ntokens_since_last_log == 2
+
+
+@pytest.mark.parametrize("steps", [2, -1])
+def test_validator_rewinds_one_source_across_events(monkeypatch, tmp_path, steps):
+    """Every event reads a fresh loader's rows without rebuilding the source.
+
+    steps=-1 exhausts a finite pass, so the rewind must also restart an
+    exhausted iterator.
+    """
+    path = tmp_path / "rows.jsonl"
+    path.write_text(
+        "".join(json.dumps({"text": f"row {i} " * (i + 2)}) + "\n" for i in range(6))
+    )
+    loader_config = GrainDataLoader.Config(
+        dataset=ConcatThenSplitPackingConfig(
+            dataset=SingleDatasetConfig(
+                source=IndexedJsonlSource.Config(patterns=(str(path),)),
+                processor=TextProcessor.Config(),
+            )
+        ),
+        shuffle=True,
+        repeat=steps != -1,
+    )
+    build_args = dict(
+        dp_world_size=1,
+        dp_rank=0,
+        tokenizer=HuggingFaceTokenizer.Config().build(
+            tokenizer_path="tests/assets/tokenizer"
+        ),
+        max_context_length=4,
+        num_tokens_per_microbatch=4,
+    )
+    expected = loader_config.build(**build_args)
+    expected_inputs = [
+        row.input for row in islice(expected, steps if steps > 0 else None)
+    ]
+    expected.close()
+
+    validator = _generic_validator(None)
+    validator.config.steps = steps
+    validator.dl_config = loader_config
+    validator.tokenizer = build_args["tokenizer"]
+    inputs = []
+    validator.loss_fn = lambda predictions, labels: (
+        inputs.append(predictions) or predictions.new_ones(()),
+        {},
+    )
+    monkeypatch.setattr(validator_module.utils, "device_type", "cpu")
+    with mock.patch.object(
+        IndexedJsonlSource,
+        "__init__",
+        autospec=True,
+        side_effect=IndexedJsonlSource.__init__,
+    ) as build_source:
+        try:
+            for step in range(3):
+                inputs.clear()
+                validator.validate([_EchoModel()], step=step)
+                assert len(inputs) == len(expected_inputs)
+                for actual, reference in zip(inputs, expected_inputs, strict=True):
+                    torch.testing.assert_close(actual, reference, rtol=0, atol=0)
+            build_source.assert_called_once()
+        finally:
+            validator.close()
+
+
+def test_validator_dataloader_accepts_only_local_balancer():
+    """Rewinding joins the prefetch thread, which a communicating balancer could
+    block; LocalBalancer only reorders this rank's window."""
+    from torchtitan.components.data.balancing import GlobalBalancer, LocalBalancer
+
+    def config(balancer):
+        return Validator.Config(
+            dataloader=GrainDataLoader.Config(dataset=mock.Mock(), balancer=balancer)
+        )
+
+    config(None)
+    config(LocalBalancer.Config())
+    with pytest.raises(ValueError, match="supports only LocalBalancer"):
+        config(GlobalBalancer.Config())
