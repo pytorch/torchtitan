@@ -11,7 +11,7 @@ from __future__ import annotations
 import asyncio
 from abc import ABC, abstractmethod
 from collections import defaultdict
-from collections.abc import Callable, Collection, Iterable, Iterator
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from dataclasses import dataclass
@@ -23,7 +23,7 @@ import torch
 from torchtitan.config import Configurable
 from torchtitan.rl.transport.model_state_dict import StagingCopy
 
-__all__ = ["DeltaRecordCodec", "SparseXorRecordCodec"]
+__all__ = ["DeltaRecordCodec", "PieceWords", "SparseXorRecordCodec"]
 
 _WORD_NBYTES = torch.int16.itemsize
 _WINDOW_NBYTES = 64 * 1024 * 1024  # 64 MiB
@@ -291,6 +291,24 @@ class _WindowDiff:
         return (positions, xors) if positions else None
 
 
+class PieceWords(NamedTuple):
+    """Where a piece's 16-bit words are in a contiguous tensor: a box of up to
+    three dims, ``[blocks, rows, cols]`` in staged order. Word ``p`` of the piece
+    is at word ``first + b * block_stride + r * row_stride + c`` of the tensor,
+    where ``p = (b * rows + r) * cols + c``.
+
+    E.g. a ``[4, 2]`` bf16 column piece at column 2 of a ``[4, 6]`` shard:
+    ``PieceWords(first=2, rows=4, cols=2, block_stride=0, row_stride=6)``. A
+    contiguous piece at word 10: ``PieceWords(10, 1, 1, 1, 0)``.
+    """
+
+    first: int
+    rows: int
+    cols: int
+    block_stride: int
+    row_stride: int
+
+
 @dataclass(slots=True, eq=False)
 class _SparseXorBatch:
     """Changes for one load group, packed by key for one cumulative sum."""
@@ -308,6 +326,9 @@ class _SparseXorBatch:
     has_unsigned_gaps: bool
     """Whether to read gaps as unsigned 32-bit (needed when any gap exceeds the
     signed int32 range)."""
+    pieces: list[tuple[str, int, int]]
+    """Each piece, in change order: its key, its first word in that key (staged
+    layout), and the index of its first change (as ``starts``)."""
 
     @classmethod
     def pack(
@@ -327,7 +348,7 @@ class _SparseXorBatch:
         gaps = allocate(num_changes, dtype=torch.int32)
         xors = allocate(num_changes, dtype=torch.int16)
         gaps_np, xors_np = gaps.numpy().view(np.uint32), xors.numpy()
-        starts, shifts, keys = [], [], {}
+        starts, shifts, keys, pieces = [], [], {}, []
         start = previous_end = 0
         has_unsigned_gaps = False
         for key, offset, piece_gaps, piece_xors in sorted(changes, key=lambda c: c[0]):
@@ -340,6 +361,7 @@ class _SparseXorBatch:
             # piece's offset rather than continuing from the preceding piece.
             starts.append(start)
             shifts.append(offset - previous_end)
+            pieces.append((key, offset, start))
             previous_end = offset + int(piece_gaps.sum(dtype=np.int64)) + (end - start)
             first, _ = keys.get(key, (start, end))
             keys[key] = (first, end)
@@ -355,12 +377,52 @@ class _SparseXorBatch:
             shifts_tensor,
             keys,
             has_unsigned_gaps,
+            pieces,
         )
 
+    def xor_into_(
+        self,
+        tensors: Mapping[str, torch.Tensor],
+        layouts: Mapping[str, Mapping[int, PieceWords]],
+    ) -> None:
+        """Reconstruct positions once and apply every key's changes to
+        ``tensors[key]`` in place (see ``DeltaRecordCodec.Batch.xor_into_``)."""
+        device = tensors[next(iter(self.keys))].device
+        non_blocking = device.type != "cpu"
+        positions = self.gaps.to(device, non_blocking=non_blocking).long()
+        if self.has_unsigned_gaps:
+            positions.bitwise_and_(0xFFFFFFFF)
+        positions.add_(1).index_add_(
+            0,
+            self.starts.to(device, non_blocking=non_blocking),
+            self.shifts.to(device, non_blocking=non_blocking),
+        )
+        positions.cumsum_(0).sub_(1)
+        xors = self.xors.to(device, non_blocking=non_blocking)
+        _xor_pieces_(positions, xors, self.pieces, tensors, layouts, running_sums=False)
+
+
+@dataclass(slots=True, eq=False)
+class _DeviceSparseXorBatch:
+    """Changes for one load group, decoded from their records on the records'
+    device (e.g. a GPU), so ``xor_into_`` needs no positions pass."""
+
+    steps: torch.Tensor
+    """Running sum over the batch's changes of (gap + 1), int64: a change's word
+    in its piece is its running sum minus that of the change before its piece's
+    first change, minus 1."""
+    xors: torch.Tensor
+    """One int16 XOR per change, in the same order."""
+    keys: set[str]
+    """The state dict keys that have changes."""
+    pieces: list[tuple[str, int, int]]
+    """Each piece, in change order: its key, its first word in that key (staged
+    layout), and the index of its first change."""
+
     @classmethod
-    def pack_on_device(
+    def pack(
         cls, changes: list[tuple[str, int, torch.Tensor, int]]
-    ) -> _SparseXorBatch:
+    ) -> _DeviceSparseXorBatch:
         """Pack one load group's changes from their records, on the records' device
         (e.g. a GPU), without synchronizing the host.
 
@@ -374,10 +436,20 @@ class _SparseXorBatch:
         device reads them there. E.g. a 19-byte record with 3 changes has 4-byte
         gaps at bytes 1-12 and XORs at bytes 13-18.
         """
-        changes = sorted(changes, key=lambda change: change[0])
-        device = changes[0][2].device
-        data = torch.cat([record for _, _, record, _ in changes])
-        # Per record, below. E.g. two records, in key order. ``data`` holds only the
+        first_record = changes[0][2]
+        device = first_record.device
+        if all(
+            record.data_ptr() == previous.data_ptr() + previous.numel()
+            for (_, _, previous, _), (_, _, record, _) in zip(changes, changes[1:])
+        ):
+            # Back to back already, e.g. in one receive buffer: view them as one.
+            data = first_record.as_strided(
+                (sum(record.numel() for _, _, record, _ in changes),),
+                (1,),
+            )
+        else:
+            data = torch.cat([record for _, _, record, _ in changes])
+        # Per record, below. E.g. two records. ``data`` holds only the
         # records, which encode the changed words, not the weights:
         #   A: ``wk``'s one piece, which starts at word 0 of ``wk``. Words 2, 3 and
         #      7 changed, with XORs 1, 4 and 8: gaps 2, 0, 3, 2 bytes each.
@@ -399,8 +471,6 @@ class _SparseXorBatch:
         # The number of changes in the records before it, i.e. where its changes
         # begin in ``changes`` (``starts``). E.g. [0, 3].
         cumsum_changes: list[int] = []
-        # The word in its key where its piece starts; E.g. [0, 100000].
-        offsets: list[int] = []
         # Its number of changes. E.g. [3, 2].
         counts: list[int] = []
         # Where its gaps begin in ``data``. E.g. [1, 14].
@@ -409,7 +479,8 @@ class _SparseXorBatch:
         xor_bytes: list[int] = []
         # Bytes per gap, 2 or 4. E.g. [2, 4].
         gap_itemsizes: list[int] = []
-        keys: dict[str, tuple[int, int]] = {}
+        keys = set()
+        pieces = []
         byte = num_changes = 0
         for key, offset, record, count in changes:
             # [gap width (1 byte) | gaps | XORs (2 bytes each)]: the gap bytes must
@@ -420,18 +491,16 @@ class _SparseXorBatch:
             if count < 1 or remainder or gap_itemsize not in (2, 4):
                 raise ValueError("invalid sparse XOR record")
             cumsum_changes.append(num_changes)
-            offsets.append(offset)
+            pieces.append((key, offset, num_changes))
             counts.append(count)
             gap_bytes.append(byte + 1)
             xor_bytes.append(byte + 1 + count * gap_itemsize)
             gap_itemsizes.append(gap_itemsize)
-            end = num_changes + count
-            first, _ = keys.get(key, (num_changes, end))
-            keys[key] = (first, end)
+            keys.add(key)
             byte += record.numel()
-            num_changes = end
+            num_changes += count
         meta = torch.tensor(
-            [cumsum_changes, offsets, counts, gap_bytes, xor_bytes, gap_itemsizes],
+            [cumsum_changes, counts, gap_bytes, xor_bytes, gap_itemsizes],
             dtype=torch.int64,
         )
         if device.type != "cpu":
@@ -439,17 +508,52 @@ class _SparseXorBatch:
             meta = meta.pin_memory().to(device, non_blocking=True)
         (
             cumsum_changes,
-            offsets,
             counts,
             gap_bytes,
             xor_bytes,
             gap_itemsizes,
         ) = meta.unbind(0)
+        if device.type == "cuda":
+            from torchtitan.rl.transport import _sparse_xor_triton
+
+            # One kernel reads every change's (gap + 1) and XOR, as below.
+            steps, xors = _sparse_xor_triton.decode_records(
+                data, cumsum_changes, gap_bytes, xor_bytes, gap_itemsizes, num_changes
+            )
+        else:
+            gaps, xors = cls._read_gaps_and_xors(
+                data,
+                cumsum_changes,
+                counts,
+                gap_bytes,
+                xor_bytes,
+                gap_itemsizes,
+                num_changes,
+            )
+            # The host can't see the gaps: always read them as unsigned.
+            steps = (gaps.long() & 0xFFFFFFFF) + 1
+        # E.g. A's (gap + 1)s 3, 1, 4 and B's 6, 70001 give running sums 3, 4, 8,
+        # 14, 70015: B's words are 14 - 8 - 1 = 5 and 70015 - 8 - 1 = 70006.
+        return cls(steps.cumsum_(0), xors, keys, pieces)
+
+    @staticmethod
+    def _read_gaps_and_xors(
+        data: torch.Tensor,
+        cumsum_changes: torch.Tensor,
+        counts: torch.Tensor,
+        gap_bytes: torch.Tensor,
+        xor_bytes: torch.Tensor,
+        gap_itemsizes: torch.Tensor,
+        num_changes: int,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Every record's gaps (int32 bits) and XORs (int16) from ``data``, with
+        torch ops (on CUDA, ``_sparse_xor_triton.decode_records`` instead)."""
+        device = data.device
         # Per change: which record it is in, and its place in that record (0, 1,
         # ...). E.g. counts [3, 2] give change_record [0, 0, 0, 1, 1] and
         # change_in_record [0, 1, 2, 0, 1].
         change_record = torch.repeat_interleave(
-            torch.arange(len(changes), device=device),
+            torch.arange(counts.numel(), device=device),
             counts,
             output_size=num_changes,
         )
@@ -470,40 +574,77 @@ class _SparseXorBatch:
         # XORs the same way, 2 bytes each: A's at bytes 7, 9, 11, B's at 22, 24.
         xor_at = xor_bytes[change_record] + change_in_record * _WORD_NBYTES
         xors = data[xor_at[:, None] + torch.arange(2, device=device)]
-        xors = xors.view(torch.int16).squeeze(-1)
-        # As in ``pack``: shift each record's first change so that the running sum
-        # of (gap + 1) in ``on_device`` restarts at its piece's offset. A record's
-        # running sum ends at its offset plus its (gap + 1)s: e.g. A ends at
-        # 0 + 3 + 1 + 4 = 8, so B's shift is 100000 - 8.
-        steps = ((gaps.long() & 0xFFFFFFFF) + 1).cumsum(0)
-        before = torch.where(
-            cumsum_changes > 0, steps[(cumsum_changes - 1).clamp_min(0)], 0
+        return gaps, xors.view(torch.int16).squeeze(-1)
+
+    def xor_into_(
+        self,
+        tensors: Mapping[str, torch.Tensor],
+        layouts: Mapping[str, Mapping[int, PieceWords]],
+    ) -> None:
+        """Apply every key's changes to ``tensors[key]`` in place (see
+        ``DeltaRecordCodec.Batch.xor_into_``). The tensors are on the batch's device."""
+        _xor_pieces_(
+            self.steps, self.xors, self.pieces, tensors, layouts, running_sums=True
         )
-        ends = offsets + steps[cumsum_changes + counts - 1] - before
-        shifts = offsets - torch.cat([ends.new_zeros(1), ends[:-1]])
-        # The host can't see the gaps: always read them as unsigned.
-        return cls(gaps, xors, cumsum_changes, shifts, keys, True)
 
-    def on_device(self, device: torch.device) -> Callable[[str, torch.Tensor], None]:
-        """Reconstruct positions once and return an in-place updater for this device."""
-        non_blocking = device.type != "cpu"
-        positions = self.gaps.to(device, non_blocking=non_blocking).long()
-        if self.has_unsigned_gaps:
-            positions.bitwise_and_(0xFFFFFFFF)
-        positions.add_(1).index_add_(
-            0,
-            self.starts.to(device, non_blocking=non_blocking),
-            self.shifts.to(device, non_blocking=non_blocking),
+
+def _xor_pieces_(
+    values: torch.Tensor,
+    xors: torch.Tensor,
+    pieces: list[tuple[str, int, int]],
+    tensors: Mapping[str, torch.Tensor],
+    layouts: Mapping[str, Mapping[int, PieceWords]],
+    *,
+    running_sums: bool,
+) -> None:
+    """XOR each change into the word of its piece's tensor that holds it; on CUDA,
+    with one kernel.
+
+    ``values`` holds each change's word in its key (staged layout), or with
+    ``running_sums``, the running sum of (gap + 1) (``_DeviceSparseXorBatch.steps``).
+    ``pieces`` gives each piece's key, its first word in that key, and its first
+    change, in change order.
+    """
+    # Each piece's words in its tensor; staged-layout pieces are contiguous.
+    piece_words = [
+        layouts.get(key, {}).get(offset) or PieceWords(offset, 1, 1, 1, 0)
+        for key, offset, _ in pieces
+    ]
+    for key, _, _ in pieces:
+        assert tensors[key].is_contiguous(), f"{key}: needs a contiguous tensor"
+    if values.device.type == "cuda":
+        from torchtitan.rl.transport import _sparse_xor_triton
+
+        # One row per piece; pinned, so the host does not block on the copy.
+        table = torch.tensor(
+            [
+                [first, offset, tensors[key].data_ptr(), *words]
+                for (key, offset, first), words in zip(pieces, piece_words)
+            ],
+            dtype=torch.int64,
         )
-        positions.cumsum_(0).sub_(1)
-        xors = self.xors.to(device, non_blocking=non_blocking)
-
-        def apply_(key: str, tensor: torch.Tensor) -> None:
-            start, end = self.keys[key]
-            words = tensor.view(-1).view(torch.int16)
-            words[positions[start:end]] ^= xors[start:end]
-
-        return apply_
+        _sparse_xor_triton.scatter_xor_(
+            values,
+            xors,
+            *table.T.contiguous().pin_memory().to(values.device, non_blocking=True),
+            running_sums=running_sums,
+        )
+        return
+    ends = [first for _, _, first in pieces[1:]] + [values.numel()]
+    for (key, offset, first), words, end in zip(pieces, piece_words, ends):
+        # The piece's words in staged order, e.g. [0, 1, 2] for its first three.
+        if running_sums:
+            before = values[first - 1] if first else 0
+            p = values[first:end] - before - 1
+        else:
+            p = values[first:end] - offset
+        at = (
+            words.first
+            + p // (words.rows * words.cols) * words.block_stride
+            + p // words.cols % words.rows * words.row_stride
+            + p % words.cols
+        )
+        tensors[key].view(-1).view(torch.int16)[at] ^= xors[first:end]
 
 
 class DeltaRecordCodec(Configurable, ABC):
@@ -515,7 +656,7 @@ class DeltaRecordCodec(Configurable, ABC):
 
     Generator:
         receive_capacity_nbytes() -> receive buffer size
-        Delta records -> decode() -> batches -> on_device() -> apply by key
+        Delta records -> decode() -> batches -> xor_into_()
     """
 
     class Batch(Protocol):
@@ -525,10 +666,17 @@ class DeltaRecordCodec(Configurable, ABC):
         def keys(self) -> Collection[str]:
             """The state dict keys that have changes."""
 
-        def on_device(
-            self, device: torch.device
-        ) -> Callable[[str, torch.Tensor], None]:
-            """Prepare the batch once and return an in-place updater by key."""
+        def xor_into_(
+            self,
+            tensors: Mapping[str, torch.Tensor],
+            layouts: Mapping[str, Mapping[int, PieceWords]],
+        ) -> None:
+            """Apply every key's changes to ``tensors[key]`` in place.
+
+            Each tensor is contiguous. ``layouts[key]`` maps each of the key's
+            pieces, by its first word in the staged layout, to its words in the
+            tensor; the tensors of other keys have the staged layout.
+            """
 
     @dataclass(kw_only=True, slots=True)
     class Config(Configurable.Config):
@@ -569,6 +717,10 @@ class DeltaRecordCodec(Configurable, ABC):
     @abstractmethod
     def receive_capacity_nbytes(self, pieces: Iterable[tuple[str, int, int]]) -> int:
         """Budget receive bytes for (key, byte offset within key, byte size) entries."""
+
+    def warm_up(self, device: torch.device) -> None:
+        """Prepare a generator to apply batches on ``device`` (e.g. compile its
+        kernels), so the first load does not pay for it. Does nothing by default."""
 
     @abstractmethod
     def decode(
@@ -626,7 +778,7 @@ class _SparseXorDecoder(ABC):
 
 class _CpuSparseXorDecoder(_SparseXorDecoder):
     """Decompresses and splits records on CPU threads, then packs each load group's
-    changes into batches whose positions ``on_device`` rebuilds on the load's
+    changes into batches whose positions ``xor_into_`` rebuilds on the load's
     device (``_SparseXorBatch``)."""
 
     def decode(
@@ -711,6 +863,13 @@ class SparseXorRecordCodec(DeltaRecordCodec):
         )
         return self._window_diff.capacity_nbytes
 
+    def warm_up(self, device: torch.device) -> None:
+        """Compile the CUDA decode and apply kernels (``_sparse_xor_triton``)."""
+        if device.type == "cuda":
+            from torchtitan.rl.transport import _sparse_xor_triton
+
+            _sparse_xor_triton.warm_up(device)
+
     def receive_capacity_nbytes(self, pieces: Iterable[tuple[str, int, int]]) -> int:
         """Budget for pieces given as (key, byte offset in the key, byte size)."""
         capacity = 0
@@ -780,7 +939,7 @@ class SparseXorRecordCodec(DeltaRecordCodec):
 
 class _DeviceSparseXorDecoder(_SparseXorDecoder):
     """Decodes uncompressed records on the device that holds them, e.g. GPU
-    staging, without a host sync or CPU threads (``_SparseXorBatch.pack_on_device``):
+    staging, without a host sync or CPU threads (``_DeviceSparseXorBatch.pack``):
     each record's number of changes, from its header entry, gives its layout."""
 
     def decode(
@@ -807,6 +966,6 @@ class _DeviceSparseXorDecoder(_SparseXorDecoder):
                 (key, byte_offset // _WORD_NBYTES, payload, num_changes)
             )
         return {
-            group: _SparseXorBatch.pack_on_device(changes)
+            group: _DeviceSparseXorBatch.pack(changes)
             for group, changes in groups.items()
         }

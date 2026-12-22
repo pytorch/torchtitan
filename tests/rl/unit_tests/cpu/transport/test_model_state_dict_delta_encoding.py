@@ -52,8 +52,7 @@ def test_sparse_xor_round_trip_across_windows_and_pieces(monkeypatch):
     # The decoded batch must still work after the receive buffers are reused.
     for _, payload, _ in records:
         payload.zero_()
-    apply_ = batches[0].on_device(previous.device)
-    apply_("w", previous)
+    batches[0].xor_into_({"w": previous}, {})
     torch.testing.assert_close(previous, training, rtol=0, atol=0)
 
 
@@ -127,9 +126,7 @@ def test_device_sparse_xor_decodes_like_sparse_xor():
     codec = SparseXorRecordCodec.Config().build(decode_on_device=True)
     batch = codec.decode(records, executor=None, allocate=torch.empty)[0]
     assert set(batch.keys) == {"a", "b"}
-    apply_ = batch.on_device(torch.device("cpu"))
-    for key in batch.keys:
-        apply_(key, tensors[key])
+    batch.xor_into_(tensors, {})
     for key, tensor in tensors.items():
         torch.testing.assert_close(tensor, changed[key], rtol=0, atol=0)
 

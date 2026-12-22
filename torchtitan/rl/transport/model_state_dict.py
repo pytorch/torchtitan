@@ -146,7 +146,7 @@ def local_tensor(tensor: torch.Tensor) -> torch.Tensor:
     return tensor.to_local() if isinstance(tensor, DTensor) else tensor
 
 
-def packed_views(
+def _packed_views(
     reads: list[Read], packed: set[str], flat: dict[str, torch.Tensor]
 ) -> dict[str, list[tuple[tuple[slice, ...], torch.Tensor]]]:
     """The pieces of each ``packed`` key in ``flat`` as (index in the shard, view
@@ -178,7 +178,7 @@ def _copy_staged_(
     """Copy ``state_dict`` in place from ``staged``, unpacking ``packed`` keys from
     their pieces. Returns whether any key was unpacked, with non-blocking copies.
 
-    E.g. for the shard in ``packed_views``: ``shard[:, 0:2] = flat[0:4]`` and
+    E.g. for the shard in ``_packed_views``: ``shard[:, 0:2] = flat[0:4]`` and
     ``shard[:, 2:4] = flat[4:8]``. A key that is not packed is copied whole.
     """
     unpacked = False
@@ -564,7 +564,7 @@ class ModelStateDictTransport(Configurable):
         ]
         self._read_plan = reads
         self._prefetched = prefetched_model_state_dict
-        self._packed = packed_views(reads, packed, locals_)
+        self._packed = _packed_views(reads, packed, locals_)
 
     def connect_generator_gpu(
         self,

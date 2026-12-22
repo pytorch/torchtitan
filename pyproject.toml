@@ -68,3 +68,8 @@ search-path = ["../pytorch"]  # local built pytorch
 matches = "torchtitan/distributed/flex_shard/kernels/cuda/triton/**"
 # Pyrefly cannot model Triton DSL types or JIT launch signatures.
 replace-imports-with-any = ["triton", "triton.*"]
+
+[[tool.pyrefly.sub-config]]
+matches = "torchtitan/rl/transport/_sparse_xor_triton.py"
+# Pyrefly cannot model Triton DSL types or JIT launch signatures.
+replace-imports-with-any = ["triton", "triton.*"]
