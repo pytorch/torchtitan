@@ -40,9 +40,7 @@ def make_cache(monkeypatch):
         num_speculative_tokens=0,
         speculative_config=None,
         parallel_config=SimpleNamespace(decode_context_parallel_size=1),
-        compilation_config=SimpleNamespace(
-            static_forward_context={}, cudagraph_mode=qsa.CUDAGraphMode.NONE
-        ),
+        compilation_config=SimpleNamespace(static_forward_context={}),
     )
     monkeypatch.setattr(qsa, "get_current_vllm_config", lambda: config)
     metadata = {}
@@ -269,34 +267,42 @@ def test_indexer_completed_blocks_across_prefill_and_decode(make_cache):
             assert ((selected[row] < (position + 1) // 4) | (selected[row] == -1)).all()
 
 
-def test_decode_graph_refreshes_request_layout(make_cache):
-    """Replay must consume vLLM's refreshed block tables, lengths and padding."""
-    qsa.get_current_vllm_config().compilation_config.cudagraph_mode = (
-        qsa.CUDAGraphMode.FULL_DECODE_ONLY
-    )
+@pytest.mark.parametrize("layout", ["decode", "mixed"])
+def test_graph_refreshes_request_layout(make_cache, layout):
+    """Replay must consume vLLM's refreshed block tables, lengths and padding, for
+    FULL decode graphs and for FULL mixed prefill/decode graphs."""
     cache, context = make_cache("graph", 32)
     builder = _metadata_builder(cache)
+    num_tokens = 4 if layout == "decode" else 8
     block_table = torch.zeros(4, 8, device="cuda", dtype=torch.int32)
     query_start_loc = torch.zeros(5, device="cuda", dtype=torch.int32)
     seq_lens = torch.zeros(4, device="cuda", dtype=torch.int32)
-    slot_mapping = torch.zeros(4, device="cuda", dtype=torch.int64)
+    slot_mapping = torch.zeros(num_tokens, device="cuda", dtype=torch.int64)
+    blocks = torch.full((num_tokens, 1), -1, device="cuda", dtype=torch.int32)
 
-    def metadata(pages, lengths):
+    def metadata(pages, lengths, query_lengths):
         count = len(pages)
+        offsets = torch.tensor(query_lengths, device="cuda").cumsum(0)
         block_table.zero_()
         block_table[:count, 0] = torch.tensor(pages, device="cuda")
-        query_start_loc.copy_(torch.arange(5, device="cuda").clamp_max(count))
+        query_start_loc.fill_(int(offsets[-1]))
+        query_start_loc[0] = 0
+        query_start_loc[1 : count + 1] = offsets
         seq_lens.zero_()
         seq_lens[:count] = torch.tensor(lengths, device="cuda")
         slot_mapping.fill_(-1)
-        slot_mapping[:count] = torch.tensor(
-            [page * 16 + length - 1 for page, length in zip(pages, lengths)],
-            device="cuda",
-        )
+        blocks.fill_(-1)
+        row = 0
+        for page, length, query_length in zip(pages, lengths, query_lengths):
+            for position in range(length - query_length, length):
+                slot_mapping[row] = page * 16 + position
+                if position >= 3:
+                    blocks[row, 0] = 0
+                row += 1
         return builder.build(
             0,
             _common_metadata(
-                num_tokens=4,
+                num_tokens=num_tokens,
                 block_table=block_table,
                 query_start_loc=query_start_loc,
                 seq_lens=seq_lens,
@@ -304,11 +310,17 @@ def test_decode_graph_refreshes_request_layout(make_cache):
             ),
         )
 
-    query = torch.randn(4, 2, 32, device="cuda", dtype=torch.bfloat16)
-    key = torch.randn(4, 1, 32, device="cuda", dtype=torch.bfloat16)
+    # (pages, lengths, query lengths): decode requests first, as vLLM orders them.
+    if layout == "decode":
+        captured = ([1, 2, 3, 4], [8, 9, 10, 11], [1, 1, 1, 1])
+        replayed = ([6, 1], [13, 7], [1, 1])
+    else:
+        captured = ([1, 2, 3], [9, 3, 15], [1, 3, 4])
+        replayed = ([6, 1, 4, 2], [13, 2, 5, 7], [1, 2, 1, 1])
+    query = torch.randn(num_tokens, 2, 32, device="cuda", dtype=torch.bfloat16)
+    key = torch.randn(num_tokens, 1, 32, device="cuda", dtype=torch.bfloat16)
     value = torch.randn_like(key)
-    blocks = torch.zeros(4, 1, device="cuda", dtype=torch.int32)
-    context["graph"] = metadata([1, 2, 3, 4], [8, 9, 10, 11])
+    context["graph"] = metadata(*captured)
 
     def step():
         return cache.attend(query, key, value, blocks, scale=32**-0.5)
@@ -322,8 +334,10 @@ def test_decode_graph_refreshes_request_layout(make_cache):
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph, stream=stream):
         actual = step()
-    context["graph"] = metadata([6, 1], [13, 7])
+    context["graph"] = metadata(*replayed)
     expected = step()
     graph.replay()
     torch.testing.assert_close(actual, expected, atol=0, rtol=0)
-    assert torch.count_nonzero(actual[2:]) == 0
+    num_real = sum(replayed[2])
+    assert torch.count_nonzero(actual[:num_real]) > 0
+    assert torch.count_nonzero(actual[num_real:]) == 0

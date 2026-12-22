@@ -1219,7 +1219,7 @@ def rl_grpo_qwen3_8_flash_next_debug() -> Controller.Config:
     """Random-init Flash-Next on four GPUs: FSDP2 trainer and TP2/EP2 generator.
 
     Exercises FSDP weight publication, trainable PLE and indexer
-    synchronization, compressed QSA caches, and cached PLE in decode graphs.
+    synchronization, compressed QSA caches, and cached PLE in decode and mixed graphs.
     The Dist-MoE scratch factors are the topology maxima, 1.0 for the trainer's
     EP=1 and 2.0 for the generator's EP=2, because a rank that receives more rows
     than the plan holds faults instead of raising. Requires SM100+ and the
@@ -1260,7 +1260,6 @@ def rl_grpo_qwen3_8_flash_next_debug() -> Controller.Config:
     config.generator.dist_moe_runtime = DistMoeRuntime.Config(
         scratch_capacity_factor=2.0, inference=True
     )
-    config.generator.engine.cuda_graph.mode = "FULL_DECODE_ONLY"
     config.generator.engine.extra_engine_args = {"enable_prefix_caching": False}
     config.generator.max_num_batched_tokens = 1024
     config.override = OverrideConfig(
