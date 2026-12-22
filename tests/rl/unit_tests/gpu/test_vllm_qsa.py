@@ -274,6 +274,21 @@ def test_indexer_completed_blocks_across_prefill_and_decode(make_cache):
             assert ((selected[row] < (position + 1) // 4) | (selected[row] == -1)).all()
 
 
+def _capture(step, prepare):
+    prepare()
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        for _ in range(3):
+            step()
+    torch.cuda.current_stream().wait_stream(stream)
+    prepare()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=stream):
+        output = step()
+    return graph, output
+
+
 @pytest.mark.parametrize("layout", ["decode", "mixed"])
 def test_graph_refreshes_request_layout(make_cache, layout):
     """Replay must consume vLLM's refreshed block tables, lengths and padding, for
@@ -306,7 +321,7 @@ def test_graph_refreshes_request_layout(make_cache, layout):
                 if position >= 3:
                     blocks[row, 0] = 0
                 row += 1
-        return builder.build(
+        context["graph"] = builder.build(
             0,
             _common_metadata(
                 num_tokens=num_tokens,
@@ -327,21 +342,12 @@ def test_graph_refreshes_request_layout(make_cache, layout):
     query = torch.randn(num_tokens, 2, 32, device="cuda", dtype=torch.bfloat16)
     key = torch.randn(num_tokens, 1, 32, device="cuda", dtype=torch.bfloat16)
     value = torch.randn_like(key)
-    context["graph"] = metadata(*captured)
 
     def step():
         return cache.attend(query, key, value, blocks, scale=32**-0.5)
 
-    stream = torch.cuda.Stream()
-    stream.wait_stream(torch.cuda.current_stream())
-    with torch.cuda.stream(stream):
-        for _ in range(3):
-            step()
-    torch.cuda.current_stream().wait_stream(stream)
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph, stream=stream):
-        actual = step()
-    context["graph"] = metadata(*replayed)
+    graph, actual = _capture(step, lambda: metadata(*captured))
+    metadata(*replayed)
     expected = step()
     graph.replay()
     torch.testing.assert_close(actual, expected, atol=0, rtol=0)
@@ -351,93 +357,66 @@ def test_graph_refreshes_request_layout(make_cache, layout):
 
 
 def test_indexer_graph_refreshes_request_layout(make_cache):
-    """A FULL mixed graph replays the indexer's ring and candidate writes and its
-    block selection on a request layout other than the captured one."""
+    """Mixed-graph replay of the indexer's cache writes and block selection must
+    match eager on a request layout other than the captured one."""
     torch.manual_seed(42)
     indexer, config = _indexer()
-    candidate_kv = torch.randn(
-        17, 1, 4, config.head_dim, device="cuda", dtype=torch.bfloat16
-    )
-    raw_kv = torch.randn(5, 1, 4, config.head_dim, device="cuda", dtype=torch.bfloat16)
-    indexer.cache.bind_kv_cache(candidate_kv)
-    indexer.raw_cache.bind_kv_cache(raw_kv)
+    caches = [
+        torch.randn(pages, 1, 4, config.head_dim, device="cuda", dtype=torch.bfloat16)
+        for pages in (17, 5)
+    ]
+    indexer.cache.bind_kv_cache(caches[0])
+    indexer.raw_cache.bind_kv_cache(caches[1])
+    builders = [_metadata_builder(indexer.cache), _metadata_builder(indexer.raw_cache)]
     context = qsa.get_forward_context().attn_metadata
-    candidate_builder = _metadata_builder(indexer.cache)
-    raw_builder = _metadata_builder(indexer.raw_cache)
-    num_tokens = 8
-    x = torch.empty(
-        num_tokens,
-        config.index_qk_proj.in_features,
-        device="cuda",
-        dtype=torch.bfloat16,
-    )
-    positions = torch.zeros(num_tokens, device="cuda", dtype=torch.int64)
-    candidate_table = torch.zeros(4, 4, device="cuda", dtype=torch.int32)
-    raw_table = torch.zeros(4, 1, device="cuda", dtype=torch.int32)
+    x = torch.empty(8, config.index_qk_proj.in_features, device="cuda").bfloat16()
+    positions = torch.zeros(8, device="cuda", dtype=torch.int64)
+    tables = [torch.zeros(4, n, device="cuda", dtype=torch.int32) for n in (4, 1)]
     query_start_loc = torch.zeros(5, device="cuda", dtype=torch.int32)
     seq_lens = torch.zeros(4, device="cuda", dtype=torch.int32)
-    slot_mapping = torch.zeros(num_tokens, device="cuda", dtype=torch.int64)
 
-    def metadata(lengths, query_lengths):
-        count = len(lengths)
-        offsets = torch.tensor(query_lengths, device="cuda").cumsum(0)
+    def prepare(lengths, query_lengths):
+        count, num_real = len(lengths), sum(query_lengths)
         x.normal_()
         positions.zero_()
-        positions[: int(offsets[-1])] = torch.cat(
-            [
-                torch.arange(length - query_length, length, device="cuda")
-                for length, query_length in zip(lengths, query_lengths)
-            ]
+        positions[:num_real] = torch.cat(
+            [torch.arange(n - q, n) for n, q in zip(lengths, query_lengths)]
         )
-        candidate_table.zero_()
-        pages = torch.randperm(16, device="cuda")[: count * 4] + 1
-        candidate_table[:count] = pages.view(count, 4)
-        raw_table.zero_()
-        raw_table[:count, 0] = torch.randperm(4, device="cuda")[:count] + 1
-        query_start_loc.fill_(int(offsets[-1]))
-        query_start_loc[0] = 0
-        query_start_loc[1 : count + 1] = offsets
-        seq_lens.zero_()
-        seq_lens[:count] = torch.tensor(lengths, device="cuda")
-        common = _common_metadata(
-            num_tokens=num_tokens,
-            block_table=candidate_table,
-            query_start_loc=query_start_loc,
-            seq_lens=seq_lens,
-            slot_mapping=slot_mapping,
-        )
-        context[indexer.cache.prefix] = candidate_builder.build(0, common)
-        common.block_table_tensor = raw_table
-        context[indexer.raw_cache.prefix] = raw_builder.build(0, common)
-        return int(offsets[-1])
+        tables[0].zero_()[:count] = torch.randperm(16)[: count * 4].view(count, 4) + 1
+        tables[1].zero_()[:count, 0] = torch.randperm(4)[:count] + 1
+        query_start_loc.fill_(num_real)[: count + 1] = torch.tensor(
+            [0, *query_lengths]
+        ).cumsum(0)
+        seq_lens.zero_()[:count] = torch.tensor(lengths)
+        for cache, builder, table in zip(
+            (indexer.cache, indexer.raw_cache), builders, tables
+        ):
+            context[cache.prefix] = builder.build(
+                0,
+                _common_metadata(
+                    block_table=table,
+                    slot_mapping=positions,
+                    query_start_loc=query_start_loc,
+                    seq_lens=seq_lens,
+                    num_tokens=8,
+                ),
+            )
+        return num_real
 
     def step():
         return indexer(x, positions=positions)[0]
 
-    captured = ([2, 2, 2, 2], [2, 2, 2, 2])
-    metadata(*captured)
-    stream = torch.cuda.Stream()
-    stream.wait_stream(torch.cuda.current_stream())
-    with torch.cuda.stream(stream):
-        for _ in range(3):
-            step()
-    torch.cuda.current_stream().wait_stream(stream)
-    metadata(*captured)
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph, stream=stream):
-        actual = step()
-    num_real = metadata([45, 22, 60], [1, 2, 4])
-    caches = (candidate_kv, raw_kv)
+    graph, actual = _capture(step, lambda: prepare([2, 2, 2, 2], [2, 2, 2, 2]))
+    num_real = prepare([45, 22, 60], [1, 2, 4])
     initial = [cache.clone() for cache in caches]
-    expected = step().clone()
+    expected = step()
     expected_caches = [cache.clone() for cache in caches]
     for cache, state in zip(caches, initial):
         cache.copy_(state)
     graph.replay()
     torch.testing.assert_close(actual, expected, atol=0, rtol=0)
-    for cache, state in zip(caches, expected_caches):
-        torch.testing.assert_close(cache[1:], state[1:], atol=0, rtol=0)
     assert (actual[:num_real] >= 0).any(-1).all()
     assert (actual[num_real:] == -1).all()
-    for cache, state in zip(caches, initial):
-        assert not torch.equal(cache[1:], state[1:])
+    for cache, before, after in zip(caches, initial, expected_caches):
+        torch.testing.assert_close(cache[1:], after[1:], atol=0, rtol=0)
+        assert not torch.equal(cache[1:], before[1:])
