@@ -249,7 +249,7 @@ class _DeltaPlan(NamedTuple):
     """How a generator rank reads one trainer rank's records.
 
     Fixed at connect: where this rank's header sits in the trainer's delta
-    buffer, and where the header and records land in this rank's receive buffer.
+    buffer, and where the header lands in this rank's header buffer.
     Varies every push: which pieces have records, and where each sits in the
     trainer's buffer and how long it is, since records are packed back to back.
     So each pull reads the header from its fixed spot, then the records it lists.
@@ -264,15 +264,112 @@ class _DeltaPlan(NamedTuple):
     """
     delta_buffer: Any
     header_receive_offset: int
-    """Where in the receive buffer this rank's header from this trainer rank goes."""
+    """Where in the header buffer this rank's header from this trainer rank goes."""
     header_nbytes: int
     header_source: Any
     """This rank's header in the trainer's delta buffer, after the headers of
     lower generator ranks: e.g. bytes 88-175 for generator rank 1 of 2 with
     88-byte headers."""
-    receive_offset: int
-    """Where in the receive buffer this trainer rank's records go."""
-    receive_capacity: int
+
+
+class _DeltaHeaderReader:
+    """A generator rank's header from each trainer rank, in its own buffer.
+
+    Args:
+        transport: The generator rank's transport, connected to every source.
+        reads: The rank's planned reads (``ModelStateDictTransport._read_plan``).
+        sources: Every trainer rank's ``register_trainer_source`` result.
+        rank: This rank within its generator.
+    """
+
+    def __init__(
+        self,
+        transport: Any,
+        reads: list[Read],
+        sources: list[DeltaTrainerSource],
+        *,
+        rank: int,
+    ) -> None:
+        self.plans = []
+        offset = 0
+        for i, source in enumerate(sources):
+            # This rank's pieces from trainer rank i, in staging order, so records
+            # adjacent in its delta buffer merge into one read.
+            source_reads = sorted(
+                (read for read in reads if read.source == i),
+                key=lambda read: read.byte_offset,
+            )
+            header_nbytes = source.delta_header_nbytes[rank]
+            self.plans.append(
+                _DeltaPlan(
+                    {read.byte_offset: read for read in source_reads},
+                    source.delta_remote_buffer,
+                    offset,
+                    header_nbytes,
+                    source.delta_remote_buffer.slice(
+                        sum(source.delta_header_nbytes[:rank]), header_nbytes
+                    ),
+                )
+            )
+            offset += header_nbytes
+        # The header buffer: this rank's header from each trainer rank, back to
+        # back. Header sizes are whole int64 words (``_DeltaHeader.nbytes``), so
+        # each header starts on a word boundary.
+        receive = pinned_buffer(offset)
+        self._receive = (receive, transport.register_memory(receive))
+        self.header_nbytes = sum(plan.header_nbytes for plan in self.plans)
+
+    def header_reads(self) -> list[tuple[Any, Any]]:
+        """The RDMA reads of this rank's header from each trainer rank into the
+        header buffer, as (destination, source)."""
+        memory = self._receive[1]
+        return [
+            (
+                memory.to_mutable_view(plan.header_receive_offset, plan.header_nbytes),
+                plan.header_source,
+            )
+            for plan in self.plans
+        ]
+
+    def decode_headers(self) -> list[_DeltaHeader]:
+        """This rank's header from each trainer rank, after ``header_reads``."""
+        receive_buffer = self._receive[0]
+        return [
+            _DeltaHeader.decode(
+                receive_buffer[
+                    plan.header_receive_offset : plan.header_receive_offset
+                    + plan.header_nbytes
+                ]
+            )
+            for plan in self.plans
+        ]
+
+    def changed(
+        self, headers: list[_DeltaHeader]
+    ) -> tuple[int, list[list[tuple[Read, DeltaRecord]]] | None]:
+        """The push of ``headers`` (from ``decode_headers``), and this rank's
+        changed pieces from each trainer rank with their records, in staging
+        order; None to read the push whole, as a header says."""
+        push = headers[0].push
+        # Every trainer rank writes each push's header before generators read.
+        pushes = [header.push for header in headers]
+        if any(p != push for p in pushes):
+            raise RuntimeError(
+                f"trainer ranks' headers are from different pushes: {pushes}"
+            )
+        changes = []
+        for plan, header in zip(self.plans, headers, strict=True):
+            # Select only this generator's changed pieces, in staging order.
+            directory = header.records
+            if directory is None:
+                return push, None
+            needed = [
+                (read, directory[byte_offset])
+                for byte_offset, read in plan.records.items()
+                if byte_offset in directory
+            ]
+            changes.append(needed)
+        return push, changes
 
 
 class _GeneratorDelta:
@@ -306,52 +403,31 @@ class _GeneratorDelta:
     ) -> None:
         self._record_codec = record_codec
         self._compression = compression
-        self._plans = []
+        self.header_reader = _DeltaHeaderReader(transport, reads, sources, rank=rank)
+        # Per trainer rank, where its records go in the receive buffer and how many
+        # bytes they can take.
+        self._receive_plans: list[tuple[int, int]] = []
         offset = 0
-        for i, source in enumerate(sources):
-            # This rank's pieces from trainer rank i, in staging order, so records
-            # adjacent in its delta buffer merge into one read.
-            source_reads = sorted(
-                (read for read in reads if read.source == i),
-                key=lambda read: read.byte_offset,
-            )
+        for plan in self.header_reader.plans:
             # The trainer's own bound for these records.
             capacity = record_codec.receive_capacity_nbytes(
                 (
                     (read.key, read.local_byte_offset, read.nbytes)
-                    for read in source_reads
+                    for read in plan.records.values()
                 )
             )
-            header_nbytes = source.delta_header_nbytes[rank]
-            # Start each header on a word boundary, since it's decoded as int64
-            # words: the records before it can end mid-word (e.g. 12 bytes).
-            offset = -(-offset // _HEADER_DTYPE.itemsize) * _HEADER_DTYPE.itemsize
-            self._plans.append(
-                _DeltaPlan(
-                    {read.byte_offset: read for read in source_reads},
-                    source.delta_remote_buffer,
-                    offset,
-                    header_nbytes,
-                    source.delta_remote_buffer.slice(
-                        sum(source.delta_header_nbytes[:rank]), header_nbytes
-                    ),
-                    offset + header_nbytes,
-                    capacity,
-                )
-            )
-            offset += header_nbytes + capacity
-        # The receive buffer: for each trainer rank, its header for this generator
-        # rank, then room for this rank's records from it (``capacity``, the most
-        # those records can take). E.g. 2 trainer ranks, 88-byte headers, record
-        # capacities C0 and C1:
-        #   [ T0 header: 0-87 | T0 records: 88 to 88+C0 |
-        #     T1 header: 88+C0 to 175+C0 | T1 records: 176+C0 to 176+C0+C1 ]
-        # with each header starting at a multiple of 8 bytes.
+            self._receive_plans.append((offset, capacity))
+            offset += capacity
+        # The receive buffer: for each trainer rank, room for this rank's records
+        # from it (``capacity``, the most those records can take). E.g. 2 trainer
+        # ranks, record capacities C0 and C1:
+        #   [ T0 records: 0 to C0 | T1 records: C0 to C0+C1 ]
         # (A trainer's delta buffer instead holds every generator rank's header,
-        # then all its records.)
-        receive = pinned_buffer(offset)
-        self._receive = (receive, transport.register_memory(receive))
-        self.header_nbytes = sum(plan.header_nbytes for plan in self._plans)
+        # then all its records.) A rank that reads no pieces has none.
+        self._receive = None
+        if offset:
+            receive = pinned_buffer(offset)
+            self._receive = (receive, transport.register_memory(receive))
         self._prefetched = prefetched
         # Capture the actor thread's device; executor threads must not use GPU 0
         # by default when allocating pinned memory.
@@ -383,31 +459,6 @@ class _GeneratorDelta:
         # before the first read.
         self.prefetched_push: int | None = None
 
-    def header_reads(self) -> list[tuple[Any, Any]]:
-        """The RDMA reads of this rank's header from each trainer rank into the
-        receive buffer, as (destination, source)."""
-        memory = self._receive[1]
-        return [
-            (
-                memory.to_mutable_view(plan.header_receive_offset, plan.header_nbytes),
-                plan.header_source,
-            )
-            for plan in self._plans
-        ]
-
-    def decode_headers(self) -> list[_DeltaHeader]:
-        """This rank's header from each trainer rank, after ``header_reads``."""
-        receive_buffer = self._receive[0]
-        return [
-            _DeltaHeader.decode(
-                receive_buffer[
-                    plan.header_receive_offset : plan.header_receive_offset
-                    + plan.header_nbytes
-                ]
-            )
-            for plan in self._plans
-        ]
-
     def plan_pull(
         self, headers: list[_DeltaHeader]
     ) -> tuple[list[tuple[Any, Any]], list[_RecordRead]] | None:
@@ -420,31 +471,28 @@ class _GeneratorDelta:
         push, or this rank's records from a trainer don't fit its receive capacity.
 
         E.g. from trainer rank 0, this rank reads pieces at staging bytes 0 and 16
-        (``plan.records``), and its records go at byte 88 of the receive buffer.
+        (``plan.records``), and its records go at byte 0 of the receive buffer.
         Trainer rank 0's header says both changed::
 
             header.records:  {0: DeltaRecord(offset=300, nbytes=18),
                               16: DeltaRecord(offset=318, nbytes=33)}
-            reads:           [(receive[88 : 139], delta buffer[300 : 351])]
+            reads:           [(receive[0 : 51], delta buffer[300 : 351])]
                              # adjacent in the delta buffer: one read
-            records:         [(Read for byte 0, receive[88 : 106]),
-                              (Read for byte 16, receive[106 : 139])]
+            records:         [(Read for byte 0, receive[0 : 18]),
+                              (Read for byte 16, receive[18 : 51])]
 
         One record is one piece's changes, and a piece is part of one key: e.g.
         ``wk`` split across trainer ranks 0 and 1 has a piece, and so a record, on
         each. Merged reads only save RDMA transfers: each record is still decoded
         and applied on its own, into ``read.key`` at ``read.local_byte_offset``.
         """
-        push = headers[0].push
-        # Every trainer rank writes each push's header before generators read.
-        pushes = [header.push for header in headers]
-        if any(p != push for p in pushes):
-            raise RuntimeError(
-                f"trainer ranks' headers are from different pushes: {pushes}"
-            )
-        if self.prefetched_push != push - 1:
+        push, changes = self.header_reader.changed(headers)
+        if changes is None or self.prefetched_push != push - 1:
             return None
+        if not any(changes):
+            return [], []
         # The receive buffer, and its registration the reads write into.
+        assert self._receive is not None
         receive_buffer = self._receive[0]
         receive_memory = self._receive[1]
         # Each RDMA read as (destination: bytes of this generator rank's receive
@@ -452,25 +500,17 @@ class _GeneratorDelta:
         reads = []
         # Per record, for decode: its piece's Read and its bytes in the receive buffer.
         records = []
-        for plan, header in zip(self._plans, headers, strict=True):
-            # Select only this generator's changed pieces, in staging order.
-            directory = header.records
-            if directory is None:
-                return None
-            needed = [
-                (read, directory[byte_offset])
-                for byte_offset, read in plan.records.items()
-                if byte_offset in directory
-            ]
+        for plan, (receive_offset, receive_capacity), needed in zip(
+            self.header_reader.plans, self._receive_plans, changes, strict=True
+        ):
             # This rank's records from this trainer rank do not fit its share of
             # the receive buffer (its changes are concentrated in this rank's
             # pieces): read the push whole.
             if (
                 sum(delta_record.nbytes for _, delta_record in needed)
-                > plan.receive_capacity
+                > receive_capacity
             ):
                 return None
-            receive_offset = plan.receive_offset
             # [delta buffer offset, receive buffer offset, bytes] of each run of
             # adjacent records: one RDMA read.
             runs: list[list[int]] = []
@@ -737,8 +777,10 @@ class ModelStateDictDeltaTransport(ModelStateDictTransport):
         # The controller orders live pulls. A new generator still needs a full
         # snapshot before it can apply a delta, even if the trainer already has one.
         delta.check_ready_to_read()
-        await self._read_buffers(delta.header_reads(), nbytes=delta.header_nbytes)
-        headers = delta.decode_headers()
+        await self._read_buffers(
+            delta.header_reader.header_reads(), nbytes=delta.header_reader.header_nbytes
+        )
+        headers = delta.header_reader.decode_headers()
         planned = delta.plan_pull(headers)
         if planned is None:
             # Whole reads overwrite the prefetch buffers: finish writing the last
