@@ -21,7 +21,7 @@ pytest.importorskip(
 from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.models.qwen3_8_flash_next import build_model_config
 from torchtitan.models.qwen3_8_flash_next.attention import QSAIndexMetadata
-from torchtitan.rl.generator.vllm.attention import qsa
+from torchtitan.rl.generator.vllm.attention import paged_cache, qsa
 from torchtitan.rl.generator.vllm.attention.qsa import VLLMQSAIndexer
 
 pytestmark = pytest.mark.skipif(
@@ -42,14 +42,17 @@ def make_cache(monkeypatch):
         parallel_config=SimpleNamespace(decode_context_parallel_size=1),
         compilation_config=SimpleNamespace(static_forward_context={}),
     )
-    monkeypatch.setattr(qsa, "get_current_vllm_config", lambda: config)
+    for module in (paged_cache, qsa):
+        monkeypatch.setattr(module, "get_current_vllm_config", lambda: config)
     metadata = {}
     monkeypatch.setattr(
-        qsa, "get_forward_context", lambda: SimpleNamespace(attn_metadata=metadata)
+        paged_cache,
+        "get_forward_context",
+        lambda: SimpleNamespace(attn_metadata=metadata),
     )
 
     def build(prefix, head_dim, num_kv_heads=1, num_pages=8):
-        cache = qsa.PagedCache(
+        cache = qsa.QSAPagedCache(
             prefix=prefix, head_dim=head_dim, num_kv_heads=num_kv_heads
         )
         cache.bind_kv_cache(
@@ -192,7 +195,7 @@ def test_indexer_completed_blocks_across_prefill_and_decode(make_cache):
             :, :, :4
         ]
     )
-    context = qsa.get_forward_context().attn_metadata
+    context = paged_cache.get_forward_context().attn_metadata
     candidate_builder = _metadata_builder(indexer.cache)
     raw_builder = _metadata_builder(indexer.raw_cache)
     raw_keys = []
@@ -368,7 +371,7 @@ def test_indexer_graph_refreshes_request_layout(make_cache):
     indexer.cache.bind_kv_cache(caches[0])
     indexer.raw_cache.bind_kv_cache(caches[1])
     builders = [_metadata_builder(indexer.cache), _metadata_builder(indexer.raw_cache)]
-    context = qsa.get_forward_context().attn_metadata
+    context = paged_cache.get_forward_context().attn_metadata
     x = torch.empty(8, config.index_qk_proj.in_features, device="cuda").bfloat16()
     positions = torch.zeros(8, device="cuda", dtype=torch.int64)
     tables = [torch.zeros(4, n, device="cuda", dtype=torch.int32) for n in (4, 1)]

@@ -6,7 +6,8 @@
 
 """Attention Gym's paged linear attention (GDN/KDA) for the native vLLM runner.
 
-One attention backend and metadata builder serve both linear-attention families.
+One attention backend and metadata builder serve both linear-attention families, and
+Inkling 2's per-request short-convolution state.
 ``configure_hybrid_state`` attaches vLLM's model-level recurrent-state interface;
 each family supplies its state shapes, dtypes and copy functions.
 """
@@ -141,13 +142,14 @@ class TorchTitanLinearAttentionMetadataBuilder(
             and compilation.cudagraph_num_of_warmups < 1
         ):
             raise ValueError(
-                "Linear attention (GDN/KDA) FULL capture requires at least one kernel warmup"
+                "Linear attention and short-convolution state FULL capture requires "
+                "at least one kernel warmup"
             )
 
         if vllm_config.cache_config.use_replayssm:
             raise ValueError(
-                "Linear attention (GDN/KDA) does not implement vLLM's ReplaySSM decode "
-                "kernels; leave use_replayssm off"
+                "Linear attention and short-convolution state do not implement vLLM's "
+                "ReplaySSM decode kernels; leave use_replayssm off"
             )
 
         self.num_reqs_capacity = vllm_config.scheduler_config.max_num_seqs
@@ -187,7 +189,8 @@ class TorchTitanLinearAttentionMetadataBuilder(
         capacity = min(self.num_reqs_capacity, m.num_actual_tokens)
         if not 0 <= m.num_reqs <= capacity:
             raise ValueError(
-                "Linear attention (GDN/KDA) request count exceeds the batch's metadata capacity"
+                "Linear attention and short-convolution state request count exceeds "
+                "the batch's metadata capacity"
             )
         if self.vllm_config.cache_config.enable_prefix_caching:
             max_state_seq_len = (
@@ -195,8 +198,9 @@ class TorchTitanLinearAttentionMetadataBuilder(
             )
             if m.max_seq_len > max_state_seq_len:
                 raise ValueError(
-                    "Linear attention (GDN/KDA) sequence length exceeds the state "
-                    f"block-table capacity; got {m.max_seq_len} and "
+                    "Linear attention and short-convolution state sequence length "
+                    "exceeds the state block-table capacity; got "
+                    f"{m.max_seq_len} and "
                     f"{max_state_seq_len}. A request is at most max_model_len long, "
                     "and vLLM splits a capture's tokens evenly over its requests."
                 )

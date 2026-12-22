@@ -10,9 +10,9 @@ On NVIDIA GPUs, the fixed-filter short convolutions (after attention and the MLP
 and on sliding-window keys and values) run Attention Gym's packed `causal_conv1d`,
 which saves a `[T, D]` activation for backward instead of `[T, D, K]` windows.
 Block Attention Residuals mix snapshots from six-layer blocks. Mini visits its
-middle 12 layers three times, sharing their weights across passes. Attention runs
-on FlexAttention: the relative bias is gathered inside the kernel, and the kernel's
-log-sum-exp sets the weight of the per-query sink.
+middle 12 layers three times, sharing their weights across passes. Training
+attention runs on FlexAttention: the relative bias is gathered inside the kernel,
+and the kernel's log-sum-exp sets the weight of the per-query sink.
 
 | Flavor | Text parameters | Stored layers | Hidden size | Routed experts (selected per token) |
 | --- | ---: | ---: | ---: | ---: |
@@ -57,6 +57,33 @@ The training recipe lists the attention core, `attention.inner_attention`, in
 `recompute_regions`, so backward reruns FlexAttention and the sink scaling
 rather than retaining what they save for backward (e.g. the attention output
 and log-sum-exp) in every layer.
+
+## RL Generation
+
+The TitanRL generator (`torchtitan/rl/generator/vllm/model/inkling2.py`) keeps
+each layer visit's state in vLLM's cache (Mini's recurrent core has one visit per
+pass):
+
+| State | Per request | Kernel |
+| --- | --- | --- |
+| Paged K/V (sliding or full) | one cache per visit | FA4, relative bias gathered in a CuTe `score_mod`, sink applied from the LSE |
+| Short-convolution inputs (K, V, attention and MoE outputs), FP32 | last 3 rows per visit | Attention Gym's paged `causal_conv1d` for fixed filters; PyTorch gathers for global layers' dynamic K/V taps |
+
+```
+step tokens  [ t0 t1 t2 ]        state slot (per visit): [ t-3 t-2 t-1 ]
+window(t1) = [ t-2 t-1 t0 t1 ]   new state:              [ t0 t1 t2 ]
+```
+
+Generation needs FA4 (`scripts/install_rl_env.sh --flash-attn 4`) on an SM100
+GPU, and runs FULL CUDA graphs (decode and mixed prefill/decode steps) with
+`enable_prefix_caching=False`, without TP or batch-invariant mode; generator DP
+and EP work. On the debug Mini model, trainer and generator logprobs agree to
+about 1e-2 (FA4 vs FlexAttention rounding), and generator decode matches its own
+prefill bitwise (`TestInkling2TrainerGeneratorAgreement` in
+`tests/rl/unit_tests/gpu/test_bitwise_parity.py`).
+`rl_grpo_inkling2_mini_debug` in
+[torchtitan_recipes/tests/rl/alphabet_sort.py](../../../torchtitan_recipes/tests/rl/alphabet_sort.py)
+runs the loop on two GPUs.
 
 ## Fine-tuning from HF weights
 

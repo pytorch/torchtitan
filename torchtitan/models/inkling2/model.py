@@ -17,10 +17,7 @@ from torchtitan.distributed.local_compile import local_compile, LocalCompileConf
 from torchtitan.distributed.parallelism_context import ParallelismContext
 from torchtitan.models.base.model import FlopsEstimator
 from torchtitan.models.base.module import Module, ModuleDict
-from torchtitan.models.common.attention import (
-    AttentionMetadataMap,
-    FlexAttentionMetadata,
-)
+from torchtitan.models.common.attention import AttentionMetadataMap
 from torchtitan.models.common.attn_gym import causal_conv1d, require_attn_gym
 from torchtitan.models.common.decoder import Decoder, TransformerBlock
 from torchtitan.models.common.flops import active_parameter_flops_per_token
@@ -29,8 +26,8 @@ from torchtitan.models.common.moe import MoE, register_moe_load_balancing_hook
 from torchtitan.models.common.nn_modules import RMSNorm
 from .attention import (
     Inkling2Attention,
+    Inkling2ShortConvolution,
     short_conv_offsets,
-    short_convolution,
     uses_attn_gym_short_conv,
 )
 from .state_dict_adapter import Inkling2StateDictAdapter
@@ -148,6 +145,8 @@ class Inkling2Block(TransformerBlock):
         attention_norm: Inkling2RMSNorm.Config  # pyrefly: ignore[bad-override]
         ffn_norm: Inkling2RMSNorm.Config  # pyrefly: ignore[bad-override]
         feed_forward: MoE.Config  # pyrefly: ignore[bad-override]
+        attention_short_conv: Inkling2ShortConvolution.Config
+        ffn_short_conv: Inkling2ShortConvolution.Config
         layer_idx: int
         block_size: int
         conv_kernel_size: int
@@ -163,6 +162,8 @@ class Inkling2Block(TransformerBlock):
         self.attention_norm = config.attention_norm.build()
         self.ffn_norm = config.ffn_norm.build()
         self.feed_forward = config.feed_forward.build()
+        self.attention_short_conv = config.attention_short_conv.build()
+        self.ffn_short_conv = config.ffn_short_conv.build()
         self.message_gates = (
             ModuleDict(
                 {
@@ -195,8 +196,9 @@ class Inkling2Block(TransformerBlock):
         x_TD: torch.Tensor,
         *blocks: torch.Tensor,
         positions_T: torch.Tensor,
-        cu_seqlens: torch.Tensor,
-        attention_metadata: AttentionMetadataMap,
+        cu_seqlens: torch.Tensor | None,
+        attention_metadata: AttentionMetadataMap | None,
+        loop_pass: int,
         messages_TQD: torch.Tensor | None = None,
         padding_mask: torch.Tensor | None = None,
         aux_loss_denominator: torch.Tensor | None = None,
@@ -205,7 +207,8 @@ class Inkling2Block(TransformerBlock):
 
         Snapshots pass in and out as flat tensors: torch_remat rejects nested
         outputs, and only positional tensors reach saved-tensor hooks such as
-        block-input offload.
+        block-input offload. ``loop_pass`` counts this layer's earlier visits in
+        the same forward (always 0 outside Mini's recurrent core).
         """
         q_TD = k_TD = v_TD = x_TD
         if self.attn_query is not None:
@@ -235,8 +238,12 @@ class Inkling2Block(TransformerBlock):
             v_TD = self.attention_norm(v_TD).to(x_TD.dtype)
         else:
             k_TD = v_TD = q_TD
-        attention_mask = attention_metadata[type(self.attention.inner_attention)]
-        assert isinstance(attention_mask, FlexAttentionMetadata)
+        attention_mask = (
+            None
+            if attention_metadata is None
+            else attention_metadata[type(self.attention.inner_attention)]
+        )
+        conv_kwargs = {"cu_seqlens": cu_seqlens, "loop_pass": loop_pass}
         attn_TD = self.attention(
             q_TD,
             k_TD,
@@ -244,9 +251,10 @@ class Inkling2Block(TransformerBlock):
             positions_T,
             attention_mask,
             conv_cu_seqlens=cu_seqlens,
+            loop_pass=loop_pass,
         )
-        partial_TD = short_convolution(
-            attn_TD, self.attention_conv, positions_T, cu_seqlens=cu_seqlens
+        partial_TD = self.attention_short_conv(
+            attn_TD, self.attention_conv, positions_T, **conv_kwargs
         ).float()
         if self.is_boundary:
             # Reusing the FP32 snapshot also accumulates its mix gradients in FP32.
@@ -267,9 +275,7 @@ class Inkling2Block(TransformerBlock):
             padding_mask_T=padding_mask,
             aux_loss_denominator=aux_loss_denominator,
         )
-        mlp_TD = short_convolution(
-            mlp_TD, self.ffn_conv, positions_T, cu_seqlens=cu_seqlens
-        )
+        mlp_TD = self.ffn_short_conv(mlp_TD, self.ffn_conv, positions_T, **conv_kwargs)
         return (partial_TD + mlp_TD.float()).to(x_TD.dtype), *blocks
 
 
@@ -323,10 +329,10 @@ class Inkling2(Decoder):
         self,
         h_TD: torch.Tensor,
         positions_T: torch.Tensor,
-        cu_seqlens: torch.Tensor,
+        cu_seqlens: torch.Tensor | None,
         padding_mask: torch.Tensor | None,
         denominator: torch.Tensor | None,
-        attention_metadata: AttentionMetadataMap,
+        attention_metadata: AttentionMetadataMap | None,
     ) -> tuple[torch.Tensor, list[torch.Tensor]]:
         blocks: list[torch.Tensor] = []
         for layer in self.layers.values():
@@ -336,6 +342,7 @@ class Inkling2(Decoder):
                 positions_T=positions_T,
                 cu_seqlens=cu_seqlens,
                 attention_metadata=attention_metadata,
+                loop_pass=0,
                 padding_mask=padding_mask,
                 aux_loss_denominator=denominator,
             )
@@ -354,11 +361,14 @@ class Inkling2(Decoder):
             raise ValueError(
                 "Inkling 2 requires positions within each packed document."
             )
-        if attention_metadata is None:
-            raise ValueError("Inkling 2 requires packed-document attention metadata.")
-        # Shared by every layer visit.
-        cu_seqlens = short_conv_offsets(
-            positions, padding_mask, self.config.max_context_length
+        # Shared by every layer visit. The RL generator passes no attention metadata:
+        # its convolutions read their request boundaries from vLLM.
+        cu_seqlens = (
+            None
+            if attention_metadata is None
+            else short_conv_offsets(
+                positions, padding_mask, self.config.max_context_length
+            )
         )
         h_TD = self.embed_norm(h)
         h_TD, blocks = self._run_layers(
@@ -480,10 +490,10 @@ class Inkling2Mini(Inkling2):
         self,
         h_TD: torch.Tensor,
         positions_T: torch.Tensor,
-        cu_seqlens: torch.Tensor,
+        cu_seqlens: torch.Tensor | None,
         padding_mask: torch.Tensor | None,
         denominator: torch.Tensor | None,
-        attention_metadata: AttentionMetadataMap,
+        attention_metadata: AttentionMetadataMap | None,
     ) -> tuple[torch.Tensor, list[torch.Tensor]]:
         loop = self.loop
         kwargs = {
@@ -495,7 +505,7 @@ class Inkling2Mini(Inkling2):
         blocks: list[torch.Tensor] = []
         for i in range(loop.start):
             h_TD, *blocks = self.layers[str(i)](
-                h_TD, *blocks, positions_T=positions_T, **kwargs
+                h_TD, *blocks, positions_T=positions_T, loop_pass=0, **kwargs
             )
         prelude_TD, prelude_blocks = h_TD, blocks
         for loop_pass in range(loop.passes):
@@ -519,11 +529,12 @@ class Inkling2Mini(Inkling2):
                     h_TD,
                     *blocks,
                     positions_T=positions_T,
+                    loop_pass=loop_pass,
                     messages_TQD=messages_TQD,
                     **kwargs,
                 )
         for i in range(loop.end, len(self.layers)):
             h_TD, *blocks = self.layers[str(i)](
-                h_TD, *blocks, positions_T=positions_T, **kwargs
+                h_TD, *blocks, positions_T=positions_T, loop_pass=0, **kwargs
             )
         return h_TD, blocks

@@ -22,6 +22,7 @@ from torchtitan.config import PrecisionConfig
 from torchtitan.models.common.attention.gdn import GDN
 from torchtitan.models.common.attention.kda import KDA
 from torchtitan.models.common.attention.linear_attention import LinearAttention
+from torchtitan.models.common.config_utils import decoder_vocab_size
 from torchtitan.models.common.decoder import Decoder
 from torchtitan.models.common.dist_moe import DistMoeRuntime
 from torchtitan.rl.generator.engine import ModelStateDictLoadMode
@@ -72,7 +73,7 @@ def _model_config_to_hf_config_dict(cfg: Decoder.Config) -> dict[str, Any]:
     return {
         "architectures": [TORCHTITAN_ARCHITECTURE],
         "model_type": "torchtitan",
-        "vocab_size": cfg.vocab_size,
+        "vocab_size": decoder_vocab_size(cfg),
         "hidden_size": cfg.dim,
         "num_attention_heads": n_heads,
         "num_key_value_heads": n_kv_heads,

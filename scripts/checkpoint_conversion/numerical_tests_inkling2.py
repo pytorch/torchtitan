@@ -288,9 +288,13 @@ def _check_packed_attention_parity(*, full: bool) -> dict[str, float | str]:
         "_compiled_projected_flex_attention",
         attention._projected_flex_attention,
     ):
-        flex_output = native(*inputs, positions, metadata, conv_cu_seqlens=cu_seqlens)
+        flex_output = native(
+            *inputs, positions, metadata, conv_cu_seqlens=cu_seqlens, loop_pass=0
+        )
     with use_eager_reference_attention():
-        y = native(*inputs, positions, metadata, conv_cu_seqlens=cu_seqlens)
+        y = native(
+            *inputs, positions, metadata, conv_cu_seqlens=cu_seqlens, loop_pass=0
+        )
     expected = []
     for q, k, v in zip(*(t.split(lengths) for t in ref_inputs), strict=True):
         pos = torch.arange(len(q))

@@ -83,9 +83,10 @@ def _make_fused_linear_init(gate_init: Callable, up_init: Callable) -> Callable:
 
 
 def decoder_vocab_size(model_config: Module.Config) -> int:
-    """Assert Decoder.Config type so lint is not annoyed."""
+    """The vocabulary the lm_head scores, which can be smaller than the embedding
+    table (Inkling 2)."""
     assert isinstance(model_config, Decoder.Config)
-    return model_config.vocab_size
+    return model_config.lm_head.out_features
 
 
 def get_attention_config(

@@ -114,6 +114,7 @@ from torchtitan.config import (
     PrecisionConfig,
 )
 from torchtitan.config.format import format_config
+from torchtitan.models.common.config_utils import decoder_vocab_size
 from torchtitan.models.common.multimodal import MultimodalModel
 from torchtitan.observability import structured_logger as sl
 from torchtitan.rl.actors.system import ActorSystem, TrainerHandle
@@ -569,7 +570,7 @@ class Controller(Configurable):
                     )
 
             top_k = self.generator.sampling.top_k
-            vocab_size = self.generator.model.vocab_size
+            vocab_size = decoder_vocab_size(self.generator.model)
             if top_k is not None and top_k >= vocab_size:
                 raise ValueError(
                     f"generator.sampling.top_k ({top_k}) must be below the vocabulary size "
