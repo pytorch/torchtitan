@@ -84,7 +84,7 @@ def _piece_words(read: Read, shard: TensorShard) -> PieceWords:
 
 
 def _warm_up(record_codec: DeltaRecordCodec) -> None:
-    """Warm the codec up on this generator rank's accelerator, if any."""
+    """Warm the codec up on this rank's accelerator, if any."""
     if torch.accelerator.is_available():
         accelerator = torch.accelerator.current_accelerator()
         assert accelerator is not None
@@ -973,6 +973,7 @@ class ModelStateDictDeltaTransport(ModelStateDictTransport):
             pieces,
             allocate=pinned_buffer,
         )
+        _warm_up(self._record_codec)
         self._trainer_delta = _TrainerDelta(
             self._transport,
             self._record_codec,

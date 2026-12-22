@@ -53,27 +53,54 @@ def _diff_tensor(
     original: torch.Tensor,
     new: torch.Tensor,
     *,
+    boundaries: torch.Tensor,
     count_out: torch.Tensor,
-    positions_out: torch.Tensor,
+    gaps_out: torch.Tensor,
     xors_out: torch.Tensor,
+    boundaries_out: torch.Tensor,
 ) -> None:
     """Find changed words in two int16 vectors without synchronizing the host.
 
     If ``count_out`` fits in the output buffers, it gives the number of valid
-    positions and XORs. Otherwise it is one more than the buffer capacity.
+    gaps and XORs. Otherwise it is one more than the buffer capacity. Each gap
+    counts the unchanged words since the previous change; the first counts from
+    word 0. For each word of the ascending ``boundaries`` (int64), the three rows
+    of ``boundaries_out`` give the number of changes before it, the first changed
+    word at or after it, and the last changed word before it.
+
+    E.g. words 2, 3 and 7 changed, and boundaries [0, 3]: gaps [2, 0, 3] and
+    ``boundaries_out`` [[0, 1], [2, 3], [-, 2]] (the first entry's last changed
+    word is unused).
     """
     # TODO: Use a device-side branch (e.g. in a fused kernel) to report overflow
     # and skip XORs and sparse output copies without a host sync.
 
-    # Request one more index than the output can hold. If the extra slot is
-    # not -1, at least one changed word won't fit.
+    # Request one more index than the output can hold. If the extra slot is not
+    # the fill value (one past the last word), at least one changed word won't
+    # fit. The fill keeps positions ascending for searchsorted.
+    num_words = new.numel()
     positions = torch.nonzero_static(
-        new != original, size=positions_out.numel() + 1, fill_value=-1
+        new != original, size=gaps_out.numel() + 1, fill_value=num_words
     ).view(-1)
-    count_out.copy_((positions >= 0).sum(dtype=torch.int32))
-    positions = positions[:-1].clamp_min_(0)
+    count_out.copy_((positions < num_words).sum(dtype=torch.int32))
+    index = torch.searchsorted(positions[:-1], boundaries)
+    boundaries_out.copy_(
+        torch.stack(
+            [
+                index,
+                positions.index_select(0, index),
+                positions.index_select(0, (index - 1).clamp_min_(0)),
+            ]
+        ),
+        non_blocking=True,
+    )
+    positions = positions[:-1]
     # Cast on-device to avoid a pageable temporary in a casting D2H copy.
-    positions_out.copy_(positions.int(), non_blocking=True)
+    gaps_out.copy_(
+        torch.diff(positions, prepend=positions.new_full((1,), -1)).sub_(1).int(),
+        non_blocking=True,
+    )
+    positions = positions.clamp_max_(num_words - 1)
     xors_out.copy_(
         new.index_select(0, positions).bitwise_xor_(
             original.index_select(0, positions)
@@ -82,27 +109,28 @@ def _diff_tensor(
     )
 
 
-def _encode_record(positions: list[np.ndarray], xors: list[np.ndarray]) -> np.ndarray:
-    """Pack one changed piece's sorted word positions and matching XORs.
+def _encode_record(gaps: list[np.ndarray], xors: list[np.ndarray]) -> np.ndarray:
+    """Pack one changed piece's gaps and matching XORs, each given in fragments.
 
-    For example, positions [2, 3, 7] and XORs [1, 4, 8] produce gaps
-    [2, 0, 3]. The record stores the gap width (2 bytes per gap here),
-    then the gaps, then the XORs.
+    A gap counts the unchanged words before a change, from the piece's beginning:
+    for example, changed words [2, 3, 7] with XORs [1, 4, 8] have gaps [2, 0, 3].
+    The record stores the gap width (2 bytes per gap here), then the gaps, then
+    the XORs.
     """
-    # Count the unchanged words before each change, starting at the piece's
-    # beginning, fragment by fragment (as np.diff of their concatenation).
-    gaps = np.empty(sum(p.size for p in positions), dtype=np.int64)
-    start, previous = 0, -1
-    for p in positions:
-        gaps[start] = p[0] - previous
-        np.subtract(p[1:], p[:-1], out=gaps[start + 1 : start + p.size])
-        start, previous = start + p.size, p[-1]
-    gaps -= 1
-    gaps = gaps.astype(np.uint16 if gaps.max() < 1 << 16 else np.uint32)
-    gap_width = np.array([gaps.itemsize], dtype=np.uint8)
-    return np.concatenate(
-        [gap_width, gaps.view(np.uint8), *(x.view(np.uint8) for x in xors)]
+    num_changes = sum(fragment.size for fragment in gaps)
+    gap_dtype = (
+        np.uint16
+        if max(int(fragment.max()) for fragment in gaps) < 1 << 16
+        else np.uint32
     )
+    gap_itemsize = np.dtype(gap_dtype).itemsize
+    record = np.empty(1 + num_changes * (gap_itemsize + _WORD_NBYTES), dtype=np.uint8)
+    record[0] = gap_itemsize
+    split = 1 + num_changes * gap_itemsize
+    # The views may be unaligned (e.g. 2-byte gaps from byte 1): numpy copies them.
+    np.concatenate(gaps, out=record[1:split].view(gap_dtype), casting="unsafe")
+    np.concatenate(xors, out=record[split:].view(np.int16))
+    return record
 
 
 def _decode_record(record: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -122,16 +150,20 @@ def _decode_record(record: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
 class _Window(NamedTuple):
     """A ``[start, end)`` byte range in the trainer's staging buffer.
 
-    ``pieces`` lists every staged piece that overlaps the range. The host
-    buffers hold window-relative int32 word positions and their int16 XORs,
-    up to this window's change capacity.
+    ``pieces`` lists every staged piece that overlaps the range, and
+    ``boundaries`` the window-relative words where those pieces start and end
+    within it, ascending, with the column of each in ``boundary_changes``. The
+    host buffers hold the int32 gaps and int16 XORs of the window's changes, up
+    to its change capacity, and ``_diff_tensor``'s three rows per boundary.
     """
 
     start: int
     end: int
     pieces: list[StagingCopy]
-    positions: torch.Tensor
+    boundaries: dict[int, int]
+    gaps: torch.Tensor
     xors: torch.Tensor
+    boundary_changes: torch.Tensor
 
 
 class _WindowDiff:
@@ -172,20 +204,40 @@ class _WindowDiff:
             for index in self._windows_of(piece):
                 window_pieces[index].append(piece)
 
-        # Give each window room to store the positions and XORs of up to
+        # Give each window room to store the gaps and XORs of up to
         # 1 / capacity_divisor of its words, rounded up.
         self._windows = []
         for (start, end), members in zip(bounds, window_pieces, strict=True):
             capacity = _capacity(end - start, capacity_divisor)
+            boundaries = sorted(
+                {
+                    (min(max(byte, start), end) - start) // _WORD_NBYTES
+                    for piece in members
+                    for byte in (
+                        piece.byte_offset,
+                        piece.byte_offset + piece.view.nbytes,
+                    )
+                }
+            )
             self._windows.append(
                 _Window(
                     start,
                     end,
                     members,
+                    {word: column for column, word in enumerate(boundaries)},
                     allocate(capacity, dtype=torch.int32),
                     allocate(capacity, dtype=torch.int16),
+                    allocate(3 * max(len(boundaries), 1), dtype=torch.long).view(3, -1),
                 )
             )
+        # Every window's boundaries, back to back, to copy to the device in one
+        # copy on the first ``stage``; then each window's slice there.
+        boundaries = [word for window in self._windows for word in window.boundaries]
+        self._host_boundaries = allocate(max(len(boundaries), 1), dtype=torch.long)
+        self._host_boundaries[: len(boundaries)] = torch.tensor(
+            boundaries, dtype=torch.long
+        )
+        self._device_boundaries: list[torch.Tensor] | None = None
 
         # CPU buffer with one changed-word count per window for the current push.
         self._counts = allocate(max(len(bounds), 1), dtype=torch.int32)
@@ -194,7 +246,7 @@ class _WindowDiff:
         self._copy_streams: tuple[torch.Stream, torch.Stream] | None = None
         # Total byte budget for sending this rank's delta records.
         self.capacity_nbytes = _deltas_nbytes(
-            sum(window.positions.numel() for window in self._windows)
+            sum(window.gaps.numel() for window in self._windows)
         )
 
     @staticmethod
@@ -235,6 +287,10 @@ class _WindowDiff:
             self._copy_streams = (torch.Stream(device), torch.Stream(device))
         compute = torch.accelerator.current_stream(device) if pipelined else None
         upload, download = self._copy_streams if pipelined else (None, None)
+        if self._device_boundaries is None:
+            sizes = [len(window.boundaries) for window in self._windows]
+            device_boundaries = self._host_boundaries.to(device, non_blocking=True)
+            self._device_boundaries = list(device_boundaries[: sum(sizes)].split(sizes))
 
         def wait(stream: torch.Stream | None, event: torch.Event | None) -> None:
             if stream is not None and event is not None:
@@ -292,9 +348,11 @@ class _WindowDiff:
             _diff_tensor(
                 original.view(torch.int16),
                 new.view(torch.int16),
+                boundaries=self._device_boundaries[index],
                 count_out=counts[index],
-                positions_out=window.positions,
+                gaps_out=window.gaps,
                 xors_out=window.xors,
+                boundaries_out=window.boundary_changes,
             )
             diffed[buffer] = record(compute)
             wait(download, diffed[buffer])
@@ -315,49 +373,48 @@ class _WindowDiff:
         """Return the count per window, or None if any window exceeds capacity."""
         counts = self._counts[: len(self._windows)].tolist()
         if any(
-            count > window.positions.numel()
+            count > window.gaps.numel()
             for count, window in zip(counts, self._windows, strict=True)
         ):
             return None
         return counts
 
     def changes_for_piece(
-        self, piece: StagingCopy, counts: list[int]
+        self, piece: StagingCopy
     ) -> tuple[list[np.ndarray], list[np.ndarray]] | None:
-        """Return this piece's changed positions and XORs, or None if unchanged."""
-        positions: list[np.ndarray] = []
+        """Return this piece's gaps and XORs, one fragment per window it has
+        changes in, or None if unchanged.
+
+        Rewrites each fragment's first gap in place (it counted from the previous
+        change in its window, or from word 0) to count from the piece's previous
+        change, or from its beginning.
+        """
+        gaps: list[np.ndarray] = []
         xors: list[np.ndarray] = []
-        # Gather this piece's changed positions and XORs from every window it overlaps.
+        # The piece-relative word of the piece's last change so far.
+        previous = -1
         for index in self._windows_of(piece):
             window = self._windows[index]
-            # Keep only real changes; unused slots were filled with zeros
-            window_positions = window.positions[: counts[index]].numpy()
-            # Find the start and exclusive end in the change list. For example,
-            # if only 7 belongs to this piece in [2, 7, 12], take [1:2].
-            first_change, end_change = np.searchsorted(
-                window_positions,
-                [
-                    (max(piece.byte_offset, window.start) - window.start)
-                    // _WORD_NBYTES,
-                    (
-                        min(piece.byte_offset + piece.view.nbytes, window.end)
-                        - window.start
-                    )
-                    // _WORD_NBYTES,
-                ],
-            )
-            # If the slice is nonempty, save its XORs and positions
-            if first_change != end_change:
-                positions.append(
-                    np.add(
-                        window_positions[first_change:end_change],
-                        (window.start - piece.byte_offset) // _WORD_NBYTES,
-                        dtype=np.int64,
-                    )
-                )
-                xors.append(window.xors[first_change:end_change].numpy())
+            # Where this piece starts and ends in this window, in window words.
+            lo = (max(piece.byte_offset, window.start) - window.start) // _WORD_NBYTES
+            hi = (
+                min(piece.byte_offset + piece.view.nbytes, window.end) - window.start
+            ) // _WORD_NBYTES
+            rows = window.boundary_changes.numpy()
+            first_change, first_word, _ = rows[:, window.boundaries[lo]]
+            end_change, _, last_word = rows[:, window.boundaries[hi]]
+            if first_change == end_change:
+                continue
+            # The window's word 0 in piece-relative words (negative if the piece
+            # starts in this window).
+            window_word = (window.start - piece.byte_offset) // _WORD_NBYTES
+            fragment = window.gaps[first_change:end_change].numpy().view(np.uint32)
+            fragment[0] = first_word + window_word - previous - 1
+            previous = last_word + window_word
+            gaps.append(fragment)
+            xors.append(window.xors[first_change:end_change].numpy())
 
-        return (positions, xors) if positions else None
+        return (gaps, xors) if gaps else None
 
 
 class PieceWords(NamedTuple):
@@ -788,8 +845,9 @@ class DeltaRecordCodec(Configurable, ABC):
         """Budget receive bytes for (key, byte offset within key, byte size) entries."""
 
     def warm_up(self, device: torch.device) -> None:
-        """Prepare a generator to apply batches on ``device`` (e.g. compile its
-        kernels), so the first load does not pay for it. Does nothing by default."""
+        """Prepare ``device`` for this side's work (e.g. load or compile its
+        kernels), so the first push or load does not pay for it. Does nothing by
+        default."""
 
     @abstractmethod
     def decode(
@@ -933,8 +991,25 @@ class SparseXorRecordCodec(DeltaRecordCodec):
         return self._window_diff.capacity_nbytes
 
     def warm_up(self, device: torch.device) -> None:
-        """Compile the CUDA decode and apply kernels (``_sparse_xor_triton``)."""
-        if device.type == "cuda":
+        """On a trainer (after ``register_trainer``), run the diff once on
+        ``device``: loading its kernels took over 4 s of the first push on GB300.
+        On a generator, compile the CUDA decode and apply kernels
+        (``_sparse_xor_triton``)."""
+        if device.type == "cpu":
+            return
+        if self._window_diff is not None:
+            words = torch.zeros(2, dtype=torch.int16, device=device)
+            _diff_tensor(
+                words,
+                words + 1,
+                boundaries=torch.zeros(1, dtype=torch.long, device=device),
+                count_out=torch.empty((), dtype=torch.int32, device=device),
+                gaps_out=torch.empty(1, dtype=torch.int32, pin_memory=True),
+                xors_out=torch.empty(1, dtype=torch.int16, pin_memory=True),
+                boundaries_out=torch.empty(3, 1, dtype=torch.long, pin_memory=True),
+            )
+            torch.accelerator.synchronize(device)
+        elif device.type == "cuda":
             from torchtitan.rl.transport import _sparse_xor_triton
 
             _sparse_xor_triton.warm_up(device)
@@ -973,12 +1048,11 @@ class SparseXorRecordCodec(DeltaRecordCodec):
         # The counts and sparse outputs must reach CPU before workers read them.
         if stream is not None:
             stream.synchronize()
-        counts = window_diff.change_counts()
-        if counts is None:
+        if window_diff.change_counts() is None:
             return None
 
         def encode_piece(piece: StagingCopy) -> tuple[int, torch.Tensor, int] | None:
-            changes = window_diff.changes_for_piece(piece, counts)
+            changes = window_diff.changes_for_piece(piece)
             if changes is None:
                 return None
             record = torch.from_numpy(_encode_record(*changes))

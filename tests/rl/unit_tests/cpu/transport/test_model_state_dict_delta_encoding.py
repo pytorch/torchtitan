@@ -7,6 +7,7 @@
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
 
+import numpy as np
 import pytest
 import torch
 
@@ -101,7 +102,8 @@ def _random_records(generator, tensors, pieces):
         xors = torch.randint(1, 1 << 15, (num_changes,), generator=generator)
         xors = xors.to(torch.int16)
         changed[key][word_offset + positions] ^= xors
-        record = encoding._encode_record([positions.numpy()], [xors.numpy()])
+        gaps = np.diff(positions.numpy(), prepend=-1) - 1
+        record = encoding._encode_record([gaps], [xors.numpy()])
         records.append((0, key, 2 * word_offset, torch.from_numpy(record), num_changes))
     return records, changed
 
