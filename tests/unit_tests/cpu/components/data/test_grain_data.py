@@ -1761,6 +1761,20 @@ def test_text_processor_leaves_positions_unmaterialized():
     assert sequence.labels.tolist() == [114, 111, 118, 118, 121, 2]
 
 
+def test_text_processor_can_omit_bos_and_eos():
+    """A raw text stream (e.g. the MLPerf reference's C4) has no document
+    boundary tokens."""
+    processor = TextProcessor.Config(add_bos=False, add_eos=False).build(
+        context=CONTEXT
+    )
+
+    sequence = processor({"text": "hello"}, np.random.default_rng(0))
+
+    assert sequence is not None
+    assert sequence.input_ids.tolist() == [114, 111, 118, 118]
+    assert sequence.labels.tolist() == [111, 118, 118, 121]
+
+
 def test_text_processor_returns_none_for_short_row():
     tokenizer = mock.Mock()
     tokenizer.encode.return_value = [FakeTokenizer.bos_id]

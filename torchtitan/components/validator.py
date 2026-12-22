@@ -56,10 +56,19 @@ class BaseValidator(Configurable):
         freq: int = 10
         """Frequency of validation"""
 
+        start_step: int = 1
+        """First scheduled validation step; later steps validate every
+        ``freq`` steps. With eval accelerator graphs, ``Validator`` also
+        validates after each earlier update until eval captures."""
+
         def __post_init__(self) -> None:
             if self.freq <= 0:
                 raise ValueError(
                     f"validation frequency must be positive, got {self.freq}"
+                )
+            if self.start_step < 1:
+                raise ValueError(
+                    f"validation start_step must be positive, got {self.start_step}"
                 )
 
     def __init__(
@@ -73,7 +82,10 @@ class BaseValidator(Configurable):
         raise NotImplementedError("validate method not implemented")
 
     def should_validate(self, step: int) -> bool:
-        return step == 1 or step % self.config.freq == 0
+        start_step = self.config.start_step
+        return step == start_step or (
+            step > start_step and step % self.config.freq == 0
+        )
 
     def close(self) -> None:
         """Release resources retained across validation events."""
