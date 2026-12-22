@@ -1520,6 +1520,21 @@ def _build_from_hf_config(
     vocab_size = text.vocab_size
     head_dim = text.head_dim
     rope_params = text.rope_parameters
+    rope_type = rope_params.get("rope_type", "default")
+    if rope_type != "default":
+        raise ValueError(f"Unsupported rope_type {rope_type!r}")
+    full_attention_interval = text.full_attention_interval
+    layer_types = getattr(text, "layer_types", None)
+    if layer_types is not None:
+        expected_types = [
+            "full_attention" if (i + 1) % full_attention_interval == 0 else "linear_attention"
+            for i in range(n_layers)
+        ]
+        if list(layer_types) != expected_types:
+            raise ValueError(
+                f"layer_types {list(layer_types)!r} does not match periodic "
+                f"full_attention_interval={full_attention_interval}"
+            )
     rotary_dim = round(head_dim * rope_params["partial_rotary_factor"])
     enable_sp = parallelism.enable_sequence_parallel
     common = dict(
@@ -1540,7 +1555,7 @@ def _build_from_hf_config(
         n_value_heads=text.linear_num_value_heads,
         key_head_dim=text.linear_key_head_dim,
         value_head_dim=text.linear_value_head_dim,
-        full_attention_interval=getattr(text, "full_attention_interval", 4),
+        full_attention_interval=full_attention_interval,
         enable_sp=enable_sp,
     )
     num_experts = getattr(text, "num_experts", None)
