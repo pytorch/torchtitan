@@ -836,12 +836,24 @@ def _build_from_hf_config(
     else:
         raise ValueError(f"Unsupported scoring_func {scoring_func!r}")
 
-    rope_scaling = getattr(text, "rope_scaling", None)
+    rope_parameters = getattr(text, "rope_parameters", None)
+    rope_theta = (
+        rope_parameters["rope_theta"]
+        if isinstance(rope_parameters, dict) and "rope_theta" in rope_parameters
+        else text.rope_theta
+    )
+    rope_scaling = (
+        rope_parameters
+        if isinstance(rope_parameters, dict)
+        else getattr(text, "rope_scaling", None)
+    )
     scaling = None
     mscale = 1.0
-    if isinstance(rope_scaling, dict) and rope_scaling.get("type") == "yarn":
-        scaling = YaRNScalingConfig(factor=float(rope_scaling["factor"]))
-        mscale = float(rope_scaling.get("mscale", 1.0))
+    if isinstance(rope_scaling, dict):
+        rope_type = rope_scaling.get("rope_type") or rope_scaling.get("type")
+        if rope_type == "yarn":
+            scaling = YaRNScalingConfig(factor=float(rope_scaling["factor"]))
+            mscale = float(rope_scaling.get("mscale", 1.0))
 
     dim = text.hidden_size
     vocab_size = text.vocab_size
@@ -873,7 +885,7 @@ def _build_from_hf_config(
         rope=ComplexRoPE.Config(
             dim=rope_dim,
             max_context_length=context_len,
-            theta=float(text.rope_theta),
+            theta=float(rope_theta),
             scaling=scaling,
         ),
         enable_sp=enable_sp,

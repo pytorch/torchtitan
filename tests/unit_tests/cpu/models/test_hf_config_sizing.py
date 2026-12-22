@@ -45,7 +45,7 @@ def _qwen3_5_397b_hf(**overrides):
     return _wrap(cfg)
 
 
-def _deepseek_v3_hf(**overrides):
+def _deepseek_v3_kwargs(**overrides):
     cfg = dict(
         hidden_size=7168,
         vocab_size=129280,
@@ -73,7 +73,7 @@ def _deepseek_v3_hf(**overrides):
         rope_scaling={"type": "yarn", "factor": 40.0, "mscale": 1.0},
     )
     cfg.update(overrides)
-    return _wrap(cfg)
+    return cfg
 
 
 def test_qwen3_5_builds_from_hf_config_without_flavor_match() -> None:
@@ -92,6 +92,7 @@ def test_qwen3_5_builds_from_hf_config_without_flavor_match() -> None:
     assert (
         moe.num_experts
         == moe.router.num_experts
+        == moe.router.aux_loss.num_experts
         == moe.router.gate.out_features
         == moe.routed_experts.w13.group_size
         == moe.routed_experts.w2.group_size
@@ -107,12 +108,50 @@ def test_deepseek_v3_builds_from_hf_config_without_flavor_match() -> None:
         parallelism=parallelism,
         seq_len=8192,
         attn_backend="flex",
-        hf_config=_deepseek_v3_hf(),
+        hf_config=_wrap(_deepseek_v3_kwargs()),
     )
     assert len(model.layers) == 4
     assert len({type(layer.feed_forward) for layer in model.layers[:3]}) == 1
     assert type(model.layers[3].feed_forward) is not type(model.layers[0].feed_forward)
     assert model.layers[3].feed_forward.num_experts == 256
+    assert model.layers[0].attention.rope.theta == 10000.0
+    assert model.layers[0].attention.rope.scaling.factor == 40.0
+
+
+def test_deepseek_v3_reads_normalized_rope_parameters() -> None:
+    transformers = pytest.importorskip("transformers")
+    DeepseekV3Config = transformers.models.deepseek_v3.configuration_deepseek_v3.DeepseekV3Config
+
+    hf = DeepseekV3Config(**_deepseek_v3_kwargs())
+    assert not hasattr(hf, "rope_theta")
+    model = deepseek_v3.build_model_config(
+        "from-hf",
+        parallelism=ParallelismConfig(expert_parallel_degree=4),
+        seq_len=8192,
+        attn_backend="flex",
+        hf_config=hf,
+    )
+    assert len(model.layers) == 4
+    assert model.layers[0].attention.rope.theta == 10000.0
+    assert model.layers[0].attention.rope.scaling.factor == 40.0
+
+
+def test_deepseek_v3_matches_671b_flavor() -> None:
+    parallelism = ParallelismConfig(expert_parallel_degree=4)
+    flavor = deepseek_v3.build_model_config(
+        "671B", parallelism=parallelism, seq_len=8192, attn_backend="flex"
+    )
+    from_hf = deepseek_v3.build_model_config(
+        "from-hf",
+        parallelism=parallelism,
+        seq_len=8192,
+        attn_backend="flex",
+        hf_config=_wrap(_deepseek_v3_kwargs(num_hidden_layers=61)),
+    )
+    assert len(from_hf.layers) == len(flavor.layers) == 61
+    assert from_hf.layers[-1].feed_forward.num_experts == 256
+    assert from_hf.dim == flavor.dim
+    assert from_hf.vocab_size == flavor.vocab_size
 
 
 @pytest.mark.parametrize("n_layers", [0, -1, True])
@@ -123,7 +162,7 @@ def test_reject_invalid_num_hidden_layers(n_layers) -> None:
             parallelism=ParallelismConfig(expert_parallel_degree=4),
             seq_len=8192,
             attn_backend="flex",
-            hf_config=_deepseek_v3_hf(num_hidden_layers=n_layers),
+            hf_config=_wrap(_deepseek_v3_kwargs(num_hidden_layers=n_layers)),
         )
 
 
@@ -157,23 +196,5 @@ def test_reject_deepseek_group_incompatible_experts() -> None:
             parallelism=ParallelismConfig(expert_parallel_degree=4),
             seq_len=8192,
             attn_backend="flex",
-            hf_config=_deepseek_v3_hf(n_routed_experts=12),
+            hf_config=_wrap(_deepseek_v3_kwargs(n_routed_experts=12)),
         )
-
-
-def test_deepseek_v3_matches_671b_flavor() -> None:
-    parallelism = ParallelismConfig(expert_parallel_degree=4)
-    flavor = deepseek_v3.build_model_config(
-        "671B", parallelism=parallelism, seq_len=8192, attn_backend="flex"
-    )
-    from_hf = deepseek_v3.build_model_config(
-        "from-hf",
-        parallelism=parallelism,
-        seq_len=8192,
-        attn_backend="flex",
-        hf_config=_deepseek_v3_hf(num_hidden_layers=61),
-    )
-    assert len(from_hf.layers) == len(flavor.layers) == 61
-    assert from_hf.layers[-1].feed_forward.num_experts == 256
-    assert from_hf.dim == flavor.dim
-    assert from_hf.vocab_size == flavor.vocab_size
