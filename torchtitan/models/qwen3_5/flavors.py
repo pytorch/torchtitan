@@ -1499,6 +1499,23 @@ def _build_from_hf_config(
             f"{max_context_len}"
         )
 
+    vision_cfg = getattr(hf_config, "vision_config", None)
+    vision_encoder = (
+        make_qwen35_vision_encoder_config(
+            dim=vision_cfg.hidden_size,
+            ffn_dim=vision_cfg.intermediate_size,
+            num_layers=vision_cfg.depth,
+            num_heads=vision_cfg.num_heads,
+            patch_size=vision_cfg.patch_size,
+            temporal_patch_size=vision_cfg.temporal_patch_size,
+            spatial_merge_size=vision_cfg.spatial_merge_size,
+            out_hidden_size=vision_cfg.out_hidden_size,
+            num_position_embeddings=vision_cfg.num_position_embeddings,
+        )
+        if vision_cfg is not None
+        else None
+    )
+
     dim = text.hidden_size
     vocab_size = text.vocab_size
     head_dim = text.head_dim
@@ -1573,7 +1590,7 @@ def _build_from_hf_config(
             sharding_config=lm_head_sharding_config(),
         ),
         layers=layers,
-        vision_encoder=None,
+        vision_encoder=vision_encoder,
     )
 
 
