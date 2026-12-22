@@ -821,7 +821,7 @@ def _build_from_hf_config(
     num_expert_groups = getattr(text, "n_group", None)
     num_limited_groups = getattr(text, "topk_group", None)
 
-    scoring_func = getattr(text, "scoring_func", "softmax")
+    scoring_func = text.scoring_func
     if scoring_func == "sigmoid":
         router_score_func: UnaryActivationFn.Config = Sigmoid.Config()
     elif scoring_func == "softmax":
@@ -845,9 +845,21 @@ def _build_from_hf_config(
     if isinstance(rope_scaling, dict):
         rope_type = rope_scaling.get("rope_type") or rope_scaling.get("type")
         if rope_type == "yarn":
-            scaling = YaRNScalingConfig(factor=float(rope_scaling["factor"]))
+            yarn_kwargs: dict[str, Any] = {"factor": float(rope_scaling["factor"])}
+            if "original_max_position_embeddings" in rope_scaling:
+                yarn_kwargs["original_seq_len"] = int(
+                    rope_scaling["original_max_position_embeddings"]
+                )
+            if "beta_fast" in rope_scaling:
+                yarn_kwargs["beta_fast"] = float(rope_scaling["beta_fast"])
+            if "beta_slow" in rope_scaling:
+                yarn_kwargs["beta_slow"] = float(rope_scaling["beta_slow"])
+            scaling = YaRNScalingConfig(**yarn_kwargs)
             mscale = float(rope_scaling.get("mscale", 1.0))
+        elif rope_type not in (None, "default"):
+            raise ValueError(f"Unsupported rope_type {rope_type!r}")
 
+    norm_eps = float(text.rms_norm_eps)
     dim = text.hidden_size
     vocab_size = text.vocab_size
     rope_dim = text.qk_rope_head_dim
@@ -871,8 +883,8 @@ def _build_from_hf_config(
         router_score_func=router_score_func,
         router_num_expert_groups=num_expert_groups,
         router_num_limited_groups=num_limited_groups,
-        router_route_scale=float(getattr(text, "routed_scaling_factor", 1.0)),
-        router_route_norm=bool(getattr(text, "norm_topk_prob", False)),
+        router_route_scale=float(text.routed_scaling_factor),
+        router_route_norm=bool(text.norm_topk_prob),
         aux_loss_coeff=1e-3,
         attn_backend=attn_backend,
         rope=ComplexRoPE.Config(
@@ -881,6 +893,7 @@ def _build_from_hf_config(
             theta=float(rope_theta),
             scaling=scaling,
         ),
+        norm_eps=norm_eps,
         enable_sp=enable_sp,
         enable_ep=parallelism.expert_parallel_degree > 1,
     )
@@ -896,7 +909,7 @@ def _build_from_hf_config(
         ),
         norm=RMSNorm.Config(
             normalized_shape=dim,
-            eps=float(getattr(text, "rms_norm_eps", 1e-6)),
+            eps=norm_eps,
             param_init=_NORM_INIT,
             sharding_config=norm_sharding_config(enable_sp=enable_sp),
         ),
