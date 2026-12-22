@@ -89,8 +89,15 @@ def _encode_record(positions: list[np.ndarray], xors: list[np.ndarray]) -> np.nd
     [2, 0, 3]. The record stores the gap width (2 bytes per gap here),
     then the gaps, then the XORs.
     """
-    # Count the unchanged words before each change, starting at the piece's beginning.
-    gaps = np.diff(np.concatenate(positions), prepend=-1) - 1
+    # Count the unchanged words before each change, starting at the piece's
+    # beginning, fragment by fragment (as np.diff of their concatenation).
+    gaps = np.empty(sum(p.size for p in positions), dtype=np.int64)
+    start, previous = 0, -1
+    for p in positions:
+        gaps[start] = p[0] - previous
+        np.subtract(p[1:], p[:-1], out=gaps[start + 1 : start + p.size])
+        start, previous = start + p.size, p[-1]
+    gaps -= 1
     gaps = gaps.astype(np.uint16 if gaps.max() < 1 << 16 else np.uint32)
     gap_width = np.array([gaps.itemsize], dtype=np.uint8)
     return np.concatenate(
@@ -182,6 +189,9 @@ class _WindowDiff:
 
         # CPU buffer with one changed-word count per window for the current push.
         self._counts = allocate(max(len(bounds), 1), dtype=torch.int32)
+        # Streams that upload and download windows while others are diffed;
+        # created on the first ``stage``, on the local tensors' device.
+        self._copy_streams: tuple[torch.Stream, torch.Stream] | None = None
         # Total byte budget for sending this rank's delta records.
         self.capacity_nbytes = _deltas_nbytes(
             sum(window.positions.numel() for window in self._windows)
@@ -215,11 +225,56 @@ class _WindowDiff:
             )
         counts = torch.empty(len(self._windows), dtype=torch.int32, device=device)
 
+        # On an accelerator, pipeline the windows over three streams: ``upload``
+        # copies window i + 2 to the device while the current stream diffs window i
+        # and ``download`` copies window i - 1's new values back. Each direction
+        # alternates between two device buffers; events keep a buffer from being
+        # refilled before its last reader is done. On CPU, all run in order.
+        pipelined = device.type != "cpu"
+        if pipelined and self._copy_streams is None:
+            self._copy_streams = (torch.Stream(device), torch.Stream(device))
+        compute = torch.accelerator.current_stream(device) if pipelined else None
+        upload, download = self._copy_streams if pipelined else (None, None)
+
+        def wait(stream: torch.Stream | None, event: torch.Event | None) -> None:
+            if stream is not None and event is not None:
+                stream.wait_event(event)
+
+        def record(stream: torch.Stream | None) -> torch.Event | None:
+            return None if stream is None else stream.record_event()
+
+        originals = [
+            torch.empty(_WINDOW_NBYTES, dtype=torch.uint8, device=device)
+            for _ in range(2)
+        ]
+        news = [torch.empty_like(original) for original in originals]
+        # Per buffer: the last event its next writer waits for, and the event its
+        # next reader waits for.
+        diffed: list[torch.Event | None] = [None, None]
+        uploaded: list[torch.Event | None] = [None, None]
+        downloaded: list[torch.Event | None] = [None, None]
+
+        def upload_window(index: int) -> None:
+            window = self._windows[index]
+            buffer = index % 2
+            wait(upload, diffed[buffer])
+            with upload or nullcontext():
+                originals[buffer][: window.end - window.start].copy_(
+                    self._staging[window.start : window.end], non_blocking=True
+                )
+            uploaded[buffer] = record(upload)
+
+        for index in range(min(2, len(self._windows))):
+            upload_window(index)
         # Record changed-word positions and XORs, then save the new window.
         for index, window in enumerate(self._windows):
-            staged = self._staging[window.start : window.end]
-            original = staged.to(device, non_blocking=True)
-            new = original.clone()  # Preserve padding between pieces.
+            buffer = index % 2
+            nbytes = window.end - window.start
+            wait(compute, uploaded[buffer])
+            wait(compute, downloaded[buffer])
+            original = originals[buffer][:nbytes]
+            new = news[buffer][:nbytes]
+            new.copy_(original)  # Preserve padding between pieces.
             # Fill this window with new values from the pieces that overlap it.
             for piece in window.pieces:
                 local_slice = local_tensors[piece.key][piece.local_index]
@@ -241,7 +296,18 @@ class _WindowDiff:
                 positions_out=window.positions,
                 xors_out=window.xors,
             )
-            staged.copy_(new, non_blocking=True)
+            diffed[buffer] = record(compute)
+            wait(download, diffed[buffer])
+            with download or nullcontext():
+                self._staging[window.start : window.end].copy_(new, non_blocking=True)
+            downloaded[buffer] = record(download)
+            if index + 2 < len(self._windows):
+                upload_window(index + 2)
+        if compute is not None:
+            # Order the copies before later work on the current stream, which may
+            # free the buffers or read the staging buffer.
+            compute.wait_stream(upload)
+            compute.wait_stream(download)
 
         self._counts[: counts.numel()].copy_(counts, non_blocking=True)
 
@@ -283,8 +349,11 @@ class _WindowDiff:
             # If the slice is nonempty, save its XORs and positions
             if first_change != end_change:
                 positions.append(
-                    window_positions[first_change:end_change].astype(np.int64)
-                    + (window.start - piece.byte_offset) // _WORD_NBYTES
+                    np.add(
+                        window_positions[first_change:end_change],
+                        (window.start - piece.byte_offset) // _WORD_NBYTES,
+                        dtype=np.int64,
+                    )
                 )
                 xors.append(window.xors[first_change:end_change].numpy())
 
