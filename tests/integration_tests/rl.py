@@ -137,7 +137,7 @@ def build_b200_rl_test_list() -> list[IntegrationTestDefinition]:
             configs=[rl_grpo_qwen3_8_flash_next_debug],
             test_descr=(
                 "RL GRPO Flash-Next FSDP2 trainer + TP2/EP2 generator "
-                "with compressed QSA and cached PLE decode graphs"
+                "with compressed QSA and cached PLE decode and mixed graphs"
             ),
             test_name="rl_grpo_qwen3_8_flash_next_debug",
             ngpu=4,
