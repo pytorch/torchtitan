@@ -104,6 +104,9 @@ def test_load_model_state_dict_leaves_out_only_frozen_params(
                 else frozenset()
             ),
         )
+        # Take the FSDP degree > 1 path (reshard, refill, unshard): at degree 1, GPU
+        # fetch fills the unsharded weights in place.
+        loader._in_place_params = [None] * len(loader._in_place_params)
         loaded = {k: v + 1 for k, v in initial_state_dict.items()}
 
         loader.load(_copy_published(loaded, params))
