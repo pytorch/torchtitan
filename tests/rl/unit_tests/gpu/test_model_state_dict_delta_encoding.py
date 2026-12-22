@@ -7,6 +7,7 @@
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
 
+import numpy as np
 import pytest
 import torch
 
@@ -107,7 +108,8 @@ def test_device_sparse_xor_decodes_on_cuda_without_host_sync():
             piece = changed[key][:, columns[word_offset]].flatten()
             piece[positions] ^= xors
             changed[key][:, columns[word_offset]] = piece.view(600, 250)
-        record = encoding._encode_record([positions.numpy()], [xors.numpy()])
+        gaps = np.diff(positions.numpy(), prepend=-1) - 1
+        record = encoding._encode_record([gaps], [xors.numpy()])
         records.append(
             (0, key, 2 * word_offset, torch.from_numpy(record).cuda(), num_changes)
         )
