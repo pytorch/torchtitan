@@ -21,10 +21,12 @@ from vllm.config import get_current_vllm_config
 from vllm.forward_context import get_forward_context
 
 from torchtitan.distributed.local_compile import local_compile
-from torchtitan.models.qwen3_8_flash_next.embedding import NGramTable, PLELayer
-from torchtitan.models.qwen3_8_flash_next.row_sharded_embedding import (
+from torchtitan.models.common.row_sharded_embedding import (
+    max_ids_per_owner,
     prepare_row_sharded_embedding,
+    RowShardedEmbedding,
 )
+from torchtitan.models.qwen3_8_flash_next.embedding import PLELayer
 from torchtitan.rl.generator.local_compile import inference_local_compile
 from torchtitan.rl.generator.vllm.attention.linear_attention import (
     get_linear_attention_metadata,
@@ -136,8 +138,11 @@ class VLLMPLELayer(PLELayer):
                     hashes_TN,
                     num_embeddings=table.num_embeddings,
                     row_mesh=table.row_mesh,
-                    max_ids_per_owner=embedding.max_ids_per_owner(
-                        num_tokens, num_owners=table.row_mesh.size()
+                    max_ids_per_owner=max_ids_per_owner(
+                        embedding.config.head_vocab_sizes,
+                        num_embeddings=table.num_embeddings,
+                        num_tokens=num_tokens,
+                        num_owners=table.row_mesh.size(),
                     ),
                 )
             embedding_TE = embedding.lookup(
@@ -278,7 +283,7 @@ def _window_writes(positions_T, query_start_loc, states_A, window: int):
 
 
 def _gather_owned_rows(
-    table: NGramTable,
+    table: RowShardedEmbedding,
     hashes_TN: torch.Tensor,
     *,
     num_tokens: int,

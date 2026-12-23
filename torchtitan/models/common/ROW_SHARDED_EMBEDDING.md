@@ -11,7 +11,7 @@ the mesh size. Every rank uses the same weight dtype and feature width.
 Input IDs can be int32 or int64 and have any shape.
 
 ```python
-from torchtitan.models.qwen3_8_flash_next.row_sharded_embedding import (
+from torchtitan.models.common.row_sharded_embedding import (
     prepare_row_sharded_embedding,
     row_sharded_embedding,
 )
@@ -99,5 +99,5 @@ both full and unused request slots. Invalid IDs and capacity overflow fail on
 every owner.
 
 ```bash
-pytest tests/unit_tests/cpu/models/qwen3_8_flash_next/test_row_sharded_embedding.py -q
+pytest tests/unit_tests/cpu/models/common/test_row_sharded_embedding.py -q
 ```

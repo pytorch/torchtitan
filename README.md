@@ -111,6 +111,7 @@ and [`torchtitan_recipes`](torchtitan_recipes/README.md) for the verified recipe
 | [Qwen4](torchtitan/models/qwen4) / [Qwen3.8-Flash-Next](torchtitan/models/qwen3_8_flash_next) | 35B-A3B; 125B-A6B (Flash-Next) | Text, vision | `qwen4_35b_a3b`, `qwen38_flash_next_125b_dist_moe` | ✅ text |
 | [DeepSeek V3](torchtitan/models/deepseek_v3) | 16B, 236B, 671B | Text | `deepseek_v3_671b` (+ Dist-MoE, NVFP4) | |
 | [DeepSeek V4](torchtitan/models/deepseek_v4) | Flash, Pro | Text | | Soon |
+| [DeepSeek V4.1](torchtitan/models/deepseek_v4_1) | Flash | Text | | |
 | [gpt-oss](torchtitan/models/gpt_oss) | 20B, 120B | Text | | ✅ |
 | [Inkling 2](torchtitan/models/inkling2) | Mini (26B), Small (594B) | Text | | |
 | [Kimi K2.7](torchtitan/models/kimi_k2_7) | Moonlight-16B-A3B, Kimi-VL-A3B, K2.5 | Text, vision | | |
