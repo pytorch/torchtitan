@@ -380,13 +380,12 @@ def _prepare_generation_request_metrics(inputs: RequestMetricsInputs) -> list[m.
     are dropped by vLLM at ``output_processor._finish_request``.
     """
 
-    # TODO: Per-request fields here come from vLLM's RequestOutput.metrics
-    # (RequestStateStats). Engine-aggregate stats, such as KV-cache usage,
-    # prefix-cache hit rate, exact preemption counts, and batch occupancy, live
-    # in SchedulerStats / IterationStats and require registering a
-    # vllm.v1.metrics.loggers.StatLoggerBase via
-    # LLMEngine.from_engine_args(..., stat_loggers=[...]); VllmOtelStatLogger
-    # does this when VLLMEngine.Config.stat_logger is set.
+    # Per-request fields here come from vLLM's RequestOutput.metrics
+    # (RequestStateStats). Engine-aggregate stats (KV-cache usage, prefix-cache
+    # hits/queries, engine preemptions, and running/waiting occupancy) live in
+    # SchedulerStats / IterationStats and are collected by MetricsStatLogger
+    # (always on for vLLM DP leaders, flushed as ``generator/engine/*``) and
+    # optionally exported to OTel via VllmOtelStatLogger.
 
     metric_values: dict[str, float] = {}
     if inputs.num_cached_tokens is not None:

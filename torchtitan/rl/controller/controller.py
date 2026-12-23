@@ -1625,6 +1625,9 @@ class Controller(Configurable):
             # rollout related metrics here, or move all of them to the rollouter.
             time_metrics = step_timer.flush()
             with sl.log_trace_span("metrics_log"):
+                generator_metrics = (
+                    await self.generator_router.flush_generator_metrics.call_one()
+                )
                 self.metrics_processor.log(
                     step=step,
                     is_validation=False,
@@ -1639,6 +1642,7 @@ class Controller(Configurable):
                             for key, value in optimizer_result.metrics.items()
                         ],
                         *self._group_buffer.metrics(),
+                        *generator_metrics,
                         *time_metrics,
                         # The event loop's longest delay, and how many ms late it ran per second
                         *self._event_loop_lag.flush(),
