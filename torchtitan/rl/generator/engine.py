@@ -17,6 +17,7 @@ import torch
 
 from torchtitan.config import Configurable
 from torchtitan.rl.generator.types import EngineRequest, FinishedRequest
+from torchtitan.rl.observability import metrics as m
 
 if TYPE_CHECKING:
     from torchtitan.rl.transport.model_state_dict import TensorShard
@@ -138,6 +139,12 @@ class GenerationEngine(Configurable, abc.ABC):
 
     def release_sessions(self, session_ids: list[str], group_ids: list[int]) -> None:
         """Release the held KV of ``session_ids`` and of every session of ``group_ids``."""
+
+    # TODO: fold log_stats (console lines) into flush_metrics so each engine has one
+    # per-step stats hook; vLLM's session-KV console log then becomes metrics.
+    def flush_metrics(self) -> list[m.Metric]:
+        """Return and reset accumulated per-step engine metrics, if supported."""
+        return []
 
     def log_stats(self, step: int) -> None:
         """Log the engine's own per-step stats, if any."""
