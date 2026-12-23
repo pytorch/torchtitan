@@ -20,7 +20,12 @@ from torch.distributed.device_mesh import DeviceMesh
 from torchtitan.config import Function
 from torchtitan.distributed.batch_invariant import is_in_batch_invariant_mode
 from torchtitan.distributed.local_compile import local_compile
-from torchtitan.distributed.spmd_types import current_spmd_mesh, spmd_mesh_size
+from torchtitan.distributed.parallelism_context import MeshAxisName
+from torchtitan.distributed.spmd_types import (
+    current_spmd_mesh,
+    spmd_mesh_rank,
+    spmd_mesh_size,
+)
 
 # PyTorch's default ignore index for cross-entropy loss
 IGNORE_INDEX = -100
@@ -141,30 +146,47 @@ def _target_mask(target_lane: torch.Tensor, local_vocab_size: int) -> torch.Tens
 
 def _local_vocab_shard(
     logits: torch.Tensor, tp_group: dist.ProcessGroup, global_vocab_size: int
-) -> tuple[int, int]:
+) -> tuple[torch.types.IntLikeType, int]:
     """`(vocab_start, local_vocab_size)` of this rank's vocab shard.
 
-    Raises if `logits.shape[-1]` is not `local_vocab_size`, or if this rank's shard is empty.
+    `local_vocab_size` is `logits.shape[-1]`, which is the shard's width on this
+    rank; `vocab_start` is the first global id it holds. Under
+    compile-on-one-rank `vocab_start` is symbolic in the TP coordinate, so the
+    shard bounds below it stay per-rank in a graph traced on one rank.
+
+    Raises if `logits.shape[-1]` is not a shard width `global_vocab_size` can
+    produce over this TP group, or if the sharding leaves a rank empty. Both
+    checks are the same on every rank, so neither reads the TP coordinate.
     Example: global_vocab_size=10, TP=4 -> chunks of 3, and rank 3 holds ids [9, 10): (9, 1).
     """
     tp_world_size = dist.get_world_size(tp_group)
-    tp_rank = dist.get_rank(tp_group)
     chunk_size = (global_vocab_size + tp_world_size - 1) // tp_world_size
-    vocab_start = min(global_vocab_size, chunk_size * tp_rank)
-    vocab_end = min(global_vocab_size, vocab_start + chunk_size)
-    local_vocab_size = max(0, vocab_end - vocab_start)
-    if logits.shape[-1] != local_vocab_size:
+    # The last rank holds the remainder, so a shard is one of two widths.
+    last_chunk_size = global_vocab_size - chunk_size * (tp_world_size - 1)
+    if last_chunk_size <= 0:
         raise ValueError(
-            f"Expected local vocab size {local_vocab_size} for global vocab size "
-            f"{global_vocab_size}, got {logits.shape[-1]}."
-        )
-    if local_vocab_size == 0:
-        raise ValueError(
-            f"Global vocab size {global_vocab_size} over TP {tp_world_size} leaves rank "
-            f"{tp_rank} an empty vocab shard; vocab-parallel cross-entropy and logprobs need "
+            f"Global vocab size {global_vocab_size} over TP {tp_world_size} leaves the last "
+            "rank an empty vocab shard; vocab-parallel cross-entropy and logprobs need "
             "every rank to hold one."
         )
-    return vocab_start, local_vocab_size
+    local_vocab_size = logits.shape[-1]
+    if local_vocab_size not in (chunk_size, last_chunk_size):
+        raise ValueError(
+            f"Expected local vocab size {chunk_size} (or {last_chunk_size} on the last rank) "
+            f"for global vocab size {global_vocab_size}, got {local_vocab_size}."
+        )
+    tp_rank = spmd_mesh_rank(MeshAxisName.TP)
+    if tp_rank is None:
+        # No SPMD mesh: the caller passed a bare vocab-parallel group, as the RL
+        # generators do. Nothing then maps the group to a mesh coordinate.
+        # pyrefly: ignore[missing-attribute]
+        if torch.compiler.config.compile_on_one_rank:
+            raise ValueError(
+                "Vocab-parallel logits need the TP axis of the current SPMD mesh under "
+                "compile-on-one-rank; without it the TP coordinate is baked into the graph."
+            )
+        tp_rank = dist.get_rank(tp_group)
+    return chunk_size * tp_rank, local_vocab_size
 
 
 class _LossParallelCrossEntropy(torch.autograd.Function):
@@ -265,6 +287,7 @@ class _LossParallelCrossEntropy(torch.autograd.Function):
             | (safe_labels < vocab_start)
             | (safe_labels >= vocab_start + local_vocab_size)
         )
+        # pyrefly: ignore[unsupported-operation]
         local_labels = torch.where(out_of_range, 0, safe_labels - vocab_start)
         target_lane = torch.where(out_of_range, -1, local_labels)
         # The TP all-reduce selects the owner rank's shifted target logit.
@@ -778,6 +801,7 @@ class _VocabParallelGather(torch.autograd.Function):
             torch.all((token_ids >= 0) & (token_ids < global_vocab_size)),
             f"top-k token ids must be in [0, {global_vocab_size})",
         )
+        # pyrefly: ignore[unsupported-operation]
         local_token_ids = token_ids - vocab_start
         in_shard = (local_token_ids >= 0) & (local_token_ids < local_vocab_size)
         local_token_ids = local_token_ids.clamp(0, local_vocab_size - 1)

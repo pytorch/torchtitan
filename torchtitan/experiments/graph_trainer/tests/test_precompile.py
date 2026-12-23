@@ -692,5 +692,84 @@ class TestPrecompiledPassSelection(unittest.TestCase):
         self.assertEqual(construct_default_graph_passes(MagicMock(), config), [])
 
 
+class TestCompileOnOneRankVocabParallelRank(unittest.TestCase):
+    """Vocab-parallel code must trace the TP rank as a runtime mesh coordinate.
+
+    A graph traced on one rank runs on every rank, so a TP rank read in Python
+    constant-folds and every rank then reads rank 0's vocab shard: wrong logits
+    and wrong logprobs, with no error. Guards the vocab-parallel embedding and
+    both vocab-parallel loss entry points.
+    """
+
+    def setUp(self):
+        import torch.distributed as dist
+        from torch.distributed.device_mesh import init_device_mesh
+        from torch.testing._internal.distributed.fake_pg import FakeStore
+
+        from torchtitan.experiments.graph_trainer.precompile import _register_coor_ops
+
+        dist.init_process_group("fake", store=FakeStore(), rank=0, world_size=2)
+        self.addCleanup(dist.destroy_process_group)
+        self.mesh = init_device_mesh("cpu", (2,), mesh_dim_names=("tp",))
+        coor = torch.compiler.config.patch(compile_on_one_rank=True)
+        coor.__enter__()
+        self.addCleanup(coor.__exit__, None, None, None)
+        _register_coor_ops()
+
+    def _assert_traces_tp_coordinate(self, fn, *args, module=None):
+        from torchtitan.distributed.spmd_types import set_current_spmd_mesh
+        from torchtitan.experiments.graph_trainer.make_fx_tracer import minimal_fx_tracer
+
+        with set_current_spmd_mesh(self.mesh):
+            traced = minimal_fx_tracer(fn, module=module)(*args)
+        self.assertIn(
+            torch.ops.device_mesh._runtime_compute_coordinate_on_dim.default,
+            {node.target for node in traced.gm.graph.nodes},
+        )
+
+    def test_vocab_parallel_embedding(self):
+        from torchtitan.models.common.embedding import VocabParallelEmbedding
+
+        # padding_idx is global, so its owning shard is rank-dependent too.
+        for padding_idx in (None, 3, 11):
+            with self.subTest(padding_idx=padding_idx):
+                embedding = VocabParallelEmbedding(
+                    VocabParallelEmbedding.Config(
+                        num_embeddings=16, embedding_dim=4, padding_idx=padding_idx
+                    )
+                )
+                embedding.weight = torch.nn.Parameter(torch.randn(8, 4))
+                self._assert_traces_tp_coordinate(
+                    embedding,
+                    torch.randint(0, 16, (6,)),
+                    module=embedding,
+                )
+
+    def test_vocab_parallel_cross_entropy(self):
+        from torchtitan.components.loss import cross_entropy_loss
+
+        self._assert_traces_tp_coordinate(
+            lambda logits, labels: cross_entropy_loss(
+                logits, labels, global_vocab_size=16
+            ),
+            torch.randn(6, 8),
+            torch.randint(0, 16, (6,)),
+        )
+
+    def test_vocab_parallel_logprobs(self):
+        from torchtitan.components.loss import compute_logprobs
+
+        self._assert_traces_tp_coordinate(
+            lambda logits, labels: compute_logprobs(
+                logits,
+                labels,
+                vocab_parallel_group=self.mesh.get_group("tp"),
+                global_vocab_size=16,
+            ),
+            torch.randn(6, 8),
+            torch.randint(0, 16, (6,)),
+        )
+
+
 if __name__ == "__main__":
     unittest.main()
