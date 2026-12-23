@@ -38,6 +38,7 @@ from torch_checkpointing.hf.consolidation import consolidate_hf_safetensors_chec
 from torch_checkpointing.hf.metadata import (
     HF_SAFETENSORS_INDEX_FILE_TEMPLATE,
     HuggingFaceSafetensorsDistributedMetadataFormat,
+    HuggingFaceSafetensorsItemMetadata,
 )
 from torch_checkpointing.logging_utils import checkpoint_logging_context
 from torch_checkpointing.metadata_serialization import (
@@ -70,6 +71,7 @@ from .base import (
     OPTIMIZER,
     purge_thread,
 )
+from .utils import omit_unstored_hf_aliases
 
 logger = logging.getLogger(__name__)
 
@@ -148,6 +150,19 @@ def _split_uri(path: str) -> tuple[str | None, str]:
 
 def _backend_path(path: str) -> str:
     return _split_uri(path)[1]
+
+
+def _hf_stored_keys(path: str) -> set[str]:
+    """Tensor names stored in the Hugging Face export at ``path``."""
+    storage = (_storage_config(path) or LocalFileSystemStorageConfig()).create_storage()
+    metadata = HuggingFaceSafetensorsDistributedMetadataFormat.maybe_load(
+        Path(_backend_path(path)), storage
+    )
+    if metadata is None:
+        raise ValueError(f"{path!r} is not a Hugging Face safetensors export.")
+    item = metadata.metadata[MODEL]
+    assert isinstance(item, HuggingFaceSafetensorsItemMetadata)
+    return {str(fqn) for fqn, in item.nested_path_to_metadata}
 
 
 def _storage_config(path: str) -> StorageConfig | None:
@@ -463,6 +478,13 @@ class TorchCheckpointingManager(BaseCheckpointManager):
             # writes diffusion_pytorch_model.safetensors.index.json.
             item_key = MODEL
             hf_state = self.sd_adapter.to_hf(state_dict[MODEL])
+            # Reads the shard headers once more than the load does; cheap next
+            # to the load itself.
+            omit_unstored_hf_aliases(
+                hf_state,
+                self.sd_adapter.hf_aliases(),
+                lambda: _hf_stored_keys(checkpoint_id),
+            )
             model_spec = self._manager_config.items[MODEL]
             hf_model_spec = ItemSpec(
                 requires_copy=model_spec.requires_copy,

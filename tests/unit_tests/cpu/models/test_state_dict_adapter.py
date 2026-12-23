@@ -406,6 +406,31 @@ class DeepSeekV3StateDictAdapterTest(unittest.TestCase):
                     adapter.from_hf(hf_state_dict).keys(), state_dict.keys()
                 )
 
+    def test_from_hf_requires_stored_mtp_copies_to_match_their_sources(self) -> None:
+        build_config, max_context_length = DEEPSEEK_V3_MODEL_FLAVORS["debugmodel"]
+        config = build_config(
+            attn_backend="flex",
+            seq_len=max_context_length,
+            num_mtp_layers=1,
+            parallelism=ParallelismConfig(),
+        )
+        model = config.build()
+        model.init_states()
+        adapter = DeepSeekV3StateDictAdapter(config, hf_assets_path=None)
+        hf_state_dict = adapter.to_hf(model.state_dict())
+        alias = f"model.layers.{len(config.layers)}.shared_head.head.weight"
+        self.assertEqual(adapter.hf_aliases()[alias], "lm_head.weight")
+
+        # A checkpoint without the copies loads; from_hf uses the sources.
+        without_copies = {
+            k: v for k, v in hf_state_dict.items() if k not in adapter.hf_aliases()
+        }
+        self.assertIn("lm_head.weight", adapter.from_hf(without_copies))
+        # A stored copy that differs from its source cannot be represented.
+        hf_state_dict[alias] = hf_state_dict[alias] + 1
+        with self.assertRaisesRegex(ValueError, "share the main embedding"):
+            adapter.from_hf(hf_state_dict)
+
     def test_to_hf_handles_replicated_grouped_experts(self) -> None:
         build_config, max_context_length = DEEPSEEK_V3_MODEL_FLAVORS["debugmodel"]
         config = build_config(

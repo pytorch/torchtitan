@@ -147,6 +147,9 @@ class _StateDictAdapter:
         self.from_hf_calls.append(state_dict)
         return {"weight": state_dict["hf_weight"]}
 
+    def hf_aliases(self):
+        return {}
+
 
 class TorchCheckpointingManagerTest(unittest.TestCase):
     def _build_manager(
@@ -1227,6 +1230,69 @@ class TorchCheckpointingManagerTest(unittest.TestCase):
 
             torch.testing.assert_close(model.weight.detach(), expected_weight)
 
+    def test_hf_load_skips_aliases_the_export_does_not_store(self) -> None:
+        """An alias loads when a shard stores it and is not requested otherwise."""
+
+        class _AliasAdapter(_StateDictAdapter):
+            def to_hf(self, state_dict):
+                weight = state_dict["weight"]
+                return {"hf_weight": weight, "alias": weight.clone()}
+
+            def from_hf(self, state_dict):
+                self.loaded_alias = state_dict.get("alias")
+                return {"weight": state_dict["hf_weight"]}
+
+            def hf_aliases(self):
+                return {"alias": "hf_weight"}
+
+        expected = torch.arange(4, dtype=torch.float32).reshape(2, 2)
+        for stored_alias in (True, False):
+            with self.subTest(
+                stored_alias=stored_alias
+            ), tempfile.TemporaryDirectory() as base_folder:
+                checkpoint_id = os.path.join(base_folder, "hf_checkpoint")
+                os.makedirs(checkpoint_id)
+                tensors = {"hf_weight": expected}
+                if stored_alias:
+                    tensors["alias"] = expected + 1
+                shard = "model-00001-of-00001.safetensors"
+                save_file(tensors, os.path.join(checkpoint_id, shard))
+                # Like the MLPerf warm checkpoint, the index lists the alias
+                # even when no shard stores it.
+                weight_map = {"hf_weight": shard, "alias": shard}
+                with open(
+                    os.path.join(checkpoint_id, "model.safetensors.index.json"), "w"
+                ) as f:
+                    json.dump({"metadata": {}, "weight_map": weight_map}, f)
+                model = nn.Linear(2, 2, bias=False)
+                sd_adapter = _AliasAdapter(hf_assets_path=checkpoint_id)
+                config = TorchCheckpointingManager.Config(
+                    keep_latest_k=0,
+                    initial_load_model_only=True,
+                    initial_load_in_hf=True,
+                )
+                manager = config.build(
+                    model_parts=[model],
+                    optimizers=_Stateful("optimizer"),
+                    lr_schedulers=_Stateful("scheduler"),
+                    ema=None,
+                    extra_states={"train_state": _Stateful("train")},
+                    sd_adapter=sd_adapter,
+                    base_folder=base_folder,
+                )
+                try:
+                    self.assertTrue(manager.load())
+                finally:
+                    manager.close()
+                torch.testing.assert_close(model.weight.detach(), expected)
+                if stored_alias:
+                    torch.testing.assert_close(sd_adapter.loaded_alias, expected + 1)
+                else:
+                    self.assertIsNone(
+                        sd_adapter.loaded_alias,
+                        "an alias no shard stores must not be requested",
+                    )
+
     def test_quantized_fsdp_weights_round_trip_through_a_real_backend(self) -> None:
         """Each storage-free quantized FSDP weight loads and saves its own value,
         bare and as the local tensor of a DTensor."""
@@ -1261,6 +1327,9 @@ class TorchCheckpointingManagerTest(unittest.TestCase):
 
             def from_hf(self, state_dict):
                 return dict(state_dict)
+
+            def hf_aliases(self):
+                return {}
 
         def build_manager(model: nn.Module, base_folder: str, hf_checkpoint_id: str):
             config = TorchCheckpointingManager.Config(
