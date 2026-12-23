@@ -44,7 +44,7 @@ class TestDeepSeekV4TensorParallelGradients(DTensorTestBase):
         return 2
 
     @with_comms
-    @parametrize("enable_sp", (False,))
+    @parametrize("enable_sp", (False, True))
     def test_gradients_match_one_rank(self, enable_sp):
         torch.set_num_threads(1)
         with (
