@@ -534,9 +534,14 @@ class Trainer(Configurable):
                         logger.warning("Ran out of data; last step was canceled.")
                         break
 
-                    engine.save_checkpoint(
-                        last_step=(engine.num_completed_steps == config.training.steps)
-                    )
+                    last_step = engine.num_completed_steps == config.training.steps
+                    if config.checkpointer is not None:
+                        if engine.checkpointer.should_save(
+                            engine.num_completed_steps, last_step=last_step
+                        ):
+                            engine.save_checkpoint(last_step=last_step)
+                        else:
+                            engine.checkpointer.maybe_prewarm()
 
                     if config.validator is not None and self.validator.should_validate(
                         engine.num_completed_steps

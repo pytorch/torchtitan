@@ -556,9 +556,13 @@ class BaseCheckpointManager(Configurable, ABC):
 
     @torch.no_grad()
     def save(self, curr_step: int, last_step: bool = False) -> bool:
-        """Persist state for ``curr_step``."""
+        """Persist state for ``curr_step``. Callers call it only when ``should_save``."""
         with sl.log_trace_span("checkpoint_save"):
             return self._save(curr_step, last_step)
+
+    def maybe_prewarm(self) -> None:
+        """Prepare for a later save. Callers call it on steps that don't save, after
+        the first training step, so a save does not pay for one-time setup."""
 
     def maybe_wait_for_staging(self) -> None:
         """Block until asynchronous staging for the last save completes."""
@@ -590,8 +594,8 @@ class BaseCheckpointManager(Configurable, ABC):
     # BaseCheckpointManager.Config declares, not on how a backend reads or
     # writes bytes, so they live here rather than once per backend.
 
-    def _should_save(self, curr_step: int, last_step: bool = False) -> bool:
-        """Whether ``curr_step`` is a checkpointing step."""
+    def should_save(self, curr_step: int, *, last_step: bool = False) -> bool:
+        """Whether ``curr_step`` is a checkpointing step. Callers check it before ``save``."""
         if self.load_only:
             return False
         if curr_step == 1 and self.enable_first_step_checkpoint:

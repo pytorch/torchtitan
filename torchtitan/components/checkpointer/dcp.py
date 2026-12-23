@@ -402,25 +402,14 @@ class CheckpointManager(BaseCheckpointManager):
     def _save(self, curr_step: int, last_step: bool = False) -> bool:
         """Save the checkpoint for the current step.
 
-        This function manages the checkpointing lifecycle for the current step.
-        A save is performed if any of the following conditions are met:
-        1. It is the initial seed checkpoint (step 0).
-        2. The current step matches the configured saving interval.
-        3. `last_step` is True, which forces a save regardless of the interval.
-           This typically happens when the training reaches its final step.
-
         Args:
             curr_step (int): The current training step.
             last_step (bool, optional): Whether this is the final step of training.
 
         Returns:
-            bool: True if a checkpoint was written (or staged, for async modes) on
-            this step.
+            bool: True, since a checkpoint was written (or staged, for async modes)
+            on this step.
         """
-
-        if not self._should_save(curr_step, last_step):
-            return False
-
         sl.add_step_tag("checkpoint_save")
 
         self.maybe_wait_for_saving()

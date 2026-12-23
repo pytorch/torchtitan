@@ -512,6 +512,7 @@ def test_optim_step_advances_profiler_and_reports_aux_loss_metrics() -> None:
             device=torch.device("cpu"),
             device_memory_monitor=device_memory_monitor,
             optim_step=MagicMock(return_value=torch.tensor(2.0)),
+            checkpointer=SimpleNamespace(should_save=MagicMock(return_value=True)),
             save_checkpoint=MagicMock(),
             step_profiler=MagicMock(),
         )
@@ -520,7 +521,7 @@ def test_optim_step_advances_profiler_and_reports_aux_loss_metrics() -> None:
             torch.tensor(2.0),
         )[1]
         trainer.engine = engine
-        trainer._resume_state = MirroredState()
+        trainer.config = SimpleNamespace(checkpointer=SimpleNamespace())
         trainer.gpu_peak_flops = 1000
         trainer._step_compute_start = 0.0
         trainer._step_num_tokens_per_dp_rank = 10
@@ -547,12 +548,12 @@ def test_optim_step_advances_profiler_and_reports_aux_loss_metrics() -> None:
                 },
             ) as compute_performance,
         ):
-            result = await Trainer.optim_step(
-                trainer,
-                resume_state={"next_index": 3},
-            )
+            result = await Trainer.optim_step(trainer)
 
         assert result.policy_version == 5
+        # The controller saves the step with its state, in `Trainer.save_checkpoint`.
+        assert result.should_save
+        engine.checkpointer.should_save.assert_called_once_with(5, last_step=False)
         trainer._push_model_state_dict_stream.wait_stream.assert_called_once_with(
             compute_stream
         )
@@ -573,8 +574,7 @@ def test_optim_step_advances_profiler_and_reports_aux_loss_metrics() -> None:
             "aux_loss/mean": 0.5,
         }
         engine.optim_step.assert_called_once_with()
-        assert trainer._resume_state.value == {"next_index": 3}
-        engine.save_checkpoint.assert_called_once_with(last_step=False)
+        engine.save_checkpoint.assert_not_called()
         engine.step_profiler.assert_called_once_with()
         compute_performance.assert_called_once_with(
             num_tokens=10,
