@@ -285,7 +285,8 @@ class _DeepSeekV4TrainerConfig(Trainer.Config):
                 "DeepSeek V4 DistMuon requires pipeline_parallel_degree=1: "
                 "PP stage-local parameter groups are not supported yet."
             )
-        # Keep the MTP recipe at TP=1 until its masks follow sequence sharding.
+        # TODO(#6896, #6897): Lift this guard once MTP gathers before lm_head
+        # for correct TP gradients and shards its mask for sequence parallelism.
         if (
             self.parallelism.tensor_parallel_degree > 1
             and isinstance(self.model, DeepSeekV4Model.Config)

@@ -741,6 +741,8 @@ def build_model_tests_list() -> list[IntegrationTestDefinition]:
             test_name="deepseek_v3_fused_mla_swiglu_fsdp+ep",
             ngpu=4,
         ),
+        # TODO(#6896, #6897): Fold TP coverage into the V4 MTP DistMuon test
+        # below once MTP supports TP with sequence parallelism.
         IntegrationTestDefinition(
             configs=[deepseek_v4_debugmodel_fsdp2_tp2_ep2],
             test_descr="DeepSeek V4 DistMuon FSDP+TP+EP",
