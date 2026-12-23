@@ -212,15 +212,37 @@ def deepseek_v4_router_sharding_config(
     return config
 
 
-def mtp_block_sharding_config() -> ShardingConfig:
-    """MTP block boundary over replicated activations and token IDs."""
-    replicated_activation = dense_activation_placement(tp=spmd.R, cp=spmd.S(0))
+def mtp_input_sharding_config(*, enable_sp: bool, hc_branches: bool) -> ShardingConfig:
+    """MTP input norm or projection over the token embedding or, with
+    ``hc_branches``, the previous depth's hyper-connection branches.
+    Weight is unsharded@TP: R if SP (pending BWD AR handled by FSDP), else I.
+    """
+    activation = (
+        _hc_branch_placement(enable_sp=enable_sp)
+        if hc_branches
+        else residual_activation_placement(enable_sp=enable_sp)
+    )
+    return ShardingConfig(
+        state_shardings={
+            "weight": dense_param_placement(tp=spmd.R if enable_sp else spmd.I)
+        },
+        input_shardings={"input": activation},
+        output_shardings=activation,
+    )
+
+
+def mtp_block_sharding_config(*, enable_sp: bool) -> ShardingConfig:
+    """MTP block boundary: hyper-connection branches and the prediction."""
+    hc_branch_layout = _hc_branch_placement(enable_sp=enable_sp)
     return ShardingConfig(
         input_shardings={
-            "mtp_input_embed": replicated_activation,
-            "prev_hc_hidden": replicated_activation,
+            "mtp_input_embed": residual_activation_placement(enable_sp=enable_sp),
+            "prev_hc_hidden": hc_branch_layout,
             "mtp_input_ids_T": token_id_placement(),
             "mtp_input_valid_mask": token_id_placement(),
         },
-        output_shardings=replicated_activation,
+        output_shardings=(
+            hc_branch_layout,
+            residual_activation_placement(enable_sp=enable_sp),
+        ),
     )
