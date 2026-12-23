@@ -12,14 +12,14 @@ import torch
 from attn_gym.sparse.gather_attn import AuxRequest, gather_attn
 
 from torchtitan.config.parallelism import ParallelismConfig
-from torchtitan.models.common.aux_loss import AuxLoss
-from torchtitan.models.deepseek_v4 import build_model_config
-from torchtitan.models.deepseek_v4.attention import CompressedSparseAttention
-from torchtitan.models.deepseek_v4.compressor import (
-    compressed_cu_seqlens,
+from torchtitan.models.common.attention.sparse_indexer import (
     InnerIndexer,
     SparseIndexerLoss,
 )
+from torchtitan.models.common.aux_loss import AuxLoss
+from torchtitan.models.deepseek_v4 import build_model_config
+from torchtitan.models.deepseek_v4.attention import CompressedSparseAttention
+from torchtitan.models.deepseek_v4.compressor import compressed_cu_seqlens
 
 
 def dense_attention(q, local, compressed, indices, sink, scale, window, cu):
