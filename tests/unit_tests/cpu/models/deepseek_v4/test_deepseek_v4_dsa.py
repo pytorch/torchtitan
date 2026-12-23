@@ -13,7 +13,6 @@ from unittest.mock import patch
 
 import torch
 
-from torchtitan.models.common.aux_loss import AuxLoss
 from torchtitan.models.deepseek_v4.attention import (
     CompressedSparseAttention,
     DeepSeekV4CompressedSparseAttentionMetadata,
@@ -71,10 +70,6 @@ class TestIndexerSelect(unittest.TestCase):
 
 
 class TestDSVPackedDocuments(unittest.TestCase):
-    def setUp(self):
-        self.enterContext(patch.dict(AuxLoss._group_counts, clear=True))
-        self.enterContext(patch.dict(AuxLoss.group_acc, clear=True))
-
     def test_get_attention_metadata_builds_document_offsets(self):
         # Documents start where positions reset; the padding tail is its own segment.
         positions = torch.tensor([0, 1, 2, 0, 1, 2, 3, 4, 0, 1])

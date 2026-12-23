@@ -5,7 +5,6 @@
 # LICENSE file in the root directory of this source tree.
 
 from types import SimpleNamespace
-from unittest.mock import patch
 
 import pytest
 import torch
@@ -15,17 +14,7 @@ from torchtitan.distributed.pipeline_parallel import (
     get_module_fqns_per_model_part,
     split_module,
 )
-from torchtitan.models.common.aux_loss import AuxLoss
 from torchtitan_recipes.tests.models import deepseek_v4 as config_registry
-
-
-@pytest.fixture(autouse=True)
-def _isolate_aux_loss_state():
-    with (
-        patch.dict(AuxLoss._group_counts, clear=True),
-        patch.dict(AuxLoss.group_acc, clear=True),
-    ):
-        yield
 
 
 @pytest.mark.parametrize("num_stages", [2, 4])
