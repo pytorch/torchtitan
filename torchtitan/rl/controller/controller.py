@@ -137,6 +137,7 @@ from torchtitan.rl.rollout.rollouter import Rollouter
 from torchtitan.rl.rollout.types import Completion, GenerateFn, Prompt, ReleaseSessionFn
 from torchtitan.rl.routing.inter_generator import InterGeneratorRouter
 from torchtitan.rl.trainer.losses import PolicyGradientLoss, ScoreCentering
+from torchtitan.rl.trainer.losses.sequence_mask import SequenceMaskedChunkedLossWrapper
 from torchtitan.rl.trainer.trainer import Trainer
 from torchtitan.rl.trainer.training_batch_builder import (
     TrainingBatch,
@@ -557,6 +558,23 @@ class Controller(Configurable):
             # e.g. rollout max length cannot be larger than the model max_seq_len
             # or the packing len, etc.
 
+            if isinstance(self.trainer.loss, SequenceMaskedChunkedLossWrapper.Config):
+                if self.trainer.parallelism.context_parallel_degree > 1:
+                    raise ValueError(
+                        "SequenceMaskedChunkedLossWrapper requires "
+                        "trainer.parallelism.context_parallel_degree == 1"
+                    )
+                if self.generator.sampling.filters_vocab:
+                    raise ValueError(
+                        "SequenceMaskedChunkedLossWrapper does not support "
+                        "top-k/top-p kept-set replay (generator.sampling.filters_vocab)"
+                    )
+                if self.async_loop.training_batch_builder.num_mtp_layers > 0:
+                    raise ValueError(
+                        "SequenceMaskedChunkedLossWrapper does not support "
+                        "num_mtp_layers > 0"
+                    )
+
             if self.generator.sampling.filters_vocab:
                 loss = self.trainer.loss
                 if isinstance(loss, ChunkedLossWrapper.Config):
@@ -923,6 +941,9 @@ class Controller(Configurable):
                 build_mrope_positions=(
                     isinstance(config.trainer.model, MultimodalModel.Config)
                     and config.trainer.model.uses_mrope_positions
+                ),
+                include_sequence_ids=isinstance(
+                    config.trainer.loss, SequenceMaskedChunkedLossWrapper.Config
                 ),
                 output_dir=config.dump_folder,
                 enable_structured_logging=config.trainer.debug.enable_structured_logging,
