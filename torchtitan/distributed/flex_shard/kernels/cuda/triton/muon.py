@@ -11,8 +11,18 @@ import math
 import torch
 import triton
 import triton.language as tl
+from torch.library import triton_op, wrap_triton
+from torch.utils._python_dispatch import _get_current_dispatch_mode
 
 _BLOCK_SIZE = 1024
+
+
+def _use_direct_launch(*tensors: torch.Tensor) -> bool:
+    return (
+        not torch.compiler.is_compiling()
+        and _get_current_dispatch_mode() is None
+        and all(type(tensor) is torch.Tensor for tensor in tensors)
+    )
 
 
 @triton.jit
@@ -108,24 +118,29 @@ def _normalize_with_norm(
     tl.store(pointer, tl.div_rn(value, norm), index < N)
 
 
-def normalize_(result, norm, eps):
-    """Clamp the PyTorch norm and normalize in place without changing its reduction."""
-    if not result.numel():
-        return
+def _launch_normalize_(result, norm, eps, *, wrap=False):
     # Traverse the contiguous matrix axis, including transposed NS inputs.
     if result.stride(-2) < result.stride(-1):
         result = result.transpose(-2, -1)
-    shape = tuple(result.shape)
+    if wrap:
+        # tl.constexpr shape/stride args require concrete ints under dynamic tracing.
+        shape = tuple(map(int, result.shape))
+        strides = tuple(map(int, result.stride()))
+        kernel = wrap_triton(_normalize_with_norm)
+    else:
+        shape = tuple(result.shape)
+        strides = result.stride()
+        kernel = _normalize_with_norm
     numel = math.prod(shape[-2:])
     batch = math.prod(shape[:-2])
     block = 8192
     chunks = triton.cdiv(numel, block)
-    _normalize_with_norm[(chunks * batch,)](
+    kernel[(chunks * batch,)](
         result,
         norm,
         numel,
         shape,
-        result.stride(),
+        strides,
         eps,
         block,
         num_warps=8,
@@ -133,25 +148,79 @@ def normalize_(result, norm, eps):
     )
 
 
+@triton_op("flex_shard::muon_normalize_", mutates_args=("result",))
+def _normalize_op(result: torch.Tensor, norm: torch.Tensor, eps: float) -> None:
+    _launch_normalize_(result, norm, eps, wrap=True)
+
+
+def normalize_(result, norm, eps):
+    """Clamp the PyTorch norm and normalize in place without changing its reduction."""
+    if not result.numel():
+        return
+    # Plain tensors skip dispatcher overhead; wrapper subclasses and dispatch
+    # modes go through triton_op so __torch_dispatch__ unwraps backing storage.
+    if _use_direct_launch(result, norm):
+        _launch_normalize_(result, norm, eps)
+    else:
+        _normalize_op(result, norm, eps)
+
+
+def _launch_momentum_(
+    gradient, momentum_buffer, out, weight, momentum, nesterov, *, wrap=False
+):
+    if wrap:
+        count = int(gradient.numel())
+        shape = tuple(map(int, gradient.shape))
+        grad_strides = tuple(map(int, gradient.stride()))
+        buf_strides = tuple(map(int, momentum_buffer.stride()))
+        out_strides = tuple(map(int, out.stride()))
+        kernel = wrap_triton(_prepare)
+    else:
+        count = gradient.numel()
+        shape = tuple(gradient.shape)
+        grad_strides = gradient.stride()
+        buf_strides = momentum_buffer.stride()
+        out_strides = out.stride()
+        kernel = _prepare
+    kernel[(triton.cdiv(count, _BLOCK_SIZE),)](
+        gradient,
+        momentum_buffer,
+        out,
+        weight,
+        momentum,
+        count,
+        shape,
+        grad_strides,
+        buf_strides,
+        out_strides,
+        nesterov,
+        _BLOCK_SIZE,
+        enable_fp_fusion=False,
+    )
+
+
+@triton_op("flex_shard::muon_momentum_", mutates_args=("momentum_buffer", "out"))
+def _momentum_op(
+    gradient: torch.Tensor,
+    momentum_buffer: torch.Tensor,
+    out: torch.Tensor,
+    weight: float,
+    momentum: float,
+    nesterov: bool,
+) -> None:
+    _launch_momentum_(
+        gradient, momentum_buffer, out, weight, momentum, nesterov, wrap=True
+    )
+
+
 def momentum_(gradient, momentum_buffer, out, *, weight, momentum, nesterov):
     """Fuse momentum and Nesterov without materializing intermediate tensors."""
-    count = gradient.numel()
-    if count:
-        _prepare[(triton.cdiv(count, _BLOCK_SIZE),)](
-            gradient,
-            momentum_buffer,
-            out,
-            weight,
-            momentum,
-            count,
-            tuple(gradient.shape),
-            gradient.stride(),
-            momentum_buffer.stride(),
-            out.stride(),
-            nesterov,
-            _BLOCK_SIZE,
-            enable_fp_fusion=False,
-        )
+    if not gradient.numel():
+        return
+    if _use_direct_launch(gradient, momentum_buffer, out):
+        _launch_momentum_(gradient, momentum_buffer, out, weight, momentum, nesterov)
+    else:
+        _momentum_op(gradient, momentum_buffer, out, weight, momentum, nesterov)
 
 
 def check_supported(params):
@@ -163,19 +232,48 @@ def check_supported(params):
         raise ValueError("Triton Muon updates require CUDA FP32 or BF16 storage")
 
 
+def _launch_decay_and_update_(parameter, direction, decay, alpha, *, wrap=False):
+    if wrap:
+        count = int(parameter.numel())
+        shape = tuple(map(int, parameter.shape))
+        param_strides = tuple(map(int, parameter.stride()))
+        dir_strides = tuple(map(int, direction.stride()))
+        kernel = wrap_triton(_update)
+    else:
+        count = parameter.numel()
+        shape = tuple(parameter.shape)
+        param_strides = parameter.stride()
+        dir_strides = direction.stride()
+        kernel = _update
+    kernel[(triton.cdiv(count, _BLOCK_SIZE),)](
+        parameter,
+        direction,
+        decay,
+        alpha,
+        count,
+        shape,
+        param_strides,
+        dir_strides,
+        _BLOCK_SIZE,
+        enable_fp_fusion=False,
+    )
+
+
+@triton_op("flex_shard::muon_decay_and_update_", mutates_args=("parameter",))
+def _decay_and_update_op(
+    parameter: torch.Tensor,
+    direction: torch.Tensor,
+    decay: float,
+    alpha: float,
+) -> None:
+    _launch_decay_and_update_(parameter, direction, decay, alpha, wrap=True)
+
+
 def decay_and_update_(parameter, direction, *, decay, alpha):
     """Fuse parameter decay and update with storage rounding between them."""
-    count = parameter.numel()
-    if count:
-        _update[(triton.cdiv(count, _BLOCK_SIZE),)](
-            parameter,
-            direction,
-            decay,
-            alpha,
-            count,
-            tuple(parameter.shape),
-            parameter.stride(),
-            direction.stride(),
-            _BLOCK_SIZE,
-            enable_fp_fusion=False,
-        )
+    if not parameter.numel():
+        return
+    if _use_direct_launch(parameter, direction):
+        _launch_decay_and_update_(parameter, direction, decay, alpha)
+    else:
+        _decay_and_update_op(parameter, direction, decay, alpha)
