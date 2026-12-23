@@ -43,10 +43,6 @@ from torchtitan.rl.examples.verifiers.rollouter import (
     RewardFromVerifiers,
     VerifiersRolloutWorker,
 )
-from torchtitan.rl.examples.verifiers.terminal_bench.harness import (
-    register_harness_alias,
-    TerminalBenchTerminusHarnessConfig,
-)
 from torchtitan.rl.examples.verifiers.terminal_bench.taskset import (
     TerminalTasksetConfig,
 )
@@ -72,6 +68,7 @@ from torchtitan.rl.routing.strategies import (
 from torchtitan.rl.trainer.losses import GRPOLoss
 from torchtitan.rl.trainer.trainer import Trainer
 from verifiers.v1.configs.agent import TimeoutConfig as AgentTimeoutConfig
+from verifiers.v1.harnesses import BashHarnessConfig
 
 from torchtitan_recipes.rl.model_configs import build_rl_model_configs
 
@@ -120,15 +117,29 @@ def _terminal_bench_rollouter_config(
             environment=vf.SingleAgentEnvConfig(
                 taskset=training_taskset,
                 agent=vf.AgentConfig(
-                    harness=TerminalBenchTerminusHarnessConfig(
-                        id=register_harness_alias(), version="0.22.0"
-                    ),
+                    # Verifiers' defaults, as prime-rl runs Terminal-Bench 2. Compaction summarizes the
+                    # history when 16K tokens of context remain (at half the context up to 32K).
+                    # TODO: compare reward and `bit_wise/logprob_diff/mean` with a run with
+                    #   `compaction=None`, and set `compaction=None` here if compaction is worse.
+                    # TODO: the bash harness has three gaps Terminus-2 didn't (README "Known issues");
+                    #   drop each note when Verifiers fixes it:
+                    #   - background-job output closes before scoring:
+                    #     https://github.com/PrimeIntellect-ai/verifiers/issues/3507
+                    #   - a command that never exits blocks the agent for an hour:
+                    #     https://github.com/PrimeIntellect-ai/verifiers/issues/3508
+                    #   - `pkill -f api` kills the harness:
+                    #     https://github.com/PrimeIntellect-ai/verifiers/issues/3509
+                    harness=BashHarnessConfig(),
                     # TODO: set `Rollouter.Config.worker_close_timeout_s` from a measured Docker
                     #   teardown at worker close (each worker stops its containers on its threads).
                     runtime=vf.DockerConfig(),
                     max_turns=max_turns,
                     timeout=AgentTimeoutConfig(
                         setup=600,
+                        # Bash-harness rollouts that finished normally ran up to 85 min of agent
+                        # time in a 3-step A/B, so 5400 s would cut some. A command that never exits
+                        # (verifiers#3508) holds one group slot until this timeout; with
+                        # target_offpolicy_steps > 0 the trainer keeps training on other groups.
                         rollout=7200,
                         scoring=12000,
                     ),
@@ -146,8 +157,9 @@ def rl_grpo_qwen35_9b_terminal_bench() -> Controller.Config:
 
     16 GPUs: 8 trainer (FSDP=8) and 8 one-GPU generators.
     """
-    # Agent turns average about 1.1K tokens (completion plus terminal output),
-    # so 120 turns need about 128K.
+    # Bash-harness turns averaged about 500 tokens (completion plus command output) on TMax and
+    # 700 on Terminal-Bench 2.1 in a 3-step run, so 120 turns mostly fit in 128K; compaction
+    # summarizes longer histories.
     max_context_length = 131072
     max_output_tokens = 16384
     async_loop = AsyncLoopConfig(
@@ -185,6 +197,8 @@ def rl_grpo_qwen35_9b_terminal_bench() -> Controller.Config:
             train_dataset="local/tmax@v1",
             validation_dataset="terminal-bench/terminal-bench-2-1",
             max_context_length=max_context_length,
+            # TODO: on the same TMax tasks, bash-harness rollouts took 1.46x Terminus-2's turns and
+            #   hit this cap in 5.6% vs 3.5% of rollouts (3-step A/B); revisit after a longer run.
             max_turns=120,
         ),
         renderer=from_renderers(
