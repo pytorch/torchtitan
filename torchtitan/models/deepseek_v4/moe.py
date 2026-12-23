@@ -8,6 +8,7 @@ from dataclasses import dataclass
 
 import spmd_types as spmd
 import torch
+import torch.distributed as dist
 
 from torchtitan.distributed.parallelism_context import MeshAxisName
 from torchtitan.distributed.spmd_types import spmd_mesh_group, spmd_sparse_mesh
@@ -73,6 +74,18 @@ class DeepSeekV4Router(TokenChoiceTopKRouter):
                 self.top_k,
                 device=buffer_device,
             )
+            # tid2eid is replicated across the dense data-parallel mesh, but
+            # distinct_seed_mesh_axes can include dp_shard (required by FSDP CPU
+            # offloading), which gives each rank a different RNG stream. Sync
+            # the table after building it so every rank routes the same token
+            # ids to the same experts.
+            dp_group = spmd_mesh_group(MeshAxisName.DP)
+            if dp_group is not None:
+                dist.broadcast(
+                    self.tid2eid,
+                    src=dist.get_global_rank(dp_group, 0),
+                    group=dp_group,
+                )
 
     def _select_experts(
         self,
