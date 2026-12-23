@@ -2077,6 +2077,9 @@ def _after_load_state_dict(optimizer: Optimizer) -> None:
     muon = cast(DistMuon, optimizer)
     # Optimizer.load_state_dict restores group values such as ns_steps after
     # construction, and those values affect compute planning and buffer sizes.
+    # Older checkpoints do not contain keys added after they were written.
+    for group in muon.param_groups:
+        group.setdefault("target_rms", muon.defaults["target_rms"])
     muon._validate_groups()
     muon._initialize_plan(muon._parameter_compute_layouts)
     muon._validate_plan_across_ranks()

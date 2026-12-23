@@ -6,11 +6,28 @@
 
 import math
 import unittest
+from unittest.mock import patch
 
-from torchtitan.distributed.flex_shard.dist_muon import (
+import torch
+import torch.distributed as dist
+from torch.distributed.device_mesh import init_device_mesh
+from torch.distributed.tensor import DTensor, Shard
+from torch.testing._internal.distributed.fake_pg import FakeStore
+
+from torchtitan.distributed.flex_shard import (
+    BlockShard,
+    BucketConfig,
+    ComputeLayout,
     DistMuon,
+)
+from torchtitan.distributed.flex_shard._optimizer_reshard_runtime import (
+    _BucketedRedistributionRuntime,
+)
+from torchtitan.distributed.flex_shard.dist_muon import (
     _adjust_muon_learning_rate,
 )
+
+_FQN = "layers.0.weight"
 
 
 class TestDistMuonTargetRms(unittest.TestCase):
@@ -55,6 +72,42 @@ class TestDistMuonTargetRms(unittest.TestCase):
             optimizer.param_groups[0]["target_rms"] = invalid_target_rms
             with self.assertRaisesRegex(ValueError, "unsupported DistMuon group"):
                 optimizer._validate_groups()
+
+    def test_load_legacy_state_dict_without_target_rms(self):
+        dist.init_process_group("fake", store=FakeStore(), rank=0, world_size=2)
+        try:
+            mesh = init_device_mesh("cpu", (2,), mesh_dim_names=("dp_shard",))
+            parameter = torch.nn.Parameter(
+                DTensor.from_local(
+                    torch.empty(6, 4),
+                    mesh,
+                    (Shard(0),),
+                    shape=torch.Size((12, 4)),
+                    stride=(4, 1),
+                )
+            )
+            with patch.object(_BucketedRedistributionRuntime, "reserve_buffers"):
+                optimizer = DistMuon(
+                    [{"params": [parameter], "param_names": [_FQN]}],
+                    compute_sharding_by_fqn={
+                        _FQN: ComputeLayout(
+                            {"dp_shard": BlockShard(dim=0, block_sizes=(4,))},
+                            compute_dtype=torch.bfloat16,
+                        )
+                    },
+                    bucket_configs=[BucketConfig(patterns=(_FQN,))],
+                    ns_steps=2,
+                    target_rms=0.18,
+                )
+            state_dict = optimizer.state_dict()
+            del state_dict["param_groups"][0]["target_rms"]
+
+            with patch.object(_BucketedRedistributionRuntime, "reserve_buffers"):
+                optimizer.load_state_dict(state_dict)
+
+            self.assertEqual(optimizer.param_groups[0]["target_rms"], 0.18)
+        finally:
+            dist.destroy_process_group()
 
 
 if __name__ == "__main__":
