@@ -13,6 +13,7 @@ from torchtitan.models.kimi_k3.pipeline_parallel.layout import (
     BlockLayoutTables,
     infer_block_layout_tables,
     layer_to_stage_from_split,
+    validate_layer_to_stage,
 )
 
 
@@ -26,6 +27,39 @@ def _uneven_map() -> dict[int, int]:
 
 # Two ranks, two stages each, interleaved: stage s runs on rank s % 2.
 _STAGE_TO_RANK = {0: 0, 1: 1, 2: 0, 3: 1}
+
+
+class TestLayerOwnership(unittest.TestCase):
+    def test_uneven_split(self):
+        split = [["layers.0"], ["layers.1", "layers.2"]]
+        validate_layer_to_stage(layer_to_stage_from_split(split), 3, 2)
+
+    def test_duplicate_across_stages(self):
+        with self.assertRaisesRegex(ValueError, "Layer 1.*both stage"):
+            layer_to_stage_from_split([["layers.0", "layers.1"], ["layers.1"]])
+
+    def test_missing_layer(self):
+        with self.assertRaisesRegex(ValueError, "exactly once"):
+            validate_layer_to_stage(layer_to_stage_from_split([["layers.0"]]), 2, 1)
+
+    def test_non_contiguous_split(self):
+        with self.assertRaisesRegex(ValueError, "non-contiguous"):
+            validate_layer_to_stage({0: 0, 1: 1, 2: 0}, 3, 2)
+
+    def test_head_only_and_embedding_only_stages(self):
+        split = [["tok_embeddings"], ["layers.0"], ["norm", "lm_head"]]
+        validate_layer_to_stage(layer_to_stage_from_split(split), 1, 3)
+
+    def test_multiple_block_openings_on_one_stage(self):
+        layout = infer_block_layout_tables(
+            stage_to_rank={0: 0, 1: 1},
+            n_layers=5,
+            layers_per_block=2,
+            layer_to_stage={0: 0, 1: 0, 2: 0, 3: 1, 4: 1},
+        )
+        self.assertEqual(
+            [layout.producer_stage_of_block(i) for i in range(3)], [0, 0, 1]
+        )
 
 
 def _tables(cache: bool = True) -> BlockLayoutTables:

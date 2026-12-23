@@ -37,6 +37,7 @@ from .layout import (
     BlockLayoutTables,
     infer_block_layout_tables,
     layer_to_stage_from_split,
+    validate_layer_to_stage,
 )
 from .stage import AttnResPipelineStage
 
@@ -167,6 +168,10 @@ def pipeline_kimi_k3(model: BaseModel, *, attn_res_cache: bool = True, **kwargs)
         derived = copy.copy(parallelism)
         derived.pipeline_parallel_module_fqns_per_model_part = split
         kwargs["parallelism"] = derived
+    layer_to_stage = layer_to_stage_from_split(split)
+    validate_layer_to_stage(
+        layer_to_stage, len(kwargs["model_config"].layers), len(split)
+    )
     pp_schedule, model_parts, has_first_stage, has_last_stage = pipeline_llm(
         model, **kwargs
     )
@@ -180,7 +185,6 @@ def pipeline_kimi_k3(model: BaseModel, *, attn_res_cache: bool = True, **kwargs)
     layer_cfgs = model_config.layers
     n_layers = len(layer_cfgs)
     layers_per_block = layer_cfgs[0].attn_res_block_size
-    layer_to_stage = layer_to_stage_from_split(split)
     layout = infer_block_layout_tables(
         stage_to_rank=stage_to_rank,
         n_layers=n_layers,

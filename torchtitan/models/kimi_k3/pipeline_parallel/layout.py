@@ -114,7 +114,20 @@ def infer_block_layout_tables(
     cache: bool = True,
 ) -> BlockLayoutTables:
     """Build the tables; every layer must sit on one stage, in contiguous runs."""
-    num_stages = len(stage_to_rank)
+    validate_layer_to_stage(layer_to_stage, n_layers, len(stage_to_rank))
+    return BlockLayoutTables(
+        stage_to_rank=stage_to_rank,
+        n_layers=n_layers,
+        layers_per_block=layers_per_block,
+        layer_to_stage=layer_to_stage,
+        cache=cache,
+    )
+
+
+def validate_layer_to_stage(
+    layer_to_stage: dict[int, int], n_layers: int, num_stages: int
+) -> None:
+    """Require complete, ordered layer ownership across pipeline stages."""
     if sorted(layer_to_stage) != list(range(n_layers)):
         raise ValueError(
             f"layer_to_stage must cover layers 0..{n_layers - 1} exactly once; "
@@ -136,13 +149,6 @@ def infer_block_layout_tables(
                 "carry deltas to the wrong stages."
             )
         previous = stage_idx
-    return BlockLayoutTables(
-        stage_to_rank=stage_to_rank,
-        n_layers=n_layers,
-        layers_per_block=layers_per_block,
-        layer_to_stage=layer_to_stage,
-        cache=cache,
-    )
 
 
 def layer_to_stage_from_split(
@@ -155,5 +161,11 @@ def layer_to_stage_from_split(
             prefix, _, layer = name.partition(".")
             if prefix != "layers" or not layer.isdigit():
                 continue
-            layer_to_stage[int(layer)] = stage_idx
+            layer_idx = int(layer)
+            if layer_idx in layer_to_stage and layer_to_stage[layer_idx] != stage_idx:
+                raise ValueError(
+                    f"Layer {layer_idx} is assigned to both stage "
+                    f"{layer_to_stage[layer_idx]} and stage {stage_idx}."
+                )
+            layer_to_stage[layer_idx] = stage_idx
     return layer_to_stage
