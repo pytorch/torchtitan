@@ -66,7 +66,13 @@ class MonarchActorSystem(ActorSystem):
 
     @dataclass(kw_only=True, slots=True)
     class Config(ActorSystem.Config):
-        pass
+        # TODO(https://github.com/pytorch/pytorch/issues/210605): delete once torch's NIXL
+        # transport picks each GPU's nearest NIC itself.
+        trainer_ucx_net_devices_per_gpu: tuple[str, ...] = ()
+        """``UCX_NET_DEVICES`` of each trainer process, indexed by its GPU's id in the
+        visible-devices mask, e.g. ``("mlx5_0:1", "mlx5_4:1", "mlx5_8:1", "mlx5_12:1")``. It
+        overrides the host's value for every NIXL agent in the process. Empty: every process
+        keeps the host's value, and all trainer GPUs of a host may share one NIC."""
 
     def __init__(
         self,
@@ -96,6 +102,7 @@ class MonarchActorSystem(ActorSystem):
             compute_generator_world_size(generator_parallelism),
             host_meshes=self._host_meshes,
             num_generators=num_generators,
+            trainer_ucx_net_devices_per_gpu=self.config.trainer_ucx_net_devices_per_gpu,
         )
         # One process, so the router is a singleton and every caller reaches
         # it with `call_one`. It gets its own mesh rather than sharing the

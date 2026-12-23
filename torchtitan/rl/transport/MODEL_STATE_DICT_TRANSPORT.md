@@ -33,7 +33,17 @@ transport, which cannot read pinned CPU memory, and reads fail with
 NIXL needs `nixl==1.5.0` and `nixl-cu13==1.5.0` (installed by
 `scripts/install_rl_env.sh`) and uses its UCX plugin; select NICs and
 transports with the usual UCX variables, e.g. `UCX_NET_DEVICES`, `UCX_TLS` and
-`UCX_MAX_RMA_RAILS`.
+`UCX_MAX_RMA_RAILS`. These apply to the whole host, where all trainer GPUs may
+then share one NIC. To give each trainer process its own, list one NIC per GPU:
+
+```python
+config.actor_system.trainer_ucx_net_devices_per_gpu = (
+    "mlx5_0:1", "mlx5_4:1", "mlx5_8:1", "mlx5_12:1",
+)
+```
+
+Leave the host's `UCX_NET_DEVICES` unset (all NICs) or list all of these NICs in
+it, so generators and the training batch builder can reach every trainer.
 
 ## Layout
 

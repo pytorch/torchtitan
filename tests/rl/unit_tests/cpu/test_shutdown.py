@@ -425,17 +425,25 @@ def test_shutdown_continues_after_generator_close_failure(tmp_path):
 
 
 class _FakeHostMesh:
-    """Records the visible devices of each proc mesh spawned on it."""
+    """Records the visible devices and per-proc NICs of each proc mesh spawned on it."""
 
     def __init__(self, num_hosts=1):
         self.num_hosts = num_hosts
         self.visible_devices = []
+        self.ucx_net_devices = []
 
     def __len__(self):
         return self.num_hosts
 
     def spawn_procs(self, *, per_host, bootstrap, bootstrap_command):
-        self.visible_devices.append(bootstrap_command[get_visible_devices_env_var()])
+        envs = [
+            bootstrap_command({"gpus": gpu})
+            if callable(bootstrap_command)
+            else bootstrap_command
+            for gpu in range(per_host["gpus"])
+        ]
+        self.visible_devices.append(envs[0][get_visible_devices_env_var()])
+        self.ucx_net_devices.append([env.get("UCX_NET_DEVICES") for env in envs])
 
 
 @pytest.fixture
@@ -495,6 +503,29 @@ def test_spawn_proc_mesh_on_this_host_follows_the_visible_devices_mask(
     )
 
     assert host.visible_devices == expected
+
+
+def test_spawn_proc_mesh_gives_each_trainer_proc_the_nic_of_its_gpu(
+    bootstrap_cmd_returns_env, monkeypatch
+):
+    """The list is indexed by GPU id, not by proc; generators keep the host's value."""
+    host = _FakeHostMesh()
+    monkeypatch.setattr(provisioning, "this_host", lambda: host)
+    monkeypatch.setenv(get_visible_devices_env_var(), "2,3,0,1")
+
+    def spawn(trainer_ucx_net_devices_per_gpu):
+        provisioning.spawn_proc_mesh(
+            trainer_world_size=2,
+            per_generator_world_size=2,
+            trainer_ucx_net_devices_per_gpu=trainer_ucx_net_devices_per_gpu,
+        )
+
+    spawn(("mlx5_0:1", "mlx5_4:1", "mlx5_8:1", "mlx5_12:1"))
+    assert host.visible_devices == ["2,3", "0,1"]
+    assert host.ucx_net_devices == [["mlx5_8:1", "mlx5_12:1"], [None, None]]
+
+    with pytest.raises(ValueError, match=r"No UCX net device for GPUs \['3'\]"):
+        spawn(("mlx5_0:1", "mlx5_4:1", "mlx5_8:1"))
 
 
 @pytest.mark.parametrize(
