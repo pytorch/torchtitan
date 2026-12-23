@@ -17,6 +17,7 @@ from torchtitan.config.transform import LoRATransform
 from torchtitan.models.base.module import Module
 from torchtitan.models.common.linear import Linear
 from torchtitan.models.common.nn_modules import RMSNorm
+from torchtitan.rl.observability.metrics.processor import MetricsProcessor
 from torchtitan.rl.trainer.trainer import MirroredState, Trainer
 from torchtitan.rl.trainer.training_batch_builder import TrainingMicrobatch
 from torchtitan.rl.transport.model_state_dict import ModelStateDictTransport
@@ -571,6 +572,16 @@ def test_optim_step_advances_profiler_and_reports_aux_loss_metrics() -> None:
             "trainer/memory/num_ooms": 0.0,
             "trainer/mfu_percent": 50.0,
             "aux_loss/mean": 0.5,
+        }
+        assert MetricsProcessor._aggregate_metrics(result.per_rank_metrics) == {
+            "trainer/memory/max_active_gib/min": 3.0,
+            "trainer/memory/max_active_gib/max": 3.0,
+            "trainer/memory/max_reserved_gib/min": 5.0,
+            "trainer/memory/max_reserved_gib/max": 5.0,
+            "trainer/memory/num_alloc_retries/max": 0.0,
+            "trainer/memory/num_alloc_retries/sum": 0.0,
+            "trainer/memory/num_ooms/max": 0.0,
+            "trainer/memory/num_ooms/sum": 0.0,
         }
         engine.optim_step.assert_called_once_with()
         assert trainer._resume_state.value == {"next_index": 3}
