@@ -77,7 +77,7 @@ def test_vllm_replacement_preserves_indexer_trainability(monkeypatch, train_inde
         QSAAttention,
         QSAIndexerLoss,
     )
-    from torchtitan.rl.generator.vllm.attention import qsa
+    from torchtitan.rl.generator.vllm.attention import paged_cache, qsa
 
     config = SimpleNamespace(
         cache_config=SimpleNamespace(cache_dtype="auto", block_size=16),
@@ -91,6 +91,7 @@ def test_vllm_replacement_preserves_indexer_trainability(monkeypatch, train_inde
         compilation_config=SimpleNamespace(static_forward_context={}),
     )
     monkeypatch.setattr(qsa, "get_current_vllm_config", lambda: config)
+    monkeypatch.setattr(paged_cache, "get_current_vllm_config", lambda: config)
     model_config = build_model_config(
         "debugmodel",
         seq_len=64,

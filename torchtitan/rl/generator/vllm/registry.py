@@ -41,9 +41,14 @@ from torchtitan.models.common.attention import (
 )
 from torchtitan.models.common.attention.gdn import GDN
 from torchtitan.models.common.attention.kda import KDA
+from torchtitan.models.common.config_utils import decoder_vocab_size
 from torchtitan.models.common.decoder import Decoder
 from torchtitan.models.common.dist_moe import DistMoeRuntime
 from torchtitan.models.common.multimodal import MultimodalModel
+from torchtitan.models.inkling2.attention import (
+    Inkling2Attention,
+    Inkling2FlexAttention,
+)
 from torchtitan.models.qwen3_5.rope import MRoPE
 from torchtitan.models.qwen3_8_flash_next.attention import QSAInnerAttention
 from torchtitan.models.qwen3_8_flash_next.model import (
@@ -101,9 +106,9 @@ def vllm_attention_backend(cfg: Decoder.Config) -> AttentionBackendEnum | None:
     """Return the vLLM attention backend for ``cfg``'s full attention layers.
 
     Returns ``None`` when the attention layers pass their own backends to vLLM:
-    QSA layers, whose paged caches select ``QSAPagedBackend``, and MLA with a
-    compressed cache, where each layer passes TorchTitan's decode and prefill
-    backends directly.
+    QSA and Inkling 2 layers, whose ``PagedCache``s select ``PagedBackend``, and
+    MLA with a compressed cache, where each layer passes TorchTitan's decode and
+    prefill backends directly.
     """
     from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
@@ -111,9 +116,9 @@ def vllm_attention_backend(cfg: Decoder.Config) -> AttentionBackendEnum | None:
     if attention is None:
         raise ValueError("No full attention layer found in the model spec.")
     kernel_config = attention.inner_attention
-    if isinstance(kernel_config, QSAInnerAttention.Config) or (
-        uses_compressed_mla_cache(kernel_config)
-    ):
+    if isinstance(
+        kernel_config, (QSAInnerAttention.Config, Inkling2FlexAttention.Config)
+    ) or uses_compressed_mla_cache(kernel_config):
         return None
     if isinstance(kernel_config, MLAAttention.Config):
         kernel_config = kernel_config.inner_attention
@@ -168,7 +173,8 @@ def model_config_to_hf_config_dict(
     hf: dict[str, Any] = {
         # Value used
         "architectures": [VLLM_MODEL_NAME],  # ModelRegistry lookup key
-        "vocab_size": cfg.vocab_size,  # V1 logits buffer + out of vocabulary check
+        # V1 logits buffer + out of vocabulary check
+        "vocab_size": decoder_vocab_size(cfg),
         "hidden_size": cfg.dim,  # vLLM compile-pass thresholds (SP, flashinfer)
         "num_attention_heads": n_heads,  # TP divisibility + FA3 num_heads_q
         "num_key_value_heads": n_kv_heads,  # DCP divisibility + FA3 num_heads_kv
@@ -303,9 +309,14 @@ def register_to_vllm(
     has_kda = any(
         isinstance(layer.attention, KDA.Config) for layer in model_config.layers
     )
-    if has_gdn or has_kda:
-        # Attention Gym's paged linear-attention kernels require channels to
-        # be contiguous in vLLM's convolution state cache.
+    has_inkling2 = any(
+        isinstance(layer.attention, Inkling2Attention.Config)
+        for layer in model_config.layers
+    )
+    if has_gdn or has_kda or has_inkling2:
+        # Attention Gym's paged linear-attention kernels and Inkling 2's
+        # convolution windows require channels to be contiguous in vLLM's
+        # convolution state cache.
         os.environ["VLLM_SSM_CONV_STATE_LAYOUT"] = "SD"
 
     from transformers import PretrainedConfig
@@ -367,6 +378,12 @@ def register_to_vllm(
         )
 
         maybe_configure_kda_hybrid_model(VLLMModelFromSpec, model_config)
+    if has_inkling2:
+        from torchtitan.rl.generator.vllm.model.inkling2 import (
+            configure_inkling2_hybrid_model,
+        )
+
+        configure_inkling2_hybrid_model(VLLMModelFromSpec, model_config)
     if processor is not None:
         from torchtitan.rl.generator.vllm.multimodal_wrapper import (
             register_multimodal_processor,

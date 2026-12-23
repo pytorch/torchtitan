@@ -4,24 +4,13 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-"""Flash-Next paged QSA generation: vLLM-owned pages, metadata, and the indexer and
-attention modules that read them."""
+"""Flash-Next paged QSA generation: the indexer and attention modules that read
+vLLM-owned pages (``paged_cache.PagedCache``)."""
 
 from dataclasses import dataclass
 
 import torch
-from vllm._custom_ops import reshape_and_cache_flash
 from vllm.config import get_current_vllm_config
-from vllm.config.compilation import CUDAGraphMode
-from vllm.forward_context import get_forward_context
-from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
-from vllm.v1.attention.backend import (
-    AttentionBackend,
-    AttentionCGSupport,
-    AttentionMetadata,
-    AttentionMetadataBuilder,
-    MultipleOf,
-)
 from vllm.v1.core.single_type_kv_cache_manager import (
     CircularBufferManager,
     FullAttentionManager,
@@ -29,7 +18,6 @@ from vllm.v1.core.single_type_kv_cache_manager import (
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheLayerConfig,
-    KVCacheSpec,
     MLAAttentionSpec,
 )
 
@@ -43,35 +31,12 @@ from torchtitan.models.common.attn_gym import (
 )
 from torchtitan.models.qwen3_8_flash_next.attention import QSAIndexer, QSAInnerAttention
 from torchtitan.rl.generator.local_compile import inference_local_compile
-from torchtitan.rl.generator.vllm.attention.query_positions import vllm_query_positions
+from torchtitan.rl.generator.vllm.attention.paged_cache import PagedCache
 
 # T = packed tokens, S = requests, P = pages, N = tokens or states per page,
 # Q = query heads, H = KV heads (query heads in the indexer), K = head dimension,
 # V = value head dimension, D = model dimension, C = projection channels,
 # B = selected blocks, J = selected indices.
-
-
-@dataclass
-class QSAPagedMetadata(AttentionMetadata):
-    block_table: torch.Tensor
-    slot_mapping: torch.Tensor
-    query_start_loc: torch.Tensor
-    seq_lens: torch.Tensor
-    _query_positions: tuple[
-        int, tuple[torch.Tensor, torch.Tensor, torch.Tensor]
-    ] | None = None
-
-    def query_positions(
-        self, num_tokens: int
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Return request indices, absolute positions and validity for packed rows,
-        computed once per step for each row count."""
-        if self._query_positions is None or self._query_positions[0] != num_tokens:
-            self._query_positions = (
-                num_tokens,
-                vllm_query_positions(self.query_start_loc, self.seq_lens, num_tokens),
-            )
-        return self._query_positions[1]
 
 
 @inference_local_compile(is_batch_invariant=True, is_bitwise=False)
@@ -83,132 +48,12 @@ def _zero_padding_rows(output_TQK, query_start_loc):
     return torch.where(valid_T[:, None, None], output_TQK, 0)
 
 
-class QSAPagedMetadataBuilder(AttentionMetadataBuilder[QSAPagedMetadata]):
-    _cudagraph_support = AttentionCGSupport.UNIFORM_SINGLE_TOKEN_DECODE
-    reorder_batch_threshold = 1
+class QSAPagedCache(PagedCache):
+    """A layer's paged K/V, read by Attention Gym's sparse decode."""
 
-    def __init__(self, kv_cache_spec, layer_names, vllm_config, device):
-        super().__init__(kv_cache_spec, layer_names, vllm_config, device)
-        # A builder's layers share one cache group: the first layer's manager sizes all.
-        cache = vllm_config.compilation_config.static_forward_context[layer_names[0]]
-        manager_config = cache.get_kv_cache_config(vllm_config).manager_config
-        self.max_num_pages = manager_config.manager_cls.max_num_blocks_per_req(
-            manager_config,
-            kv_cache_spec.block_size,
-            kv_cache_spec.dcp_sharded,
-            vllm_config,
-            vllm_config.model_config.max_model_len,
-        )
-
-    def build(self, common_prefix_len, common_attn_metadata, fast_build=False):
-        metadata = common_attn_metadata
-        # vLLM aligns table widths for every backend. Unused columns would
-        # enlarge the indexer's scoring workspace and launch grid.
-        return QSAPagedMetadata(
-            block_table=metadata.block_table_tensor[
-                : metadata.num_reqs, : self.max_num_pages
-            ],
-            slot_mapping=metadata.slot_mapping,
-            query_start_loc=metadata.query_start_loc[: metadata.num_reqs + 1],
-            seq_lens=metadata.seq_lens[: metadata.num_reqs],
-        )
-
-
-class QSAPagedBackend(AttentionBackend):
-    @staticmethod
-    def get_name():
-        return "CUSTOM"
-
-    @staticmethod
-    def get_impl_cls():
-        # Computation is owned by the TorchTitan modules using PagedCache.
-        raise NotImplementedError
-
-    @staticmethod
-    def get_builder_cls():
-        return QSAPagedMetadataBuilder
-
-    @staticmethod
-    def get_supported_kernel_block_sizes(
-        kv_cache_spec: KVCacheSpec | None = None,
-    ) -> list[int | MultipleOf]:
-        return [MultipleOf(16)]
-
-
-class PagedCache(Module, AttentionLayerBase):
-    """Store rank-local tensors in pages allocated and reclaimed by vLLM."""
-
-    supports_dcp = False
-
-    def __init__(self, *, prefix: str, num_kv_heads: int, head_dim: int):
-        super().__init__()
+    def __init__(self, **kwargs):
         require_attn_gym(paged_sparse_decode, PagedKV)
-        config = get_current_vllm_config()
-        if config.model_config.dtype not in (torch.bfloat16, torch.float16):
-            raise ValueError("Flash-Next paged caches require bf16 or fp16")
-        if config.cache_config.cache_dtype != "auto":
-            raise ValueError("Flash-Next generation requires an unquantized KV cache")
-        if (
-            not config.model_config.enforce_eager
-            and config.compilation_config.cudagraph_mode
-            not in (CUDAGraphMode.NONE, CUDAGraphMode.FULL_DECODE_ONLY)
-        ):
-            raise ValueError(
-                "Flash-Next generation supports NONE or FULL_DECODE_ONLY CUDA graphs"
-            )
-        if config.speculative_config is not None:
-            raise ValueError(
-                "Flash-Next generation does not support speculative decoding"
-            )
-        if config.parallel_config.decode_context_parallel_size != 1:
-            raise ValueError("Flash-Next generation does not support decode CP")
-        self.prefix = prefix
-        self.num_kv_heads = num_kv_heads
-        self.head_dim = head_dim
-        self.dtype = config.model_config.dtype
-        self.kv_cache = torch.empty(0)
-        self._unit_scale: torch.Tensor | None = None
-        context = config.compilation_config.static_forward_context
-        if prefix in context:
-            raise ValueError(f"Duplicate Flash-Next cache name: {prefix}")
-        context[prefix] = self
-
-    def get_attn_backend(self):
-        return QSAPagedBackend
-
-    def get_kv_cache_config(self, vllm_config) -> KVCacheLayerConfig:
-        return FullAttentionManager.layer_config(
-            AttentionSpec(
-                block_size=vllm_config.cache_config.block_size,
-                num_kv_heads=self.num_kv_heads,
-                head_size=self.head_dim,
-                dtype=self.dtype,
-            )
-        )
-
-    def metadata(self) -> QSAPagedMetadata | None:
-        metadata = get_forward_context().attn_metadata
-        return None if metadata is None else metadata[self.prefix]
-
-    def views(self):
-        return self.kv_cache.transpose(1, 2).split(self.head_dim, dim=-1)
-
-    def write(self, key_THK, value_THK, metadata: QSAPagedMetadata):
-        key_PNHK, value_PNHK = self.views()
-        # The unquantized writer ignores these scales; no persistent model state.
-        if self._unit_scale is None or self._unit_scale.device != key_THK.device:
-            self._unit_scale = key_THK.new_ones((), dtype=torch.float32)
-        scale = self._unit_scale
-        reshape_and_cache_flash(
-            key_THK.contiguous(),
-            value_THK.contiguous(),
-            key_PNHK,
-            value_PNHK,
-            metadata.slot_mapping,
-            "auto",
-            scale,
-            scale,
-        )
+        super().__init__(**kwargs)
 
     def attend(self, query_TQK, key_THK, value_THK, blocks_TB, *, scale):
         metadata = self.metadata()
@@ -432,7 +277,7 @@ class VLLMQSAInnerAttention(QSAInnerAttention):
         tp_degree = get_current_vllm_config().parallel_config.tensor_parallel_size
         if config.num_kv_heads % tp_degree:
             raise ValueError("QSA KV heads must be divisible by generator TP")
-        self.cache = PagedCache(
+        self.cache = QSAPagedCache(
             prefix=f"model.layers.{config.layer_idx}.attention.inner_attention.cache",
             num_kv_heads=config.num_kv_heads // tp_degree,
             head_dim=config.head_dim,

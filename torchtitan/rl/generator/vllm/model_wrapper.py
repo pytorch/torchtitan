@@ -41,6 +41,7 @@ from torchtitan.models.common.attention.gdn import GDN
 from torchtitan.models.common.attention.kda import KDA
 from torchtitan.models.common.decoder import Decoder
 from torchtitan.models.common.dist_moe import DistMoeRoutedExperts, DistMoeRuntime
+from torchtitan.models.inkling2.attention import Inkling2Attention
 from torchtitan.models.qwen3_8_flash_next.attention import QSAAttention
 from torchtitan.models.qwen3_8_flash_next.embedding import PLELayer
 from torchtitan.rl.generator.engine import ModelStateDictLoadMode
@@ -79,7 +80,14 @@ def _replace_vllm_layer_configs(model_config):
         new_layer_cfg = layer_cfg
 
         attention_cfg = getattr(layer_cfg, "attention", None)
-        if isinstance(attention_cfg, QSAAttention.Config):
+        if isinstance(attention_cfg, Inkling2Attention.Config):
+            from torchtitan.rl.generator.vllm.model.inkling2 import (
+                replace_inkling2_block_config,
+            )
+
+            new_layer_cfg = replace_inkling2_block_config(model_config, layer_idx)
+
+        elif isinstance(attention_cfg, QSAAttention.Config):
             from torchtitan.rl.generator.vllm.attention.qsa import (
                 VLLMQSAIndexer,
                 VLLMQSAInnerAttention,

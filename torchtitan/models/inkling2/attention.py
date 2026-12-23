@@ -16,18 +16,22 @@ import torch_remat as remat
 from torch import nn
 from torch.nn.attention.flex_attention import (
     AuxRequest,
+    BlockMask,
     flex_attention,
     FlexKernelOptions,
 )
 from torch.utils.checkpoint import checkpoint
 
 from torchtitan.distributed.local_compile import compile
+from torchtitan.models.base.module import Module
 from torchtitan.models.common.attention import (
     Attention,
+    create_varlen_metadata_for_document,
     FlexAttentionMetadata,
     FlexInnerAttention,
     SlidingWindowFlexInnerAttention,
 )
+from torchtitan.models.common.attn_gym import causal_conv1d
 from torchtitan.models.common.flops import quadratic_attention_flops
 from torchtitan.models.common.linear import Linear
 
@@ -57,36 +61,120 @@ def _causal_windows(
     return windows_TDK.masked_fill(lags_K > positions_T[:, None, None], 0)
 
 
-def short_convolution(
-    x_TD: torch.Tensor, weight_DCK: torch.Tensor, positions_T: torch.Tensor
+def uses_attn_gym_short_conv(device_type: str) -> bool:
+    """Whether fixed-filter short convolutions run Attention Gym's CuTeDSL kernel."""
+    return device_type == "cuda" and torch.version.hip is None
+
+
+@spmd.local_map(
+    in_types=(_LOCAL_TOKENS, {"dp": spmd.R}, {"dp": spmd.V}), out_types=_LOCAL_TOKENS
+)
+def _attn_gym_short_conv(
+    x_TD: torch.Tensor, weight_DCK: torch.Tensor, cu_seqlens: torch.Tensor
 ) -> torch.Tensor:
-    """Apply residual depthwise causal convolution to packed, zero-based documents."""
+    remat.recompute_needs_tensor(x_TD)
+    conv_1TD = causal_conv1d(
+        x_TD.float().unsqueeze(0), weight_DCK[:, 0].float(), cu_seqlens=cu_seqlens
+    )
+    assert isinstance(conv_1TD, torch.Tensor)
+    return conv_1TD.squeeze(0)
+
+
+# create_varlen_metadata_for_document expects untyped inputs from preprocessing.
+@spmd.no_typecheck(out_types={"dp": spmd.V})
+def short_conv_offsets(
+    positions_T: torch.Tensor,
+    padding_mask_T: torch.Tensor | None,
+    max_context_length: int,
+) -> torch.Tensor:
+    """Build one DP rank's packed document offsets for short_convolution.
+
+    T document slots keep the shape fixed for graph capture.
+    """
+    return create_varlen_metadata_for_document(
+        positions_T,
+        padding_mask=padding_mask_T,
+        max_num_documents=positions_T.numel(),
+        max_context_length=max_context_length,
+    ).cu_seq_q
+
+
+def short_convolution(
+    x_TD: torch.Tensor,
+    weight_DCK: torch.Tensor,
+    positions_T: torch.Tensor,
+    *,
+    cu_seqlens: torch.Tensor,
+) -> torch.Tensor:
+    """Apply residual depthwise causal convolution to packed, zero-based documents.
+
+    On NVIDIA GPUs, Attention Gym's kernel reads the document boundaries from
+    cu_seqlens and avoids saving FP32 [T, D, K] windows for backward; other
+    devices build the windows from positions_T.
+    """
     kernel_size = weight_DCK.size(-1)
-    windows_TDK = _causal_windows(x_TD, kernel_size, positions_T)
-    conv_TD = (windows_TDK * weight_DCK[:, 0, :].float()).sum(-1)
+    if uses_attn_gym_short_conv(x_TD.device.type):
+        conv_TD = _attn_gym_short_conv(x_TD, weight_DCK, cu_seqlens)
+    else:
+        windows_TDK = _causal_windows(x_TD, kernel_size, positions_T)
+        conv_TD = (windows_TDK * weight_DCK[:, 0, :].float()).sum(-1)
+    # Cast the residual separately: both input gradients round to x.dtype first.
     return ((conv_TD + x_TD.float()) / math.sqrt(kernel_size + 1)).to(x_TD.dtype)
 
 
-def _dynamic_convolution(
+def dynamic_convolution(
     x_TD: torch.Tensor,
     static_KD: torch.Tensor,
     taps_TJK: torch.Tensor,
-    positions_T: torch.Tensor,
+    windows_TDK: torch.Tensor,
 ) -> torch.Tensor:
     """Combine per-channel static taps with per-token, per-KV-head taps."""
     remat.recompute_needs_tensor(taps_TJK)
     _, num_heads, kernel_size = taps_TJK.shape
     # Dynamic taps use lag order (current token first), unlike conv1d weights.
-    windows_TJNK = (
-        _causal_windows(x_TD, kernel_size, positions_T)
-        .flip(-1)
-        .unflatten(1, (num_heads, -1))
-    )
+    windows_TJNK = windows_TDK.flip(-1).unflatten(1, (num_heads, -1))
     weights_TJNK = static_KD.float().T.unflatten(
         0, (num_heads, -1)
     ) + taps_TJK.float().unsqueeze(2)
     conv_TD = (windows_TJNK * weights_TJNK).sum(-1).flatten(1)
     return ((conv_TD + x_TD.float()) / math.sqrt(2 * kernel_size + 1)).to(x_TD.dtype)
+
+
+class Inkling2ShortConvolution(Module):
+    """Residual causal short convolution of each token within its packed document.
+
+    With ``taps_TJK``, per-token, per-KV-head taps add to the static ones (the K
+    and V of global layers). The RL generator replaces this module to continue each
+    request's convolution from its cache.
+    """
+
+    @dataclass(kw_only=True, slots=True)
+    class Config(Module.Config):
+        pass
+
+    def __init__(self, config: Config) -> None:
+        super().__init__()
+
+    def forward(
+        self,
+        x_TD: torch.Tensor,
+        weight: torch.Tensor,
+        positions_T: torch.Tensor,
+        *,
+        cu_seqlens: torch.Tensor | None,
+        loop_pass: int,
+        taps_TJK: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        del loop_pass
+        if taps_TJK is None:
+            if cu_seqlens is None:
+                raise ValueError(
+                    "Inkling 2 short convolution requires packed-document attention "
+                    "metadata."
+                )
+            return short_convolution(x_TD, weight, positions_T, cu_seqlens=cu_seqlens)
+        windows_TDK = _causal_windows(x_TD, taps_TJK.size(-1), positions_T)
+        return dynamic_convolution(x_TD, weight, taps_TJK, windows_TDK)
 
 
 def _clip(x: torch.Tensor, threshold: float) -> torch.Tensor:
@@ -169,17 +257,70 @@ def relative_attention(
         attention_metadata,
         kernel_options,
     )
+    return apply_sink(out_THN, lse_TH, sinks_TH)
+
+
+def apply_sink(
+    out_THN: torch.Tensor, lse_TH: torch.Tensor, sinks_TH: torch.Tensor
+) -> torch.Tensor:
+    """Rescale attention output as if the softmax had one more zero-value logit."""
     # exp(lse) / (exp(lse) + exp(sink)) restores the missing denominator.
     scale_TH = torch.sigmoid(lse_TH - sinks_TH)
     return (out_THN.float() * scale_TH.unsqueeze(-1)).to(out_THN.dtype)
 
 
-class Inkling2Attention(Attention):
-    inner_attention: FlexInnerAttention  # pyrefly: ignore [bad-override]
+class Inkling2FlexAttention(FlexInnerAttention):
+    """Document-causal FlexAttention with Inkling 2's relative bias and sink."""
 
     @dataclass(kw_only=True, slots=True)
+    class Config(FlexInnerAttention.Config):
+        pass
+
+    def forward(  # pyrefly: ignore [bad-param-name-override]
+        self,
+        q_THN: torch.Tensor,
+        k_TJN: torch.Tensor,
+        v_TJN: torch.Tensor,
+        r_THR: torch.Tensor,
+        rel_proj_RO: torch.Tensor,
+        sinks_TH: torch.Tensor,
+        *,
+        attention_metadata: FlexAttentionMetadata | None,
+        loop_pass: int,
+    ) -> torch.Tensor:
+        del loop_pass
+        if not isinstance(attention_metadata, BlockMask):
+            raise ValueError(
+                "Inkling 2 FlexAttention requires packed-document attention metadata."
+            )
+        return relative_attention(
+            q_THN,
+            k_TJN,
+            v_TJN,
+            r_THR,
+            # No visible backward distance can be larger than the input itself.
+            rel_proj_RO[:, : q_THN.size(0)],
+            sinks_TH,
+            attention_metadata,
+            kernel_options=self.kernel_options,
+        )
+
+
+class Inkling2SlidingWindowFlexAttention(
+    Inkling2FlexAttention, SlidingWindowFlexInnerAttention
+):
+    """Sliding-window FlexAttention with Inkling 2's relative bias and sink."""
+
+    @dataclass(kw_only=True, slots=True)
+    class Config(Inkling2FlexAttention.Config, SlidingWindowFlexInnerAttention.Config):
+        pass
+
+
+class Inkling2Attention(Attention):
+    @dataclass(kw_only=True, slots=True)
     class Config(Attention.Config):
-        inner_attention: FlexInnerAttention.Config  # pyrefly: ignore [bad-override]
+        k_short_conv: Inkling2ShortConvolution.Config
+        v_short_conv: Inkling2ShortConvolution.Config
         n_kv_heads: int
         head_dim: int
         d_rel: int
@@ -233,6 +374,8 @@ class Inkling2Attention(Attention):
         super().__init__()
         self.config = config
         self.inner_attention = config.inner_attention.build()
+        self.k_short_conv = config.k_short_conv.build()
+        self.v_short_conv = config.v_short_conv.build()
         self.wq = config.wq.build()
         self.wk = config.wk.build()
         self.wv = config.wv.build()
@@ -261,7 +404,10 @@ class Inkling2Attention(Attention):
         k_TD: torch.Tensor,
         v_TD: torch.Tensor,
         positions: torch.Tensor,
-        attention_metadata: FlexAttentionMetadata,
+        attention_metadata: FlexAttentionMetadata | None,
+        *,
+        conv_cu_seqlens: torch.Tensor | None,
+        loop_pass: int,
     ) -> torch.Tensor:
         c = self.config
         q_THN = self.wq(q_TD).unflatten(-1, (c.n_heads, c.head_dim))
@@ -275,6 +421,7 @@ class Inkling2Attention(Attention):
         ).to(r_THR.dtype)
         k_proj_TD = self.wk(k_TD)
         v_proj_TD = self.wv(v_TD)
+        conv_kwargs = {"cu_seqlens": conv_cu_seqlens, "loop_pass": loop_pass}
         if self.wk_taps is not None and self.wv_taps is not None:
             factor_T = (
                 1
@@ -284,21 +431,27 @@ class Inkling2Attention(Attention):
             q_THN = (q_THN.float() * factor_T[:, None, None]).to(q_THN.dtype)
             r_THR = (r_THR.float() * factor_T[:, None, None]).to(r_THR.dtype)
             tap_shape = (c.n_kv_heads, c.conv_kernel_size)
-            k_proj_TD = _dynamic_convolution(
+            k_proj_TD = self.k_short_conv(
                 k_proj_TD,
                 self.k_conv_weight,
-                self.wk_taps(k_TD).unflatten(-1, tap_shape),
                 positions,
+                taps_TJK=self.wk_taps(k_TD).unflatten(-1, tap_shape),
+                **conv_kwargs,
             )
-            v_proj_TD = _dynamic_convolution(
+            v_proj_TD = self.v_short_conv(
                 v_proj_TD,
                 self.v_conv_weight,
-                self.wv_taps(v_TD).unflatten(-1, tap_shape),
                 positions,
+                taps_TJK=self.wv_taps(v_TD).unflatten(-1, tap_shape),
+                **conv_kwargs,
             )
         else:
-            k_proj_TD = short_convolution(k_proj_TD, self.k_conv_weight, positions)
-            v_proj_TD = short_convolution(v_proj_TD, self.v_conv_weight, positions)
+            k_proj_TD = self.k_short_conv(
+                k_proj_TD, self.k_conv_weight, positions, **conv_kwargs
+            )
+            v_proj_TD = self.v_short_conv(
+                v_proj_TD, self.v_conv_weight, positions, **conv_kwargs
+            )
         k_TJN = k_proj_TD.unflatten(-1, (c.n_kv_heads, c.head_dim))
         k_TJN = _clip(k_TJN.float(), c.qk_l2_clip_threshold).to(k_TJN.dtype)
         v_TJN = F.rms_norm(
@@ -307,7 +460,7 @@ class Inkling2Attention(Attention):
             eps=_RMS_NORM_EPS,
         )
         out_THN = remat.region(
-            relative_attention,
+            self.inner_attention,
             self.remat_region_name("inner_attention"),
             recompute=self.remat_should_recompute("inner_attention"),
         )(
@@ -315,11 +468,10 @@ class Inkling2Attention(Attention):
             k_TJN,
             v_TJN,
             r_THR,
-            # No visible backward distance can be larger than the input itself.
-            self.rel_proj[:, : positions.numel()],
+            self.rel_proj,
             self.wsink(q_TD),
-            attention_metadata,
-            kernel_options=self.inner_attention.kernel_options,
+            attention_metadata=attention_metadata,
+            loop_pass=loop_pass,
         )
         # The gate multiply reads the attention output with bare ops.
         remat.recompute_needs_tensor(out_THN)
