@@ -3797,6 +3797,191 @@ class TestChunkPasses(TestCase):
         for before, after in zip(nodes, nodes[1:]):
             self.assertLess(order[before], order[after])
 
+    def _run_cpu_graph_with_identity_exchanges(self, gm, *inputs):
+        class IdentityExchange(torch.fx.Interpreter):
+            def call_function(self, target, args, kwargs):
+                if target in (
+                    torch.ops._c10d_functional.all_to_all_single.default,
+                    torch.ops._c10d_functional.wait_tensor.default,
+                ):
+                    return args[0].clone()
+                return super().call_function(target, args, kwargs)
+
+        return IdentityExchange(gm).run(*inputs)
+
+    def test_ep_overlap_preserves_bucket_copy_before_alias_read(self):
+        for native_copy, shared_buffer, write_owned, unsafe_view in (
+            (False, False, True, False),
+            (True, False, True, False),
+            (True, True, True, False),
+            (True, False, False, False),
+            (True, False, True, True),
+        ):
+            for pair_first in (False, True):
+                with self.subTest(
+                    native_copy=native_copy,
+                    pair_first=pair_first,
+                    shared_buffer=shared_buffer,
+                    write_owned=write_owned,
+                    unsafe_view=unsafe_view,
+                ):
+                    graph = torch.fx.Graph()
+                    x = graph.placeholder("x")
+                    sources = [graph.placeholder(f"source{idx}") for idx in (0, 1)]
+                    outputs = []
+                    buffer = None
+                    for chunk_id, source in enumerate(sources):
+                        nodes = []
+                        if buffer is None or not shared_buffer:
+                            buffer = graph.call_function(
+                                torch.ops.aten.full.default,
+                                args=([4], float("nan")),
+                            )
+                            nodes.append(buffer)
+                        view_op = torch.ops.aten.view.default
+                        if unsafe_view:
+                            view_op = torch.ops.aten._unsafe_view.default
+                        weight = graph.call_function(view_op, args=(buffer, [2, 2]))
+                        if unsafe_view:
+                            # No schema view; storage alone links weight to buffer.
+                            with torch._subclasses.FakeTensorMode():
+                                buffer.meta["val"] = torch.empty(4)
+                                weight.meta["val"] = view_op(buffer.meta["val"], [2, 2])
+                        if native_copy:
+                            copy = graph.call_function(
+                                torch.ops.fsdp._all_gather_copy_out_.default,
+                                args=([buffer], source, [4], [1], 1),
+                            )
+                        else:
+                            copy = graph.call_function(
+                                torch.ops.aten.copy_.default, args=(buffer, source)
+                            )
+                        mm = graph.call_function(
+                            torch.ops.aten.mm.default, args=(x, weight)
+                        )
+                        dispatch = graph.call_function(
+                            torch.ops._c10d_functional.all_to_all_single.default,
+                            args=(mm, [], [], "ep"),
+                        )
+                        wait = graph.call_function(
+                            torch.ops._c10d_functional.wait_tensor.default,
+                            args=(dispatch,),
+                        )
+                        for node in [*nodes, weight, copy, mm, dispatch, wait]:
+                            if node is not copy or write_owned:
+                                self._mark_chunk_body(node, chunk_id=chunk_id)
+                        self._mark_chunk_body(
+                            dispatch,
+                            chunk_id=chunk_id,
+                            ep="dispatch",
+                            token_exchange=True,
+                        )
+                        outputs.append(wait)
+                        if chunk_id == 0 and not write_owned:
+                            # The schedule delays this wait, so only the final sort
+                            # orders the unowned write before the unowned view read.
+                            aten = torch.ops.aten
+                            late = graph.call_function(
+                                aten.full.default, ([1, 2], float("nan"))
+                            )
+                            view = graph.call_function(aten.view.default, (late, [2]))
+                            graph.call_function(aten.copy_.default, (late, wait))
+                            reader = graph.call_function(aten.add.Tensor, (view, 1.0))
+                            outputs.append(reader)
+                    graph.output(tuple(outputs))
+                    gm = torch.fx.GraphModule(torch.nn.Module(), graph)
+                    inputs = (
+                        torch.ones(1, 2),
+                        torch.arange(1, 5, dtype=torch.float32),
+                        torch.arange(11, 15, dtype=torch.float32),
+                    )
+                    expected = self._run_cpu_graph_with_identity_exchanges(gm, *inputs)
+                    self._schedule_ep_overlap_and_order(
+                        gm, pair_first_token_exchange=pair_first
+                    )
+                    actual = self._run_cpu_graph_with_identity_exchanges(gm, *inputs)
+                    self.assertEqual(actual, expected, atol=0, rtol=0)
+
+    def test_ep_overlap_rejects_chunks_sharing_written_buffer(self):
+        for pair_first in (False, True):
+            for wait_for_combine in (False, True):
+                with self.subTest(
+                    pair_first=pair_first, wait_for_combine=wait_for_combine
+                ):
+                    graph = torch.fx.Graph()
+                    sources = [graph.placeholder(f"source{idx}") for idx in (0, 1)]
+                    outputs = []
+                    c10d = torch.ops._c10d_functional
+                    for layer_id in (0, 1):
+                        buffer = graph.call_function(
+                            torch.ops.aten.full.default, ([4], float("nan"))
+                        )
+                        for chunk_id, source in enumerate(sources):
+                            copy = graph.call_function(
+                                torch.ops.fsdp._all_gather_copy_out_.default,
+                                ([buffer], source, [4], [1], 1),
+                            )
+                            nodes = [buffer, copy] if chunk_id == 0 else [copy]
+                            pre = source
+                            if chunk_id == 1:
+                                pre = graph.call_function(
+                                    torch.ops.aten.add.Tensor, (source, buffer)
+                                )
+                                nodes.append(pre)
+                            dispatch = graph.call_function(
+                                c10d.all_to_all_single.default, (pre, [], [], "ep")
+                            )
+                            wait = graph.call_function(
+                                c10d.wait_tensor.default, (dispatch,)
+                            )
+                            nodes.extend((dispatch, wait))
+                            read = wait
+                            if chunk_id == 0 and not wait_for_combine:
+                                read = graph.call_function(
+                                    torch.ops.aten.add.Tensor, (wait, buffer)
+                                )
+                                nodes.append(read)
+                            combine_input = (
+                                source if chunk_id == 0 and wait_for_combine else read
+                            )
+                            combine = graph.call_function(
+                                c10d.all_to_all_single.default,
+                                (combine_input, [], [], "ep"),
+                            )
+                            result = graph.call_function(
+                                c10d.wait_tensor.default, (combine,)
+                            )
+                            nodes.extend((combine, result))
+                            if chunk_id == 0 and wait_for_combine:
+                                result = graph.call_function(
+                                    torch.ops.aten.add.Tensor, (result, buffer)
+                                )
+                                nodes.append(result)
+                            fqn = f"layers.{layer_id}.feed_forward"
+                            for node in nodes:
+                                self._mark_chunk_body(node, fqn=fqn, chunk_id=chunk_id)
+                            for launch, ep in (
+                                (dispatch, "dispatch"),
+                                (combine, "combine"),
+                            ):
+                                self._mark_chunk_body(
+                                    launch,
+                                    fqn=fqn,
+                                    chunk_id=chunk_id,
+                                    ep=ep,
+                                    token_exchange=True,
+                                )
+                            outputs.append(result)
+                    graph.output(tuple(outputs))
+                    gm = torch.fx.GraphModule(torch.nn.Module(), graph)
+                    with self.assertRaisesRegex(
+                        ValueError,
+                        r"layers\.0\.feed_forward.*peer launch all_to_all_single.*share a written buffer",
+                    ):
+                        self._schedule_ep_overlap_and_order(
+                            gm, pair_first_token_exchange=pair_first
+                        )
+
     def _build_ep_sync_copy_schedule_gm(
         self,
         *,
@@ -4981,6 +5166,7 @@ class TestChunkPasses(TestCase):
                 scheduled_region("layers.0", ((region0_start,), (region0_tail,))),
                 scheduled_region("layers.1", ((region1_start,), (region1_tail,))),
             ],
+            mutation_deps={},
         )
 
         order = {node: idx for idx, node in enumerate(gm.graph.nodes)}
