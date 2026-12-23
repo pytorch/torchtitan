@@ -15,10 +15,11 @@ from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.distributed import ParallelismContext
 from torchtitan.distributed.activation_remat import ActivationRematConfig
 
-from .common_utils import annotate_graph_trainer_model, apply_simple_fsdp
+from .common_utils import annotate_graph_trainer_model
 from .compile import apply_compile
 from .configs import GraphTrainerCompileConfig
 from .ep_eager_chunk import maybe_apply_ep_overlap_eager_chunking
+from .fsdp_strategy import get_fsdp_strategy
 from .simple_fsdp import disable_active_parametrization
 
 
@@ -55,7 +56,7 @@ class GraphTrainerModel:
 
         annotate_graph_trainer_model(self)
         self._parallelize(parallelism_context)
-        model = apply_simple_fsdp(
+        model = get_fsdp_strategy(parallelism.storage_sharding).apply_to_model(
             self,
             parallelism_context=parallelism_context,
             precision=precision,

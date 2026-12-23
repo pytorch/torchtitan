@@ -15,6 +15,9 @@ from torchtitan.config import PrecisionConfig, TrainingConfig
 from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.distributed.storage_sharding import FullyShardConfig
 from torchtitan.experiments.graph_trainer.configs import GraphTrainerCompileConfig
+from torchtitan.experiments.graph_trainer.fsdp_passes import (
+    joint_transformer_block_bucketing_reordering_pass,
+)
 
 
 class _FakeMesh:
@@ -102,7 +105,7 @@ def test_autoparallel_graph_pass_selection_uses_regular_memory_policy():
         ),
         model=SimpleNamespace(layers=[SimpleNamespace(feed_forward=None)]),
         parallelism=SimpleNamespace(
-            storage_sharding=SimpleNamespace(reshard_after_forward="always"),
+            storage_sharding=FullyShardConfig(reshard_after_forward="always"),
             pipeline_parallel_degree=1,
         ),
         training=TrainingConfig(disable_accelerator_graphs=True),
@@ -114,7 +117,7 @@ def test_autoparallel_graph_pass_selection_uses_regular_memory_policy():
     assert passes.tag_with_memory_policy_pass in pass_fns
     assert passes.selective_activation_remat_pass in pass_fns
     assert passes.apply_cpu_offload_pass in pass_fns
-    assert passes.joint_transformer_block_bucketing_reordering_pass in pass_fns
+    assert joint_transformer_block_bucketing_reordering_pass in pass_fns
 
 
 @pytest.mark.parametrize(

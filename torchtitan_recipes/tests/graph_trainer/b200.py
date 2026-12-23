@@ -6,6 +6,8 @@
 
 """GraphTrainer Dist-MoE configurations for the B200 test lane."""
 
+from dataclasses import replace
+
 from torchtitan.trainer import Trainer
 
 from torchtitan_recipes.tests.models.deepseek_v3 import (
@@ -25,6 +27,21 @@ def graph_trainer_deepseek_v3_debugmodel_dist_moe_bf16_fsdp2_ep2() -> Trainer.Co
             seq_len=128, parallelism=dist_moe_fsdp2_ep2_parallelism()
         )
     )
+
+
+def graph_trainer_deepseek_v3_debugmodel_dist_moe_bf16_fsdp2_ep2_flex_shard() -> (
+    Trainer.Config
+):
+    """Build the BF16 Dist-MoE FSDP2/EP2 recipe with FlexShard selected."""
+    from torchtitan.experiments.graph_trainer.flex_shard import (
+        GraphTrainerFlexShardConfig,
+    )
+
+    config = graph_trainer_deepseek_v3_debugmodel_dist_moe_bf16_fsdp2_ep2()
+    parallelism = replace(
+        config.parallelism, storage_sharding=GraphTrainerFlexShardConfig()
+    )
+    return replace(config, parallelism=parallelism)
 
 
 def graph_trainer_deepseek_v3_debugmodel_dist_moe_mxfp8_fsdp2_ep2_pp2() -> (

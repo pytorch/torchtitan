@@ -5,12 +5,15 @@
 # LICENSE file in the root directory of this source tree.
 
 from collections import defaultdict
+from types import SimpleNamespace
 
 import torch
 from torch import nn
+from torch.fx.experimental.proxy_tensor import make_fx
 from torch.testing._internal.common_utils import TestCase
 from torch.utils.checkpoint import CheckpointPolicy
 
+from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.experiments.graph_trainer.common_utils import (
     _get_layer_id,
     _get_module_fqn,
@@ -20,6 +23,7 @@ from torchtitan.experiments.graph_trainer.common_utils import (
     compute_parameter_gradients,
     PARAMETER_GRADIENT_FQNS_META,
 )
+from torchtitan.experiments.graph_trainer.configs import GraphTrainerCompileConfig
 from torchtitan.experiments.graph_trainer.make_fx_tracer import (
     minimal_fx_tracer,
     run_traced,
@@ -27,6 +31,7 @@ from torchtitan.experiments.graph_trainer.make_fx_tracer import (
 from torchtitan.experiments.graph_trainer.memory_policy import (
     _make_full_memory_policy,
     tag_sac_policy,
+    tag_with_memory_policy_pass,
 )
 from torchtitan.experiments.graph_trainer.remove_noop_passes import (
     remove_parameter_gradient_markers_pass,
@@ -60,6 +65,31 @@ class _ToyModel(nn.Module):
 
 
 class TestRematMetadata(TestCase):
+    def test_min_cut_preserves_mutations_without_replaying_them(self) -> None:
+        for fresh_buffer in (False, True):
+            with self.subTest(fresh_buffer=fresh_buffer):
+
+                def forward_backward(x):
+                    buffer = x.clone() if fresh_buffer else x
+                    updated = buffer.add_(1)
+                    return x.sin(), updated.cos()
+
+                gm = make_fx(forward_backward)(torch.arange(1.0, 5.0))
+                for node in gm.graph.nodes:
+                    if node.target == torch.ops.aten.cos.default:
+                        node.meta["autograd_backward"] = True
+                expected_input = torch.arange(1.0, 5.0)
+                expected = gm(expected_input)
+                config = SimpleNamespace(
+                    compile=GraphTrainerCompileConfig(memory_policy="min_cut"),
+                    parallelism=ParallelismConfig(),
+                )
+                tag_with_memory_policy_pass(gm, config=config)
+                selective_activation_remat_pass(gm)
+                actual_input = torch.arange(1.0, 5.0)
+                self.assertEqual(gm(actual_input), expected, atol=0, rtol=0)
+                self.assertEqual(actual_input, expected_input, atol=0, rtol=0)
+
     def test_traced_forward_backward_metadata_contracts(self) -> None:
         model = _ToyModel()
         annotate_module_fqns(model)
