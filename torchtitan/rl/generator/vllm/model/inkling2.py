@@ -23,6 +23,7 @@ from dataclasses import dataclass
 from functools import cache
 
 import torch
+import torch.nn.functional as F
 from vllm.config import get_current_vllm_config
 from vllm.model_executor.layers.mamba.abstract import MambaBase
 from vllm.model_executor.layers.mamba.mamba_utils import (
@@ -30,8 +31,9 @@ from vllm.model_executor.layers.mamba.mamba_utils import (
     MambaStateCopyFuncCalculator,
     MambaStateShapeCalculator,
 )
-from vllm.v1.attention.backend import AttentionBackend
+from vllm.v1.attention.backend import AttentionBackend, MultipleOf
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
+from vllm.v1.kv_cache_interface import KVCacheSpec
 
 from torchtitan.distributed.batch_invariant import is_in_batch_invariant_mode
 from torchtitan.models.base.module import Module
@@ -48,14 +50,19 @@ from torchtitan.models.inkling2.attention import (
     Inkling2ShortConvolution,
 )
 from torchtitan.models.inkling2.model import Inkling2, Inkling2Block, Inkling2Mini
+from torchtitan.rl.generator.attention.attention import kv_page_size
+from torchtitan.rl.generator.local_compile import inference_local_compile
 from torchtitan.rl.generator.vllm.attention.linear_attention import (
     configure_hybrid_state,
     get_linear_attention_metadata,
     LinearAttentionExecutionPath,
     TorchTitanLinearAttentionBackend,
 )
-from torchtitan.rl.generator.vllm.attention.paged_cache import PagedCache
-from torchtitan.rl.generator.vllm.attention.query_positions import vllm_query_requests
+from torchtitan.rl.generator.vllm.attention.paged_cache import PagedBackend, PagedCache
+from torchtitan.rl.generator.vllm.attention.query_positions import (
+    split_leading_single_token_queries,
+    vllm_query_requests,
+)
 
 # T = packed tokens, S = requests, B = state slots, P = pages, G = tokens per page,
 # H = query heads, J = KV heads, N = head width, R = relative-state width,
@@ -257,7 +264,7 @@ class VLLMInkling2ShortConvolution(Inkling2ShortConvolution):
         if taps_TJK is not None:
             # Every padded slot, so CUDA graphs see fixed shapes: padding requests
             # have no rows and the null slot.
-            windows_TDK = _cached_causal_windows(
+            windows_TDK, new_state_SWC = _cached_causal_windows(
                 x_TD,
                 positions_T,
                 state_BWC,
@@ -265,6 +272,7 @@ class VLLMInkling2ShortConvolution(Inkling2ShortConvolution):
                 state_indices=state_indices,
                 kernel_size=taps_TJK.size(-1),
             )
+            state_BWC[state_indices.long()] = new_state_SWC
             return dynamic_convolution(x_TD, weight, taps_TJK, windows_TDK)
         # FP32 like the trainer's packed convolution.
         x_TC = x_TD[: metadata.num_actual_tokens].float()
@@ -286,12 +294,22 @@ class VLLMInkling2ShortConvolution(Inkling2ShortConvolution):
                 cu_seqlens=query_start_loc,
                 has_initial_state=has_initial_state,
             ).squeeze(0)
-        conv_TD = x_TD.new_zeros(x_TD.shape, dtype=torch.float32)
-        conv_TD[: conv_TC.shape[0]] = conv_TC
-        kernel_size = weight.size(-1)
-        return ((conv_TD + x_TD.float()) / math.sqrt(kernel_size + 1)).to(x_TD.dtype)
+        return _conv_residual(conv_TC, x_TD, weight.size(-1))
 
 
+@inference_local_compile(
+    is_batch_invariant=True, is_bitwise=False, dynamic=True, recompile_limit=32
+)
+def _conv_residual(
+    conv_TC: torch.Tensor, x_TD: torch.Tensor, kernel_size: int
+) -> torch.Tensor:
+    conv_TD = F.pad(conv_TC, (0, 0, 0, x_TD.shape[0] - conv_TC.shape[0]))
+    return ((conv_TD + x_TD.float()) / math.sqrt(kernel_size + 1)).to(x_TD.dtype)
+
+
+@inference_local_compile(
+    is_batch_invariant=True, is_bitwise=False, dynamic=True, recompile_limit=32
+)
 def _cached_causal_windows(
     x_TC: torch.Tensor,
     positions_T: torch.Tensor,
@@ -300,12 +318,12 @@ def _cached_causal_windows(
     query_start_loc: torch.Tensor,
     state_indices: torch.Tensor,
     kernel_size: int,
-) -> torch.Tensor:
+) -> tuple[torch.Tensor, torch.Tensor]:
     """The trainer's causal windows (``_causal_windows``) for one step of vLLM requests.
 
     Taps before the step come from each request's slot in ``state_BWC``, whose row
-    ``w`` holds the input ``kernel_size - 1 - w`` tokens before the step; the step's
-    last ``kernel_size - 1`` inputs are then written back in place.
+    ``w`` holds the input ``kernel_size - 1 - w`` tokens before the step. Also returns
+    each request's new state, the step's last ``kernel_size - 1`` inputs.
 
     Args:
         x_TC: The step's packed inputs; rows past ``query_start_loc[-1]`` are padding.
@@ -346,8 +364,7 @@ def _cached_causal_windows(
     new_state_SWC = torch.where(
         (sources_SW >= 0)[..., None], from_step_SWC, from_state_SWC
     ).to(state_BWC.dtype)
-    state_BWC[state_indices] = new_state_SWC
-    return torch.stack(taps, dim=-1)
+    return torch.stack(taps, dim=-1), new_state_SWC
 
 
 @cache
@@ -386,6 +403,23 @@ def _relative_bias_score_mod(extent: int):
     return score_mod
 
 
+class _Inkling2PagedBackend(PagedBackend):
+    @staticmethod
+    def get_supported_kernel_block_sizes(
+        kv_cache_spec: KVCacheSpec | None = None,
+    ) -> list[int | MultipleOf]:
+        page_size = kv_page_size("FA4", batch_invariant=False)
+        assert page_size is not None
+        return [page_size]
+
+
+class _Inkling2PagedCache(PagedCache):
+    """Pages sized for FA4's single-token decode kernel."""
+
+    def get_attn_backend(self):
+        return _Inkling2PagedBackend
+
+
 class VLLMInkling2InnerAttention(InnerAttention):
     """Paged FA4 attention for each visit of one Inkling 2 layer.
 
@@ -412,7 +446,7 @@ class VLLMInkling2InnerAttention(InnerAttention):
         _validate_vllm_config(get_current_vllm_config())
         self.sliding_window_size = config.sliding_window_size
         self.caches = [
-            PagedCache(
+            _Inkling2PagedCache(
                 prefix=_kv_cache_prefix(visit),
                 num_kv_heads=config.num_kv_heads,
                 head_dim=config.head_dim,
@@ -449,18 +483,16 @@ class VLLMInkling2InnerAttention(InnerAttention):
         bias_THO = torch.matmul(r_THR, rel_proj_RO)
         cache = self.caches[loop_pass]
         metadata = cache.metadata()
-        output_THN = torch.zeros_like(q_THN)
         if metadata is None or metadata.num_actual_tokens == 0:
-            return output_THN
+            return torch.zeros_like(q_THN)
         num_tokens = metadata.num_actual_tokens
         cache.write(k_TJN, v_TJN, metadata)
         key_PGJN, value_PGJN = cache.views()
-        output_THN[:num_tokens] = _paged_relative_attention(
+        out_THN, lse_TH = _paged_relative_attention(
             q_THN[:num_tokens],
             key_PGJN,
             value_PGJN,
             bias_THO[:num_tokens],
-            sinks_TH[:num_tokens],
             query_start_loc=metadata.query_start_loc,
             seq_lens=metadata.seq_lens,
             block_table=metadata.block_table,
@@ -468,13 +500,27 @@ class VLLMInkling2InnerAttention(InnerAttention):
             max_seq_len=metadata.max_seq_len,
             sliding_window_size=self.sliding_window_size,
         )
-        # CUDA graph padding rows past the step's last query are undefined in FA4's
-        # output; keep them zero.
-        valid_T = (
-            torch.arange(q_THN.shape[0], device=q_THN.device)
-            < metadata.query_start_loc[-1]
+        return _sink_and_pad(
+            out_THN, lse_TH, sinks_TH, metadata.query_start_loc, q_THN.shape[0]
         )
-        return torch.where(valid_T[:, None, None], output_THN, 0)
+
+
+@inference_local_compile(
+    is_batch_invariant=True, is_bitwise=False, dynamic=True, recompile_limit=32
+)
+def _sink_and_pad(
+    out_THN: torch.Tensor,
+    lse_TH: torch.Tensor,
+    sinks_TH: torch.Tensor,
+    query_start_loc: torch.Tensor,
+    num_rows: int,
+) -> torch.Tensor:
+    """``apply_sink``, then zero the CUDA graph padding rows past the step's last
+    query, which are undefined in FA4's output."""
+    out_THN = apply_sink(out_THN, lse_TH, sinks_TH[: out_THN.shape[0]])
+    out_THN = F.pad(out_THN, (0, 0, 0, 0, 0, num_rows - out_THN.shape[0]))
+    valid_T = torch.arange(num_rows, device=out_THN.device) < query_start_loc[-1]
+    return torch.where(valid_T[:, None, None], out_THN, 0)
 
 
 def _paged_relative_attention(
@@ -482,7 +528,6 @@ def _paged_relative_attention(
     key_PGJN: torch.Tensor,
     value_PGJN: torch.Tensor,
     bias_THO: torch.Tensor,
-    sinks_TH: torch.Tensor,
     *,
     query_start_loc: torch.Tensor,
     seq_lens: torch.Tensor,
@@ -490,8 +535,9 @@ def _paged_relative_attention(
     max_query_len: int,
     max_seq_len: int,
     sliding_window_size: int | None,
-) -> torch.Tensor:
-    """``relative_attention`` of each request's new queries over its paged keys.
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """``relative_attention`` of each request's new queries over its paged keys,
+    before the sink: returns the output and its log-sum-exp.
 
     A request's queries are the last of its ``seq_lens`` keys. ``bias_THO[t, h, lag]``
     is added to the score of the key ``lag`` positions before query ``t``.
@@ -499,23 +545,39 @@ def _paged_relative_attention(
     from flash_attn.cute.interface import flash_attn_varlen_func
 
     window = sliding_window_size
-    out_THN, lse_HT = flash_attn_varlen_func(
-        q_THN,
-        key_PGJN,
-        value_PGJN,
-        cu_seqlens_q=query_start_loc,
-        seqused_k=seq_lens,
-        max_seqlen_q=max_query_len,
-        max_seqlen_k=max_seq_len,
-        page_table=block_table,
-        softmax_scale=q_THN.shape[-1] ** -0.5,
-        causal=True,
-        window_size=(None, None) if window is None else (window - 1, 0),
-        score_mod=_relative_bias_score_mod(bias_THO.shape[-1]),
-        aux_tensors=[bias_THO.contiguous()],
-        return_lse=True,
+    bias_THO = bias_THO.contiguous()
+
+    def attend(cu_seqlens_q, max_seqlen_q, seqused_k):
+        out_THN, lse_HT = flash_attn_varlen_func(
+            q_THN,
+            key_PGJN,
+            value_PGJN,
+            cu_seqlens_q=cu_seqlens_q,
+            seqused_k=seqused_k,
+            max_seqlen_q=max_seqlen_q,
+            max_seqlen_k=max_seq_len,
+            page_table=block_table,
+            softmax_scale=q_THN.shape[-1] ** -0.5,
+            causal=True,
+            window_size=(None, None) if window is None else (window - 1, 0),
+            score_mod=_relative_bias_score_mod(bias_THO.shape[-1]),
+            aux_tensors=[bias_THO],
+            return_lse=True,
+        )
+        return out_THN, lse_HT.transpose(0, 1)
+
+    if max_query_len == 1:
+        return attend(query_start_loc, max_query_len, seq_lens)
+    (decode, prefill), num_decode_rows = split_leading_single_token_queries(
+        query_start_loc, max_query_len, seq_lens
     )
-    return apply_sink(out_THN, lse_HT.transpose(0, 1), sinks_TH)
+    decode_out_THN, decode_lse_TH = attend(*decode)
+    out_THN, lse_TH = attend(*prefill)
+    is_decode_T = torch.arange(q_THN.shape[0], device=q_THN.device) < num_decode_rows
+    return (
+        torch.where(is_decode_T[:, None, None], decode_out_THN, out_THN),
+        torch.where(is_decode_T[:, None], decode_lse_TH, lse_TH),
+    )
 
 
 def replace_inkling2_block_config(

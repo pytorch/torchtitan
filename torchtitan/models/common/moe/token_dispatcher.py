@@ -12,6 +12,7 @@ import torch
 import torch_remat as remat
 from torch.distributed._functional_collectives import all_to_all_single
 
+from torchtitan.distributed.local_compile import local_compile
 from torchtitan.distributed.parallelism_context import MeshAxisName
 from torchtitan.distributed.spmd_types import maybe_set_sparse_mesh, spmd_mesh_group
 from torchtitan.models.base.module import Module
@@ -67,6 +68,9 @@ def _inverse_permutation(perm_R: torch.Tensor) -> torch.Tensor:
     return torch.empty_like(perm_R).scatter_(0, perm_R, positions_R)
 
 
+@local_compile(
+    "moe_route_scores", is_batch_invariant=True, is_bitwise=False, dynamic=True
+)
 def _weighted_gather_sum(
     routed_output_ND: torch.Tensor,
     *,

@@ -37,6 +37,9 @@ from torchtitan.rl.generator.attention.attention import (
     kv_page_size,
     paged_varlen_attention_out,
 )
+from torchtitan.rl.generator.vllm.attention.query_positions import (
+    split_leading_single_token_queries,
+)
 from torchtitan.tools.utils import (
     activate_cuda_flash_attention_impl,
     get_cuda_flash_attention_impl,
@@ -250,20 +253,6 @@ class TorchTitanVarlenInnerAttentionImpl(FlashAttentionImpl):
 
         assert self.alibi_slopes is None, "Alibi slopes not supported yet."
 
-        # TODO(https://github.com/Dao-AILab/flash-attention/issues/3146): FA4 picks one
-        # kernel configuration per call from max_seqlen_q, so the single-token decode rows
-        # of a mixed prefill/decode step lose the configuration they get in a decode-only
-        # step and run 3-8x slower (e.g. at head dim 256, when the GQA ratio does not
-        # divide 128, FA4 turns PackGQA off above 128 query tokens). Until FA4 decides per
-        # sequence, run those rows as their own call. The builder puts them first
-        # (reorder_batch_threshold = 1), so clamping cu_seqlens_q at their token count
-        # splits the batch on device, inside CUDA graphs too. Each call gets the other
-        # call's rows with zero KV length, since FA4 can still process the KV of a row
-        # that has no query tokens:
-        #   cu_seqlens_q            [0, 1, 2, 3, 653]   (3 decode rows, one 650-token row)
-        #   decode call   min(., 3) [0, 1, 2, 3, 3]     max_seqlen_q 1    seqused_k [k0, k1, k2, 0]
-        #   prefill call  max(., 3) [3, 3, 3, 3, 653]   max_seqlen_q 650  seqused_k [0, 0, 0, k3]
-        # A 1-token prompt sorts after the prefills and runs in the prefill call.
         cu_seqlens_q = attn_metadata.query_start_loc
         max_seqlen_q = attn_metadata.max_query_len
         seqused_k = attn_metadata.seq_lens
@@ -272,21 +261,9 @@ class TorchTitanVarlenInnerAttentionImpl(FlashAttentionImpl):
             and max_seqlen_q > 1
             and self.out_transform is None
         ):
-            is_single_token = (cu_seqlens_q[1:] - cu_seqlens_q[:-1]) == 1
-            is_leading_single_token = is_single_token.int().cumprod(0).bool()
-            num_leading_single_tokens = is_leading_single_token.sum(dtype=torch.int32)
-            calls = [
-                (
-                    torch.minimum(cu_seqlens_q, num_leading_single_tokens),
-                    1,
-                    torch.where(is_leading_single_token, seqused_k, 0),
-                ),
-                (
-                    torch.maximum(cu_seqlens_q, num_leading_single_tokens),
-                    max_seqlen_q,
-                    torch.where(is_leading_single_token, 0, seqused_k),
-                ),
-            ]
+            calls, _ = split_leading_single_token_queries(
+                cu_seqlens_q, max_seqlen_q, seqused_k
+            )
         else:
             calls = [(cu_seqlens_q, max_seqlen_q, seqused_k)]
         for call_cu_seqlens_q, call_max_seqlen_q, call_seqused_k in calls:
