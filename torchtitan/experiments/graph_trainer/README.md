@@ -247,8 +247,9 @@ Setting `compile.precompile_artifact_dir` in the selected recipe enables
 precompile in both steps.
 
 **Artifact ephemerality:** Precompiled artifacts are tied to the exact PyTorch
-version, CUDA version, model architecture, and parallelism configuration used
-to create them. Changing any of these requires regenerating the artifacts.
+version, accelerator type and architecture (CUDA compute capability, XPU
+architecture), model architecture, and parallelism configuration used to create
+them. Changing any of these requires regenerating the artifacts.
 Stale artifacts are detected automatically via config fingerprinting and
 will raise an error at load time. Delete old artifacts and re-run
 precompile when upgrading PyTorch or changing the model/parallelism setup.
@@ -266,11 +267,24 @@ python -m torchtitan.experiments.graph_trainer.tests.run_precompile_tests \
 <summary><code>--virtual-local-rank</code> explained</summary>
 
 This torchrun flag makes every worker process see `LOCAL_RANK=0` and target
-`cuda:0`. torchrun isolates each worker's GPU via `CUDA_VISIBLE_DEVICES`, so
+device 0. torchrun isolates each worker's GPU via `CUDA_VISIBLE_DEVICES`, so
 `cuda:0` maps to a different physical GPU per worker. This is required for
 CooR because the precompiled artifact was compiled on a single process
-targeting `cuda:0`, and CooR handles rank-specific computation dynamically
+targeting device 0, and CooR handles rank-specific computation dynamically
 at runtime via `_runtime_compute_coordinate_on_dim`.
+
+`run_train_precompile.sh` omits the flag on XPU, where torchrun has no
+equivalent visible-device mask and narrowing one by hand (`ZE_AFFINITY_MASK`)
+stops oneCCL from building its node topology, which it resolves from device
+UUIDs across every rank on the host. Device 0 is not actually required: CooR
+emits `torch.ops.coor.current_device`, which each rank resolves to its own
+current device, so the artifact runs unchanged on `xpu:3`. The device type is
+auto-detected; override it with `DEVICE_TYPE=xpu` or `DEVICE_TYPE=cuda`.
+
+XPU also drops `PYTORCH_ALLOC_CONF=expandable_segments:True`. Expandable
+segments remap allocations behind a reserved virtual range, which the CXI
+provider cannot register with the NIC, so collectives fail with
+`cxil_map: write error` and `fi_trecvmsg` returning `EFAULT`.
 </details>
 
 Pre-compile works with any compiler pass that produces serializable output,
