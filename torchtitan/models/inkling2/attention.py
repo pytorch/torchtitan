@@ -22,7 +22,7 @@ from torch.nn.attention.flex_attention import (
 )
 from torch.utils.checkpoint import checkpoint
 
-from torchtitan.distributed.local_compile import compile
+from torchtitan.distributed.local_compile import compile, local_compile
 from torchtitan.models.base.module import Module
 from torchtitan.models.common.attention import (
     Attention,
@@ -269,6 +269,71 @@ def apply_sink(
     return (out_THN.float() * scale_TH.unsqueeze(-1)).to(out_THN.dtype)
 
 
+@local_compile(
+    "inkling2_glue",
+    is_batch_invariant=True,
+    is_bitwise=False,
+    dynamic=True,
+    recompile_limit=32,
+)
+def _query_prologue(
+    q_THN: torch.Tensor,
+    r_THR: torch.Tensor,
+    q_scale_HN: torch.Tensor,
+    rel_scale_HR: torch.Tensor,
+    positions_T: torch.Tensor,
+    *,
+    qk_threshold: float,
+    rel_threshold: float,
+    log_scaling_n_floor: float | None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    q_THN = _clip(q_THN.float() * q_scale_HN.float(), qk_threshold).to(q_THN.dtype)
+    r_THR = _clip(r_THR.float() * rel_scale_HR.float(), rel_threshold).to(r_THR.dtype)
+    if log_scaling_n_floor is not None:
+        factor_T = (
+            1
+            + _LOG_SCALING_ALPHA
+            * ((positions_T + 1).float() / log_scaling_n_floor).clamp(min=1.0).log()
+        )
+        q_THN = (q_THN.float() * factor_T[:, None, None]).to(q_THN.dtype)
+        r_THR = (r_THR.float() * factor_T[:, None, None]).to(r_THR.dtype)
+    return q_THN, r_THR
+
+
+@local_compile(
+    "inkling2_glue",
+    is_batch_invariant=True,
+    is_bitwise=False,
+    dynamic=True,
+    recompile_limit=32,
+)
+def _key_value_epilogue(
+    k_TD: torch.Tensor,
+    v_TD: torch.Tensor,
+    *,
+    num_kv_heads: int,
+    head_dim: int,
+    qk_threshold: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    k_TJN = k_TD.unflatten(-1, (num_kv_heads, head_dim))
+    k_TJN = _clip(k_TJN.float(), qk_threshold).to(k_TJN.dtype)
+    v_TJN = F.rms_norm(
+        v_TD.unflatten(-1, (num_kv_heads, head_dim)), (head_dim,), eps=_RMS_NORM_EPS
+    )
+    return k_TJN, v_TJN
+
+
+@local_compile(
+    "inkling2_glue",
+    is_batch_invariant=True,
+    is_bitwise=False,
+    dynamic=True,
+    recompile_limit=32,
+)
+def _gate_output(out_TD: torch.Tensor, gate_TD: torch.Tensor) -> torch.Tensor:
+    return (out_TD.float() * gate_TD.float().sigmoid()).to(out_TD.dtype)
+
+
 class Inkling2FlexAttention(FlexInnerAttention):
     """Document-causal FlexAttention with Inkling 2's relative bias and sink."""
 
@@ -413,23 +478,21 @@ class Inkling2Attention(Attention):
         q_THN = self.wq(q_TD).unflatten(-1, (c.n_heads, c.head_dim))
         r_THR = self.wr(q_TD).unflatten(-1, (c.n_heads, c.d_rel))
         remat.recompute_needs_tensor(q_THN, r_THR)
-        q_THN = _clip(q_THN.float() * self.q_scale.float(), c.qk_l2_clip_threshold).to(
-            q_THN.dtype
+        dynamic_taps = self.wk_taps is not None and self.wv_taps is not None
+        q_THN, r_THR = _query_prologue(
+            q_THN,
+            r_THR,
+            self.q_scale,
+            self.rel_scale,
+            positions,
+            qk_threshold=c.qk_l2_clip_threshold,
+            rel_threshold=c.rel_l2_clip_threshold,
+            log_scaling_n_floor=c.log_scaling_n_floor if dynamic_taps else None,
         )
-        r_THR = _clip(
-            r_THR.float() * self.rel_scale.float(), c.rel_l2_clip_threshold
-        ).to(r_THR.dtype)
         k_proj_TD = self.wk(k_TD)
         v_proj_TD = self.wv(v_TD)
         conv_kwargs = {"cu_seqlens": conv_cu_seqlens, "loop_pass": loop_pass}
         if self.wk_taps is not None and self.wv_taps is not None:
-            factor_T = (
-                1
-                + _LOG_SCALING_ALPHA
-                * ((positions + 1).float() / c.log_scaling_n_floor).clamp(min=1.0).log()
-            )
-            q_THN = (q_THN.float() * factor_T[:, None, None]).to(q_THN.dtype)
-            r_THR = (r_THR.float() * factor_T[:, None, None]).to(r_THR.dtype)
             tap_shape = (c.n_kv_heads, c.conv_kernel_size)
             k_proj_TD = self.k_short_conv(
                 k_proj_TD,
@@ -452,12 +515,12 @@ class Inkling2Attention(Attention):
             v_proj_TD = self.v_short_conv(
                 v_proj_TD, self.v_conv_weight, positions, **conv_kwargs
             )
-        k_TJN = k_proj_TD.unflatten(-1, (c.n_kv_heads, c.head_dim))
-        k_TJN = _clip(k_TJN.float(), c.qk_l2_clip_threshold).to(k_TJN.dtype)
-        v_TJN = F.rms_norm(
-            v_proj_TD.unflatten(-1, (c.n_kv_heads, c.head_dim)),
-            (c.head_dim,),
-            eps=_RMS_NORM_EPS,
+        k_TJN, v_TJN = _key_value_epilogue(
+            k_proj_TD,
+            v_proj_TD,
+            num_kv_heads=c.n_kv_heads,
+            head_dim=c.head_dim,
+            qk_threshold=c.qk_l2_clip_threshold,
         )
         out_THN = remat.region(
             self.inner_attention,
@@ -478,4 +541,4 @@ class Inkling2Attention(Attention):
         out_TD = out_THN.flatten(1)
         gate_TD = self.wgate(q_TD)
         remat.recompute_needs_tensor(gate_TD)
-        return self.wo((out_TD.float() * gate_TD.float().sigmoid()).to(out_TD.dtype))
+        return self.wo(_gate_output(out_TD, gate_TD))

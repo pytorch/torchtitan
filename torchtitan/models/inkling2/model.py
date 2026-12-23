@@ -6,6 +6,7 @@
 
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from functools import reduce
 from typing import Any, Self
 
 import torch
@@ -41,6 +42,19 @@ def _normalize(x: torch.Tensor, eps: float) -> torch.Tensor:
     return x * torch.rsqrt(x.square().mean(dim=-1, keepdim=True) + eps)
 
 
+@local_compile(
+    "inkling2_glue",
+    is_batch_invariant=True,
+    is_bitwise=False,
+    dynamic=True,
+    recompile_limit=32,
+)
+def _rms_norm(
+    x: torch.Tensor, weight: torch.Tensor, eps: float, out_dtype: torch.dtype
+) -> torch.Tensor:
+    return (weight * _normalize(x, eps)).to(out_dtype)
+
+
 class Inkling2RMSNorm(RMSNorm):
     """Accept FP32 block-mix inputs with BF16 weights, as HF does."""
 
@@ -48,9 +62,11 @@ class Inkling2RMSNorm(RMSNorm):
     class Config(RMSNorm.Config):
         pass
 
-    def forward(self, input: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self, input: torch.Tensor, out_dtype: torch.dtype | None = None
+    ) -> torch.Tensor:
         assert self.eps is not None
-        return (self.weight * _normalize(input, self.eps)).to(input.dtype)
+        return _rms_norm(input, self.weight, self.eps, out_dtype or input.dtype)
 
 
 class Inkling2LMHead(Linear):
@@ -66,6 +82,39 @@ class Inkling2LMHead(Linear):
         # Chunked loss calls this module directly; it must see the same logits.
         logits_TV = super().forward(input).float()
         return self.softcap * torch.tanh(logits_TV / self.softcap)
+
+
+def _mix(
+    query: torch.Tensor,
+    partial_TD: torch.Tensor,
+    blocks: tuple[torch.Tensor, ...],
+    eps: float,
+) -> torch.Tensor:
+    """Mix block snapshots and the current partial block at each token.
+
+    blocks are normalized FP32 [T, D] snapshots; partial_TD is normalized here.
+    """
+    query_QD = query.reshape(-1, partial_TD.size(-1))
+    partial_TD = partial_TD.float()
+    # Scoring and summing snapshots one by one with pointwise ops and reductions
+    # lets Inductor fuse the mix into a few kernels that read each snapshot in
+    # place, without a [T, B+1, D] stack or per-snapshot matmul launches. The
+    # partial's RMS scales its score, so one kernel computes every reduction.
+    rms_T1 = torch.rsqrt(partial_TD.square().mean(dim=-1, keepdim=True) + eps)
+    states = [*blocks, partial_TD]
+    scores = [(s_TD.unsqueeze(1) * query_QD).sum(-1) for s_TD in states]
+    scores[-1] = scores[-1] * rms_T1
+    scores = [score_TQ * query_QD.size(-1) ** -0.5 for score_TQ in scores]
+    # Softmax over the short list of states. Inductor splits torch.softmax and its
+    # non-finite checks into several kernels.
+    max_TQ = reduce(torch.maximum, scores).detach()
+    weights = [(score_TQ - max_TQ).exp() for score_TQ in scores]
+    total_TQ = sum(weights[1:], weights[0])
+    weights[-1] = weights[-1] * rms_T1
+    out_TQD = (weights[0] / total_TQ).unsqueeze(-1) * states[0].unsqueeze(1)
+    for weight_TQ, s_TD in zip(weights[1:], states[1:], strict=True):
+        out_TQD = out_TQD + (weight_TQ / total_TQ).unsqueeze(-1) * s_TD.unsqueeze(1)
+    return out_TQD
 
 
 # Guards specialize on len(blocks), the partial's dtype, the query's rank and
@@ -84,58 +133,187 @@ def _mix_blocks(
     *blocks: torch.Tensor,
     eps: float,
 ) -> torch.Tensor:
-    """Mix block snapshots and the current partial block at each token.
+    return _mix(query, partial_TD, blocks, eps)
 
-    blocks are normalized FP32 [T, D] snapshots; partial_TD is normalized here.
-    """
-    with torch.autocast(partial_TD.device.type, enabled=False):
-        query_QD = query.reshape(-1, partial_TD.size(-1))
-        states = [*blocks, _normalize(partial_TD, eps)]
-        # Scoring and summing snapshots one by one with pointwise ops and
-        # reductions lets Inductor fuse the mix into a few kernels that read
-        # each snapshot in place, without a [T, B+1, D] stack or per-snapshot
-        # matmul launches.
-        scores_TQB = torch.stack(
-            [(s_TD.unsqueeze(1) * query_QD).sum(-1) for s_TD in states], -1
-        )
-        probs_TQB = (scores_TQB * query_QD.size(-1) ** -0.5).softmax(-1)
-        out_TQD = probs_TQB[..., 0, None] * states[0].unsqueeze(1)
-        for b, s_TD in enumerate(states[1:], 1):
-            out_TQD = out_TQD + probs_TQB[..., b, None] * s_TD.unsqueeze(1)
-        return out_TQD
+
+@local_compile(
+    "inkling2_block_mix",
+    is_batch_invariant=True,
+    is_bitwise=False,
+    dynamic=True,
+    recompile_limit=64,
+)
+def _mix_and_norm(
+    query: torch.Tensor,
+    partial_TD: torch.Tensor,
+    norm_weights: list[torch.Tensor],
+    *blocks: torch.Tensor,
+    eps: float,
+    dtype: torch.dtype,
+) -> list[torch.Tensor]:
+    """``_mix``, then each stream's RMSNorm."""
+    mixed_TQD = _mix(query, partial_TD, blocks, eps)
+    return [
+        (weight_D * _normalize(mixed_TD, eps)).to(dtype)
+        for weight_D, mixed_TD in zip(norm_weights, mixed_TQD.unbind(1), strict=True)
+    ]
+
+
+def _gate_inputs(
+    mixed_TQD: torch.Tensor, messages_TSD: torch.Tensor, eps: float, dtype: torch.dtype
+) -> list[torch.Tensor]:
+    """Each stream's message-gate input; streams may share one mixed state."""
+    mixed_TSD = _normalize(mixed_TQD, eps).expand_as(messages_TSD)
+    inputs_TSE = torch.cat((mixed_TSD, _normalize(messages_TSD, eps)), -1).to(dtype)
+    return list(inputs_TSE.unbind(1))
+
+
+@local_compile(
+    "inkling2_block_mix",
+    is_batch_invariant=True,
+    is_bitwise=False,
+    dynamic=True,
+    recompile_limit=64,
+)
+def _mix_and_gate_inputs(
+    query: torch.Tensor,
+    partial_TD: torch.Tensor,
+    messages_TSD: torch.Tensor,
+    *blocks: torch.Tensor,
+    eps: float,
+    dtype: torch.dtype,
+) -> tuple[torch.Tensor, list[torch.Tensor]]:
+    """``_mix`` and the message-gate input of every stream it feeds."""
+    mixed_TQD = _mix(query, partial_TD, blocks, eps)
+    return mixed_TQD, _gate_inputs(mixed_TQD, messages_TSD, eps, dtype)
+
+
+@local_compile(
+    "inkling2_block_mix",
+    is_batch_invariant=True,
+    is_bitwise=False,
+    dynamic=True,
+    recompile_limit=64,
+)
+def _gate_and_norm(
+    mixed_TQD: torch.Tensor,
+    messages_TSD: torch.Tensor,
+    gates: list[tuple[torch.Tensor, torch.Tensor]],
+    norm_weights: list[torch.Tensor],
+    *,
+    eps: float,
+    dtype: torch.dtype,
+) -> list[torch.Tensor]:
+    """Blend each stream's message into its mixed state, then its RMSNorm."""
+    outputs = []
+    for s, ((forget_TD, gain_TD), weight_D) in enumerate(
+        zip(gates, norm_weights, strict=True)
+    ):
+        mixed_TD = mixed_TQD[:, min(s, mixed_TQD.size(1) - 1)]
+        gated_TD = (1 - forget_TD.tanh()) * mixed_TD + gain_TD.tanh() * messages_TSD[
+            :, s
+        ]
+        outputs.append((weight_D * _normalize(gated_TD, eps)).to(dtype))
+    return outputs
+
+
+def _add_attention_output(
+    x_TD: torch.Tensor,
+    attn_TD: torch.Tensor,
+    blocks: tuple[torch.Tensor, ...],
+    eps: float,
+    is_boundary: bool,
+) -> tuple[torch.Tensor, tuple[torch.Tensor, ...]]:
+    """The partial block after attention, and the snapshots it is mixed with."""
+    if is_boundary:
+        # Reusing the FP32 snapshot also accumulates its mix gradients in FP32.
+        return attn_TD.float(), (*blocks, _normalize(x_TD, eps))
+    return attn_TD.float() + x_TD.float(), blocks
+
+
+@local_compile(
+    "inkling2_block_mix",
+    is_batch_invariant=True,
+    is_bitwise=False,
+    dynamic=True,
+    recompile_limit=64,
+)
+def _mlp_mix_and_norm(
+    query_D: torch.Tensor,
+    x_TD: torch.Tensor,
+    attn_TD: torch.Tensor,
+    norm_weight_D: torch.Tensor,
+    *blocks: torch.Tensor,
+    eps: float,
+    is_boundary: bool,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Return the partial block, its last snapshot and the MoE input."""
+    partial_TD, blocks = _add_attention_output(x_TD, attn_TD, blocks, eps, is_boundary)
+    mixed_TD = _mix(query_D, partial_TD, blocks, eps)[:, 0]
+    mlp_TD = (norm_weight_D * _normalize(mixed_TD, eps)).to(x_TD.dtype)
+    return partial_TD, blocks[-1], mlp_TD
+
+
+@local_compile(
+    "inkling2_block_mix",
+    is_batch_invariant=True,
+    is_bitwise=False,
+    dynamic=True,
+    recompile_limit=64,
+)
+def _mlp_mix_and_gate_inputs(
+    query_D: torch.Tensor,
+    x_TD: torch.Tensor,
+    attn_TD: torch.Tensor,
+    message_T1D: torch.Tensor,
+    *blocks: torch.Tensor,
+    eps: float,
+    is_boundary: bool,
+    dtype: torch.dtype,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, list[torch.Tensor]]:
+    """Return the partial block, its last snapshot, the mix and its gate input."""
+    partial_TD, blocks = _add_attention_output(x_TD, attn_TD, blocks, eps, is_boundary)
+    mixed_T1D = _mix(query_D, partial_TD, blocks, eps)
+    inputs = _gate_inputs(mixed_T1D, message_T1D, eps, dtype)
+    return partial_TD, blocks[-1], mixed_T1D, inputs
+
+
+@local_compile(
+    "inkling2_glue",
+    is_batch_invariant=True,
+    is_bitwise=False,
+    dynamic=True,
+    recompile_limit=32,
+)
+def _add_mlp_output(partial_TD: torch.Tensor, mlp_TD: torch.Tensor) -> torch.Tensor:
+    return (partial_TD + mlp_TD.float()).to(mlp_TD.dtype)
 
 
 class Inkling2MessageGate(Module):
-    """Mix one previous-pass message into a recurrent layer's input."""
+    """Gains that blend a previous-pass message into a recurrent layer's input."""
 
     @dataclass(kw_only=True, slots=True)
     class Config(Module.Config):
         down_proj: Linear.Config
         forget_gate_proj: Linear.Config
         message_gate_proj: Linear.Config
-        eps: float = 1e-6
 
     def __init__(self, config: Config):
         super().__init__()
         self.down_proj = config.down_proj.build()
         self.forget_gate_proj = config.forget_gate_proj.build().float()
         self.message_gate_proj = config.message_gate_proj.build().float()
-        self.eps = config.eps
 
-    def forward(self, x_TD: torch.Tensor, message_TD: torch.Tensor) -> torch.Tensor:
-        inputs = torch.cat(
-            (_normalize(x_TD, self.eps), _normalize(message_TD, self.eps)), -1
-        )
-        gate_TG = self.down_proj(inputs.to(self.down_proj.weight.dtype))
+    def forward(self, gate_input_TE: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Return the forget and message gains, before their tanh."""
+        gate_TG = self.down_proj(gate_input_TE)
         remat.recompute_needs_tensor(gate_TG)
-        with torch.autocast(x_TD.device.type, enabled=False):
+        with torch.autocast(gate_input_TE.device.type, enabled=False):
             gate_TG = gate_TG.float()
             forget_TD = self.forget_gate_proj(gate_TG)
             gain_TD = self.message_gate_proj(gate_TG)
-            remat.recompute_needs_tensor(forget_TD, gain_TD)
-            return (
-                1 - forget_TD.tanh()
-            ) * x_TD.float() + gain_TD.tanh() * message_TD.float()
+        remat.recompute_needs_tensor(forget_TD, gain_TD)
+        return forget_TD, gain_TD
 
 
 class Inkling2Block(TransformerBlock):
@@ -210,34 +388,42 @@ class Inkling2Block(TransformerBlock):
         block-input offload. ``loop_pass`` counts this layer's earlier visits in
         the same forward (always 0 outside Mini's recurrent core).
         """
-        q_TD = k_TD = v_TD = x_TD
-        if self.attn_query is not None:
-            sources_TQD = _mix_blocks(
-                self.attn_query,
-                x_TD,
-                *blocks,
-                eps=self.eps,
-            )
-            if self.k_norm is None:
-                q_TD = k_TD = v_TD = sources_TQD[:, 0]
-            else:
-                q_TD, k_TD, v_TD = sources_TQD.unbind(1)
-
-        if messages_TQD is not None:
-            assert self.message_gates is not None
-            q_TD = self.message_gates["q"](q_TD, messages_TQD[:, 0])
-            k_TD = self.message_gates["k"](k_TD, messages_TQD[:, 1])
-            v_TD = self.message_gates["v"](v_TD, messages_TQD[:, 2])
-        q_TD = self.attention_norm(q_TD).to(x_TD.dtype)
+        norms = [self.attention_norm]
         if self.k_norm is not None:
             assert self.v_norm is not None
-            k_TD = self.k_norm(k_TD).to(x_TD.dtype)
-            v_TD = self.v_norm(v_TD).to(x_TD.dtype)
-        elif messages_TQD is not None:
-            k_TD = self.attention_norm(k_TD).to(x_TD.dtype)
-            v_TD = self.attention_norm(v_TD).to(x_TD.dtype)
+            norms += [self.k_norm, self.v_norm]
+        norm_weights = [norm.weight for norm in norms]
+        if messages_TQD is not None:
+            assert self.attn_query is not None and self.message_gates is not None
+            gates = [self.message_gates[stream] for stream in ("q", "k", "v")]
+            mixed_TQD, gate_inputs = _mix_and_gate_inputs(
+                self.attn_query,
+                x_TD,
+                messages_TQD[:, :3],
+                *blocks,
+                eps=self.eps,
+                dtype=gates[0].down_proj.weight.dtype,
+            )
+            streams = _gate_and_norm(
+                mixed_TQD,
+                messages_TQD[:, :3],
+                [gate(gate_input) for gate, gate_input in zip(gates, gate_inputs)],
+                norm_weights if len(norms) == 3 else norm_weights * 3,
+                eps=self.eps,
+                dtype=x_TD.dtype,
+            )
+        elif self.attn_query is not None:
+            streams = _mix_and_norm(
+                self.attn_query,
+                x_TD,
+                norm_weights,
+                *blocks,
+                eps=self.eps,
+                dtype=x_TD.dtype,
+            )
         else:
-            k_TD = v_TD = q_TD
+            streams = [norm(x_TD) for norm in norms]
+        q_TD, k_TD, v_TD = streams if len(streams) == 3 else streams * 3
         attention_mask = (
             None
             if attention_metadata is None
@@ -253,30 +439,49 @@ class Inkling2Block(TransformerBlock):
             conv_cu_seqlens=cu_seqlens,
             loop_pass=loop_pass,
         )
-        partial_TD = self.attention_short_conv(
+        attn_TD = self.attention_short_conv(
             attn_TD, self.attention_conv, positions_T, **conv_kwargs
-        ).float()
-        if self.is_boundary:
-            # Reusing the FP32 snapshot also accumulates its mix gradients in FP32.
-            blocks = (*blocks, _normalize(x_TD, self.eps))
-        else:
-            partial_TD = partial_TD + x_TD.float()
-        mlp_TD = _mix_blocks(
-            self.mlp_query,
-            partial_TD,
-            *blocks,
-            eps=self.eps,
-        )[:, 0]
+        )
         if messages_TQD is not None:
             assert self.message_gates is not None
-            mlp_TD = self.message_gates["mlp"](mlp_TD, messages_TQD[:, 3])
+            gate = self.message_gates["mlp"]
+            partial_TD, snapshot_TD, mixed_T1D, gate_inputs = _mlp_mix_and_gate_inputs(
+                self.mlp_query,
+                x_TD,
+                attn_TD,
+                messages_TQD[:, 3:],
+                *blocks,
+                eps=self.eps,
+                is_boundary=self.is_boundary,
+                dtype=gate.down_proj.weight.dtype,
+            )
+            (mlp_TD,) = _gate_and_norm(
+                mixed_T1D,
+                messages_TQD[:, 3:],
+                [gate(gate_inputs[0])],
+                [self.ffn_norm.weight],
+                eps=self.eps,
+                dtype=x_TD.dtype,
+            )
+        else:
+            partial_TD, snapshot_TD, mlp_TD = _mlp_mix_and_norm(
+                self.mlp_query,
+                x_TD,
+                attn_TD,
+                self.ffn_norm.weight,
+                *blocks,
+                eps=self.eps,
+                is_boundary=self.is_boundary,
+            )
+        if self.is_boundary:
+            blocks = (*blocks, snapshot_TD)
         mlp_TD = self.feed_forward(
-            self.ffn_norm(mlp_TD).to(x_TD.dtype),
+            mlp_TD,
             padding_mask_T=padding_mask,
             aux_loss_denominator=aux_loss_denominator,
         )
         mlp_TD = self.ffn_short_conv(mlp_TD, self.ffn_conv, positions_T, **conv_kwargs)
-        return (partial_TD + mlp_TD.float()).to(x_TD.dtype), *blocks
+        return _add_mlp_output(partial_TD, mlp_TD), *blocks
 
 
 class Inkling2(Decoder):
@@ -315,7 +520,13 @@ class Inkling2(Decoder):
         preserve_dtype_params: tuple[str, ...] = ("final_query",)
         local_compile: LocalCompileConfig = field(
             default_factory=lambda: LocalCompileConfig(
-                regions=["loss", "fused_binary_activation", "inkling2_block_mix"]
+                regions=[
+                    "loss",
+                    "fused_binary_activation",
+                    "inkling2_block_mix",
+                    "inkling2_glue",
+                    "moe_route_scores",
+                ]
             )
         )
 

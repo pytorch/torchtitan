@@ -218,6 +218,24 @@ class RoutedExperts(Module):
         return out_TD
 
 
+@local_compile(
+    "moe_route_scores", is_batch_invariant=True, is_bitwise=False, dynamic=True
+)
+def _route_scores(
+    scores_TE: torch.Tensor,
+    topk_expert_ids_TK: torch.Tensor,
+    *,
+    norm_epsilon: float | None,
+    scale: float,
+) -> torch.Tensor:
+    topk_scores_TK = scores_TE.gather(dim=-1, index=topk_expert_ids_TK)
+    if norm_epsilon is not None:
+        topk_scores_TK = topk_scores_TK / (
+            topk_scores_TK.sum(dim=-1, keepdim=True) + norm_epsilon
+        )
+    return topk_scores_TK * scale
+
+
 class TokenChoiceTopKRouter(Module):
     """This class implements token-choice routing. In token-choice top-K routing, each token is
     routed to top K experts based on the router scores.
@@ -331,14 +349,12 @@ class TokenChoiceTopKRouter(Module):
         remat.recompute_needs_tensor(topk_expert_ids_TK)
         # The expert bias is only used for routing. The gating value is
         # still derived from the original scores.
-        topk_scores_TK = scores_TE.gather(dim=-1, index=topk_expert_ids_TK)
-
-        if self.route_norm:
-            denominator_T1 = (
-                topk_scores_TK.sum(dim=-1, keepdim=True) + self.route_norm_epsilon
-            )
-            topk_scores_TK = topk_scores_TK / denominator_T1
-        topk_scores_TK = topk_scores_TK * self.route_scale
+        topk_scores_TK = _route_scores(
+            scores_TE,
+            topk_expert_ids_TK,
+            norm_epsilon=self.route_norm_epsilon if self.route_norm else None,
+            scale=self.route_scale,
+        )
 
         # Build a one-hot boolean routing map (T, E) marking the experts each
         # token is routed to. Under TP/SP the router outputs are sharded on the
