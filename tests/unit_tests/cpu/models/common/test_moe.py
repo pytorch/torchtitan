@@ -128,14 +128,21 @@ class _CapturingAuxLoss(nn.Module):
 
 
 class _IdentityDispatcher(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.padding_mask_T = None
+
     def dispatch(
         self,
         x_TD,
         topk_scores_TK,
         topk_expert_ids_TK,
         routing_map_TE,
+        *,
+        padding_mask_T=None,
     ):
         del topk_scores_TK, topk_expert_ids_TK
+        self.padding_mask_T = padding_mask_T
         return x_TD, routing_map_TE.sum(dim=0), None
 
     def combine(self, routed_output_RD, metadata, x_TD):
@@ -723,6 +730,33 @@ class TestMoE(unittest.TestCase):
                 grouped_linear.sharding_config.state_shardings["weight"],
                 dense_param_placement(tp=spmd.R),
             )
+
+    def test_routed_experts_forwards_padding_mask_to_token_dispatcher(self):
+        routed = RoutedExperts.__new__(RoutedExperts)
+        nn.Module.__init__(routed)
+        routed.token_dispatcher = _IdentityDispatcher()
+        routed.w13 = _AddOneW13()
+        routed.activation_fn = _SelectGate()
+        routed.w2 = _IdentityW2()
+        routed.output_postprocess = None
+
+        x_TD = torch.zeros(4, 2)
+        topk_scores_TK = torch.ones(4, 1)
+        topk_expert_ids_TK = torch.zeros(4, 1, dtype=torch.long)
+        routing_map_TE = torch.tensor([[True, False]] * 4)
+        padding_mask_T = torch.tensor([False, False, True, True])
+
+        routed(
+            x_TD,
+            topk_scores_TK,
+            topk_expert_ids_TK,
+            routing_map_TE,
+            padding_mask_T=padding_mask_T,
+        )
+        self.assertIs(routed.token_dispatcher.padding_mask_T, padding_mask_T)
+
+        routed(x_TD, topk_scores_TK, topk_expert_ids_TK, routing_map_TE)
+        self.assertIsNone(routed.token_dispatcher.padding_mask_T)
 
 
 if __name__ == "__main__":
