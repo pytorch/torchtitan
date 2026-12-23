@@ -8,7 +8,7 @@
 
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import cast, NamedTuple
+from typing import cast, ClassVar, NamedTuple
 
 import spmd_types as spmd
 
@@ -62,6 +62,9 @@ class SplitLinear(Linear):
 
     @dataclass(kw_only=True, slots=True)
     class Config(Linear.Config):
+        # Only the children run Linear._linear, even when calling forward here.
+        linear_components: ClassVar[tuple[str, ...]] = ("projection", "gates")
+
         projection: Linear.Config
         gates: Linear.Config
         num_groups: int

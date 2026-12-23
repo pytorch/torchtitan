@@ -7,7 +7,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, ClassVar
 
 import spmd_types as spmd
 import torch
@@ -103,6 +103,12 @@ class KimiK3TransformerBlock(TransformerBlock):
 
     @dataclass(kw_only=True, slots=True)
     class Config(TransformerBlock.Config):
+        # AttentionResidual reads the score vectors directly.
+        weight_only_linears: ClassVar[tuple[str, ...]] = (
+            "attention_res_proj",
+            "ffn_res_proj",
+        )
+
         layer_id: int
         attn_res_block_size: int
         attention_res_norm: RMSNorm.Config | None
@@ -226,6 +232,8 @@ class KimiK3Model(Decoder):
 
     @dataclass(kw_only=True, slots=True)
     class Config(Decoder.Config):
+        weight_only_linears: ClassVar[tuple[str, ...]] = ("output_res_proj",)
+
         # pyrefly: ignore [bad-override]
         layers: list[KimiK3TransformerBlock.Config]
         output_res_norm: RMSNorm.Config

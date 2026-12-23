@@ -5,6 +5,7 @@
 # LICENSE file in the root directory of this source tree.
 
 from dataclasses import dataclass, replace
+from typing import ClassVar
 
 import spmd_types as spmd
 import torch
@@ -302,6 +303,9 @@ class DeepSeekV4Attention(Attention):
 
     @dataclass(kw_only=True, slots=True)
     class Config(Attention.Config):
+        # The grouped einsum and per-head sink read the weights directly.
+        weight_only_linears: ClassVar[tuple[str, ...]] = ("wo_a", "attn_sink")
+
         dim: int
         inner_attention: DSV4InnerAttention.Config  # pyrefly: ignore [bad-override]
         rope: RoPE.Config
