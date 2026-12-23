@@ -82,6 +82,10 @@ TORCHTITAN_WORKER_CLS = (
     else "torchtitan.rl.generator.vllm.worker.TorchTitanGPUWorker"
 )
 
+# Speculative method that drafts with a TorchTitan target's own MTP layers
+# (``TorchTitanMTPSpeculator``); registered with vLLM in ``register_to_vllm``.
+TORCHTITAN_MTP_METHOD = "torchtitan_mtp"
+
 
 def uses_compressed_mla_cache(inner_attention: InnerAttention.Config) -> bool:
     """Return whether an attention layer caches MLA's compressed latent in vLLM.
@@ -253,7 +257,7 @@ def register_to_vllm(
     """Register the TorchTitan model class and the TorchTitan config parser with vLLM.
 
     Single entry point for vLLM integration. Must be called before creating
-    a vLLM engine that uses a TorchTitan model. Registers three things:
+    a vLLM engine that uses a TorchTitan model. Registers four things:
 
       1. ``VLLMModelFromSpec`` (subclass of ``VLLMModelWrapper``, or of
          ``VLLMMultimodalModelWrapper`` with a vision processor attached when
@@ -270,6 +274,9 @@ def register_to_vllm(
          HF config has ``kv_lora_rank``, which ``model_config_to_hf_config_dict``
          sets only for compressed MLA caches, so vLLM sizes the cache from the
          latent and sets ``use_mla``.
+      4. The speculative method ``TORCHTITAN_MTP_METHOD``, whose config
+         (``TorchTitanMTPSpeculatorConfig``) drafts with the TorchTitan target's
+         own MTP layers.
 
     Per-engine torchtitan config (parallelism and checkpoint) is
     delivered to the wrapper via closure rather than via vLLM's
@@ -315,6 +322,9 @@ def register_to_vllm(
     from vllm.transformers_utils.model_arch_config_convertor import (
         MODEL_ARCH_CONFIG_CONVERTORS,
         ModelArchConfigConvertorBase,
+    )
+    from vllm.v1.worker.gpu.spec_decode.speculator_config import (
+        register_speculative_method,
     )
 
     from torchtitan.rl.generator.vllm.model_wrapper import VLLMModelWrapper
@@ -407,6 +417,11 @@ def register_to_vllm(
     MODEL_ARCH_CONFIG_CONVERTORS[
         TORCHTITAN_MODEL_TYPE
     ] = TorchTitanModelArchConfigConvertor
+
+    register_speculative_method(
+        TORCHTITAN_MTP_METHOD,
+        "torchtitan.rl.generator.vllm.worker.TorchTitanMTPSpeculatorConfig",
+    )
 
     logger.info(
         f"Registered {VLLM_MODEL_NAME} + ConfigParser({TORCHTITAN_CONFIG_FORMAT!r}) "
