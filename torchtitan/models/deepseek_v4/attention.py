@@ -88,7 +88,7 @@ class DSV4InnerAttention(InnerAttention):
                 cu_seq_q=varlen.cu_seq_q,
                 cu_seq_k=torch.zeros_like(varlen.cu_seq_q),
                 max_q=varlen.max_q,
-                max_k=varlen.max_k,
+                max_k=0,
                 window_size=varlen.window_size,
                 group_start=empty,
                 group_first=torch.empty(0, dtype=torch.bool, device=positions.device),
@@ -115,6 +115,7 @@ class DSV4InnerAttention(InnerAttention):
             )
             return {
                 "cu_seq_k": cu_seq_compressed,
+                "max_k": metadata.max_q // ratio,
                 "group_start": start,
                 "group_first": group == 0,
             }
@@ -219,9 +220,9 @@ class HeavilyCompressedAttention(DSV4InnerAttention):
                 self, positions, **kwargs
             )
 
-            def compressed_causal_indices(max_k: int) -> torch.Tensor:
+            def compressed_causal_indices(max_q: int) -> torch.Tensor:
                 ratio = self.compress_ratio
-                width = min(positions.size(0) // ratio, max_k // ratio)
+                width = min(positions.size(0) // ratio, max_q // ratio)
                 limit = (positions + 1) // ratio
                 candidates = torch.arange(
                     width, dtype=torch.int32, device=positions.device
@@ -231,7 +232,7 @@ class HeavilyCompressedAttention(DSV4InnerAttention):
             return replace(
                 metadata,
                 **self._compressed_geometry(metadata, positions),
-                compressed_causal_indices=compressed_causal_indices(metadata.max_k),
+                compressed_causal_indices=compressed_causal_indices(metadata.max_q),
             )
 
     def forward(

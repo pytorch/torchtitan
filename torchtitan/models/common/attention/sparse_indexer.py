@@ -90,8 +90,7 @@ class InnerIndexer(Module):
 
         Returns:
             ``(indices, scores)``. ``indices`` is int32
-            ``[T, min(topk, max_k // ratio)]`` with ``-1`` in unusable slots,
-            where ``max_k`` bounds the raw document length before compression.
+            ``[T, min(topk, max_k)]`` with ``-1`` in unusable slots.
             When requested, ``scores`` holds the selected logits with ``-inf``
             in unusable slots. Otherwise it has shape ``[T, 0]``.
         """
@@ -103,7 +102,7 @@ class InnerIndexer(Module):
             and idx_q.dtype in (torch.float16, torch.bfloat16)
             and has_cuda_capability(9, 0)
         )
-        k = min(self.topk, attention_metadata.max_k // self.ratio)
+        k = min(self.topk, attention_metadata.max_k)
         with torch.no_grad():
             topk_indices = lightning_indexer(
                 idx_q.unsqueeze(0),
