@@ -392,6 +392,10 @@ class InnerGDN(InnerAttention):
 
     def __init__(self, config: Config):
         # Every attn_gym export this module calls; keep the list in sync.
+        # TODO(https://github.com/meta-pytorch/attention-gym/issues/1267):
+        # causal_conv1d imports without its CuTeDSL backend, so on NVIDIA
+        # without cutlass this passes and the first forward raises. Check the
+        # backend here once attn-gym exposes an availability check.
         require_attn_gym(causal_conv1d)
         super().__init__()
         self.kernel = config.kernel.build()
