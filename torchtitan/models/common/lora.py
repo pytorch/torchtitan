@@ -307,6 +307,7 @@ class _LoRAGroupedLinearMixin(_LoRAMixin):
     all experts share (see ``LoRATransform.expert_adapter_layout``).
     """
 
+    _uses_native_grouped_mm = False
     num_linears: int
     lora_a: Linear | GroupedLinear
     lora_b: Linear | GroupedLinear

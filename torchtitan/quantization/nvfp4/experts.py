@@ -33,6 +33,8 @@ def _get_nvfp4_grouped_linear_cls(parent_cls: type) -> type:
     parent_config_cls = parent_cls.Config  # type: ignore[attr-defined]
 
     class NVFP4GroupedLinear(parent_cls):  # type: ignore[valid-type, misc]
+        _uses_native_grouped_mm = False
+
         @dataclass(kw_only=True, slots=True)
         class Config(parent_config_cls):  # type: ignore[misc]
             pass
