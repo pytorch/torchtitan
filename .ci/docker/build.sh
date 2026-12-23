@@ -16,6 +16,7 @@ shift
 echo "Building ${IMAGE_NAME} Docker image"
 
 OS=ubuntu
+DOCKERFILE_DIR="${OS}"
 CLANG_VERSION=""
 PYTHON_VERSION=3.12
 MINICONDA_VERSION=24.3.0-0
@@ -36,6 +37,11 @@ case "${IMAGE_NAME}" in
     OS_VERSION=22.04
     CLANG_VERSION=12
     BASE_IMAGE=rocm/dev-ubuntu-${OS_VERSION}:latest
+    ;;
+  torchtitan-xpu-ubuntu-24.04-py3)
+    OS_VERSION=24.04
+    BASE_IMAGE="${XPU_BASE_IMAGE}"
+    DOCKERFILE_DIR=xpu
     ;;
   *)
     echo "Invalid image name ${IMAGE_NAME}"
@@ -61,6 +67,6 @@ fi
   --build-arg "MINICONDA_VERSION=${MINICONDA_VERSION}" \
   --build-arg "INSTALL_RL_DEPS=${INSTALL_RL_DEPS:-0}" \
   --shm-size=1g \
-  -f "${OS}"/Dockerfile \
+  -f "${DOCKERFILE_DIR}"/Dockerfile \
   "$@" \
   .
