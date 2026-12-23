@@ -445,3 +445,36 @@ def test_pull_logs_a_failure_while_a_slow_generator_still_loads(caplog):
 
     with caplog.at_level(logging.ERROR, logger="torchtitan.rl.routing.inter_generator"):
         asyncio.run(_run())
+
+
+def test_flush_metrics_reports_load_reservations_and_pin_hit_rate():
+    from torchtitan.rl.observability import metrics as m
+
+    actors = [_Actor("gen0"), _Actor("gen1")]
+    router = _router(
+        actors, strategy=StickySessionRoutingStrategy.Config(repin_load_ratio=1.4)
+    )
+
+    # r0 pins s0 -> gen0 (no prior pin, excluded from pin_hit_rate); r1 loads gen1.
+    # r2 and r3 hit s0 on gen0 (loads [3, 1]); r4 repins s0 to gen1 (3 > 1.4 * 2).
+    router.reserve("r0", routing_session_id="s0")
+    router.reserve("r1", routing_session_id=None)
+    router.reserve("r2", routing_session_id="s0")
+    router.reserve("r3", routing_session_id="s0")
+    router.reserve("r4", routing_session_id="s0")
+
+    reduced = m.MetricsProcessor._aggregate_metrics(router.flush_metrics())
+    assert reduced["router/reserved_load/min"] == 2.0
+    assert reduced["router/reserved_load/max"] == 3.0
+    assert reduced["router/reservations/sum"] == 5.0
+    # 3 reservations had a prior pin: r2, r3 hit gen0 and r4 repinned -> 2/3.
+    assert reduced["router/session_pin_hit_rate"] == pytest.approx(2.0 / 3.0)
+
+    # Second flush with only a new unpinned session omits session_pin_hit_rate.
+    router.release_reservation("r0")
+    router.reserve("r5", routing_session_id="s1")
+    reduced2 = m.MetricsProcessor._aggregate_metrics(router.flush_metrics())
+    assert reduced2["router/reserved_load/min"] == 2.0
+    assert reduced2["router/reserved_load/max"] == 3.0
+    assert reduced2["router/reservations/sum"] == 1.0
+    assert "router/session_pin_hit_rate" not in reduced2
