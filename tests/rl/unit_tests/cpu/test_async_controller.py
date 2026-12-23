@@ -19,7 +19,11 @@ import numpy as np
 import pytest
 import torch
 from torchtitan.observability import structured_logger as sl
-from torchtitan.rl.controller.controller import Controller, ValidationConfig
+from torchtitan.rl.controller.controller import (
+    Controller,
+    PenultimateStopTarget,
+    ValidationConfig,
+)
 from torchtitan.rl.controller.metrics import (
     compute_perf_ratio_metrics,
     compute_policy_age_metrics,
@@ -150,7 +154,7 @@ def test_rollout_loop_keeps_the_metrics_a_worker_sent_with_its_group() -> None:
         )
     )
 
-    keys = m.MetricsProcessor._aggregate_metrics(finalized[0].metrics)
+    keys = m.MetricsProcessor.aggregate_metrics(finalized[0].metrics)
     assert keys["rollout_worker/event_loop_lag_ms/max"] == 5.0
 
 
@@ -835,7 +839,7 @@ def test_compute_policy_age_metrics_raises_beyond_cap() -> None:
         target_offpolicy_steps=3,
         max_offpolicy_steps=4,
     )
-    aggregated = m.MetricsProcessor._aggregate_metrics(metrics)
+    aggregated = m.MetricsProcessor.aggregate_metrics(metrics)
     assert aggregated["train_batch/policy_age_max"] == 4
     assert aggregated["train_batch/pct_samples_over_target_age"] == 100.0
 
@@ -860,7 +864,7 @@ def test_compute_policy_age_metrics_uncapped_trains_over_target_age_with_warning
             max_offpolicy_steps=None,
         )
 
-    aggregated = m.MetricsProcessor._aggregate_metrics(metrics)
+    aggregated = m.MetricsProcessor.aggregate_metrics(metrics)
     assert aggregated["train_batch/policy_age/mean"] == 3
     assert aggregated["train_batch/policy_age_max"] == 6
     assert aggregated["train_batch/pct_samples_over_target_age"] == pytest.approx(
@@ -880,7 +884,7 @@ def test_compute_policy_age_metrics_uncapped_is_quiet_within_target(
             max_offpolicy_steps=None,
         )
 
-    aggregated = m.MetricsProcessor._aggregate_metrics(metrics)
+    aggregated = m.MetricsProcessor.aggregate_metrics(metrics)
     assert aggregated["train_batch/policy_age/mean"] == 2
     assert aggregated["train_batch/pct_samples_over_target_age"] == 0.0
     assert caplog.text == ""
@@ -1004,6 +1008,7 @@ def _run_with_generator_watcher(
     controller._validation_tasks = []
     controller._model_state_dict_pull_tasks = []
     controller._has_pending_validation = False
+    controller._skipped_final_pull_step = None
     controller.metrics_processor = Mock()
     controller.trainer = None
     controller.trainer_dp_degree = 1
@@ -1265,7 +1270,7 @@ def test_validation_renames_turn_metrics_and_uses_fresh_group_ids() -> None:
             )
         return metrics
 
-    keys = m.MetricsProcessor._aggregate_metrics(asyncio.run(run_two_validations()))
+    keys = m.MetricsProcessor.aggregate_metrics(asyncio.run(run_two_validations()))
     assert [call.args[0] for call in release_groups.call_args_list] == [
         [-1, -2],
         [-3, -4],
@@ -1344,7 +1349,7 @@ def test_validate_rolls_out_each_prompt_n_times(
         temperature=1.0, top_p=0.95, stop_token_ids=[1], num_topk_logprobs=0, seed=7
     )
     assert [call.kwargs["sampling"] for call in calls] == [expected_sampling] * 2
-    aggregated = m.MetricsProcessor._aggregate_metrics(metrics)
+    aggregated = m.MetricsProcessor.aggregate_metrics(metrics)
     assert aggregated["validation_reward/_mean"] == expected_mean
     best_of_key = f"validation_reward/best_of_{num_samples_per_prompt}/mean"
     assert aggregated.get(best_of_key) == expected_best_of
@@ -1361,6 +1366,14 @@ def test_validation_config_rejects_bad_sampling() -> None:
         ValidationConfig(num_samples_per_prompt=0)
     with pytest.raises(ValueError, match="greedy"):
         ValidationConfig(temperature=0.0, num_samples_per_prompt=4)
+    with pytest.raises(ValueError, match="typo/metric"):
+        ValidationConfig(
+            num_samples_per_prompt=4,
+            validate_after_training=True,
+            penultimate_stop_target=PenultimateStopTarget(
+                metric="typo/metric", threshold=0.69
+            ),
+        )
 
 
 def test_run_cancels_the_in_flight_pull_when_the_trainer_loop_fails() -> None:
@@ -1401,3 +1414,67 @@ def test_release_session_fn_logs_a_failed_release(caplog, monkeypatch) -> None:
 
     assert "releasing routing session group=1/rollout=0 failed" in caplog.text
     assert trace_events == ["release_session_failed"]
+
+
+@pytest.mark.parametrize(
+    (
+        "skipped_final_pull_step",
+        "penultimate_score",
+        "expected_steps",
+        "expect_pull",
+    ),
+    [
+        (11, 0.72, [10], False),
+        (11, 0.65, [10, 11], True),
+        (None, 0.72, [11], False),
+    ],
+)
+def test_maybe_validate_after_training_penultimate_early_stop(
+    skipped_final_pull_step: int | None,
+    penultimate_score: float,
+    expected_steps: list[int],
+    expect_pull: bool,
+) -> None:
+    async def run() -> None:
+        controller = object.__new__(Controller)
+        controller.config = SimpleNamespace(
+            async_loop=SimpleNamespace(
+                validation=ValidationConfig(
+                    steps=4,
+                    num_samples_per_prompt=4,
+                    validate_after_training=True,
+                    penultimate_stop_target=PenultimateStopTarget(
+                        metric="validation_reward/best_of_4/mean", threshold=0.69
+                    ),
+                )
+            )
+        )
+        controller._trainer_policy_version = 11
+        controller._skipped_final_pull_step = skipped_final_pull_step
+        controller._log_ended_validations = lambda *, step: None
+        validated_steps: list[int] = []
+
+        async def fake_validate(*, step: int) -> list[m.Metric]:
+            validated_steps.append(step)
+            score = penultimate_score if step == 10 else 0.75
+            return [m.Metric("validation_reward/best_of_4", m.Mean.from_list([score]))]
+
+        controller.validate = fake_validate
+        logged: list[int] = []
+        controller.metrics_processor = SimpleNamespace(
+            log=lambda *, step, metrics, is_validation: logged.append(step)
+        )
+        pull_mock = AsyncMock()
+        controller.generator_router = SimpleNamespace(
+            pull_model_state_dict=SimpleNamespace(call_one=pull_mock)
+        )
+
+        await Controller._maybe_validate_after_training(controller, step=11)
+        assert validated_steps == expected_steps
+        assert logged == expected_steps
+        if expect_pull:
+            pull_mock.assert_awaited_once_with(11)
+        else:
+            pull_mock.assert_not_awaited()
+
+    asyncio.run(run())

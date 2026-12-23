@@ -18,7 +18,11 @@ import pytest
 import torch
 
 from torchtitan.rl.actors.system import TrainerHandle
-from torchtitan.rl.controller.controller import Controller, ValidationConfig
+from torchtitan.rl.controller.controller import (
+    Controller,
+    PenultimateStopTarget,
+    ValidationConfig,
+)
 from torchtitan.rl.observability import metrics as m
 
 TRAINER_PUSH_KEY = "timing/weight_sync/trainer_push_model_state_dict"
@@ -312,3 +316,30 @@ def test_failed_step_hands_its_in_flight_pull_to_run_for_teardown() -> None:
         assert not pull.done()
 
     asyncio.run(run())
+
+
+def test_trainer_loop_skips_final_pull_for_penultimate_validation() -> None:
+    events: list[str] = []
+    controller = _controller(events)
+    controller.config.async_loop.num_training_steps = 2
+    controller.config.async_loop.validation = ValidationConfig(
+        steps=4,
+        num_samples_per_prompt=4,
+        validate_after_training=True,
+        penultimate_stop_target=PenultimateStopTarget(
+            metric="validation_reward/best_of_4/mean", threshold=0.69
+        ),
+    )
+    controller._skipped_final_pull_step = None
+
+    asyncio.run(
+        asyncio.wait_for(
+            controller._trainer_loop(_batch_queue(2), num_training_steps=2),
+            timeout=10,
+        )
+    )
+
+    pulls = [e for e in events if e.startswith("pull ")]
+    assert pulls == ["pull 1"]
+    assert controller._skipped_final_pull_step == 2
+    assert controller._model_state_dict_pull_tasks == []

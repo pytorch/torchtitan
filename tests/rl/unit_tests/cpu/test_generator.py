@@ -239,7 +239,7 @@ def test_process_finished_requests_resolves_reply_with_completion():
         assert dispatcher._rank0_outstanding_generations == {}
         # The per-generation metrics ride on the completion (built on rank 0).
         assert (
-            m.MetricsProcessor._aggregate_metrics(completion.metrics)[
+            m.MetricsProcessor.aggregate_metrics(completion.metrics)[
                 "generator/inflight_requests_at_completion/max"
             ]
             == 1
@@ -705,7 +705,7 @@ def test_metric_timing_math():
     metrics = _prepare_generation_request_metrics(
         _extract_request_metrics_inputs(_request_output(num_preemptions=2))
     )
-    aggregate = m.MetricsProcessor._aggregate_metrics(metrics)
+    aggregate = m.MetricsProcessor.aggregate_metrics(metrics)
     assert all(key.startswith("generator/") for key in aggregate)
     assert aggregate["generator/num_preemptions/mean"] == 2
     assert aggregate["generator/queue_time_ms/mean"] == pytest.approx(5)
