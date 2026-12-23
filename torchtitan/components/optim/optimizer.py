@@ -267,6 +267,8 @@ class DistMuon(FlexShardDistMuon, BaseOptimizer):
         adjust_lr_fn: Literal[
             "original", "match_rms_adamw", "spectral_unclamped"
         ] | None = None
+        target_rms: float = 0.2
+        """Update RMS coefficient for ``adjust_lr_fn="match_rms_adamw"``."""
         ns_device: Literal["accelerator"] | None = None
         """Where Newton-Schulz runs. ``None`` keeps the storage device, where each
         parameter's local shard lives (the host under FSDP2 CPU offload).
@@ -352,6 +354,7 @@ class DistMuon(FlexShardDistMuon, BaseOptimizer):
             eps=config.eps,
             ns_steps=config.ns_steps,
             adjust_lr_fn=config.adjust_lr_fn,
+            target_rms=config.target_rms,
             ns_device=config.ns_device,
         )
 

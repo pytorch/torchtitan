@@ -253,6 +253,7 @@ class DistMuon(Optimizer):
         eps: float = 1e-7,
         ns_steps: int = 5,
         adjust_lr_fn: str | None = None,
+        target_rms: float = 0.2,
         ns_device: Literal["accelerator"] | None = None,
     ) -> None:
         self._ns_device = self._resolve_ns_device(ns_device)
@@ -268,6 +269,7 @@ class DistMuon(Optimizer):
             "eps": eps,
             "ns_steps": ns_steps,
             "adjust_lr_fn": adjust_lr_fn,
+            "target_rms": target_rms,
         }
         self._first_step_validated = False
         self._param_groups_frozen = False
@@ -354,6 +356,9 @@ class DistMuon(Optimizer):
                 or not isinstance(ns_steps, int)
                 or not 0 <= ns_steps < 100
                 or not _valid_ns_coefficients(coefficients, ns_steps)
+                or not isinstance(group["target_rms"], (int, float))
+                or not math.isfinite(group["target_rms"])
+                or group["target_rms"] <= 0
                 or group["adjust_lr_fn"]
                 not in (None, "original", "match_rms_adamw", "spectral_unclamped")
             ):
@@ -484,7 +489,9 @@ class DistMuon(Optimizer):
                         item, plan.compute_partition(bucket.group.local_participant)
                     )
                     row_scale = _direction_row_scale(
-                        item, adjust_lr_fn=self._group(item)["adjust_lr_fn"]
+                        item,
+                        adjust_lr_fn=self._group(item)["adjust_lr_fn"],
+                        target_rms=self._group(item)["target_rms"],
                     )
                     if row_scale is not None:
                         direction_row_scale_by_fqn[item.fqn] = row_scale
@@ -534,6 +541,7 @@ class DistMuon(Optimizer):
                 "eps",
                 "ns_steps",
                 "adjust_lr_fn",
+                "target_rms",
             )
         )
 
@@ -684,6 +692,7 @@ class DistMuon(Optimizer):
                 else compute_layout.lr_reference_shape
             ),
             adjust_lr_fn=group["adjust_lr_fn"],
+            target_rms=group["target_rms"],
             ns_coefficients=group["ns_coefficients"],
             ns_steps=group["ns_steps"],
             eps=group["eps"],
@@ -708,6 +717,7 @@ class DistMuon(Optimizer):
             lr=group["lr"],
             weight_decay=group["weight_decay"],
             adjust_lr_fn=group["adjust_lr_fn"],
+            target_rms=group["target_rms"],
             compute_matrix_shape=compute_layout.lr_reference_shape,
             kernel=self._update_kernel,
         )
@@ -1778,13 +1788,14 @@ def _adjust_muon_learning_rate(
     lr: float,
     adjust_lr_fn: str | None,
     compute_matrix_shape: torch.Size | tuple[int, ...],
+    target_rms: float = 0.2,
 ) -> float:
     """Adjust Muon's learning rate for the matrix aspect ratio."""
     rows, columns = compute_matrix_shape[-2:]
     if adjust_lr_fn is None or adjust_lr_fn == "original":
         ratio = math.sqrt(max(1.0, rows / columns))
     elif adjust_lr_fn == "match_rms_adamw":
-        ratio = 0.2 * math.sqrt(max(rows, columns))
+        ratio = target_rms * math.sqrt(max(rows, columns))
     elif adjust_lr_fn == "spectral_unclamped":
         ratio = math.sqrt(rows / columns)
     else:
@@ -1831,6 +1842,7 @@ def _compute_muon_direction(
     matrix_views: Sequence[_MatrixBatchView],
     lr_reference_shape: torch.Size | tuple[int, ...] | None,
     adjust_lr_fn: str | None,
+    target_rms: float = 0.2,
     ns_coefficients: _NSCoefficientSchedule,
     ns_steps: int,
     eps: float,
@@ -1840,7 +1852,9 @@ def _compute_muon_direction(
     reference_ratio = (
         None
         if lr_reference_shape is None
-        else _adjust_muon_learning_rate(1.0, adjust_lr_fn, lr_reference_shape)
+        else _adjust_muon_learning_rate(
+            1.0, adjust_lr_fn, lr_reference_shape, target_rms
+        )
     )
     for view in matrix_views:
         matrices = view.view_as_matrix_batch(prepared)
@@ -1855,7 +1869,9 @@ def _compute_muon_direction(
         )
         if reference_ratio is None:
             continue
-        ratio = _adjust_muon_learning_rate(1.0, adjust_lr_fn, matrices.shape[-2:])
+        ratio = _adjust_muon_learning_rate(
+            1.0, adjust_lr_fn, matrices.shape[-2:], target_rms
+        )
         # Preserve the original update arithmetic when the shape factors match.
         if ratio != reference_ratio:
             matrices.mul_(ratio / reference_ratio)
@@ -1882,7 +1898,10 @@ def _block_row_spans(
 
 
 def _direction_row_scale(
-    compute_layout: _ParameterComputeLayout, *, adjust_lr_fn: str | None
+    compute_layout: _ParameterComputeLayout,
+    *,
+    adjust_lr_fn: str | None,
+    target_rms: float = 0.2,
 ) -> Tensor | None:
     """Per-row factor the storage side applies to a redistributed direction."""
     compute_sharding = compute_layout.compute_sharding
@@ -1890,12 +1909,14 @@ def _direction_row_scale(
         return None
     param = compute_layout.param
     reference_ratio = _adjust_muon_learning_rate(
-        1.0, adjust_lr_fn, compute_layout.lr_reference_shape
+        1.0, adjust_lr_fn, compute_layout.lr_reference_shape, target_rms
     )
     columns = param.shape[-1]
     scale_by_block_rows = {
         block_rows: (
-            _adjust_muon_learning_rate(1.0, adjust_lr_fn, (block_rows, columns))
+            _adjust_muon_learning_rate(
+                1.0, adjust_lr_fn, (block_rows, columns), target_rms
+            )
             / reference_ratio
         )
         for block_rows in compute_sharding.block_sizes
@@ -1924,6 +1945,7 @@ def _apply_muon_update(
     lr: float,
     weight_decay: float,
     adjust_lr_fn: str | None,
+    target_rms: float = 0.2,
     compute_matrix_shape: torch.Size | tuple[int, ...],
     kernel: Callable[..., None] | None = None,
 ) -> Tensor:
@@ -1932,6 +1954,7 @@ def _apply_muon_update(
         lr,
         adjust_lr_fn,
         compute_matrix_shape,
+        target_rms,
     )
     if kernel is not None:
         kernel(parameter, direction, decay=1 - lr * weight_decay, alpha=-adjusted_lr)
