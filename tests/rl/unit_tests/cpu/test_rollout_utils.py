@@ -16,6 +16,7 @@ from renderers import PlaceholderRange
 from torchtitan.rl.rollout import Rollout, RolloutGroup, RolloutStatus, RolloutTurn
 from torchtitan.rl.rollout.types import Prompt, PromptImage, RolloutTurnID, split_prompt
 
+from torchtitan.rl.trainer.training_batch_builder import TrainingBatchBuilder
 from torchtitan.rl.trainer.training_sample_builder import TrainingSampleBuilder
 
 _GROUP_ID = "step=1/group=0"
@@ -637,3 +638,122 @@ def test_topk_rows_follow_loss_tokens_across_turns() -> None:
     np.testing.assert_allclose(
         training_sample.topk_logprobs, [[-0.1, -2.0], [-0.2, -3.0], [-0.3, -1.5]]
     )
+
+
+def test_overlong_rollout_policy() -> None:
+    def _rollout(
+        rollout_id: int, status: RolloutStatus, reward: float, advantage: float
+    ) -> Rollout:
+        rollout = _scored_rollout(
+            [_turn(prompt_token_ids=[1, 2], completion_token_ids=[3, 4], version=0)],
+            reward=reward,
+            advantage=advantage,
+        )
+        rollout.status = status
+        rollout.rollout_id = rollout_id
+        rollout.turns[0].rollout_id = RolloutTurnID(
+            group_id=0, rollout_id=rollout_id, turn_id=0
+        )
+        return rollout
+
+    group = RolloutGroup(
+        group_id=0,
+        rollouts=[
+            _rollout(0, RolloutStatus.COMPLETED, 1.0, 0.5),
+            _rollout(1, RolloutStatus.TRUNCATED_MAX_TURNS, 0.0, -0.5),
+            _rollout(2, RolloutStatus.TRUNCATED_LENGTH, 0.0, -0.5),
+            _rollout(3, RolloutStatus.TRUNCATED_PROMPT_TOO_LONG, 0.0, -0.5),
+        ],
+    )
+
+    unfiltered = TrainingSampleBuilder.Config(
+        drop_zero_std_reward_groups=False, overlong_rollout_policy="train"
+    ).build()
+    assert len(unfiltered.build_from_group(rollout_group=group).training_samples) == 4
+
+    filtered = TrainingSampleBuilder.Config(
+        drop_zero_std_reward_groups=False, overlong_rollout_policy="drop"
+    ).build()
+    result = filtered.build_from_group(rollout_group=group)
+    assert [sample.rollout_id.rollout_id for sample in result.training_samples] == [
+        0,
+        1,
+    ]
+    assert any(
+        metric.key == "training_sample_builder/num_rollouts_dropped/overlong"
+        and metric.value.value == 2.0
+        for metric in result.metrics
+    )
+
+    # Mask policy keeps all samples (preserving group count), zeroes loss_mask/advantage,
+    # and slices top-k rows to shape (0, k) so packing with normal top-k samples succeeds.
+    normal_turn_topk = replace(
+        _turn(prompt_token_ids=[1, 2], completion_token_ids=[3, 4], version=0),
+        completion_topk_token_ids=np.array([[3, 5], [4, 6]], dtype=np.int32),
+        completion_topk_logprobs=np.array(
+            [[-0.1, -2.0], [-0.2, -3.0]], dtype=np.float32
+        ),
+    )
+    normal_topk = _scored_rollout([normal_turn_topk], reward=1.0, advantage=0.5)
+    normal_topk.rollout_id = 3
+    normal_topk.turns[0].rollout_id = RolloutTurnID(group_id=2, rollout_id=3, turn_id=0)
+    overlong_turn_topk = replace(
+        _turn(prompt_token_ids=[1, 2], completion_token_ids=[3, 4], version=0),
+        completion_topk_token_ids=np.array([[3, 5], [4, 6]], dtype=np.int32),
+        completion_topk_logprobs=np.array(
+            [[-0.1, -2.0], [-0.2, -3.0]], dtype=np.float32
+        ),
+    )
+    overlong_topk = _scored_rollout([overlong_turn_topk], reward=0.0, advantage=-0.5)
+    overlong_topk.status = RolloutStatus.TRUNCATED_LENGTH
+    overlong_topk.rollout_id = 4
+    overlong_topk.turns[0].rollout_id = RolloutTurnID(
+        group_id=2, rollout_id=4, turn_id=0
+    )
+    mask_builder = TrainingSampleBuilder.Config(
+        drop_zero_std_reward_groups=False, overlong_rollout_policy="mask"
+    ).build()
+    masked = mask_builder.build_from_group(
+        rollout_group=RolloutGroup(group_id=2, rollouts=[normal_topk, overlong_topk])
+    )
+    assert len(masked.training_samples) == 2
+    assert not masked.training_samples[1].loss_mask.any()
+    assert not masked.training_samples[1].advantage.any()
+    assert masked.training_samples[1].topk_token_ids.shape == (0, 2)
+    assert masked.training_samples[1].topk_logprobs.shape == (0, 2)
+    # Packing both samples together exercises np.concatenate over (2, 2) + (0, 2) top-k arrays.
+
+    batch_builder = TrainingBatchBuilder.Config(rdma_min_tensor_bytes=None).build(
+        num_tokens_per_microbatch_per_dp_rank=16,
+        max_context_length=16,
+        num_prompts_per_train_step=1,
+        dp_degree=1,
+        pad_id=0,
+        temperature=1.0,
+        num_topk_logprobs=2,
+        replays_kept_sets=False,
+    )
+    packed = batch_builder._pack_training_samples(masked.training_samples)
+    assert packed.generator_topk_token_ids.shape == (2, 2)
+    assert packed.generator_topk_logprobs.shape == (2, 2)
+    assert any(
+        metric.key == "training_sample_builder/num_rollouts_masked/overlong"
+        and metric.value.value == 1.0
+        for metric in masked.metrics
+    )
+
+    # Zero-std runs before overlong dropping: [COMPLETED(1.0), TRUNCATED_LENGTH(0.0)] keeps rollout 0.
+    two_rollout_group = RolloutGroup(
+        group_id=1,
+        rollouts=[
+            _rollout(0, RolloutStatus.COMPLETED, 1.0, 0.5),
+            _rollout(1, RolloutStatus.TRUNCATED_LENGTH, 0.0, -0.5),
+        ],
+    )
+    strict_builder = TrainingSampleBuilder.Config(
+        drop_zero_std_reward_groups=True, overlong_rollout_policy="drop"
+    ).build()
+    strict_result = strict_builder.build_from_group(rollout_group=two_rollout_group)
+    assert [
+        sample.rollout_id.rollout_id for sample in strict_result.training_samples
+    ] == [0]

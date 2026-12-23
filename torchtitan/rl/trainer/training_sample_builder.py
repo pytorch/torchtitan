@@ -14,7 +14,8 @@ import logging
 import math
 import statistics
 from collections import Counter
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+from typing import Literal
 
 import numpy as np
 from renderers import PlaceholderRange
@@ -201,6 +202,17 @@ class TrainingSampleBuilder(Configurable):
         drop_zero_std_reward_groups: bool = True
         """Drop zero-reward-variance groups;"""
 
+        overlong_rollout_policy: Literal["train", "drop", "mask"] = "train"
+        """How to handle rollouts that exhausted the token budget (`RolloutStatus.is_overlong()`:
+        `TRUNCATED_LENGTH` or `TRUNCATED_PROMPT_TOO_LONG`; `TRUNCATED_MAX_TURNS` always trains).
+        Rewards still count in group advantages and the zero-std check.
+        - ``"train"``: train normally (default).
+        - ``"drop"``: exclude overlong rollouts from training (DAPO overlong filtering).
+        - ``"mask"``: keep samples in the batch (so a group whose rollouts are all overlong still
+          counts toward ``num_prompts_per_train_step``, as required by MLPerf v6.1 Closed) while
+          zeroing ``loss_mask``/``advantage`` and clearing top-k rows so policy-gradient loss is
+          zero. Note: MoE ``routing_token_counts`` still see masked tokens."""
+
     def __init__(self, config: Config) -> None:
         self.config = config
 
@@ -252,11 +264,31 @@ class TrainingSampleBuilder(Configurable):
                 group_id=rollout_group.group_id, training_samples=[], metrics=metrics
             )
 
+        # ======== Drop overlong rollouts ========
+        if self.config.overlong_rollout_policy == "drop":
+            kept_rollouts = [
+                rollout
+                for rollout in rollouts_to_train
+                if not rollout.status.is_overlong()
+            ]
+            num_overlong = len(rollouts_to_train) - len(kept_rollouts)
+
+            if num_overlong:
+                metrics.append(
+                    m.Metric(
+                        "training_sample_builder/num_rollouts_dropped/overlong",
+                        m.Sum(float(num_overlong)),
+                    )
+                )
+
+            rollouts_to_train = kept_rollouts
+
         # ======== Build the training samples ========
         # One rollout may branch into multiple trainable training_samples.
         training_samples: list[TrainingSample] = []
         branches_per_rollout: list[float] = []
         num_samples_dropped_no_valid_tokens = 0
+        num_rollouts_masked_overlong = 0
         for rollout in rollouts_to_train:
             rollout_training_samples = self.rollout_to_training_samples(rollout)
             kept = [
@@ -267,8 +299,40 @@ class TrainingSampleBuilder(Configurable):
             num_samples_dropped_no_valid_tokens += len(rollout_training_samples) - len(
                 kept
             )
+            if (
+                self.config.overlong_rollout_policy == "mask"
+                and rollout.status.is_overlong()
+                and kept
+            ):
+                num_rollouts_masked_overlong += 1
+                kept = [
+                    replace(
+                        sample,
+                        loss_mask=np.zeros_like(sample.loss_mask),
+                        advantage=np.zeros_like(sample.advantage),
+                        topk_token_ids=(
+                            sample.topk_token_ids[:0]
+                            if sample.topk_token_ids is not None
+                            else None
+                        ),
+                        topk_logprobs=(
+                            sample.topk_logprobs[:0]
+                            if sample.topk_logprobs is not None
+                            else None
+                        ),
+                    )
+                    for sample in kept
+                ]
             training_samples.extend(kept)
             branches_per_rollout.append(float(len(rollout_training_samples)))
+
+        if num_rollouts_masked_overlong:
+            metrics.append(
+                m.Metric(
+                    "training_sample_builder/num_rollouts_masked/overlong",
+                    m.Sum(float(num_rollouts_masked_overlong)),
+                )
+            )
 
         if num_samples_dropped_no_valid_tokens:
             metrics.append(
