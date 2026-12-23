@@ -6,8 +6,9 @@
 
 """TorchTitan-owned vLLM worker and model runner customizations."""
 
+import torch
 from vllm.config import CUDAGraphMode
-from vllm.v1.core.sched.output import SchedulerOutput
+from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.worker.gpu.cudagraph_utils import (
     BatchExecutionDescriptor,
@@ -16,6 +17,7 @@ from vllm.v1.worker.gpu.cudagraph_utils import (
 )
 from vllm.v1.worker.gpu.input_batch import InputBatch
 from vllm.v1.worker.gpu.model_runner import BatchReqState, GPUModelRunner
+from vllm.v1.worker.gpu.sample.output import SamplerOutput
 from vllm.v1.worker.gpu_worker import Worker as GPUWorker
 
 from torchtitan.distributed.batch_invariant import is_in_batch_invariant_mode
@@ -190,6 +192,38 @@ class TorchTitanGPUModelRunner(GPUModelRunner):
                 batch_desc.max_query_len or batch_desc.num_tokens
             )
         return input_batch
+
+    def sample(
+        self,
+        hidden_states: torch.Tensor,
+        input_batch: InputBatch,
+        grammar_output: GrammarOutput | None,
+    ) -> tuple[SamplerOutput, torch.Tensor, torch.Tensor]:
+        """Sample as vLLM does, then cast the logprob token ids to int32.
+
+            vLLM's sampler    logprob_token_ids: int64
+            returned          logprob_token_ids: int32, same values
+
+        vLLM stores each request's logprob token ids as int32 (`FlatLogprobs` in vLLM's
+        `logprobs.py`). Given int64 ids, it first checks that they fit: about 3.5
+        microseconds per request per decode step.
+
+        TODO: delete this override once the pinned vLLM builds
+        `LogprobsTensors.logprob_token_ids` as int32.
+        """
+        sampler_output, num_sampled, num_rejected = super().sample(
+            hidden_states=hidden_states,
+            input_batch=input_batch,
+            grammar_output=grammar_output,
+        )
+
+        logprobs_tensors = sampler_output.logprobs_tensors
+        if logprobs_tensors is not None:
+            sampler_output.logprobs_tensors = logprobs_tensors._replace(
+                logprob_token_ids=logprobs_tensors.logprob_token_ids.to(torch.int32)
+            )
+
+        return sampler_output, num_sampled, num_rejected
 
 
 class TorchTitanGPUWorker(GPUWorker):
