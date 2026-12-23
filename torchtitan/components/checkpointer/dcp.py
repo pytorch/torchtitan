@@ -14,7 +14,7 @@ import threading
 import time
 from concurrent.futures import Future
 from dataclasses import dataclass
-from typing import Any, cast, TYPE_CHECKING
+from typing import Any, cast, Literal, TYPE_CHECKING
 
 import torch
 import torch.distributed as dist
@@ -43,6 +43,8 @@ from .base import (
     OPTIMIZER,
     purge_thread,
 )
+
+from .load_metadata import load_metadata_group
 
 logger = logging.getLogger(__name__)
 
@@ -115,8 +117,15 @@ class CheckpointManager(BaseCheckpointManager):
 
     @dataclass(kw_only=True, slots=True)
     class Config(BaseCheckpointManager.Config):
+        load_metadata_backend: Literal["default", "gloo", "nccl_rma"] = "default"
+        """Transport for DCP load metadata. See the checkpointer README."""
+
         def __post_init__(self) -> None:
             BaseCheckpointManager.Config.__post_init__(self)
+            if self.load_metadata_backend not in ("default", "gloo", "nccl_rma"):
+                raise ValueError(
+                    f"Unknown load_metadata_backend: {self.load_metadata_backend}"
+                )
             # DCP's Hugging Face storage reads and writes local paths only, so
             # reject a remote URI up front instead of failing deep in DCP.
             # TODO: drop once https://github.com/pytorch/pytorch/issues/205015
@@ -171,6 +180,7 @@ class CheckpointManager(BaseCheckpointManager):
             self.states[EMA] = ema
 
         # Loading & Saving Policy
+        self.load_metadata_backend = config.load_metadata_backend
         self.load_only = config.load_only
         self.exclude_from_loading = config.exclude_from_loading
         self.initial_load_path = config.initial_load_path
@@ -385,14 +395,18 @@ class CheckpointManager(BaseCheckpointManager):
                 checkpoint_id, from_quantized
             )
 
-            dcp.load(hf_state_dict, storage_reader=hf_storage_reader)
+            with load_metadata_group(self.load_metadata_backend) as group:
+                dcp.load(
+                    hf_state_dict, storage_reader=hf_storage_reader, process_group=group
+                )
 
             state_dict = self.sd_adapter.from_hf(
                 hf_state_dict, is_quantized_layout=from_quantized
             )
             states[MODEL].load_state_dict(state_dict)
         else:
-            dcp.load(state_dict, checkpoint_id=checkpoint_id)
+            with load_metadata_group(self.load_metadata_backend) as group:
+                dcp.load(state_dict, checkpoint_id=checkpoint_id, process_group=group)
 
             # TODO: Since we flatten the model states in state_dict, we need to
             # manually call load_state_dict() for the model. Need to fix this.
