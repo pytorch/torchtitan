@@ -94,6 +94,7 @@ For all training modes:
   forward/backward. The field is ignored when `semi_sync_method` is set, because
   semi-sync training always uses a synchronous quorum. The default (`True`) runs
   the quorum in the background of the step.
+- `config.fault_tolerance.process_group = NativeProcessGroup.Config(store_host=..., store_port=...)` gives the Manager a native PyTorch process group instead of a torchft one. See [Native process group](#native-process-group).
 
 [Optional] Only for semi-synchronous training:
 
@@ -101,6 +102,31 @@ For all training modes:
 - `config.fault_tolerance.semi_sync_method`: Synchronization method (e.g., "local_sgd", "diloco")
 
 For more semi-synchronous configuration options, see [config/job_config.py](config/job_config.py).
+
+### Native process group
+
+`NativeProcessGroup` creates a PyTorch process group with `enable_reconfigure=True` across the replica groups, for torchft's [native reconfiguration](https://github.com/meta-pytorch/torchft/blob/main/docs/source/process_group.rst). Use it for a backend that torchft has no wrapper for, such as `nccl2` or an out-of-tree accelerator's backend. It uses private c10d APIs until PyTorch has a public constructor for such a group ([pytorch/pytorch#210709](https://github.com/pytorch/pytorch/issues/210709)).
+
+* `store_host` and `store_port` name a TCPStore that every replica group reaches. Start it before the replica groups, next to the Lighthouse, and keep it up for the whole job, through replica group failures, so it cannot be the store of a replica group's own launch. One store serves one job and one Lighthouse: a backend may refuse a quorum ID already used on it (Gloo does). For example:
+
+  ```python
+  # On the Lighthouse host, before the replica groups start. <private-ip> is
+  # the host's address on the cluster's private network.
+  import socket, threading
+  import torch.distributed as dist
+
+  sock = socket.socket()
+  sock.bind(("<private-ip>", 29600))
+  store = dist.TCPStore(
+      "<private-ip>", 29600, is_master=True, wait_for_workers=False,
+      master_listen_fd=sock.detach(),
+  )
+  threading.Event().wait()  # serve until the job ends
+  ```
+
+  The replica groups then set `store_host="<private-ip>"` and `store_port=29600`.
+* A TCPStore server has no authentication and by default listens on all interfaces. Start it on the cluster's private network only, as above: bind a socket to a private address and pass it with `TCPStore(..., master_listen_fd=sock.detach())`.
+* `backend` defaults to the default c10d backend of the available accelerator, or `"gloo"` without one. On CUDA that is `"nccl"`, which is the reconfigurable `nccl2` unless `TORCH_DIST_USE_NCCL2=0`. A backend that can't reconfigure raises a `ValueError`.
 
 ### Timeout configuration
 
