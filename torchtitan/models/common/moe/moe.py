@@ -882,11 +882,10 @@ class MoE(FeedForward):
         if self.shared_experts is not None and is_in_batch_invariant_mode():
             # Adding a token's routed output to its TP rank's shared-expert partial
             # sum (below) makes the reduced sum depend on which rank owns the token,
-            # which moves with the token count. Reduce the routed output (exact: the
-            # other ranks add zeros) and the shared partials separately, then add:
-            # one more all-reduce with EP over TP.
-            routed_out_TD = self._maybe_all_reduce_moe_output_across_tp(
-                self._maybe_zero_fill_routed_output_to_tp_partial(routed_out_TD),
+            # which moves with the token count. Gather the routed token shard and
+            # reduce the shared partials separately, then add.
+            routed_out_TD = self._maybe_gather_routed_output_across_tp(
+                routed_out_TD,
                 region_name="tp_routed_reduction",
             )
             shared_TD = self._maybe_all_reduce_moe_output_across_tp(
@@ -895,14 +894,15 @@ class MoE(FeedForward):
             return remat.region(
                 torch.add, self.remat_region_name("shared_add"), recompute=False
             )(routed_out_TD, shared_TD)
+        if self.shared_experts is None:
+            return self._maybe_gather_routed_output_across_tp(routed_out_TD)
         out_TD = self._maybe_zero_fill_routed_output_to_tp_partial(routed_out_TD)
-        if self.shared_experts is not None:
-            shared_TD = self.shared_experts(x_TD)
-            # Trailing add, always saved: it saves nothing for backward, so replay skips
-            # it and its inputs need no persisting, matching checkpoint early stop.
-            out_TD = remat.region(
-                torch.add, self.remat_region_name("shared_add"), recompute=False
-            )(out_TD, shared_TD)
+        shared_TD = self.shared_experts(x_TD)
+        # Trailing add, always saved: it saves nothing for backward, so replay skips
+        # it and its inputs need no persisting, matching checkpoint early stop.
+        out_TD = remat.region(
+            torch.add, self.remat_region_name("shared_add"), recompute=False
+        )(out_TD, shared_TD)
         return self._maybe_all_reduce_moe_output_across_tp(out_TD)
 
     def _maybe_shard_routed_branch_inputs_across_tp(
@@ -971,6 +971,30 @@ class MoE(FeedForward):
             tp_group,
             src=spmd.S(0),
             dst=spmd.P,
+            backward_options={"op_dtype": routed_output_TD.dtype},
+        )
+
+    def _maybe_gather_routed_output_across_tp(
+        self,
+        routed_output_TD: torch.Tensor,
+        *,
+        region_name: str = "tp_output_reduction",
+    ) -> torch.Tensor:
+        """Gather a TP-sharded routed output directly when there is no shared partial to fold."""
+        if spmd_sparse_mesh() is None or spmd_dense_sp_enabled():
+            return routed_output_TD
+        tp_group = spmd_mesh_group(MeshAxisName.TP)
+        if tp_group is None:
+            return routed_output_TD
+        return remat.region(
+            spmd.redistribute,
+            self.remat_region_name(region_name),
+            recompute=self.remat_should_recompute(region_name),
+        )(
+            routed_output_TD,
+            tp_group,
+            src=spmd.S(0),
+            dst=spmd.I,
             backward_options={"op_dtype": routed_output_TD.dtype},
         )
 
