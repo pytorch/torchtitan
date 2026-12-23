@@ -89,6 +89,21 @@ class TestLossCompareCommitResolution(unittest.TestCase):
         self.assertEqual(_git(self.repo, "rev-parse", "--abbrev-ref", "HEAD"), "main")
 
 
+class TestLossCompareNonFinite(unittest.TestCase):
+    def test_equal_infinities_fail_metric_assertion(self):
+        for metric in ("loss", "grad_norm"):
+            for value in (float("inf"), float("-inf")):
+                with self.subTest(metric=metric, value=value):
+                    metrics = {metric: {1: value}}
+                    with self.assertRaises(SystemExit) as exc:
+                        loss_compare.assert_metrics_equal(metrics, metrics)
+                    self.assertEqual(exc.exception.code, 1)
+
+    def test_equal_finite_values_pass(self):
+        metrics = {"loss": {1: 0.125}, "grad_norm": {1: 0.25}}
+        loss_compare.assert_metrics_equal(metrics, metrics)
+
+
 class TestLossCompareTensorBoard(unittest.TestCase):
     def test_retains_all_recorded_scalar_steps(self):
         from tensorboard.compat.proto import event_pb2, summary_pb2

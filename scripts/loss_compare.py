@@ -65,6 +65,7 @@ Example usages:
 """
 
 import argparse
+import math
 import os
 import shlex
 import shutil
@@ -949,6 +950,10 @@ def assert_losses_equal(
             # Check that losses are equal for each step
             for step in sorted(baseline_steps):
                 baseline_loss = baseline_losses[step]
+                self.assertTrue(
+                    math.isfinite(baseline_loss),
+                    f"Non-finite baseline {metric_name} at step {step}: {baseline_loss!r}",
+                )
 
                 # Compare baseline vs test (if test exists)
                 if test_losses is not None:
