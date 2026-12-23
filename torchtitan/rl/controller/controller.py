@@ -553,9 +553,8 @@ class Controller(Configurable):
                         "model with a vision encoder."
                     )
 
-            # TODO: add a check so that all seq_len related variables make sense
-            # e.g. rollout max length cannot be larger than the model max_seq_len
-            # or the packing len, etc.
+            # TODO: also check the trainer model's max_context_length against the
+            # generator's: TrainingBatchBuilder drops samples longer than the trainer's.
 
             if self.generator.sampling.filters_vocab:
                 loss = self.trainer.loss
@@ -934,6 +933,7 @@ class Controller(Configurable):
                 tokenizer_config=config.tokenizer,
                 renderer_config=config.renderer,
                 hf_assets_path=config.hf_assets_path,
+                max_context_length=config.generator.model.max_context_length,
                 vision_processor_config=config.vision_processor,
             )
 

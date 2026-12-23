@@ -142,10 +142,7 @@ def _qwen3_4b_dapo_math_config(
         ),
         rollouter=_dapo_math_rollouter_config(
             validation_dataset=validation_dataset,
-            token_env=TokenEnv.Config(
-                max_rollout_tokens=max_total_tokens,
-                max_num_turns=1,
-            ),
+            token_env=TokenEnv.Config(max_num_turns=1),
         ),
         renderer=from_renderers(Qwen3RendererConfig(enable_thinking=True)),
         num_generators=6,
@@ -280,10 +277,7 @@ def muse_spark_816b_a42b_dapo_math_gb300_config(
             repo_id=aime2025_repo_id,
             num_samples=8,
         ),
-        token_env=TokenEnv.Config(
-            max_rollout_tokens=max_total_tokens,
-            max_num_turns=1,
-        ),
+        token_env=TokenEnv.Config(max_num_turns=1),
     )
     rollouter.training_dataloader.dataset = DapoMathDataset.Config(
         repo_id=dapo_math_repo_id
@@ -438,10 +432,7 @@ def _qwen3_30b_a3b_dapo_math_8k_config(
         ),
         rollouter=_dapo_math_rollouter_config(
             validation_dataset=AIME2025Dataset.Config(),
-            token_env=TokenEnv.Config(
-                max_rollout_tokens=max_total_tokens,
-                max_num_turns=1,
-            ),
+            token_env=TokenEnv.Config(max_num_turns=1),
         ),
         renderer=from_renderers(Qwen3RendererConfig(enable_thinking=True)),
         num_generators=1,
