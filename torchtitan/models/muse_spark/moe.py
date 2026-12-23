@@ -112,7 +112,7 @@ class MuseSparkMoE(MoE):
         x_TD, padding_mask_T = self._maybe_shard_routed_branch_inputs_across_tp(
             x_TD, padding_mask_T
         )
-        (topk_scores_TK, topk_expert_ids_TK, routing_map_TE,) = remat.region(
+        topk_scores_TK, topk_expert_ids_TK = remat.region(
             self.router,
             self.remat_region_name("router"),
             recompute=self.remat_should_recompute("router"),
@@ -123,7 +123,6 @@ class MuseSparkMoE(MoE):
             aux_loss_denominator=aux_loss_denominator,
             **router_kwargs,
         )
-        remat.recompute_needs_tensor(routing_map_TE)
 
         expert_input_TC = self.pooler(x_TD)
         expert_input_TC = remat.region(
@@ -139,7 +138,6 @@ class MuseSparkMoE(MoE):
             expert_input_TC,
             topk_scores_TK,
             topk_expert_ids_TK,
-            routing_map_TE,
             padding_mask_T=padding_mask_T,
         )
         output_TD = self.unpooler(out_TC)

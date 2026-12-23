@@ -8,7 +8,10 @@ import unittest
 
 import torch
 
-from torchtitan.models.common.moe.token_dispatcher import LocalTokenDispatcher
+from torchtitan.models.common.moe.token_dispatcher import (
+    count_tokens_per_expert,
+    LocalTokenDispatcher,
+)
 
 
 class TestArgsortExpertIds(unittest.TestCase):
@@ -38,8 +41,7 @@ class TestCombine(unittest.TestCase):
         ids_TK = torch.tensor([[2, 0, 1], [1, 2, 0]])
         x_TD = torch.ones(2, 1, dtype=torch.bfloat16)
         scores_TK = x_TD.new_tensor([[0.25, 0.25, 0.5], [0.375, 0.5, 0.125]])
-        routing_map_TE = torch.ones(2, 3, dtype=torch.bool)
-        _, _, metadata = dispatcher.dispatch(x_TD, scores_TK, ids_TK, routing_map_TE)
+        _, _, metadata = dispatcher.dispatch(x_TD, scores_TK, ids_TK)
 
         # Each pair gives one expert's outputs for tokens 0 and 1.
         # Summing in expert order loses token 0's 0.5. For token 1, BF16
@@ -55,7 +57,6 @@ class TestCombine(unittest.TestCase):
         torch.manual_seed(0)
         dispatcher = LocalTokenDispatcher.Config(num_experts=4, top_k=2).build()
         ids_TK = torch.tensor([[2, 0], [0, 1], [2, 1]])
-        routing_map_TE = torch.nn.functional.one_hot(ids_TK, 4).any(dim=1)
         scores_TK = torch.rand(3, 2, requires_grad=True)
         x_TD = torch.randn(3, 16, dtype=torch.bfloat16, requires_grad=True)
         grad_TD = torch.randn_like(x_TD)
@@ -69,14 +70,37 @@ class TestCombine(unittest.TestCase):
             dispatcher.combine, backend="aot_eager", fullgraph=True
         )
         for combine in (dispatcher.combine, compiled):
-            routed_ND, counts_E, metadata = dispatcher.dispatch(
-                x_TD, scores_TK, ids_TK, routing_map_TE
-            )
+            routed_ND, counts_E, metadata = dispatcher.dispatch(x_TD, scores_TK, ids_TK)
             scales_N = torch.arange(1, 5).repeat_interleave(counts_E)
             actual = combine(routed_ND * scales_N[:, None], metadata, x_TD)
             grads = torch.autograd.grad(actual, (x_TD, scores_TK), grad_TD)
             torch.testing.assert_close(actual, expected, rtol=0, atol=0)
             torch.testing.assert_close(grads, expected_grads, rtol=0, atol=0)
+
+    def test_count_tokens_per_expert_matches_routing_map_sum(self):
+        """count_tokens_per_expert equals routing_map_TE.sum(0) with/without padding."""
+        torch.manual_seed(0)
+        num_experts, top_k = 16, 4
+        ids_TK = torch.topk(torch.rand(17, num_experts), k=top_k, dim=-1).indices
+        padding_mask_T = torch.rand(17) < 0.3
+        routing_map_TE = torch.zeros(17, num_experts, dtype=torch.bool).scatter_(
+            -1, ids_TK, True
+        )
+        self.assertTrue(
+            torch.equal(
+                count_tokens_per_expert(ids_TK, num_experts),
+                routing_map_TE.sum(dim=0),
+            )
+        )
+        masked_map_TE = routing_map_TE & ~padding_mask_T.unsqueeze(-1)
+        self.assertTrue(
+            torch.equal(
+                count_tokens_per_expert(
+                    ids_TK, num_experts, padding_mask_T=padding_mask_T
+                ),
+                masked_map_TE.sum(dim=0),
+            )
+        )
 
 
 if __name__ == "__main__":

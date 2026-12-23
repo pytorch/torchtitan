@@ -591,12 +591,12 @@ class FusedSoftmaxTopKRouter(TokenChoiceTopKRouter):
         padding_mask_T: torch.Tensor | None = None,
         aux_loss_denominator: torch.Tensor | None = None,
         **router_kwargs,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         del router_kwargs
         gate_TE = self.gate(x_TD)
         remat.recompute_needs_tensor(gate_TE)
         if not (self.training or torch.is_grad_enabled()):
-            return _softmax_topk(
+            topk_scores_TK, topk_expert_ids_TK, _ = _softmax_topk(
                 gate_TE,
                 expert_bias_E,
                 top_k=self.top_k,
@@ -604,6 +604,7 @@ class FusedSoftmaxTopKRouter(TokenChoiceTopKRouter):
                 route_norm_epsilon=self.route_norm_epsilon,
                 route_scale=self.route_scale,
             )
+            return topk_scores_TK, topk_expert_ids_TK
         topk_expert_ids_TK = remat.region(
             self._select_experts_from_gate,
             "routing_decision",
@@ -636,7 +637,7 @@ class FusedSoftmaxTopKRouter(TokenChoiceTopKRouter):
                     padding_mask_T=padding_mask_T,
                     denominator=aux_loss_denominator,
                 )
-        return topk_scores_TK, topk_expert_ids_TK, routing_map_TE
+        return topk_scores_TK, topk_expert_ids_TK
 
 
 @override(
