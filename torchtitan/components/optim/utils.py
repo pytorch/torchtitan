@@ -20,6 +20,8 @@ from typing import Any
 
 import torch
 
+from torchtitan.distributed.utils import get_local_tensor
+
 __all__ = [
     "init_optim_state",
     "get_flat_optim_state_dict",
@@ -201,15 +203,16 @@ def _unflatten_optim_state_dict(
             ids.append(param_id)
             if param in optim.state:
                 param_state: dict[str, Any] = {}
-                for state_name in optim.state[param]:
+                for state_name, live_value in optim.state[param].items():
                     flat_key = f"state.{fqn}.{state_name}"
                     if flat_key in flat_sd:
-                        param_state[state_name] = flat_sd[flat_key]
+                        value = flat_sd[flat_key]
                     else:
-                        # State value is itself a nested dict (e.g. Shampoo).
-                        nested = _reconstruct_nested(flat_sd, flat_key)
-                        if nested:
-                            param_state[state_name] = nested
+                        # State value is itself a nested dict (e.g. Shampoo, EMA).
+                        value = _reconstruct_nested(flat_sd, flat_key)
+                        if not value:
+                            continue
+                    param_state[state_name] = _load_into_live_state(live_value, value)
                 if param_state:
                     state[param_id] = param_state
             param_id += 1
@@ -235,6 +238,40 @@ def _flatten_state_nested(
             _flatten_state_nested(value, flat_key, out)
         else:
             out[flat_key] = value
+
+
+def _load_into_live_state(live: Any, loaded: Any) -> Any:
+    """Copy loaded optimizer state into this optimizer's own state tensors.
+
+    A flat dict merged from several optimizers holds one tensor per FQN. When
+    two optimizers on this rank own parameters with the same FQN (copies of one
+    parameter on two pipeline stages), DCP loaded into one optimizer's tensors.
+    Copying into each optimizer's own tensors, recursively for nested state,
+    keeps the two from sharing, and double-updating, one state tensor.
+
+    Args:
+        live: This optimizer's current state value for one key.
+        loaded: The value loaded for the same key.
+
+    Returns:
+        ``loaded`` with every tensor that has a live counterpart replaced by it.
+    """
+    if isinstance(live, dict) and isinstance(loaded, dict):
+        return {
+            key: _load_into_live_state(live.get(key), value)
+            for key, value in loaded.items()
+        }
+    if (
+        isinstance(live, torch.Tensor)
+        and isinstance(loaded, torch.Tensor)
+        # A loaded tensor that aliases the live one, e.g. the CPU view of a
+        # CPU-offloaded moment, needs no copy; returning it keeps the offload
+        # hook's no-copy path.
+        and get_local_tensor(loaded).data_ptr() != get_local_tensor(live).data_ptr()
+    ):
+        live.copy_(loaded)
+        return live
+    return loaded
 
 
 def _reconstruct_nested(flat_sd: dict[str, Any], prefix: str) -> dict[str, Any]:

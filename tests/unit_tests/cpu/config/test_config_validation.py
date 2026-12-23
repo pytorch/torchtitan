@@ -10,6 +10,7 @@ from unittest import mock
 import pytest
 
 from torchtitan.components.checkpointer.dcp import CheckpointManager
+from torchtitan.components.optim import GradientClipper
 from torchtitan.components.validator import Validator
 from torchtitan.config import CommConfig, DebugConfig, PrecisionConfig, TrainingConfig
 from torchtitan.config.parallelism import ParallelismConfig
@@ -26,6 +27,7 @@ from torchtitan_recipes.data import c4_document_capacity
 from torchtitan_recipes.tests.models.deepseek_v3 import (
     deepseek_v3_debugmodel,
     deepseek_v3_debugmodel_hybridep,
+    deepseek_v3_debugmodel_mtp,
 )
 from torchtitan_recipes.tests.models.deepseek_v4 import deepseek_v4_debugmodel
 from torchtitan_recipes.tests.models.flux import flux_debugmodel
@@ -238,6 +240,7 @@ def test_ep_off_built_moe_rejects_ep_gt1() -> None:
             debug=config.debug,
             activation_remat=config.activation_remat,
             max_num_documents=config.dataloader.max_num_documents,
+            gradient_clipper=config.optim.gradient_clipper,
         )
 
 
@@ -260,6 +263,7 @@ def test_hf_moe_config_accepts_ep_gt1(tmp_path) -> None:
         debug=DebugConfig(),
         activation_remat=None,
         max_num_documents=None,
+        gradient_clipper=GradientClipper.Config(),
     )
 
 
@@ -286,6 +290,7 @@ def test_ep_dense_postprocess_under_routed_experts_passes() -> None:
         debug=config.debug,
         activation_remat=config.activation_remat,
         max_num_documents=config.dataloader.max_num_documents,
+        gradient_clipper=config.optim.gradient_clipper,
     )
 
 
@@ -316,6 +321,7 @@ def test_ep_off_routed_experts_checked_as_dense() -> None:
             debug=config.debug,
             activation_remat=config.activation_remat,
             max_num_documents=config.dataloader.max_num_documents,
+            gradient_clipper=config.optim.gradient_clipper,
         )
 
 
@@ -385,6 +391,7 @@ def test_flex_shard_rejects_models_it_cannot_shard_or_initialize() -> None:
             debug=config.debug,
             activation_remat=config.activation_remat,
             max_num_documents=config.dataloader.max_num_documents,
+            gradient_clipper=config.optim.gradient_clipper,
         )
 
     validate(llama3_debugmodel())
@@ -452,4 +459,58 @@ def test_cpu_offload_rejects_tp_and_cp(degrees: dict[str, int]) -> None:
                 storage_sharding=FullyShardConfig(enable_cpu_offloading=True), **degrees
             ),
             debug=DebugConfig(distinct_seed_mesh_axes=["pp", "dp_shard"]),
+        )
+
+
+def test_mtp_pipeline_parallel_requirements() -> None:
+    """MTP with PP replicates tok_embeddings on the final stage. Without
+    MTPGradientClipper the replica would silently drift from the canonical
+    copy, and the combinations that eager MTP PP does not support are rejected."""
+    from torchtitan.components.optim import GradientClipper
+    from torchtitan.models.common.mtp import MTPGradientClipper
+    from torchtitan.models.deepseek_v3 import build_model_config
+
+    def validate(
+        *,
+        num_mtp_layers: int = 1,
+        gradient_clipper: GradientClipper.Config = MTPGradientClipper.Config(),
+        **parallelism_kwargs,
+    ) -> None:
+        parallelism = ParallelismConfig(
+            pipeline_parallel_degree=2, **parallelism_kwargs
+        )
+        validate_model_training_config(
+            build_model_config(
+                "debugmodel", parallelism=parallelism, num_mtp_layers=num_mtp_layers
+            ),
+            parallelism=parallelism,
+            training=TrainingConfig(disable_accelerator_graphs=True),
+            debug=DebugConfig(),
+            activation_remat=None,
+            max_num_documents=None,
+            gradient_clipper=gradient_clipper,
+        )
+
+    validate()
+    with pytest.raises(ValueError, match="MTPGradientClipper"):
+        validate(gradient_clipper=GradientClipper.Config())
+    with pytest.raises(NotImplementedError, match="one MTP layer"):
+        validate(num_mtp_layers=2)
+    with pytest.raises(NotImplementedError, match="context parallelism"):
+        validate(context_parallel_degree=2)
+    with pytest.raises(NotImplementedError, match="CPU offloading"):
+        validate(storage_sharding=FullyShardConfig(enable_cpu_offloading=True))
+
+    from torchtitan.experiments.graph_trainer.configs import to_graph_trainer_config
+    from torchtitan.experiments.graph_trainer.deepseek_v3.model import (
+        GraphTrainerDeepSeekV3Model,
+    )
+
+    # GraphPP has its own stage split, without the final-stage replica.
+    with pytest.raises(ValueError, match="GraphPP does not support MTP"):
+        to_graph_trainer_config(
+            deepseek_v3_debugmodel_mtp(
+                parallelism=ParallelismConfig(pipeline_parallel_degree=2)
+            ),
+            GraphTrainerDeepSeekV3Model.Config,
         )

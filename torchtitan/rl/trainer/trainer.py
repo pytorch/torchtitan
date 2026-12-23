@@ -116,6 +116,7 @@ class Trainer(Configurable):
             debug=config.debug,
             activation_remat=config.activation_remat,
             max_num_documents=max_num_documents,
+            gradient_clipper=config.optim.gradient_clipper,
         )
 
         self.engine = TrainingEngine(

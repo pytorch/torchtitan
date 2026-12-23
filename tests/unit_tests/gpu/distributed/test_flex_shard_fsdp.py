@@ -152,7 +152,7 @@ class TestFlexShardDecoder(DTensorTestBase):
         self, model, model_config, parallelism, parallelism_context, microbatches
     ):
         _use_storage_sharding(parallelism, parallelism_context)
-        gradient_clipper = GradientClipper.Config().build()
+        gradient_clipper = GradientClipper.Config().build(model_parts=[model])
         optim = torch.optim.AdamW(model.parameters(), lr=1e-3, foreach=True)
         # One packed sequence per microbatch, as the data loader produces.
         positions = torch.arange(_SEQ_LEN, device=self.device_type)

@@ -6,11 +6,15 @@
 
 from __future__ import annotations
 
+import copy
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any, cast
 
 import spmd_types as spmd
 import torch
+import torch.distributed as dist
+import torch.nn as nn
 from torch.distributed.fsdp import FSDPModule
 
 from torchtitan.components.loss import (
@@ -19,11 +23,13 @@ from torchtitan.components.loss import (
     Loss,
     LossFunction,
 )
+from torchtitan.components.optim import GradientClipper
 from torchtitan.config import PrecisionConfig
 from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.distributed.parallelism_context import ParallelismContext
 from torchtitan.distributed.spmd_types import annotate_input_spmd_types
-from torchtitan.models.base.model import FlopsEstimator
+from torchtitan.distributed.utils import get_local_tensor
+from torchtitan.models.base.model import BaseModel, FlopsEstimator
 from torchtitan.models.base.module import Module, ModuleList
 from torchtitan.models.common.decoder import Decoder, TransformerBlock
 from torchtitan.models.common.decoder_sharding import (
@@ -113,9 +119,33 @@ class MTPDecoder(Decoder):
     Without MTP layers this is a plain ``Decoder``: every override below first
     returns the ``Decoder`` implementation, so the rest of each method only
     handles the MTP case. Subclasses own the MTP blocks and the MTP forward.
+
+    Under pipeline parallelism, ``pipeline`` places every MTP layer and a
+    replica of ``tok_embeddings`` on the final stage::
+
+        stage 0                  stages 1..N-2      stage N-1
+        tok_embeddings  --h-->   layers.*   --h-->  layers.*, norm, lm_head,
+        layers.*                                    mtp_layers.*,
+                                                    tok_embeddings (replica)
+
+    Only hidden states cross stage boundaries. The final stage embeds the
+    shifted MTP tokens, which every stage receives as the
+    ``mtp_input_tokens`` model kwarg, with its replica. Both copies keep the
+    canonical ``tok_embeddings.weight`` FQN, so model and optimizer checkpoint
+    keys are unchanged, and both stay optimizer parameters with their own,
+    identical optimizer states: ``_synchronize_shared_parameters`` makes the
+    weights equal after initialization, checkpoint loads fill both copies
+    from the canonical key, and
+    ``MTPGradientClipper`` gives both copies the same summed and clipped
+    gradient before every update, so they receive identical updates.
     """
 
     mtp_layers: ModuleList[TransformerBlock]
+
+    # PP ranks of the stages holding the canonical tok_embeddings (stage 0) and
+    # its replica (the final stage), set by pipeline() when the model has MTP
+    # layers. None without pipeline parallelism.
+    _tok_embeddings_pp_ranks: tuple[int, int] | None = None
 
     @dataclass(kw_only=True, slots=True)
     class Config(Decoder.Config):
@@ -150,11 +180,155 @@ class MTPDecoder(Decoder):
         self.mtp_layers = ModuleList(
             layer_config.build() for layer_config in config.mtp_layers
         )
+        # The model's MTP depth. Under PP, only the final stage keeps
+        # mtp_layers, but every stage's preprocess_inputs prepares the
+        # whole model's inputs.
+        self.num_mtp_layers = len(config.mtp_layers)
 
     def _remat_block_container_fqns(self) -> list[str]:
         if not self.mtp_layers:
             return super()._remat_block_container_fqns()
         return [*super()._remat_block_container_fqns(), "mtp_layers"]
+
+    def _embeds_input_tokens(self) -> bool:
+        """Whether this model part embeds its ``tokens`` input.
+
+        The part holding decoder layer 0 receives token IDs. The final PP
+        stage, which holds the MTP layers and an embedding replica for them,
+        receives the previous stage's hidden state.
+        """
+        return "0" in self.layers
+
+    def pipeline(self, **kwargs: Any) -> tuple[Any, list[BaseModel], bool, bool]:
+        """Partition the model with the MTP layers and a ``tok_embeddings``
+        replica on the final stage, then build the eager pipeline schedule.
+
+        The auto-generated split pins the replica and the MTP layers to the
+        final stage. It does not count them in the stage balance; rebalance with
+        ``parallelism.pipeline_parallel_last_stage_less_layers``. An explicit
+        ``pipeline_parallel_module_fqns_per_model_part`` must already list them
+        there.
+
+        Raises:
+            NotImplementedError: If the PP process group is fake. Static stage
+                metadata describes one output tensor, while the final MTP
+                stage returns one per objective.
+            ValueError: If an explicit split does not hold ``tok_embeddings``
+                on exactly the first and last stages, ``layers.0`` on the
+                first, or every MTP layer and output module only on the last.
+        """
+        if not self.mtp_layers:
+            return super().pipeline(**kwargs)
+        from torchtitan.distributed.pipeline_parallel import (
+            _get_pp_rank_to_stage_indices_mapping,
+            get_module_fqns_per_model_part,
+            pipeline_llm,
+        )
+
+        parallelism_context: ParallelismContext = kwargs["parallelism_context"]
+        parallelism: ParallelismConfig = kwargs["parallelism"]
+        pp_mesh = parallelism_context.get_mesh("pp")
+        if dist.get_backend(pp_mesh.get_group()) == "fake":
+            raise NotImplementedError(
+                "MTP with pipeline parallelism requires a real PP process group."
+            )
+
+        mtp_fqns = [f"mtp_layers.{depth}" for depth in range(len(self.mtp_layers))]
+        module_fqns = parallelism.pipeline_parallel_module_fqns_per_model_part
+        if module_fqns is None:
+            module_fqns = get_module_fqns_per_model_part(
+                self,
+                first_stage_module_fqns=self.pipeline_first_stage_module_fqns,
+                last_stage_module_fqns=(
+                    *self.pipeline_last_stage_module_fqns,
+                    "tok_embeddings",
+                ),
+                parallelism_context=parallelism_context,
+                parallelism=parallelism,
+                model_config=kwargs["model_config"],
+            )
+            # get_module_fqns_per_model_part pins only direct children.
+            module_fqns[-1].extend(mtp_fqns)
+            # The caller's config is not touched.
+            parallelism = copy.copy(parallelism)
+            parallelism.pipeline_parallel_module_fqns_per_model_part = module_fqns
+        num_stages = len(module_fqns)
+        embedding_stages = [
+            stage for stage, fqns in enumerate(module_fqns) if "tok_embeddings" in fqns
+        ]
+        # The first stage embeds token IDs (_embeds_input_tokens checks for
+        # layers.0), and the MTP pass reads the output modules on the last.
+        last_only_fqns = [
+            *mtp_fqns,
+            "norm",
+            "lm_head",
+            *self.pipeline_last_stage_module_fqns,
+        ]
+        if (
+            embedding_stages != [0, num_stages - 1]
+            or "layers.0" not in module_fqns[0]
+            or any(
+                fqn not in module_fqns[-1]
+                or any(fqn in fqns for fqns in module_fqns[:-1])
+                for fqn in last_only_fqns
+            )
+        ):
+            raise ValueError(
+                "With MTP, pipeline_parallel_module_fqns_per_model_part must "
+                "place tok_embeddings on exactly the first and last stages, "
+                f"layers.0 on the first, and {last_only_fqns} only on the last; "
+                f"got {module_fqns}."
+            )
+
+        def owner_pp_rank(stage: int) -> int:
+            return next(
+                pp_rank
+                for pp_rank in range(pp_mesh.size())
+                if stage
+                in _get_pp_rank_to_stage_indices_mapping(
+                    pp_rank,
+                    pp_mesh.size(),
+                    parallelism.pipeline_parallel_schedule,
+                    num_stages,
+                )
+            )
+
+        # Set before the split, which deep-copies this model into every part.
+        self._tok_embeddings_pp_ranks = (
+            owner_pp_rank(0),
+            owner_pp_rank(num_stages - 1),
+        )
+        kwargs["parallelism"] = parallelism
+        return pipeline_llm(self, **kwargs)
+
+    @classmethod
+    def _synchronize_shared_parameters(
+        cls,
+        model_parts: list[BaseModel],
+        parallelism_context: ParallelismContext,
+    ) -> None:
+        """Copy the canonical ``tok_embeddings`` weight into its final-stage
+        replica after initialization.
+
+        Every PP rank calls this; only the two owners communicate, over the PP
+        process group. Both copies are sharded identically (FSDP, TP), so each
+        owner exchanges its local shard with the owner of the matching shard.
+        """
+        canonical, replica, pp_ranks = _tok_embeddings_copies(model_parts)
+        if pp_ranks is None:
+            return
+        canonical_pp_rank, replica_pp_rank = pp_ranks
+        pp_group = parallelism_context.get_mesh("pp").get_group()
+        if canonical is not None and replica is not None:
+            get_local_tensor(replica).copy_(get_local_tensor(canonical))
+        elif canonical is not None:
+            dist.send(
+                get_local_tensor(canonical), group=pp_group, group_dst=replica_pp_rank
+            )
+        elif replica is not None:
+            dist.recv(
+                get_local_tensor(replica), group=pp_group, group_src=canonical_pp_rank
+            )
 
     def _apply_fsdp(
         self,
@@ -173,7 +347,9 @@ class MTPDecoder(Decoder):
         # self.layers for the duration of the Decoder FSDP pass.
         mtp_layer_keys = []
         try:
-            first_mtp_layer_id = len(self.layers)
+            # A later PP stage holds decoder layers numbered from k > 0, so
+            # len(self.layers) would collide with one of them.
+            first_mtp_layer_id = 1 + max(map(int, self.layers), default=-1)
             for i, layer in enumerate(self.mtp_layers):
                 key = str(first_mtp_layer_id + i)
                 self.layers[key] = layer
@@ -202,7 +378,9 @@ class MTPDecoder(Decoder):
         explicit_prefetch = (
             parallelism_context.ep > 1 or storage_sharding.unshard_in_current_stream
         )
-        if explicit_prefetch:
+        # A final PP stage may hold no decoder layers: the MTP pass then
+        # starts its forward, and nothing precedes it to prefetch from.
+        if explicit_prefetch and decoder_layers:
             # The chain above has the last decoder layer prefetch the first MTP
             # block, but the MTP pass first runs tok_embeddings.
             decoder_layers[-1].set_modules_to_forward_prefetch(
@@ -241,7 +419,7 @@ class MTPDecoder(Decoder):
         embedding = cast(FSDPModule, self.tok_embeddings)
         # FullyShardConfig.apply_to_decoder's explicit forward prefetch of the
         # first decoder layer.
-        forward_prefetch = [decoder_layers[0]] if explicit_prefetch else []
+        forward_prefetch = decoder_layers[:1] if explicit_prefetch else []
 
         def keep_unsharded(*_) -> None:
             embedding.set_reshard_after_forward(False)
@@ -252,7 +430,10 @@ class MTPDecoder(Decoder):
             embedding.set_reshard_after_forward(True)
             embedding.set_modules_to_forward_prefetch(forward_prefetch)
 
-        cast(Module, decoder_layers[-1]).register_forward_hook(keep_unsharded)
+        if decoder_layers:
+            cast(Module, decoder_layers[-1]).register_forward_hook(keep_unsharded)
+        else:
+            self.register_forward_pre_hook(keep_unsharded)
         self.mtp_layers[-1].register_forward_hook(reshard)
 
     def preprocess_inputs(
@@ -271,7 +452,7 @@ class MTPDecoder(Decoder):
         dict[str, Any],
     ]:
         """Prepare aligned pairs before applying CP sharding and annotations."""
-        if not self.mtp_layers:
+        if not self.num_mtp_layers:
             return super().preprocess_inputs(
                 input_dict,
                 parallelism_context=parallelism_context,
@@ -289,7 +470,7 @@ class MTPDecoder(Decoder):
         if positions is None:
             raise ValueError("MTP input preprocessing requires positions.")
 
-        depths = range(1, len(self.mtp_layers) + 1)
+        depths = range(1, self.num_mtp_layers + 1)
         input_shardings = decoder_input_sharding()
         for depth in depths:
             mtp_input_tokens, mtp_input_valid_mask = roll_mtp_sequence(
@@ -342,9 +523,8 @@ class MTPDecoder(Decoder):
         main_tokens = input_dict.pop("input")
         main_labels = input_dict.pop("labels")
         input_dict["aux_loss_denominators"] = global_routing_token_counts
-        input_tokens = (
-            main_tokens,
-            *(input_dict.pop(f"mtp_input_tokens_{depth}") for depth in depths),
+        mtp_input_tokens = tuple(
+            input_dict.pop(f"mtp_input_tokens_{depth}") for depth in depths
         )
         loss_labels = (
             main_labels,
@@ -353,7 +533,11 @@ class MTPDecoder(Decoder):
         input_dict["mtp_input_valid_masks"] = tuple(
             input_dict.pop(f"mtp_input_valid_mask_{depth}") for depth in depths
         )
-        return input_tokens, loss_labels, input_dict, loss_kwargs
+        # The shifted tokens travel as a model kwarg: under PP only the first
+        # stage receives the inputs, but every stage receives the kwargs, and
+        # the final stage owns the MTP layers.
+        input_dict["mtp_input_tokens"] = mtp_input_tokens
+        return main_tokens, loss_labels, input_dict, loss_kwargs
 
 
 class MTPLossWrapper(Loss[tuple[torch.Tensor, ...]]):
@@ -447,3 +631,122 @@ class MTPLossWrapper(Loss[tuple[torch.Tensor, ...]]):
             )
         loss = main_loss + mtp_loss
         return loss, metrics
+
+
+def _tok_embeddings_copies(
+    model_parts: Sequence[nn.Module],
+) -> tuple[nn.Parameter | None, nn.Parameter | None, tuple[int, int] | None]:
+    """Return this rank's canonical and replica ``tok_embeddings.weight``.
+
+    Returns:
+        The canonical weight (first stage) and the replica weight (final stage)
+        held by ``model_parts``, each ``None`` if another PP rank holds it, and
+        the PP ranks holding them, ``None`` without MTP pipeline parallelism.
+
+    Raises:
+        ValueError: If a model part is not an ``MTPDecoder``.
+    """
+    canonical = replica = None
+    pp_ranks = None
+    for part in model_parts:
+        if not isinstance(part, MTPDecoder):
+            raise ValueError(
+                f"MTP embedding replicas require MTPDecoder parts, got {type(part)}."
+            )
+        pp_ranks = part._tok_embeddings_pp_ranks
+        if pp_ranks is None or part.tok_embeddings is None:
+            continue
+        # Only the final stage holds the MTP layers.
+        if part.mtp_layers:
+            replica = part.tok_embeddings.weight
+        else:
+            canonical = part.tok_embeddings.weight
+    return canonical, replica, pp_ranks
+
+
+class MTPGradientClipper(GradientClipper):
+    """Clip gradients counting the replicated MTP embedding once.
+
+    Under pipeline parallelism, ``MTPDecoder.pipeline`` keeps two physical
+    copies of ``tok_embeddings``: the canonical one on the first stage and a
+    replica on the final stage for the MTP layers. Each copy gets the gradient
+    of its own uses. Before the update, this clipper:
+
+    1. Sums the two gradients into both copies. Across ranks, each owner adds
+       the other owner's gradient shard to its own; IEEE addition is
+       commutative, so both sums are bitwise equal.
+    2. Computes the total norm with the configured storage sharding over every
+       parameter except the replica, so the logical embedding counts once.
+    3. Clips the replica by that same total norm, which every rank holds
+       after the PP reduction, so both copies get the same coefficient.
+
+    Both copies stay optimizer parameters with their own optimizer states.
+    With equal weights (``MTPDecoder._synchronize_shared_parameters``) and
+    equal gradients, those states and the updates stay identical.
+
+    This runs after the pipeline schedule and FSDP have finished every
+    backward and gradient reduction, and inside the optimizer's accelerator
+    graph when it is enabled. Without MTP pipeline parallelism it is the
+    default clipper.
+    """
+
+    @dataclass(kw_only=True, slots=True)
+    class Config(GradientClipper.Config):
+        pass
+
+    def __init__(self, config: Config, *, model_parts: list[nn.Module]) -> None:
+        super().__init__(config, model_parts=model_parts)
+        self._canonical, self._replica, self._pp_ranks = _tok_embeddings_copies(
+            model_parts
+        )
+
+    def clip_grad_norm_(
+        self,
+        parameters: list[nn.Parameter],
+        max_norm: float | int,
+        *,
+        parallelism_context: ParallelismContext,
+    ) -> torch.Tensor:
+        """Sum the embedding copies' gradients, then clip every parameter by
+        the norm that counts the embedding once."""
+        canonical, replica = self._canonical, self._replica
+        # Frozen copies (e.g. under LoRA) have no gradients to sum; freezing
+        # applies to both copies' shared FQN, so every owner skips the exchange.
+        local_copies = [
+            param
+            for param in (canonical, replica)
+            if param is not None and param.requires_grad
+        ]
+        if any(param.grad is None for param in local_copies):
+            raise RuntimeError("Every MTP embedding copy must have a gradient.")
+        # Every pipeline backward and gradient reduction has finished, so these
+        # are the final sharded gradients of each copy.
+        grads = [get_local_tensor(cast(torch.Tensor, p.grad)) for p in local_copies]
+        if len(grads) == 2:
+            grads[0].add_(grads[1])
+            grads[1].copy_(grads[0])
+        elif len(grads) == 1:
+            assert self._pp_ranks is not None
+            canonical_pp_rank, replica_pp_rank = self._pp_ranks
+            peer = replica_pp_rank if canonical is not None else canonical_pp_rank
+            pp_group = parallelism_context.get_mesh("pp").get_group()
+            (grad,) = grads
+            peer_grad = torch.empty_like(grad)
+            for work in dist.batch_isend_irecv(
+                [
+                    dist.P2POp(dist.isend, grad, group=pp_group, group_peer=peer),
+                    dist.P2POp(dist.irecv, peer_grad, group=pp_group, group_peer=peer),
+                ]
+            ):
+                work.wait()
+            grad.add_(peer_grad)
+        total_norm = super().clip_grad_norm_(
+            [param for param in parameters if param is not replica],
+            max_norm,
+            parallelism_context=parallelism_context,
+        )
+        if replica is not None:
+            torch.nn.utils.clip_grads_with_norm_(
+                [replica], max_norm, total_norm, foreach=True
+            )
+        return total_norm

@@ -57,7 +57,9 @@ def _preprocess(model, input_dict, **kwargs):
         return model.preprocess_inputs(
             input_dict,
             parallelism_context=SimpleNamespace(
-                cp_enabled=False, activate_spmd=contextlib.nullcontext
+                cp_enabled=False,
+                pp_enabled=False,
+                activate_spmd=contextlib.nullcontext,
             ),
             parallelism=SimpleNamespace(),
             **kwargs,
@@ -120,8 +122,8 @@ class TestDeepSeekV4MTPInputs(unittest.TestCase):
             },
         )
 
-        self.assertEqual(len(inputs), num_mtp_layers + 1)
-        self.assertTrue(torch.equal(inputs[0], tokens))
+        self.assertTrue(torch.equal(inputs, tokens))
+        self.assertEqual(len(model_kwargs["mtp_input_tokens"]), num_mtp_layers)
         self.assertTrue(torch.equal(model_kwargs["input_ids_T"], tokens))
         self.assertEqual(len(model_kwargs["mtp_input_valid_masks"]), num_mtp_layers)
         self.assertEqual(len(loss_labels), num_mtp_layers + 1)

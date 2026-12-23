@@ -568,6 +568,12 @@ class GraphTrainer(Trainer):
                         "GraphPP does not support Ulysses context parallelism, "
                         f"used by {ulysses}."
                     )
+                from torchtitan.models.common.mtp import MTPDecoder
+
+                # TODO: GraphPP splits the stages itself, without the final-stage
+                # MTP layers and tok_embeddings replica of MTPDecoder.pipeline.
+                if isinstance(self.model, MTPDecoder.Config) and self.model.mtp_layers:
+                    raise ValueError("GraphPP does not support MTP layers.")
 
     engine_cls = GraphTrainingEngine
     engine: GraphTrainingEngine
