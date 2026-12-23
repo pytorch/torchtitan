@@ -32,6 +32,7 @@ from torchtitan.rl.generator.engine import GenerationEngine, ModelStateDictLoadM
 from torchtitan.rl.generator.engine_loop import EngineLoop, EngineLoopThread
 from torchtitan.rl.generator.parallelism import InferenceParallelismConfig
 from torchtitan.rl.generator.types import EngineRequest, RequestSampling, SamplingConfig
+from torchtitan.rl.observability import metrics as m
 from torchtitan.rl.rollout.types import Completion, Prompt
 from torchtitan.rl.routing.intra_generator import IntraGeneratorRouter
 from torchtitan.rl.transport.model_state_dict import (
@@ -393,6 +394,9 @@ class Generator(Configurable):
             ),
         )
 
+        # Started after the engine is built, so its setup's collections don't count.
+        self._garbage_collection_time = m.GarbageCollectionTime("generator")
+
         logger.info("Generator initialized")
 
     @staticmethod
@@ -422,6 +426,11 @@ class Generator(Configurable):
         """Sync the structured-logger step counter from the controller."""
         sl.set_step(step, relative_step=relative_step)
         self._engine_loop.log_engine_stats(step)
+
+    async def flush_process_metrics(self) -> list[m.Metric]:
+        """Return this rank's garbage collection time since the last call (the longest collection,
+        and ms of collection per second), then reset."""
+        return self._garbage_collection_time.flush()
 
     async def start_engine_loop(self) -> None:
         """Start the background engine loop on every rank (one-time, idempotent)."""

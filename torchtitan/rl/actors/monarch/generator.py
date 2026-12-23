@@ -16,6 +16,7 @@ from torchtitan.rl.actors.monarch.actor import Actor
 from torchtitan.rl.generator.generator import Generator
 
 from torchtitan.rl.generator.types import RequestSampling
+from torchtitan.rl.observability import metrics as m
 from torchtitan.rl.rollout.types import Completion, Prompt
 from torchtitan.rl.transport.model_state_dict import (
     ModelStateDictTransport,
@@ -70,6 +71,10 @@ class _GeneratorActorEndpoints:
     @concurrent_endpoint
     async def sync_log_step(self, step: int, relative_step: int | None = None) -> None:
         await super().sync_log_step(step, relative_step)
+
+    @concurrent_endpoint
+    async def flush_process_metrics(self) -> list[m.Metric]:
+        return await super().flush_process_metrics()
 
     @concurrent_endpoint
     async def start_engine_loop(self) -> None:
