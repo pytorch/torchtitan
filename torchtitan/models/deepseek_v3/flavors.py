@@ -10,6 +10,7 @@ import copy
 import dataclasses
 from collections.abc import Callable
 from functools import partial
+from typing import Any
 
 import spmd_types as spmd
 import torch.nn as nn
@@ -786,6 +787,148 @@ MODEL_FLAVORS = {
 }
 
 
+def _build_from_hf_config(
+    hf_config: Any,
+    *,
+    parallelism: ParallelismConfig,
+    seq_len: int | None,
+    attn_backend: str,
+    num_mtp_layers: int,
+) -> DeepSeekV3Model.Config:
+    text = hf_config.get_text_config()
+    n_layers = text.num_hidden_layers
+    if type(n_layers) is not int or n_layers < 1:
+        raise ValueError(f"Invalid num_hidden_layers {n_layers!r}")
+    max_context_len = text.max_position_embeddings
+    context_len = seq_len or max_context_len
+    if context_len > max_context_len:
+        raise ValueError(
+            f"Requested seq_len {context_len} exceeds max_position_embeddings "
+            f"{max_context_len}"
+        )
+
+    num_experts = text.n_routed_experts
+    top_k = text.num_experts_per_tok
+    if type(num_experts) is not int or num_experts <= top_k:
+        raise ValueError(
+            f"Invalid n_routed_experts {num_experts!r} for num_experts_per_tok={top_k}"
+        )
+    if num_experts % parallelism.expert_parallel_degree != 0:
+        raise ValueError(
+            f"n_routed_experts {num_experts} must be divisible by "
+            f"expert_parallel_degree {parallelism.expert_parallel_degree}"
+        )
+    num_expert_groups = getattr(text, "n_group", None)
+    num_limited_groups = getattr(text, "topk_group", None)
+
+    scoring_func = text.scoring_func
+    if scoring_func == "sigmoid":
+        router_score_func: UnaryActivationFn.Config = Sigmoid.Config()
+    elif scoring_func == "softmax":
+        router_score_func = Softmax.Config()
+    else:
+        raise ValueError(f"Unsupported scoring_func {scoring_func!r}")
+
+    rope_parameters = getattr(text, "rope_parameters", None)
+    rope_theta = (
+        rope_parameters["rope_theta"]
+        if isinstance(rope_parameters, dict) and "rope_theta" in rope_parameters
+        else text.rope_theta
+    )
+    rope_scaling = (
+        rope_parameters
+        if isinstance(rope_parameters, dict)
+        else getattr(text, "rope_scaling", None)
+    )
+    scaling = None
+    mscale = 1.0
+    if isinstance(rope_scaling, dict):
+        rope_type = rope_scaling.get("rope_type") or rope_scaling.get("type")
+        if rope_type == "yarn":
+            yarn_kwargs: dict[str, Any] = {"factor": float(rope_scaling["factor"])}
+            if "original_max_position_embeddings" in rope_scaling:
+                yarn_kwargs["original_seq_len"] = int(
+                    rope_scaling["original_max_position_embeddings"]
+                )
+            if "beta_fast" in rope_scaling:
+                yarn_kwargs["beta_fast"] = float(rope_scaling["beta_fast"])
+            if "beta_slow" in rope_scaling:
+                yarn_kwargs["beta_slow"] = float(rope_scaling["beta_slow"])
+            scaling = YaRNScalingConfig(**yarn_kwargs)
+            mscale = float(rope_scaling.get("mscale", 1.0))
+        elif rope_type not in (None, "default"):
+            raise ValueError(f"Unsupported rope_type {rope_type!r}")
+
+    norm_eps = float(text.rms_norm_eps)
+    dim = text.hidden_size
+    vocab_size = text.vocab_size
+    rope_dim = text.qk_rope_head_dim
+    enable_sp = parallelism.enable_sequence_parallel
+    layers = _build_dsv3_layers(
+        n_layers=n_layers,
+        n_dense_layers=text.first_k_dense_replace,
+        dim=dim,
+        n_heads=text.num_attention_heads,
+        q_lora_rank=getattr(text, "q_lora_rank", None) or 0,
+        kv_lora_rank=text.kv_lora_rank,
+        qk_nope_head_dim=text.qk_nope_head_dim,
+        qk_rope_head_dim=rope_dim,
+        v_head_dim=text.v_head_dim,
+        mscale=mscale,
+        dense_hidden_dim=text.intermediate_size,
+        moe_hidden_dim=text.moe_intermediate_size,
+        num_experts=num_experts,
+        num_shared_experts=text.n_shared_experts,
+        router_top_k=top_k,
+        router_score_func=router_score_func,
+        router_num_expert_groups=num_expert_groups,
+        router_num_limited_groups=num_limited_groups,
+        router_route_scale=float(text.routed_scaling_factor),
+        router_route_norm=bool(text.norm_topk_prob),
+        aux_loss_coeff=1e-3,
+        attn_backend=attn_backend,
+        rope=ComplexRoPE.Config(
+            dim=rope_dim,
+            max_context_length=context_len,
+            theta=float(rope_theta),
+            scaling=scaling,
+        ),
+        norm_eps=norm_eps,
+        enable_sp=enable_sp,
+        enable_ep=parallelism.expert_parallel_degree > 1,
+    )
+    return DeepSeekV3Model.Config(
+        max_context_length=context_len,
+        vocab_size=vocab_size,
+        dim=dim,
+        tok_embeddings=VocabParallelEmbedding.Config(
+            num_embeddings=vocab_size,
+            embedding_dim=dim,
+            param_init=_EMBEDDING_INIT,
+            sharding_config=token_embedding_sharding_config(enable_sp=enable_sp),
+        ),
+        norm=RMSNorm.Config(
+            normalized_shape=dim,
+            eps=norm_eps,
+            param_init=_NORM_INIT,
+            sharding_config=norm_sharding_config(enable_sp=enable_sp),
+        ),
+        lm_head=Linear.Config(
+            in_features=dim,
+            out_features=vocab_size,
+            param_init=_output_linear_init(dim),
+            sharding_config=lm_head_sharding_config(),
+        ),
+        layers=layers,
+        mtp_layers=_build_mtp_layers(
+            layers[-1],
+            dim=dim,
+            num_mtp_layers=num_mtp_layers,
+            enable_sp=enable_sp,
+        ),
+    )
+
+
 def build_model_config(
     flavor: str,
     *,
@@ -793,7 +936,16 @@ def build_model_config(
     seq_len: int | None = None,
     attn_backend: str = "varlen",
     num_mtp_layers: int = 0,
+    hf_config: Any | None = None,
 ) -> DeepSeekV3Model.Config:
+    if hf_config is not None:
+        return _build_from_hf_config(
+            hf_config,
+            parallelism=parallelism,
+            seq_len=seq_len,
+            attn_backend=attn_backend,
+            num_mtp_layers=num_mtp_layers,
+        )
     get_config, max_context_len = MODEL_FLAVORS[flavor]
     context_len = seq_len or max_context_len
     if context_len > max_context_len:

@@ -24,9 +24,37 @@ class DeepSeekV3Router(TokenChoiceTopKRouter):
         num_limited_groups: int | None = None
 
         def __post_init__(self) -> None:
-            if self.num_expert_groups is not None and self.num_expert_groups < 1:
+            if self.num_expert_groups is None:
+                return
+            if self.num_expert_groups < 1:
                 raise ValueError(
                     f"num_expert_groups must be positive, got {self.num_expert_groups}"
+                )
+            if self.num_limited_groups is None:
+                raise ValueError(
+                    "num_limited_groups must be set when num_expert_groups is set"
+                )
+            if not 1 <= self.num_limited_groups <= self.num_expert_groups:
+                raise ValueError(
+                    f"num_limited_groups ({self.num_limited_groups}) must be in "
+                    f"[1, {self.num_expert_groups}]"
+                )
+            if self.num_experts % self.num_expert_groups != 0:
+                raise ValueError(
+                    f"num_experts ({self.num_experts}) must be divisible by "
+                    f"num_expert_groups ({self.num_expert_groups})"
+                )
+            num_experts_per_group = self.num_experts // self.num_expert_groups
+            # _select_experts scores each group by the sum of its top-2 experts.
+            if num_experts_per_group < 2:
+                raise ValueError(
+                    f"num_experts_per_group ({num_experts_per_group}) must be >= 2"
+                )
+            if self.num_limited_groups * num_experts_per_group < self.top_k:
+                raise ValueError(
+                    f"num_limited_groups ({self.num_limited_groups}) * "
+                    f"num_experts_per_group ({num_experts_per_group}) must be >= "
+                    f"top_k ({self.top_k})"
                 )
 
     def __init__(self, config: Config):
@@ -46,22 +74,7 @@ class DeepSeekV3Router(TokenChoiceTopKRouter):
                 expert_bias_E,
                 **router_kwargs,
             )
-        if self.num_limited_groups is None:
-            raise ValueError(
-                "num_limited_groups must be set when num_expert_groups is set"
-            )
-        if self.num_experts % self.num_expert_groups != 0:
-            raise ValueError(
-                f"num_experts ({self.num_experts}) must be divisible by "
-                f"num_expert_groups ({self.num_expert_groups})"
-            )
-
         num_experts_per_group = self.num_experts // self.num_expert_groups
-        if num_experts_per_group < 2:
-            raise ValueError(
-                f"num_experts_per_group ({num_experts_per_group}) must be >= 2"
-            )
-
         scores_for_choice_TE = (
             scores_TE if expert_bias_E is None else scores_TE + expert_bias_E
         )
