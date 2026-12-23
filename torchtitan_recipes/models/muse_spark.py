@@ -704,8 +704,8 @@ def _ultradata_lora_sft_optim(*, warmup_steps: int) -> Optim.Config:
     )
 
 
-# The router gate is not a target.
-MUSE_SPARK_LORA_DECODER_TARGETS = ["wqkv", "wo", "output_gate", "w13", "w2"]
+# The router gate is not a target; output_gate is fused into wqkv.
+MUSE_SPARK_LORA_DECODER_TARGETS = ["wqkv", "wo", "w13", "w2"]
 
 
 def _ultradata_lora_sft_transform() -> LoRATransform:
