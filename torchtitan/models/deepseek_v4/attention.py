@@ -4,6 +4,9 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
+# Grouped output shapes: T tokens, G groups, D input per group,
+# R output per group, O = G * R, L LoRA rank, I input to either projection.
+
 from dataclasses import dataclass, replace
 
 import spmd_types as spmd
@@ -22,6 +25,7 @@ from torchtitan.models.common.attention import (
 
 from torchtitan.models.common.attn_gym import AuxRequest, gather_attn
 from torchtitan.models.common.linear import Linear
+from torchtitan.models.common.lora import LoRALinearMixin
 from torchtitan.models.common.nn_modules import RMSNorm
 from torchtitan.models.common.rope import RoPE
 
@@ -512,14 +516,37 @@ class DeepSeekV4Attention(Attention):
             n_local_groups = self.n_groups // (self.n_heads // n_local_heads)
             o = o.view(num_tokens, n_local_groups, -1)
             _assert_spmd_attention_type(o, tp=spmd.S(1))
-            wo_a = self.wo_a.weight.view(n_local_groups, self.o_lora_rank, -1)
-            if spmd.is_type_checking():
-                spmd.assert_type(
-                    wo_a,
-                    {"dp": spmd.R, "cp": spmd.R, "tp": spmd.S(0)},
-                )
-        o = torch.einsum("tgd,grd->tgr", o, wo_a)
+        weight_GRD = self._group_output_weight(
+            self.wo_a.weight, num_groups=n_local_groups
+        )
+        projected_TGR = torch.einsum("tgd,grd->tgr", o, weight_GRD)
+        if isinstance(self.wo_a, LoRALinearMixin):
+            # Only B follows the base weight's TP split. Apply the shared A
+            # to each group and accumulate the update without forming B @ A.
+            hidden_TGL = torch.nn.functional.linear(o, self.wo_a.lora_a.weight)
+            b_GRL = self._group_output_weight(
+                self.wo_a.lora_b.weight, num_groups=n_local_groups
+            )
+            projected_TGR = torch.baddbmm(
+                projected_TGR.transpose(0, 1),
+                hidden_TGL.transpose(0, 1),
+                b_GRL.transpose(1, 2),
+                alpha=self.wo_a.lora_scaling,
+            ).transpose(0, 1)
         with spmd.local():
-            o = o.reshape(num_tokens, -1)
+            o = projected_TGR.reshape(num_tokens, -1)
+            del projected_TGR  # The reshape can copy the group-major result.
             _assert_spmd_attention_type(o, tp=spmd.S(1))
         return self.wo_b(o)
+
+    def _group_output_weight(
+        self, weight_OI: torch.Tensor, *, num_groups: int
+    ) -> torch.Tensor:
+        with spmd.local():
+            weight_GRI = weight_OI.view(num_groups, self.o_lora_rank, -1)
+            if spmd.is_type_checking():
+                spmd.assert_type(
+                    weight_GRI,
+                    {"dp": spmd.R, "cp": spmd.R, "tp": spmd.S(0)},
+                )
+        return weight_GRI

@@ -38,6 +38,7 @@ from torchtitan.models.common.moe.sharding import (
 TP = MeshAxisName.TP
 
 __all__ = [
+    "LoRALinearMixin",
     "get_lora_dist_moe_routed_experts",
     "get_lora_grouped_linear",
     "get_lora_linear",
@@ -58,7 +59,7 @@ class _LoRAMixin:
         self._lora_scaling = config.alpha / config.rank
 
 
-class _LoRALinearMixin(_LoRAMixin):
+class LoRALinearMixin(_LoRAMixin):
     """Add a LoRA update to a Linear's local computation."""
 
     num_linears: int
@@ -107,6 +108,11 @@ class _LoRALinearMixin(_LoRAMixin):
             None,
         )
         return base_out_XO + self._lora_scaling * lora_out_XO
+
+    @property
+    def lora_scaling(self) -> float:
+        """Scale for projections that consume the adapter weights directly."""
+        return self._lora_scaling
 
     @staticmethod
     def _adapter_sharding(
@@ -333,7 +339,7 @@ class _LoRAGroupedLinearMixin(_LoRAMixin):
         )
         # The adapters call their local matmul directly, so they run inside this
         # projection's remat region instead of declaring their own (see
-        # _LoRALinearMixin._linear).
+        # LoRALinearMixin._linear).
         lora_hidden_RL = _adapter_matmul(self.lora_a, input_RI, offsets_E)
         lora_out_RO = _adapter_matmul(self.lora_b, lora_hidden_RL, offsets_E)
         return base_out_RO + self._lora_scaling * lora_out_RO
@@ -491,7 +497,7 @@ def get_lora_linear(parent_cls: type[Module]) -> type[Module]:
     """Get a cached LoRA version of a linear module class."""
     parent_config_cls = parent_cls.Config
 
-    class LoRAProjection(_LoRALinearMixin, parent_cls):  # type: ignore[misc, valid-type]
+    class LoRAProjection(LoRALinearMixin, parent_cls):  # type: ignore[misc, valid-type]
         @dataclass(kw_only=True, slots=True)
         class Config(parent_config_cls):  # type: ignore[misc]
             rank: int
