@@ -983,8 +983,9 @@ class HybridEPTokenDispatcher(BaseEPTokenDispatcher):
                   every local expert, no drops, highest memory.
                 - < 1.0 = non-blocking, reduced memory; controls the
                   fused-permute output tensor size (num_permuted_tokens).
-                  Safe in practice when forced load balancing (e.g. aux-loss /
-                  round-robin) keeps distribution roughly uniform.
+                  Balanced routing alone needs
+                  max(1 / ep_size, top_k / num_experts); leave headroom above it
+                  for imbalance.
 
                 This factor does not affect the all-to-all communication
                 buffer, which is initialized separately from
