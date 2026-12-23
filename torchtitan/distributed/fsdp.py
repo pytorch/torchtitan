@@ -434,6 +434,9 @@ def apply_fsdp_to_multimodal_encoder(
         "mp_policy": mp_policy,
         "reshard_after_forward": reshard_after_forward,
         "dp_mesh_dims": dp_mesh_dims,
+        # Stacked linears (e.g. a gated MLP's w13) shard their matrix rows,
+        # as in the decoder, so each projection stays splittable.
+        "shard_placement_fn": linear_param_shard_placements(encoder).get,
     }
     if cpu_offload:
         fsdp_config["offload_policy"] = CPUOffloadPolicy()
