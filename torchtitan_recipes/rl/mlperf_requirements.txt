@@ -1,0 +1,1 @@
+mlperf-logging==4.1.69
