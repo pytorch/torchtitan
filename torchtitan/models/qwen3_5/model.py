@@ -121,6 +121,16 @@ class Qwen35Attention(Attention):
         q_norm: OffsetRMSNorm.Config
         k_norm: OffsetRMSNorm.Config
 
+        def __post_init__(self) -> None:
+            Attention.Config.__post_init__(self)
+
+            if self.rope.softmax_scale_factor() != 1.0:
+                raise ValueError(
+                    f"{type(self).__qualname__} does not apply softmax_scale_factor; set "
+                    "mscale_all_dim=0.0 on rope, got "
+                    f"softmax_scale_factor={self.rope.softmax_scale_factor()}."
+                )
+
         def flops(self, positions: torch.Tensor) -> int:
             from torchtitan.models.common.flops import quadratic_attention_flops
 

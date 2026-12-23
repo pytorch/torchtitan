@@ -68,11 +68,7 @@ class GptOssAttention(Attention):
 
         @property
         def softmax_scale(self) -> float:
-            scale = 1.0 / math.sqrt(self.head_dim)
-            # RoPE is a pure rotation; apply YaRN's Q/K magnitude here.
-            mscale = self.rope.attention_factor()
-            scale *= mscale * mscale
-            return scale
+            return (1.0 / math.sqrt(self.head_dim)) * self.rope.softmax_scale_factor()
 
         def flops(self, positions: torch.Tensor) -> int:
             from torchtitan.models.common.flops import quadratic_attention_flops
