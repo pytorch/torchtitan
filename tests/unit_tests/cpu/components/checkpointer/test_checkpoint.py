@@ -1513,6 +1513,7 @@ class TestBaseCheckpointManagerTracing(unittest.TestCase):
         manager.states = {}
         manager._storage = mock.Mock()
         manager._storage.isdir.return_value = True
+        manager._storage.listdir.return_value = []
         manager._create_checkpoint_id.return_value = "/checkpoint/step-10"
         manager._states_to_load.return_value = mock.sentinel.states
         return manager
