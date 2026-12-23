@@ -28,7 +28,6 @@ from vllm.utils import torch_utils as _torch_utils
 
 from torchtitan.components.checkpointer import CheckpointManager
 from torchtitan.config import PrecisionConfig, TORCH_DTYPE_MAP
-from torchtitan.distributed import maybe_apply_numa_binding
 from torchtitan.distributed.batch_invariant import is_in_batch_invariant_mode
 from torchtitan.models.base.module import Module
 from torchtitan.models.common.attention import (
@@ -56,7 +55,7 @@ from torchtitan.rl.generator.model import (
 )
 from torchtitan.rl.generator.parallelism import InferenceParallelismConfig
 from torchtitan.rl.generator.vllm.registry import uses_compressed_mla_cache
-from torchtitan.tools.utils import device_type, round_up
+from torchtitan.tools.utils import round_up
 
 
 logger = init_logger(__name__)
@@ -381,7 +380,6 @@ class VLLMModelWrapper(Module):
         self._initialize_dist_moe_runtime(
             dist_moe_runtime, max_num_batched_tokens, device
         )
-        maybe_apply_numa_binding(torch.accelerator.current_device_index(), device_type)
         # Loads the initial weights, then unshards the model, so vLLM profiles GPU
         # memory with the model's representation during forward.
         self.model_state_dict_loader = ModelStateDictLoader(
