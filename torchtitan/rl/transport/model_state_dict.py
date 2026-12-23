@@ -32,6 +32,7 @@ from torch.distributed.tensor._utils import compute_local_shape_and_global_offse
 from torch.distributed.tensor.placement_types import _StridedShard
 
 from torchtitan.config import Configurable
+from torchtitan.distributed.offloading import local_numa_pinned_buffer
 from torchtitan.rl.transport._double_buffered_reader import (
     DoubleBufferedReader,
     RemoteRead,
@@ -138,6 +139,9 @@ def pinned_buffer(numel: int, *, dtype: torch.dtype = torch.uint8) -> torch.Tens
         )
     # TODO: switch to a device-agnostic API once one exists. Unlike
     # pin_memory=True, this does not round the buffer up to a power of two.
+    local = local_numa_pinned_buffer(numel * dtype.itemsize)
+    if local is not None:
+        return local.view(dtype)
     buffer = torch.empty(numel, dtype=dtype, device="cpu")
     pin_memory_utils.pin_memory(buffer.data_ptr(), buffer.nbytes)
     # On the storage, not the tensor: views of the buffer can outlive it.
