@@ -55,6 +55,19 @@ same accumulation order. Three groups of fixes make that hold.
   `torch.backends.cuda.matmul.allow_tf32 = False`,
   `torch.backends.cudnn.allow_tf32 = False`).
 
+**Forward-only mode** -- `DebugConfig(batch_invariant_forward_only=True)` on the
+trainer, next to `batch_invariant=True`, runs the backward's bf16 `mm` / `addmm` on
+cuBLAS. Parity compares only forward logprobs, so gradients have to repeat from run to
+run but do not have to be batch-invariant. The rest stays on the batch-invariant
+kernels:
+
+```
+forward                                   batch_invariant_ops
+forward replayed by activation remat      batch_invariant_ops
+backward, bf16 mm / addmm                 cuBLAS
+backward, fp32 mm (fp32 LM head)          batch_invariant_ops (runs it in TF32)
+```
+
 **Generator-only patches** (`torchtitan/rl/generator/vllm/batch_invariance.py`) --
 the generator runs the same model inside vLLM, whose fused kernels must be routed
 back to the trainer's ops:
@@ -183,3 +196,30 @@ group_size 8 = 32 rollouts/step. The two runs differ ONLY in
   ~2.5x would surface in wall-clock.
 - The cost buys exact trainer/generator agreement: `kl_div` and `logprob_diff`
   are 0 at every step with BI ON, versus > 0 (up to 0.008 / 1.56) with BI OFF.
+
+### Forward-only mode
+
+**Experiment setup.** Trainer forward/backward only, on synthetic packed
+microbatches (4 x 4096 tokens per step) with the model and trainer settings of
+`rl_grpo_qwen3_0_6b_varlen_batch_invariant`: fp32 master weights, bf16 compute, fp32
+LM head, `deterministic=True`, no `local_compile` regions. 80 GB H100s; TP2 on
+2 GPUs. Qwen3-8B has random weights, and on 1 GPU 28 of its 36 layers to fit in
+memory. Median step time; tokens/s over all GPUs in parentheses.
+
+| trainer fwd/bwd      | BI OFF          | BI ON           | BI ON, forward-only | forward-only vs BI ON |
+|----------------------|-----------------|-----------------|---------------------|-----------------------|
+| Qwen3-8B dims, 1 GPU | 1731 ms (9465)  | 4249 ms (3856)  | 2493 ms (6572)      | 1.70x faster          |
+| Qwen3-8B, 2 GPUs     | 1765 ms (9283)  | 4099 ms (3998)  | 2949 ms (5557)      | 1.39x faster          |
+| Qwen3-0.6B, 1 GPU    | 1113 ms (14725) | 1454 ms (11266) | 1426 ms (11488)     | 1.02x faster          |
+| Qwen3-0.6B, 2 GPUs   | 1445 ms (11339) | 1731 ms (9467)  | 1707 ms (9601)      | 1.01x faster          |
+
+**Takeaways.**
+
+- The gain grows with the model width. At 0.6B the step is bound by the host, not by
+  the GEMMs.
+- The mode does not speed up the forward, the fp32 LM head, or the TP collectives.
+  For Qwen3-8B on 2 GPUs the collectives (single-channel tree all-reduce and logits
+  gather) take 1.4 s of the step in both BI modes, so the gain is smaller there.
+- In every row, loss and gradients are bitwise identical to BI ON: at these shapes
+  cuBLAS picks kernels without split-K on H100. That is not guaranteed for other
+  shapes or GPUs; only run-to-run determinism is.

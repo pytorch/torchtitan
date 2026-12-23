@@ -214,6 +214,11 @@ class DebugConfig:
     """Enable batch-invariant mode to use batch-invariant ops in model
     forward and deterministic NCCL collective reduction order"""
 
+    batch_invariant_forward_only: bool = False
+    """Run the backward's bf16 mm and addmm on the native kernels, which are faster
+    than the batch-invariant ones. Trainer/generator logprob parity depends only
+    on the forward. Requires batch_invariant."""
+
     print_config: bool = False
     """Print the job configs to terminal"""
 
@@ -227,6 +232,11 @@ class DebugConfig:
     are no-ops. Disable to fully eliminate trace overhead."""
 
     def __post_init__(self):
+        if self.batch_invariant_forward_only and not self.batch_invariant:
+            raise ValueError(
+                "debug.batch_invariant_forward_only requires "
+                "debug.batch_invariant=True."
+            )
         # dp_replicate ranks hold replicated params, so distinct seeds there
         # would initialize each replica differently.
         if "dp_replicate" in self.distinct_seed_mesh_axes:
