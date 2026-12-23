@@ -218,7 +218,7 @@ mean_acceptance_length =
 ```
 
 The mean acceptance length is the tokens each verify step emits, from 1 to
-1 + the drafter's `num_speculative_tokens`.
+1 + the tokens the drafter proposes per step.
 
 Without OpenTelemetry, the generator reports the same mean acceptance length with
 the run's other metrics as `generator/tokens_per_verify_step/mean`: the tokens

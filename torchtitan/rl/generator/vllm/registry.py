@@ -86,6 +86,10 @@ TORCHTITAN_WORKER_CLS = (
 # (``TorchTitanMTPSpeculator``); registered with vLLM in ``register_to_vllm``.
 TORCHTITAN_MTP_METHOD = "torchtitan_mtp"
 
+# vLLM picks its DFlash 2 speculator by this draft architecture; ``register_to_vllm``
+# serves it with TorchTitan's draft (``VLLMDFlash2Draft``).
+DFLASH2_DRAFT_ARCHITECTURE = "DFlash2DraftModel"
+
 
 def uses_compressed_mla_cache(inner_attention: InnerAttention.Config) -> bool:
     """Return whether an attention layer caches MLA's compressed latent in vLLM.
@@ -253,11 +257,12 @@ def register_to_vllm(
     dist_moe_runtime: DistMoeRuntime.Config | None = None,
     model_state_dict_load_mode: ModelStateDictLoadMode,
     vision_processor: VisionProcessor.Config | None = None,
+    dflash2_hf_assets_path: str | None = None,
 ) -> None:
     """Register the TorchTitan model class and the TorchTitan config parser with vLLM.
 
     Single entry point for vLLM integration. Must be called before creating
-    a vLLM engine that uses a TorchTitan model. Registers four things:
+    a vLLM engine that uses a TorchTitan model. Registers up to five things:
 
       1. ``VLLMModelFromSpec`` (subclass of ``VLLMModelWrapper``, or of
          ``VLLMMultimodalModelWrapper`` with a vision processor attached when
@@ -277,6 +282,9 @@ def register_to_vllm(
       4. The speculative method ``TORCHTITAN_MTP_METHOD``, whose config
          (``TorchTitanMTPSpeculatorConfig``) drafts with the TorchTitan target's
          own MTP layers.
+      5. With ``dflash2_hf_assets_path``, ``VLLMDFlash2Draft`` with vLLM's
+         ``ModelRegistry`` under ``DFLASH2_DRAFT_ARCHITECTURE``, in place of vLLM's
+         own DFlash 2 draft.
 
     Per-engine torchtitan config (parallelism and checkpoint) is
     delivered to the wrapper via closure rather than via vLLM's
@@ -303,6 +311,11 @@ def register_to_vllm(
             ``VLLMMultimodalModelWrapper`` (keeps the vision encoder), an image
             processor for vLLM's startup, and M-RoPE in the HF config. ``None``: text
             only.
+        dflash2_hf_assets_path: The ``DFlash2Drafter``'s draft checkpoint, or
+            ``None``. ``DFLASH2_DRAFT_ARCHITECTURE`` checkpoints are then served by
+            TorchTitan's draft for the rest of the process, and vLLM, which parses the
+            draft's config with the target's ``config_format``, parses this one as an
+            HF config instead.
     """
     has_gdn = any(
         isinstance(layer.attention, GDN.Config) for layer in model_config.layers
@@ -317,7 +330,7 @@ def register_to_vllm(
 
     from transformers import PretrainedConfig
     from vllm.model_executor.models.registry import ModelRegistry
-    from vllm.transformers_utils.config import register_config_parser
+    from vllm.transformers_utils.config import HFConfigParser, register_config_parser
     from vllm.transformers_utils.config_parser_base import ConfigParserBase
     from vllm.transformers_utils.model_arch_config_convertor import (
         MODEL_ARCH_CONFIG_CONVERTORS,
@@ -384,6 +397,11 @@ def register_to_vllm(
 
         register_multimodal_processor(VLLMModelFromSpec, processor)
     ModelRegistry.register_model(VLLM_MODEL_NAME, VLLMModelFromSpec)
+    if dflash2_hf_assets_path is not None:
+        ModelRegistry.register_model(
+            DFLASH2_DRAFT_ARCHITECTURE,
+            "torchtitan.rl.generator.vllm.model.dflash:VLLMDFlash2Draft",
+        )
 
     # Dynamic config parser class capturing the model config in the closure. This
     # parser only produces HF-shaped fields; torchtitan-specific config is
@@ -398,6 +416,14 @@ def register_to_vllm(
             code_revision=None,
             **kwargs,
         ):
+            # TODO: drop once vLLM's SpeculativeConfig takes a config_format for the draft
+            # instead of giving it the target's.
+            if dflash2_hf_assets_path is not None and os.path.realpath(
+                model
+            ) == os.path.realpath(dflash2_hf_assets_path):
+                return HFConfigParser().parse(
+                    model, trust_remote_code, revision, code_revision, **kwargs
+                )
             config_dict = model_config_to_hf_config_dict(
                 model_config, serves_images=vision_processor is not None
             )

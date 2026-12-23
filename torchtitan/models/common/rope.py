@@ -27,6 +27,7 @@ __all__ = [
     "RoPE",
     "RoPEScalingConfig",
     "YaRNScalingConfig",
+    "tie_rope_caches",
 ]
 
 
@@ -671,3 +672,38 @@ def _reshape_for_broadcast(
     else:
         rope_cache = rope_cache[positions]
     return rope_cache.view(num_tokens, 1, cache_width)
+
+
+def tie_rope_caches(module: torch.nn.Module) -> None:
+    """Share one cache tensor across the RoPE modules in ``module`` with equal configs.
+
+    Every attention layer builds its own ``(max_context_length, ...)`` fp32
+    RoPE cache, identical across layers with the same config; at long
+    context these add up to GiBs per rank. The cache is a non-persistent,
+    read-only buffer, so sharing it does not change numerics or checkpoints.
+
+    Sharing only holds until a later ``_apply`` (e.g. ``model.to(...)``), which
+    gives every RoPE its own copy again; callers tie again after
+    ``init_states``. That costs memory but not correctness.
+    """
+    # TODO: this lowers steady-state memory only. ``to_empty()`` and each
+    # ``RoPE._init_self_buffers()`` still materialize one cache per RoPE
+    # before they are tied here. If init-time peak memory becomes a problem,
+    # have ``_init_self_buffers`` reuse a cache already built for an equal
+    # config during the same ``init_states`` pass.
+    representatives: list[RoPE] = []
+    for rope in module.modules():
+        if not isinstance(rope, RoPE):
+            continue
+        rep = next(
+            (
+                r
+                for r in representatives
+                if type(r) is type(rope) and r.config == rope.config
+            ),
+            None,
+        )
+        if rep is None:
+            representatives.append(rope)
+        else:
+            rope.cache = rep.cache
