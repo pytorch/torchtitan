@@ -6,6 +6,7 @@
 
 """Qwen3.5 model flavors."""
 
+import copy
 import dataclasses
 from collections.abc import Callable
 from functools import partial
@@ -44,6 +45,7 @@ from torchtitan.models.common.decoder_sharding import (
     head_norm_sharding_config,
     inner_attention_local_spmd_sharding_config,
     lm_head_sharding_config,
+    mtp_projection_sharding_config,
     norm_sharding_config,
     replicated_input_colwise_sharding_config,
     residual_activation_placement,
@@ -51,6 +53,7 @@ from torchtitan.models.common.decoder_sharding import (
     rowwise_sharding_config,
     token_embedding_sharding_config,
 )
+from torchtitan.models.common.moe import MoE
 from torchtitan.models.common.moe.sharding import shared_experts_sharding_config
 from torchtitan.models.common.nn_modules import LayerNorm
 from torchtitan.models.common.param_init import depth_scaled_std  # noqa: F401
@@ -73,6 +76,7 @@ from .model import (
     OffsetRMSNorm,
     Qwen35Attention,
     Qwen35Model,
+    Qwen35MTPBlock,
     Qwen35MultimodalModel,
     Qwen35TransformerBlock,
 )
@@ -84,6 +88,7 @@ from .sharding import (
     gated_delta_net_sharding_config,
     gated_rms_norm_sharding_config,
     inner_gated_delta_net_sharding_config,
+    mtp_block_sharding_config,
     sigmoid_gate_sharding_config,
     sigmoid_gated_w13_sharding_config,
     transformer_block_sharding_config,
@@ -100,6 +105,7 @@ __all__ = [
     "QWEN3_5_SPECIAL_TOKENS",
     "QWEN3_5_VISION_PROCESSOR_KWARGS",
     "build_model_config",
+    "with_mtp_layers",
 ]
 
 QWEN3_5_SPECIAL_TOKENS = {
@@ -1477,12 +1483,61 @@ MODEL_FLAVORS = {
 }
 
 
+def with_mtp_layers(
+    config: Qwen35Model.Config, *, num_mtp_layers: int, parallelism: ParallelismConfig
+) -> Qwen35Model.Config:
+    """``config`` with the checkpoint's MTP block (HF ``mtp.*``): copies of a full-attention
+    layer's (already sharded) config, with the fusion and output norms."""
+    if num_mtp_layers not in (0, 1):
+        # HF keeps one fc and norm set for all MTP layers, and Qwen3.5 checkpoints have one.
+        raise ValueError(
+            f"Qwen3.5 checkpoints have one MTP layer; num_mtp_layers must be 0 or 1, got "
+            f"{num_mtp_layers}"
+        )
+    if not num_mtp_layers:
+        return config
+    layer = next(
+        layer
+        for layer in config.layers
+        if isinstance(layer.attention, Qwen35Attention.Config)
+    )
+    if isinstance(layer.feed_forward, MoE.Config):
+        raise ValueError("Qwen3.5 MoE MTP layers are not supported yet")
+    dim = config.dim
+    enable_sp = parallelism.enable_sequence_parallel
+    mtp_layer = Qwen35MTPBlock.Config(
+        attention=copy.deepcopy(layer.attention),
+        feed_forward=copy.deepcopy(layer.feed_forward),
+        attention_norm=copy.deepcopy(layer.attention_norm),
+        ffn_norm=copy.deepcopy(layer.ffn_norm),
+        sharding_config=mtp_block_sharding_config(enable_sp=enable_sp),
+        pre_fc_norm_embedding=_offset_norm(
+            dim, sharding_config=norm_sharding_config(enable_sp=enable_sp)
+        ),
+        pre_fc_norm_hidden=_offset_norm(
+            dim, sharding_config=norm_sharding_config(enable_sp=enable_sp)
+        ),
+        fc=Linear.Config(
+            in_features=2 * dim,
+            out_features=dim,
+            bias=False,
+            param_init=_LINEAR_INIT,
+            sharding_config=mtp_projection_sharding_config(enable_sp=enable_sp),
+        ),
+        norm=_offset_norm(
+            dim, sharding_config=norm_sharding_config(enable_sp=enable_sp)
+        ),
+    )
+    return dataclasses.replace(config, mtp_layers=[mtp_layer])
+
+
 def build_model_config(
     flavor: str,
     *,
     parallelism: ParallelismConfig,
     seq_len: int | None = None,
     attn_backend: str = "varlen",
+    num_mtp_layers: int = 0,
 ) -> Qwen35Model.Config:
     get_config, max_context_len = MODEL_FLAVORS[flavor]
     context_len = seq_len or max_context_len
@@ -1496,4 +1551,6 @@ def build_model_config(
         seq_len=context_len,
         parallelism=parallelism,
     )
-    return config
+    return with_mtp_layers(
+        config, num_mtp_layers=num_mtp_layers, parallelism=parallelism
+    )
