@@ -240,7 +240,9 @@ def muse_spark_816b_a42b_dapo_math_gb300_config(
 
     Runs five single-turn, on-policy steps with 8 prompts and 8 samples per prompt,
     a 65,536-token context and up to 63,488 response tokens. Validation is disabled.
-    Checks trainer/generator logprob agreement with padding in both roles.
+    Checks trainer/generator logprob agreement with padding in both roles (with
+    ``skip_zero_advantage_samples=True``, agreement metrics cover nonzero-advantage
+    rollouts).
 
     Trainer: 128 GPUs (FSDP(shard)=8, TP=4, CP=4, EP=16), fp32 master weights and a
     bf16 forward, no CUDA graphs. CP shards each rollout's tokens over 4 ranks with
@@ -300,11 +302,13 @@ def muse_spark_816b_a42b_dapo_math_gb300_config(
             # Skip validation.
             validation=ValidationConfig(steps=0),
             # Keep all-pass / all-fail groups so every step trains exactly
-            # num_prompts_per_train_step groups.
+            # num_prompts_per_train_step groups, while skipping zero-advantage
+            # samples during trainer forward/backward.
             training_batch_builder=TrainingBatchBuilder.Config(
+                skip_zero_advantage_samples=True,
                 training_sample_builder=TrainingSampleBuilder.Config(
                     drop_zero_std_reward_groups=False
-                )
+                ),
             ),
         ),
         rollouter=rollouter,

@@ -114,6 +114,8 @@ from torchtitan.config import (
     PrecisionConfig,
 )
 from torchtitan.config.format import format_config
+from torchtitan.models.common.aux_loss import AuxLoss
+from torchtitan.models.common.moe import MoE, QuantileBalancedTopKRouter
 from torchtitan.models.common.multimodal import MultimodalModel
 from torchtitan.observability import structured_logger as sl
 from torchtitan.rl.actors.system import ActorSystem, TrainerHandle
@@ -557,16 +559,41 @@ class Controller(Configurable):
             # e.g. rollout max length cannot be larger than the model max_seq_len
             # or the packing len, etc.
 
-            if self.generator.sampling.filters_vocab:
-                loss = self.trainer.loss
-                if isinstance(loss, ChunkedLossWrapper.Config):
-                    loss = loss.loss_fn
+            loss = self.trainer.loss
+            if isinstance(loss, ChunkedLossWrapper.Config):
+                loss = loss.loss_fn
+            if self.generator.sampling.filters_vocab and not isinstance(
+                loss, PolicyGradientLoss.Config
+            ):
+                raise ValueError(
+                    "top-k/top-p sampling (generator.sampling.top_k or top_p < 1) needs a "
+                    "PolicyGradientLoss, which replays each token's kept set; got "
+                    f"{type(loss).__qualname__}."
+                )
+            if self.async_loop.training_batch_builder.skip_zero_advantage_samples:
                 if not isinstance(loss, PolicyGradientLoss.Config):
                     raise ValueError(
-                        "top-k/top-p sampling (generator.sampling.top_k or top_p < 1) needs a "
-                        "PolicyGradientLoss, which replays each token's kept set; got "
+                        "skip_zero_advantage_samples requires a PolicyGradientLoss (where "
+                        "advantage == 0 produces zero loss and gradient); got "
                         f"{type(loss).__qualname__}."
                     )
+                aux_hit = next(self.trainer.model.traverse(AuxLoss.Config), None)
+                if aux_hit is not None:
+                    raise ValueError(
+                        "skip_zero_advantage_samples is not supported with model AuxLoss "
+                        f"({aux_hit[0]}: {type(aux_hit[1]).__qualname__}), which injects "
+                        "gradients even when advantage == 0."
+                    )
+                for fqn, moe_cfg, _, _ in self.trainer.model.traverse(MoE.Config):
+                    if not moe_cfg.freeze_expert_bias and (
+                        moe_cfg.load_balance_coeff is not None
+                        or isinstance(moe_cfg.router, QuantileBalancedTopKRouter.Config)
+                    ):
+                        raise ValueError(
+                            "skip_zero_advantage_samples is not supported with unfrozen MoE "
+                            f"expert-bias load balancing ({fqn}); set freeze_expert_bias=True "
+                            "or apply DisableMoELoadBalancingTransform."
+                        )
 
             top_k = self.generator.sampling.top_k
             vocab_size = self.generator.model.vocab_size
