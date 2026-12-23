@@ -11,6 +11,7 @@ One attention backend and metadata builder serve both linear-attention families.
 each family supplies its state shapes, dtypes and copy functions.
 """
 
+import math
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, replace
 from enum import auto, Enum
@@ -63,6 +64,9 @@ class TorchTitanLinearAttentionMetadata(GDNAttentionMetadata):
     # Drafts only: S, the leading tokens the verify kernels see (see
     # `TorchTitanLinearAttentionMetadataBuilder._build_with_drafts`).
     num_verify_tokens: int | None = None
+    spec_read_state_indices: torch.Tensor | None = None
+    spec_conv_read_slots: torch.Tensor | None = None
+    spec_conv_checkpoint_slots: torch.Tensor | None = None
 
 
 def get_linear_attention_metadata(
@@ -110,6 +114,15 @@ class TorchTitanLinearAttentionBackend(AttentionBackend):
     @classmethod
     def is_ssm(cls) -> bool:
         return True
+
+
+def conv_slot_stride(conv_buffer: torch.Tensor) -> int:
+    """Elements between the slots of the sliding view the verify conv takes of a
+    ``[num_blocks, L, C]`` conv buffer: the largest divisor of a row that also divides the
+    block stride, since vLLM pads a block to the attention page, which need not be whole
+    rows (``SpecDecodeCheckpoints``). Block ``b`` row ``j`` is slot
+    ``(b * block_stride + j * C) // conv_slot_stride``."""
+    return math.gcd(conv_buffer.stride(0), conv_buffer.shape[-1])
 
 
 class TorchTitanLinearAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
@@ -212,6 +225,19 @@ class TorchTitanLinearAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
             )
             self.num_accepted_tokens = torch.ones(
                 num_rows, device=device, dtype=torch.int32
+            )
+            self.spec_read_state_indices = torch.zeros(
+                num_rows, device=device, dtype=torch.int32
+            )
+            self.forward_context = compilation.static_forward_context
+            self.layer_names = layer_names
+            self.conv_slots_per_block: int | None = None
+            self.conv_checkpoint_offsets: torch.Tensor | None = None
+            self.spec_conv_read_slots = torch.zeros(
+                num_rows, device=device, dtype=torch.int32
+            )
+            self.spec_conv_checkpoint_slots = torch.zeros(
+                num_rows, 1 + self.num_spec, device=device, dtype=torch.int32
             )
             # The verify kernels see at most this many leading tokens (see _build_with_drafts).
             self.max_verify_tokens = (1 + self.num_spec) * self.num_reqs_capacity
@@ -441,6 +467,7 @@ class TorchTitanLinearAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
                     1,
                 )
             )
+        self._stage_spec_read_state_indices(num_rows)
 
         # ======== Stage the offsets ========
         torch.clamp(
@@ -482,6 +509,9 @@ class TorchTitanLinearAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
             prefill_query_start_loc=self.prefill_query_start_loc[: num_rows + 1],
             prefill_state_indices=self.prefill_state_indices[:num_rows],
             num_verify_tokens=num_verify_tokens,
+            spec_read_state_indices=self.spec_read_state_indices[:num_rows],
+            spec_conv_read_slots=self.spec_conv_read_slots[:num_rows],
+            spec_conv_checkpoint_slots=self.spec_conv_checkpoint_slots[:num_rows],
             state_block_column=state_block_column,
         )
 
@@ -602,11 +632,50 @@ class TorchTitanLinearAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
         }
         for name, buffer in copies.items():
             buffer.copy_(getattr(metadata, name))
+        self._stage_spec_read_state_indices(num_rows)
         return replace(
             metadata,
             spec_state_indices_tensor=self.spec_state_indices_tensor[:num_rows],
             prefill_state_indices=self.prefill_state_indices[:num_rows],
+            spec_read_state_indices=self.spec_read_state_indices[:num_rows],
+            spec_conv_read_slots=self.spec_conv_read_slots[:num_rows],
+            spec_conv_checkpoint_slots=self.spec_conv_checkpoint_slots[:num_rows],
             **copies,
+        )
+
+    def _stage_spec_read_state_indices(self, num_rows: int) -> None:
+        if self.conv_slots_per_block is None:
+            conv_buffer = self.forward_context[self.layer_names[0]].kv_cache[0]
+            slot_stride = conv_slot_stride(conv_buffer)
+            self.conv_slots_per_block = conv_buffer.stride(0) // slot_stride
+            self.conv_checkpoint_offsets = torch.arange(
+                0,
+                (1 + self.num_spec) * conv_buffer.shape[-1] // slot_stride,
+                conv_buffer.shape[-1] // slot_stride,
+                device=conv_buffer.device,
+                dtype=torch.int32,
+            )
+        num_accepted_tokens = self.num_accepted_tokens[:num_rows]
+        spec_slots = self.spec_state_indices_tensor[:num_rows]
+        self.spec_read_state_indices[:num_rows].copy_(
+            torch.gather(
+                spec_slots, 1, (num_accepted_tokens[:, None] - 1).long()
+            ).squeeze(1)
+        )
+        block = spec_slots[:, 0]
+        live = block > 0
+        checkpoint_slots = (
+            block[:, None] * self.conv_slots_per_block + self.conv_checkpoint_offsets
+        )
+        self.spec_conv_checkpoint_slots[:num_rows].copy_(
+            torch.where(live[:, None], checkpoint_slots, 0)
+        )
+        self.spec_conv_read_slots[:num_rows].copy_(
+            torch.gather(
+                self.spec_conv_checkpoint_slots[:num_rows],
+                1,
+                (num_accepted_tokens[:, None] - 1).long(),
+            ).squeeze(1)
         )
 
     def _stage_state_indices(
