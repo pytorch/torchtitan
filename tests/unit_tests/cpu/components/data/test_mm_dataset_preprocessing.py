@@ -186,6 +186,21 @@ class TestMuseGlimmerPatchGridResize(unittest.TestCase):
                 got = resize(height, width, patch_size=14, merge_size=2)
                 self.assertEqual(got, expected)
 
+    def test_extreme_aspect_ratios_respect_token_cap(self):
+        for cap, height, width, expected in [
+            (4, 28, 252, (28, 112, 0, 0)),  # 2/3 x 6 grid after scaling
+            (4, 140, 14, (112, 28, 0, 0)),  # 5 x 1/2 grid without scaling
+            (1, 28, 112, (28, 28, 0, 0)),
+        ]:
+            with self.subTest(cap=cap, height=height, width=width):
+                resize = MuseGlimmerPatchGridResize.Config(max_image_tokens=cap).build()
+                got = resize(height, width, patch_size=14, merge_size=2)
+                self.assertEqual(got, expected)
+
+    def test_rejects_zero_token_cap(self):
+        with self.assertRaisesRegex(ValueError, "max_image_tokens"):
+            MuseGlimmerPatchGridResize.Config(max_image_tokens=0)
+
 
 class TestVisionProcessorNaViTPatchGrid(unittest.TestCase):
     def test_navit_pads_to_factor_multiple(self):

@@ -176,6 +176,12 @@ class MuseGlimmerPatchGridResize(ResizeRule):
         """Cap on the merged-patch grid size, i.e. the placeholder tokens of
         one image or frame."""
 
+        def __post_init__(self) -> None:
+            if self.max_image_tokens < 1:
+                raise ValueError(
+                    f"max_image_tokens must be at least 1, got {self.max_image_tokens}."
+                )
+
     def __init__(self, config: Config) -> None:
         self.max_image_tokens = config.max_image_tokens
 
@@ -205,7 +211,9 @@ class MuseGlimmerPatchGridResize(ResizeRule):
             if grid_h >= 1 and grid_w >= 1 and grid_h * grid_w <= max_image_tokens
         ]
         if not candidates:
-            candidates = [(max(1, round(ideal_grid_h)), max(1, round(ideal_grid_w)))]
+            # Even rounding down the long side exceeds the cap once the short
+            # side takes one token. Use the most elongated grid that fits.
+            candidates = [(1, max_image_tokens), (max_image_tokens, 1)]
 
         grid_h, grid_w = min(
             candidates,
