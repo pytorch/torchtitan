@@ -284,10 +284,14 @@ def _patch_vllm_all_reduce() -> None:
     init-time buffer_ptrs (raw cudaMalloc, IPC-able), records no graph buffers, at
     the cost of one staging copy per AR.
     """
-    from vllm.distributed import get_tp_group
+    import functools
 
-    route_tp_all_reduce(tensor_model_parallel_all_reduce)
+    from vllm.distributed import get_tp_group, tensor_model_parallel_all_gather
 
+    route_tp_all_reduce(
+        tensor_model_parallel_all_reduce,
+        all_gather=functools.partial(tensor_model_parallel_all_gather, dim=0),
+    )
     device_comm = get_tp_group().device_communicator
     ca = getattr(device_comm, "ca_comm", None) if device_comm is not None else None
     if ca is not None and not ca.disabled:
