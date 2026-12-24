@@ -156,6 +156,9 @@ class TraceProfiler(Configurable, ABC):
             curr_trace_dir = os.path.join(
                 trace_dir, PROFILE_ITER_DIR.format(step=prof.step_num), leaf_folder
             )
+            # Keep the previous trace if we exit before the first resumed profiler step.
+            if global_step > 0 and prof.step_num == global_step:
+                curr_trace_dir = os.path.join(curr_trace_dir, "exit")
             os.makedirs(curr_trace_dir, exist_ok=True)
             logger.info(f"Dumping profiler traces at step {prof.step_num}")
             begin = time.monotonic()
