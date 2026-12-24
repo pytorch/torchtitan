@@ -50,6 +50,7 @@ __all__ = [
     "pipeline_llm",
     "pipeline_with_first_last_stage_modules",
     "split_module",
+    "validate_module_fqns_per_model_part",
 ]
 
 
@@ -105,6 +106,7 @@ def pipeline_llm(
         module_names_per_stage = _generate_llm_fqn_per_model_part(
             num_virtual_stages, num_layers, input_weight, output_weight
         )
+    validate_module_fqns_per_model_part(model, module_names_per_stage)
     for i, stage_ms in enumerate(module_names_per_stage):
         logger.debug(f"Stage {i}: {stage_ms}")
 
@@ -725,6 +727,46 @@ def split_module(
             # Replace with None
             setattr(model, module_name, None)
     return model
+
+
+def validate_module_fqns_per_model_part(
+    model: nn.Module,
+    module_fqns_per_model_part: Sequence[Sequence[str]],
+) -> None:
+    """Raise if a pipeline split would silently drop part of ``model``.
+
+    ``split_module`` keeps only the listed modules and ignores names that match
+    nothing, so a misspelled, nested or omitted name builds stages without that
+    module. Each name must be a top-level module or an entry of a top-level
+    module container (e.g. ``layers.0``), and every such module that holds
+    parameters must be on at least one stage. A module may be on several stages.
+    """
+    has_params_by_fqn = {}
+    for name, child in model.named_children():
+        if isinstance(child, (nn.ModuleDict, nn.ModuleList)):
+            entries = [
+                (f"{name}.{key}", entry) for key, entry in child.named_children()
+            ]
+        else:
+            entries = [(name, child)]
+        for fqn, module in entries:
+            has_params_by_fqn[fqn] = next(module.parameters(), None) is not None
+    assigned = {fqn for fqns in module_fqns_per_model_part for fqn in fqns}
+    unknown = sorted(assigned - has_params_by_fqn.keys())
+    unassigned = [
+        fqn
+        for fqn, has_params in has_params_by_fqn.items()
+        if has_params and fqn not in assigned
+    ]
+    if unknown or unassigned:
+        raise ValueError(
+            f"Invalid pipeline split: names that match no module: {unknown}; "
+            f"modules with parameters on no stage: {unassigned}. A name must be "
+            "a top-level module or a module container entry such as 'layers.0'. "
+            "Check parallelism.pipeline_parallel_module_fqns_per_model_part, or "
+            "the model's pipeline_first_stage_module_fqns and "
+            "pipeline_last_stage_module_fqns when the split is derived."
+        )
 
 
 def _get_pp_rank_to_stage_indices_mapping(
