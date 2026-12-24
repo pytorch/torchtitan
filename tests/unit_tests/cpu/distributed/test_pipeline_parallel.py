@@ -24,6 +24,7 @@ from torchtitan.distributed.pipeline_parallel import (
     _static_stage_metadata,
     _unsupported_static_split,
     build_decoder_stage_io,
+    validate_module_fqns_per_model_part,
 )
 from torchtitan_recipes.tests.models.llama3 import build_model_config
 
@@ -621,6 +622,82 @@ def test_parallelism_config_refuses_a_split_with_layers_per_stage():
             pipeline_parallel_layers_per_stage=2,
             pipeline_parallel_module_fqns_per_model_part=[["tok_embeddings"], ["norm"]],
         )
+
+
+@pytest.mark.parametrize("schedule", ["1F1B", "GPipe"])
+def test_parallelism_config_refuses_more_parts_than_a_single_stage_schedule_runs(
+    schedule,
+):
+    # Each rank would build two stages, but the schedule gets only the first.
+    with pytest.raises(ValueError, match="runs one stage per rank"):
+        ParallelismConfig(
+            pipeline_parallel_degree=2,
+            pipeline_parallel_schedule=schedule,
+            pipeline_parallel_module_fqns_per_model_part=[["a"], ["b"], ["c"], ["d"]],
+        )
+
+
+@pytest.mark.parametrize(
+    ("schedule", "schedule_csv", "num_parts"),
+    [("Interleaved1F1B", "", 2), ("1F1B", "schedule.csv", 4)],
+)
+def test_parallelism_config_accepts_parts_every_stage_of_which_runs(
+    schedule, schedule_csv, num_parts
+):
+    ParallelismConfig(
+        pipeline_parallel_degree=2,
+        pipeline_parallel_schedule=schedule,
+        pipeline_parallel_schedule_csv=schedule_csv,
+        pipeline_parallel_module_fqns_per_model_part=[["m"]] * num_parts,
+    )
+
+
+def _decoder_like_model() -> nn.Module:
+    model = nn.Module()
+    model.tok_embeddings = nn.Embedding(8, 4)
+    model.layers = nn.ModuleDict(
+        {str(i): nn.ModuleDict({"attention": nn.Linear(4, 4)}) for i in range(4)}
+    )
+    model.norm = nn.RMSNorm(4)
+    model.lm_head = nn.Linear(4, 8)
+    return model
+
+
+def test_module_split_accepts_a_module_on_several_stages():
+    # A tok_embeddings replica on the last stage, as MTP under PP places it.
+    validate_module_fqns_per_model_part(
+        _decoder_like_model(),
+        [
+            ["tok_embeddings", "layers.0", "layers.1"],
+            ["layers.2", "layers.3", "norm", "lm_head", "tok_embeddings"],
+        ],
+    )
+
+
+@pytest.mark.parametrize(
+    ("last_stage", "unknown", "unassigned"),
+    [
+        (["layers.2", "layers.3", "lm_head"], [], ["norm"]),
+        (["layers.2", "layers.3", "final_norm", "lm_head"], ["final_norm"], ["norm"]),
+        (["layers.2", "layer.3", "norm", "lm_head"], ["layer.3"], ["layers.3"]),
+        (
+            ["layers.2", "layers.3.attention", "norm", "lm_head"],
+            ["layers.3.attention"],
+            ["layers.3"],
+        ),
+    ],
+    ids=["omitted", "misspelled", "bad_prefix", "nested"],
+)
+def test_module_split_rejects_names_that_drop_modules(last_stage, unknown, unassigned):
+    # split_module would build these stages without the unassigned module.
+    with pytest.raises(ValueError) as error:
+        validate_module_fqns_per_model_part(
+            _decoder_like_model(),
+            [["tok_embeddings", "layers.0", "layers.1"], last_stage],
+        )
+    message = str(error.value)
+    assert f"names that match no module: {unknown}" in message
+    assert f"modules with parameters on no stage: {unassigned}" in message
 
 
 @pytest.mark.parametrize(
