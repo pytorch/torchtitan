@@ -363,6 +363,14 @@ class DistMuon(Optimizer):
                 not in (None, "original", "match_rms_adamw", "spectral_unclamped")
             ):
                 raise ValueError(f"unsupported DistMuon group {group_index}")
+            if (
+                group["adjust_lr_fn"] != "match_rms_adamw"
+                and group["target_rms"] != 0.2
+            ):
+                raise ValueError(
+                    f"target_rms={group['target_rms']} requires "
+                    "adjust_lr_fn='match_rms_adamw'"
+                )
 
     def _validate_parameter_storage(self) -> torch.device:
         local_devices = set()
@@ -1788,7 +1796,7 @@ def _adjust_muon_learning_rate(
     lr: float,
     adjust_lr_fn: str | None,
     compute_matrix_shape: torch.Size | tuple[int, ...],
-    target_rms: float = 0.2,
+    target_rms: float,
 ) -> float:
     """Adjust Muon's learning rate for the matrix aspect ratio."""
     rows, columns = compute_matrix_shape[-2:]
@@ -1842,7 +1850,7 @@ def _compute_muon_direction(
     matrix_views: Sequence[_MatrixBatchView],
     lr_reference_shape: torch.Size | tuple[int, ...] | None,
     adjust_lr_fn: str | None,
-    target_rms: float = 0.2,
+    target_rms: float,
     ns_coefficients: _NSCoefficientSchedule,
     ns_steps: int,
     eps: float,
@@ -1901,7 +1909,7 @@ def _direction_row_scale(
     compute_layout: _ParameterComputeLayout,
     *,
     adjust_lr_fn: str | None,
-    target_rms: float = 0.2,
+    target_rms: float,
 ) -> Tensor | None:
     """Per-row factor the storage side applies to a redistributed direction."""
     compute_sharding = compute_layout.compute_sharding
@@ -1945,7 +1953,7 @@ def _apply_muon_update(
     lr: float,
     weight_decay: float,
     adjust_lr_fn: str | None,
-    target_rms: float = 0.2,
+    target_rms: float,
     compute_matrix_shape: torch.Size | tuple[int, ...],
     kernel: Callable[..., None] | None = None,
 ) -> Tensor:
@@ -2077,9 +2085,6 @@ def _after_load_state_dict(optimizer: Optimizer) -> None:
     muon = cast(DistMuon, optimizer)
     # Optimizer.load_state_dict restores group values such as ns_steps after
     # construction, and those values affect compute planning and buffer sizes.
-    # Older checkpoints do not contain keys added after they were written.
-    for group in muon.param_groups:
-        group.setdefault("target_rms", muon.defaults["target_rms"])
     muon._validate_groups()
     muon._initialize_plan(muon._parameter_compute_layouts)
     muon._validate_plan_across_ranks()
