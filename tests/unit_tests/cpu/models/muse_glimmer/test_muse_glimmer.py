@@ -10,7 +10,10 @@ from unittest.mock import patch
 import torch
 import torch.nn.functional as F
 from torchtitan.config.parallelism import ParallelismConfig
-from torchtitan.models.muse_glimmer import build_model_config
+from torchtitan.models.muse_glimmer import (
+    build_model_config,
+    muse_glimmer_vision_configs,
+)
 from torchtitan.models.muse_glimmer.state_dict_adapter import (
     MuseGlimmerStateDictAdapter,
 )
@@ -172,6 +175,46 @@ class TestMuseGlimmerConditionalVision(unittest.TestCase):
                 [t.shape for t in per_image],
                 [(1, model.config.dim), (2, model.config.dim)],
             )
+
+
+class TestMuseGlimmerVisionPositions(unittest.TestCase):
+    def test_non_square_grid_samples_the_released_position_layout(self):
+        """The released 1.0 checkpoint reads its learned position table with `xy`
+        sampling: patch (i, j) of an h x w grid reads the table where raster
+        sampling of a w x h grid reads it. Square grids cannot tell the two
+        layouts apart, so a raster default passes every square-image test."""
+        encoder_config, _ = muse_glimmer_vision_configs()
+        with torch.device("meta"):
+            encoder = encoder_config.build()
+        side = encoder_config.pos_emb_grid_h
+        # Store each table cell's (row, col); bilinear sampling then returns the
+        # table coordinates every patch reads.
+        rows, cols = torch.meshgrid(
+            torch.arange(side), torch.arange(side), indexing="ij"
+        )
+        table = torch.zeros(side * side, encoder_config.latent_dim)
+        table[:, 0] = rows.flatten()
+        table[:, 1] = cols.flatten()
+        encoder.positional_embedding_vlm = torch.nn.Parameter(table)
+
+        with torch.no_grad():
+            coords = encoder._get_pos_emb(2, 4, torch.device("cpu"))[:, :2]
+
+        # (row, col) read by each patch of a 2x4 grid, in raster patch order, from
+        # transformers' MuseGlimmerVisionPatchEmbedder with the 1.0 hub config.
+        expected = torch.tensor(
+            [
+                [3.5, 7.5],
+                [3.5, 23.5],
+                [11.5, 7.5],
+                [11.5, 23.5],
+                [19.5, 7.5],
+                [19.5, 23.5],
+                [27.5, 7.5],
+                [27.5, 23.5],
+            ]
+        )
+        torch.testing.assert_close(coords, expected)
 
 
 class TestMuseGlimmerStateDictAdapterRowPermute(unittest.TestCase):
