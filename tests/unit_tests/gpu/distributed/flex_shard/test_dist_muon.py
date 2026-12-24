@@ -320,7 +320,7 @@ class TestDistMuon(DTensorTestBase):
                 tuple(
                     parameter.new_full(
                         (parameter.shape[0], 1),
-                        _adjust_muon_learning_rate(lr, None, parameter.shape),
+                        _adjust_muon_learning_rate(lr, None, parameter.shape, 0.2),
                     )
                     for parameter in reference_local_blocks
                 )
@@ -391,6 +391,7 @@ class TestDistMuonNativeMatrixBatch(DTensorTestBase):
     def device_type(self):
         return "cuda"
 
+    @parametrize("target_rms", [0.2, 0.18])
     @parametrize(
         "storage_placement,compute_sharding",
         [
@@ -402,7 +403,7 @@ class TestDistMuonNativeMatrixBatch(DTensorTestBase):
     )
     @with_comms
     def test_gate_up_matches_independent_matrix_updates(
-        self, storage_placement, compute_sharding
+        self, storage_placement, compute_sharding, target_rms
     ):
         lr = 0.03
         weight_decay = 0.2
@@ -433,18 +434,22 @@ class TestDistMuonNativeMatrixBatch(DTensorTestBase):
             nesterov=True,
             ns_steps=2,
             adjust_lr_fn="match_rms_adamw",
+            target_rms=target_rms,
         )
         reference_parameters = [torch.nn.Parameter(matrix.clone()) for matrix in value]
+        # torch.optim.Muon hardcodes 0.2; reproduce another target_rms via
+        # lr * (target_rms / 0.2) and weight_decay / (target_rms / 0.2).
+        reference_lr_scale = target_rms / 0.2
         reference_optimizer = torch.optim.Muon(
             reference_parameters,
-            lr=lr,
-            weight_decay=weight_decay,
+            lr=lr * reference_lr_scale,
+            weight_decay=weight_decay / reference_lr_scale,
             momentum=0.8,
             nesterov=True,
             ns_steps=2,
             adjust_lr_fn="match_rms_adamw",
         )
-        adjusted_lr = lr * 0.2 * max(value.shape[-2:]) ** 0.5
+        adjusted_lr = lr * target_rms * max(value.shape[-2:]) ** 0.5
         for step in range(3):
             gradient = value.mul(step + 0.7).add_(0.2).sin_()
             gradient[1].mul_(7)
@@ -602,7 +607,7 @@ class TestDistMuonInitialExpertStorageContract(DTensorTestBase):
         expected_parameter = value.clone().mul_(1 - lr * weight_decay)
         expected_parameter.add_(
             expected_direction,
-            alpha=-_adjust_muon_learning_rate(lr, None, value.shape[1:]),
+            alpha=-_adjust_muon_learning_rate(lr, None, value.shape[1:], 0.2),
         )
         captured_compute = None
 
@@ -962,7 +967,9 @@ class TestDistMuonTensorParallelCudaGraph(DTensorTestBase):
             ).to(values[fqn].dtype)
             expected.add_(
                 expected_direction,
-                alpha=-_adjust_muon_learning_rate(lr, None, compute_shapes[fqn]),
+                alpha=-_adjust_muon_learning_rate(
+                    lr, None, compute_shapes[fqn], 0.2
+                ),
             )
             torch.testing.assert_close(
                 parameter.full_tensor(),
