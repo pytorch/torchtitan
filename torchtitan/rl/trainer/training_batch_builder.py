@@ -302,6 +302,10 @@ class TrainingBatchBuilder(Configurable):
     With `vision_processor` (`Controller.Config.vision_processor`, the one the renderer and
     the generator use), it packs the samples' images as model inputs: each image token's row
     in the image embeddings, and with `build_mrope_positions` M-RoPE positions.
+
+    ``build_mrope_positions``: give microbatches with images 3D M-RoPE positions
+    (``mrope_positions``), for a trainer model whose image tokens take them
+    (`MultimodalModel.Config.uses_mrope_positions`); the controller sets it.
     """
 
     @dataclass(kw_only=True, slots=True)
@@ -362,9 +366,6 @@ class TrainingBatchBuilder(Configurable):
         vision_processor: VisionProcessor.Config | None = None,
         build_mrope_positions: bool = False,
     ) -> None:
-        """``build_mrope_positions``: give microbatches with images 3D M-RoPE positions
-        (``mrope_positions``), for a trainer model whose image tokens take them
-        (`MultimodalModel.Config.uses_mrope_positions`); the controller sets it."""
         self._training_sample_builder = config.training_sample_builder.build()
         self.seq_len = max_context_length
         if num_tokens_per_microbatch_per_dp_rank < max_context_length:
