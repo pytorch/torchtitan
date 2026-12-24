@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from dataclasses import dataclass, field
+from functools import cache
 from typing import cast, Protocol
 
 import spmd_types as spmd
@@ -81,6 +82,65 @@ def _masked_output_postprocess(
     valid_R1 = (row_ids_R < offsets_E[-1]).unsqueeze(-1)
     routed_output_RD = postprocess(torch.where(valid_R1, routed_output_RD, 0))
     return torch.where(valid_R1, routed_output_RD, 0)
+
+
+@cache
+def _shared_experts_stream(device: torch.device) -> torch.Stream:
+    """Return the side stream that runs the shared experts on ``device``.
+
+    The cross-stream tensors of the shared experts are tagged with
+    ``record_stream``. During CUDA graph capture the caching allocator cannot
+    query events, so by default it holds every such freed block until capture
+    ends, which accumulates over the microbatches of a captured step. With
+    ``graph_capture_record_stream_reuse`` it reuses a block once the captured
+    graph orders the block's other-stream uses before the reuse. The option
+    belongs to the CUDA (and ROCm) caching allocator; other accelerators'
+    allocators reject it.
+    """
+    if device.type == "cuda":
+        torch.accelerator.set_allocator_settings(
+            {"graph_capture_record_stream_reuse": True}
+        )
+    return torch.Stream(device=device)
+
+
+class _JoinSideStreamInBackward(torch.autograd.Function):
+    """Identity whose backward makes the caller stream wait for the side stream.
+
+    Applied on the caller stream to the MoE input, before both branches, so it
+    is the MoE's first autograd node: its backward runs once the routed and
+    shared branches have both enqueued their input gradients. Autograd orders a
+    gradient that crosses streams with an event recorded right after its
+    producing node, but a parameter's AccumulateGrad runs later on the side
+    stream. When it adds into an existing ``.grad`` (accumulation without
+    ``inplace_wgrad_accum``), that add is ordered before nothing on the caller
+    stream until ``backward()`` returns, so a caller-stream reader inside the
+    same backward, e.g. FSDP's post-backward reduce-scatter on the last
+    microbatch, can read a partial gradient. Every shared-expert parameter
+    gradient is produced on the way to this input's gradient, and the engine
+    runs AccumulateGrad before any other ready node, so when this backward runs
+    all their accumulations are enqueued on the side stream. Joining earlier,
+    e.g. at the shared experts' input, would make the whole routed backward
+    wait for the shared backward: the shared nodes, recorded last, run first.
+    """
+
+    @staticmethod
+    def forward(  # pyrefly: ignore[bad-override]
+        ctx: torch.autograd.function.FunctionCtx,
+        x_TD: torch.Tensor,
+        side: torch.Stream,
+    ) -> torch.Tensor:
+        ctx.side = side  # pyrefly: ignore[missing-attribute]
+        return x_TD.view_as(x_TD)
+
+    @staticmethod
+    def backward(  # pyrefly: ignore[bad-override]
+        ctx: torch.autograd.function.FunctionCtx, grad_TD: torch.Tensor
+    ) -> tuple[torch.Tensor, None]:
+        torch.accelerator.current_stream(grad_TD.device).wait_stream(
+            ctx.side  # pyrefly: ignore[missing-attribute]
+        )
+        return grad_TD, None
 
 
 class RoutedExperts(Module):
@@ -771,6 +831,10 @@ class MoE(FeedForward):
           - HybridEP: synchronous combine_tokens.
     3. Shared experts compute their output.
     4. Routed and shared expert outputs are summed.
+
+    In eager mode on an accelerator, step 3 runs on a side stream that waits
+    only for step 1, so it overlaps step 2 on the caller stream, which waits
+    for it before step 4. See ``_forward_shared_experts``.
     """
 
     @dataclass(kw_only=True, slots=True)
@@ -845,6 +909,7 @@ class MoE(FeedForward):
         runs in a local SPMD region. When EP internally sequence-shards tokens
         across TP, the caller must provide a TP-divisible token count.
         """
+        x_TD = self._join_shared_experts_stream_in_backward(x_TD)
         (
             routed_x_TD,
             routed_padding_mask_T,
@@ -860,6 +925,7 @@ class MoE(FeedForward):
             **router_kwargs,
         )
 
+        shared_experts_start = self._record_shared_experts_start(x_TD)
         out_TD = self.routed_experts(
             routed_x_TD,
             topk_scores_TK,
@@ -867,10 +933,111 @@ class MoE(FeedForward):
             routing_map_TE,
             padding_mask_T=routed_padding_mask_T,
         )
-        return self._add_shared_experts_and_reduce_across_tp(out_TD, x_TD)
+        return self._add_shared_experts_and_reduce_across_tp(
+            out_TD, x_TD, shared_experts_start=shared_experts_start
+        )
+
+    def _uses_shared_experts_stream(self, x_TD: torch.Tensor) -> bool:
+        """Whether the shared experts run on a side stream: not without shared
+        experts, without an accelerator, or under tracing (torch.compile or
+        GraphTrainer's make_fx), where stream assignment belongs to the compiler.
+        """
+        accelerator = torch.accelerator.current_accelerator()
+        # TODO: torch.compiler._is_non_strict_tracing is private; switch to a
+        # public check for make_fx tracing once PyTorch provides one.
+        return not (
+            self.shared_experts is None
+            or accelerator is None
+            or x_TD.device.type != accelerator.type
+            or torch.compiler.is_compiling()
+            or torch.compiler._is_non_strict_tracing()
+        )
+
+    def _join_shared_experts_stream_in_backward(
+        self, x_TD: torch.Tensor
+    ) -> torch.Tensor:
+        """Apply ``_JoinSideStreamInBackward`` to the MoE input when the shared
+        experts use the side stream. Call it before both branches."""
+        if not self._uses_shared_experts_stream(x_TD):
+            return x_TD
+        return _JoinSideStreamInBackward.apply(
+            x_TD, _shared_experts_stream(x_TD.device)
+        )
+
+    def _record_shared_experts_start(self, x_TD: torch.Tensor) -> torch.Event | None:
+        """Mark on the caller stream where the shared experts may start.
+
+        Call this after the router, immediately before the routed experts, so
+        the shared experts run beside routing metadata, dispatch, and the
+        expert computation instead of competing with the router.
+
+        Returns:
+            An event on the caller stream, or ``None`` when the shared experts
+            run on the caller stream (see ``_uses_shared_experts_stream``).
+        """
+        if not self._uses_shared_experts_stream(x_TD):
+            return None
+        return torch.accelerator.current_stream(x_TD.device).record_event()
+
+    def _forward_shared_experts(
+        self, x_TD: torch.Tensor, start: torch.Event | None
+    ) -> torch.Tensor:
+        """Run the shared experts on a side stream from ``start``, or on the
+        caller stream when ``start`` is ``None``.
+
+        The call is enqueued after the routed branch, so autograd records the
+        same graph in the same order as running both branches on one stream,
+        and outputs and gradients match it bitwise. Backward runs each node on
+        its forward stream: the shared nodes, recorded last, run first on the
+        side stream, beside the routed backward, and
+        ``_JoinSideStreamInBackward`` (applied to the MoE input) joins them
+        back after both branches, once their parameter gradients accumulate. Activation remat
+        needs no special handling: torch_remat starts replay at the block's
+        output boundary, whose backward node runs on the caller stream, and the
+        replay repeats this fork and join, so every recomputed tensor is ready
+        before any shared or routed backward node reads it.
+
+        Args:
+            x_TD: The MoE input.
+            start: Event from ``_record_shared_experts_start``.
+        """
+        assert self.shared_experts is not None
+        if start is None:
+            return self.shared_experts(x_TD)
+        # A forward override that skips the join would let a caller-stream
+        # reader see partial shared-expert gradients. Without grad mode no
+        # backward runs, and the join's view has no grad_fn.
+        # TODO: _backward_cls is private; replace it with a public way to
+        # identify a custom Function's backward node.
+        assert (
+            not torch.is_grad_enabled()
+            or not x_TD.requires_grad
+            or isinstance(x_TD.grad_fn, _JoinSideStreamInBackward._backward_cls)
+        ), "apply _join_shared_experts_stream_in_backward to the MoE input first"
+        caller = torch.accelerator.current_stream(x_TD.device)
+        side = _shared_experts_stream(x_TD.device)
+        side.wait_event(start)
+        with side:
+            shared_TD = self.shared_experts(x_TD)
+        caller.wait_stream(side)
+        # Freed memory returns to its allocating stream's pool. Keep x_TD from
+        # reuse until side-stream work (including backward) enqueued before its
+        # free completes, and shared_TD until caller-stream work reading it does.
+        # record_stream only tags allocator ownership, so it has no SPMD type.
+        with spmd.no_typecheck():
+            x_TD.record_stream(side)
+            if not remat.is_recomputing():
+                # On replay shared_TD only feeds the skipped (always saved) shared
+                # add, and it is a placeholder when the shared w2 output is saved.
+                shared_TD.record_stream(caller)
+        return shared_TD
 
     def _add_shared_experts_and_reduce_across_tp(
-        self, routed_out_TD: torch.Tensor, x_TD: torch.Tensor
+        self,
+        routed_out_TD: torch.Tensor,
+        x_TD: torch.Tensor,
+        *,
+        shared_experts_start: torch.Event | None,
     ) -> torch.Tensor:
         """Add the shared experts' output of ``x_TD`` to the routed output and
         materialize the MoE output across TP.
@@ -878,6 +1045,7 @@ class MoE(FeedForward):
         Args:
             routed_out_TD: The routed branch's output, of the routed tokens.
             x_TD: The MoE input.
+            shared_experts_start: Event from ``_record_shared_experts_start``.
         """
         if self.shared_experts is not None and is_in_batch_invariant_mode():
             # Adding a token's routed output to its TP rank's shared-expert partial
@@ -890,14 +1058,14 @@ class MoE(FeedForward):
                 region_name="tp_routed_reduction",
             )
             shared_TD = self._maybe_all_reduce_moe_output_across_tp(
-                self.shared_experts(x_TD)
+                self._forward_shared_experts(x_TD, shared_experts_start)
             )
             return remat.region(
                 torch.add, self.remat_region_name("shared_add"), recompute=False
             )(routed_out_TD, shared_TD)
         out_TD = self._maybe_zero_fill_routed_output_to_tp_partial(routed_out_TD)
         if self.shared_experts is not None:
-            shared_TD = self.shared_experts(x_TD)
+            shared_TD = self._forward_shared_experts(x_TD, shared_experts_start)
             # Trailing add, always saved: it saves nothing for backward, so replay skips
             # it and its inputs need no persisting, matching checkpoint early stop.
             out_TD = remat.region(
