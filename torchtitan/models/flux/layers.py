@@ -131,13 +131,11 @@ def apply_rope(xq: Tensor, xk: Tensor, freqs_cis: Tensor) -> tuple[Tensor, Tenso
 class EmbedND(Module):
     @dataclass(kw_only=True, slots=True)
     class Config(Module.Config):
-        dim: int
         theta: int
         axes_dim: tuple
 
     def __init__(self, config: Config):
         super().__init__()
-        self.dim = config.dim
         self.theta = config.theta
         self.axes_dim = config.axes_dim
 
@@ -187,8 +185,6 @@ class MLPEmbedder(Module):
     class Config(Module.Config):
         in_layer: Linear.Config
         out_layer: Linear.Config
-        in_dim: int
-        hidden_dim: int
 
     def __init__(self, config: Config):
         super().__init__()
@@ -218,38 +214,19 @@ class QKNorm(Module):
 
 
 class SelfAttention(Module):
+    """One stream's qkv, norm and proj; DoubleStreamBlock runs the joint attention."""
+
     @dataclass(kw_only=True, slots=True)
     class Config(Module.Config):
         qkv: Linear.Config
         proj: Linear.Config
         norm: QKNorm.Config
-        num_heads: int = 8
-        qkv_bias: bool = False
-        inner_attention: VarlenInnerAttention.Config = field(
-            default_factory=VarlenInnerAttention.Config
-        )
 
     def __init__(self, config: Config):
         super().__init__()
-        self.num_heads = config.num_heads
         self.qkv = config.qkv.build()
         self.norm = config.norm.build()
         self.proj = config.proj.build()
-        self.inner_attention = config.inner_attention.build()
-
-    def forward(
-        self, x: Tensor, pe: Tensor, *, attention_metadata: VarlenAttentionMetadata
-    ) -> Tensor:
-        qkv = self.qkv(x)
-        q, k, v = rearrange(qkv, "B L (K H D) -> K B L H D", K=3, H=self.num_heads)
-        q, k = self.norm(q, k, v)
-        q, k = apply_rope(q, k, pe)
-        x = _varlen_attention(
-            self.inner_attention, q, k, v, attention_metadata=attention_metadata
-        )
-        x = rearrange(x, "B L H D -> B L (H D)")
-        x = self.proj(x)
-        return x
 
 
 @dataclass
@@ -296,7 +273,6 @@ class DoubleStreamBlock(Module):
         txt_mlp_in: Linear.Config
         txt_mlp_out: Linear.Config
         mlp_ratio: float = 4.0
-        qkv_bias: bool = False
         inner_attention: VarlenInnerAttention.Config = field(
             default_factory=VarlenInnerAttention.Config
         )
@@ -305,7 +281,6 @@ class DoubleStreamBlock(Module):
         super().__init__()
 
         self.num_heads = config.num_heads
-        self.hidden_size = config.hidden_size
         ln_cfg = LayerNorm.Config(
             normalized_shape=config.hidden_size,
             elementwise_affine=False,
@@ -424,17 +399,13 @@ class SingleStreamBlock(Module):
         modulation: Modulation.Config
         norm: QKNorm.Config
         mlp_ratio: float = 4.0
-        qk_scale: float | None = None
         inner_attention: VarlenInnerAttention.Config = field(
             default_factory=VarlenInnerAttention.Config
         )
 
     def __init__(self, config: Config):
         super().__init__()
-        self.hidden_dim = config.hidden_size
         self.num_heads = config.num_heads
-        head_dim = config.hidden_size // config.num_heads
-        self.scale = config.qk_scale or head_dim**-0.5
 
         self.mlp_hidden_dim = int(config.hidden_size * config.mlp_ratio)
         # qkv and mlp_in
@@ -490,8 +461,6 @@ class LastLayer(Module):
         linear: Linear.Config
         adaln_linear: Linear.Config
         hidden_size: int
-        patch_size: int
-        out_channels: int
 
     def __init__(self, config: Config):
         super().__init__()

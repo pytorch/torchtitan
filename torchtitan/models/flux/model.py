@@ -115,18 +115,12 @@ class FluxModel(BaseModel):
         local_compile: LocalCompileConfig = field(
             default_factory=lambda: LocalCompileConfig(regions=["loss"])
         )
-        in_channels: int = 64
-        out_channels: int = 64
-        vec_in_dim: int = 768
-        context_in_dim: int = 512
         hidden_size: int = 3072
         mlp_ratio: float = 4.0
         num_heads: int = 24
         depth: int = 19
         depth_single_blocks: int = 38
         axes_dim: tuple = (16, 56, 56)
-        theta: int = 10_000
-        qkv_bias: bool = True
         autoencoder: AutoEncoder.Config = field(default_factory=AutoEncoder.Config)
 
         # Text encoder configs, set by the model flavor. The trainer can
@@ -221,8 +215,6 @@ class FluxModel(BaseModel):
         super().__init__()
 
         self.config = config
-        self.in_channels = config.in_channels
-        self.out_channels = config.out_channels
         if config.hidden_size % config.num_heads != 0:
             raise ValueError(
                 f"Hidden size {config.hidden_size} must be divisible by num_heads {config.num_heads}"
@@ -232,8 +224,6 @@ class FluxModel(BaseModel):
             raise ValueError(
                 f"Got {config.axes_dim} but expected positional dim {pe_dim}"
             )
-        self.hidden_size = config.hidden_size
-        self.num_heads = config.num_heads
         self.pe_embedder = config.pe_config.build()
         self.img_in = config.img_in.build()
         self.time_in = config.time_in_config.build()
