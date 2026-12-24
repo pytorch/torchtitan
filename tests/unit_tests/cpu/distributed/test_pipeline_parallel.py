@@ -624,6 +624,34 @@ def test_parallelism_config_refuses_a_split_with_layers_per_stage():
         )
 
 
+@pytest.mark.parametrize("schedule", ["1F1B", "GPipe"])
+def test_parallelism_config_refuses_more_parts_than_a_single_stage_schedule_runs(
+    schedule,
+):
+    # Each rank would build two stages, but the schedule gets only the first.
+    with pytest.raises(ValueError, match="runs one stage per rank"):
+        ParallelismConfig(
+            pipeline_parallel_degree=2,
+            pipeline_parallel_schedule=schedule,
+            pipeline_parallel_module_fqns_per_model_part=[["a"], ["b"], ["c"], ["d"]],
+        )
+
+
+@pytest.mark.parametrize(
+    ("schedule", "schedule_csv", "num_parts"),
+    [("Interleaved1F1B", "", 2), ("1F1B", "schedule.csv", 4)],
+)
+def test_parallelism_config_accepts_parts_every_stage_of_which_runs(
+    schedule, schedule_csv, num_parts
+):
+    ParallelismConfig(
+        pipeline_parallel_degree=2,
+        pipeline_parallel_schedule=schedule,
+        pipeline_parallel_schedule_csv=schedule_csv,
+        pipeline_parallel_module_fqns_per_model_part=[["m"]] * num_parts,
+    )
+
+
 def _decoder_like_model() -> nn.Module:
     model = nn.Module()
     model.tok_embeddings = nn.Embedding(8, 4)
