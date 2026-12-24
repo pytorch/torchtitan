@@ -61,10 +61,10 @@ from torchtitan.experiments.graph_trainer.spmd_graph_builder import (
 
 
 if TYPE_CHECKING:
-    from torchtitan.experiments.graph_trainer.trainer import GraphTrainer
     from torchtitan.experiments.graph_trainer.traced_optimizer import (
         TracedOptimizerStep,
     )
+    from torchtitan.experiments.graph_trainer.trainer import GraphTrainer
     from torchtitan.models.common.dist_moe.runtime import _DistMoeForwardContext
 
 
