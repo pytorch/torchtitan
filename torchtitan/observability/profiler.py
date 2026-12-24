@@ -156,6 +156,9 @@ class TraceProfiler(Configurable, ABC):
             curr_trace_dir = os.path.join(
                 trace_dir, PROFILE_ITER_DIR.format(step=prof.step_num), leaf_folder
             )
+            # Keep the previous trace if we exit before the first resumed profiler step.
+            if global_step > 0 and prof.step_num == global_step:
+                curr_trace_dir = os.path.join(curr_trace_dir, "exit")
             os.makedirs(curr_trace_dir, exist_ok=True)
             logger.info(f"Dumping profiler traces at step {prof.step_num}")
             begin = time.monotonic()
@@ -177,21 +180,24 @@ class TraceProfiler(Configurable, ABC):
             ]
             if val is not None
         }
+        schedule = torch.profiler.schedule(
+            wait=config.freq - (config.active + config.warmup),
+            warmup=config.warmup,
+            active=config.active,
+            **additional_params,
+        )
+        # PyTorch queries step zero during construction, before we can set step_num.
         self._torch_profiler = torch.profiler.profile(
             activities=activities,
-            schedule=torch.profiler.schedule(
-                wait=config.freq - (config.active + config.warmup),
-                warmup=config.warmup,
-                active=config.active,
-                **additional_params,
-            ),
+            schedule=lambda step: schedule(global_step if step == 0 else step),
             on_trace_ready=trace_handler,
             record_shapes=True,
             # Neuron can link framework events to source lines through the stacks.
             with_stack=device_type == "neuron",
         )
-        self._torch_profiler.__enter__()
+        # Set step_num before entering so the first ProfilerStep marker is correct.
         self._torch_profiler.step_num = global_step
+        self._torch_profiler.__enter__()
 
     @abstractmethod
     def profile_activities(self) -> list[Any]:

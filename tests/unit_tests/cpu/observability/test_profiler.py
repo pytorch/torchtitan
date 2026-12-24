@@ -4,10 +4,13 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
+import gzip
+import json
 import os
 import re
 import tempfile
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
@@ -56,6 +59,58 @@ class TestProfilerEnabled(unittest.TestCase):
                 self.assertIsInstance(profiler.trace, KinetoTraceProfiler)
                 profiler.step()
             self.assertIsNone(profiler.trace)
+
+    def test_kineto_exports_trace_on_first_step_after_resume(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            profiler = Profiler(
+                Profiler.Config(
+                    trace=KinetoTraceProfiler.Config(
+                        freq=4, warmup=1, active=1, repeat=1
+                    )
+                ),
+                global_step=3,
+                base_folder=tmpdir,
+            )
+            with profiler:
+                with torch.profiler.record_function("resumed_step"):
+                    torch.ones(1)
+                profiler.step()
+
+            trace_file = os.path.join(
+                tmpdir, "profiling/traces", "iteration_4", "rank0_trace.json.gz"
+            )
+            with gzip.open(trace_file, "rt") as f:
+                names = {event.get("name") for event in json.load(f)["traceEvents"]}
+            self.assertIn("resumed_step", names)
+            self.assertIn("ProfilerStep#3", names)
+
+    def test_kineto_preserves_trace_on_failure_after_resume(self):
+        config = Profiler.Config(
+            trace=KinetoTraceProfiler.Config(freq=4, warmup=1, active=2, repeat=1)
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            # Stop midway through the recording window to leave a trace at step 3.
+            with Profiler(config, base_folder=tmpdir) as prof:
+                for _ in range(3):
+                    torch.ones(1)
+                    prof.step()
+
+            folder = Path(tmpdir) / "profiling/traces/iteration_3"
+            previous = folder / "rank0_trace.json.gz"
+            original = previous.read_bytes()
+
+            with self.assertRaisesRegex(RuntimeError, "simulated failure"):
+                with Profiler(config, global_step=3, base_folder=tmpdir):
+                    with torch.profiler.record_function("failed_step"):
+                        torch.ones(1)
+                        raise RuntimeError("simulated failure")
+
+            self.assertTrue(
+                previous.read_bytes() == original, "Step 3 trace was overwritten"
+            )
+            with gzip.open(folder / "exit" / previous.name, "rt") as f:
+                names = {event.get("name") for event in json.load(f)["traceEvents"]}
+            self.assertIn("failed_step", names)
 
     def test_neuron_adds_privateuse1_activity_and_stacks(self):
         with (
