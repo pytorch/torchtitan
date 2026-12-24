@@ -91,17 +91,6 @@ because the operands are constructed once and reused. With
 expose whether an unshard is serving forward, backward, or checkpoint
 recomputation.
 
-Run the following command from the repository root with two B300 GPUs,
-Python 3.11, PyTorch 2.17.0.dev20261213+cu132, TorchAO
-0.19.0.dev20261119+cu132 and the development dependencies installed.
-The tests launch their own workers. They compare dense `[256, 256]` and
-stacked `[2, 256, 256]` weights against BF16 all-gather under both reshard
-policies. They also cover CUDA graph replay and BF16 buffer release.
-
-```bash
-python -m pytest -vv --strict-markers tests/unit_tests/gpu/quantization/test_mxfp8_{linear,fsdp}.py
-```
-
 ### MXFP8 for Linear Modules
 
 Dense weights always use square 32x32 scale tiles, and both local weight
