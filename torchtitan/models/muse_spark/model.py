@@ -535,6 +535,10 @@ class MuseSparkModel(Decoder):
         residual_dtype: torch.dtype = torch.float32
         final_norm_input_dtype: torch.dtype | None = None
 
+        def pipeline_hidden_dtype(self, param_dtype: torch.dtype) -> torch.dtype:
+            """Stages exchange the residual stream, kept in ``residual_dtype``."""
+            return self.residual_dtype
+
         def __post_init__(self) -> None:
             super(MuseSparkModel.Config, self).__post_init__()
             if self.enable_weight_tying:

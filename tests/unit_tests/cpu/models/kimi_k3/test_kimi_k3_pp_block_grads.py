@@ -188,7 +188,7 @@ class TestKimiK3PipelineExactBlockGradients(DTensorTestBase):
             DecoderStageIO(
                 decoder_input=example(TOKENS, 1),
                 hidden=example(TOKENS, DIM).requires_grad_(),
-                decoder_output=example(TOKENS).requires_grad_(),
+                decoder_outputs=(example(TOKENS).requires_grad_(),),
             ),
             layout,
         )
