@@ -217,12 +217,33 @@ class ParallelismConfig:
                 f"{self.pipeline_parallel_degree}"
             )
         # Import lazily so loading parallelism.py does not pull in pipelining.
-        from torch.distributed.pipelining.schedules import get_schedule_class
+        from torch.distributed.pipelining.schedules import (
+            get_schedule_class,
+            PipelineScheduleSingle,
+        )
 
         try:
-            get_schedule_class(self.pipeline_parallel_schedule)
+            schedule_class = get_schedule_class(self.pipeline_parallel_schedule)
         except ValueError as e:
             raise ValueError(
                 "Invalid parallelism.pipeline_parallel_schedule "
                 f"{self.pipeline_parallel_schedule!r}: {e}"
             ) from e
+        # A single-stage schedule runs only the first stage a rank builds; a
+        # schedule CSV runs all of them.
+        split = self.pipeline_parallel_module_fqns_per_model_part
+        if (
+            split is not None
+            and self.pipeline_parallel_degree > 1
+            and not self.pipeline_parallel_schedule_csv
+            and issubclass(schedule_class, PipelineScheduleSingle)
+            and len(split) != self.pipeline_parallel_degree
+        ):
+            raise ValueError(
+                "parallelism.pipeline_parallel_schedule "
+                f"{self.pipeline_parallel_schedule!r} runs one stage per rank, so "
+                "parallelism.pipeline_parallel_module_fqns_per_model_part needs "
+                f"pipeline_parallel_degree ({self.pipeline_parallel_degree}) "
+                f"parts; got {len(split)}. Use a multi-stage schedule such as "
+                "Interleaved1F1B for more parts."
+            )
