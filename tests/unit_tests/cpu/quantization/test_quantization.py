@@ -48,8 +48,8 @@ from torchtitan.models.common.moe import RoutedExperts
 from torchtitan.models.common.moe.token_dispatcher import AllToAllTokenDispatcher
 from torchtitan.models.gpt_oss.moe import GptOssGroupedLinear
 from torchtitan.quantization import MXFP8Linear, NVFP4Linear
-from torchtitan.quantization.mxfp8.experts import _get_mxfp8_grouped_linear_cls
-from torchtitan.quantization.nvfp4.experts import _get_nvfp4_grouped_linear_cls
+from torchtitan.quantization.mxfp8.experts import get_mxfp8_grouped_linear_cls
+from torchtitan.quantization.nvfp4.experts import get_nvfp4_grouped_linear_cls
 from torchtitan.quantization.utils import get_quantized_linear, has_quantization
 
 
@@ -543,11 +543,11 @@ def test_nvfp4_hf_export_strips_buffers(monkeypatch):
 
 def test_quantized_grouped_linear():
     """Quantized grouped linears preserve base and specialized module types."""
-    MXFP8GroupedLinear = _get_mxfp8_grouped_linear_cls(GroupedLinear)
+    MXFP8GroupedLinear = get_mxfp8_grouped_linear_cls(GroupedLinear)
 
     assert MXFP8GroupedLinear.Config._owner is MXFP8GroupedLinear
 
-    mxfp8_cls = _get_mxfp8_grouped_linear_cls(GptOssGroupedLinear)
+    mxfp8_cls = get_mxfp8_grouped_linear_cls(GptOssGroupedLinear)
 
     assert mxfp8_cls.Config._owner is mxfp8_cls
     assert issubclass(mxfp8_cls, GptOssGroupedLinear)
@@ -556,7 +556,7 @@ def test_quantized_grouped_linear():
 @pytest.mark.parametrize("parent_cls", [GroupedLinear, GptOssGroupedLinear])
 @pytest.mark.parametrize(
     "make_quantized_cls",
-    [_get_mxfp8_grouped_linear_cls, _get_nvfp4_grouped_linear_cls],
+    [get_mxfp8_grouped_linear_cls, get_nvfp4_grouped_linear_cls],
     ids=["mxfp8", "nvfp4"],
 )
 def test_grouped_mm_overrides_keep_the_seam_signature(make_quantized_cls, parent_cls):
@@ -590,7 +590,7 @@ def test_mxfp8_grouped_linear_flattens_structured_w13(monkeypatch):
         "_quantize_then_scaled_grouped_mm",
         grouped_mm,
     )
-    grouped_linear_cls = _get_mxfp8_grouped_linear_cls(GroupedLinear)
+    grouped_linear_cls = get_mxfp8_grouped_linear_cls(GroupedLinear)
     grouped_linear = grouped_linear_cls.Config(
         group_size=4,
         in_features=128,
@@ -927,7 +927,7 @@ def test_nvfp4_grouped_transform_selects_both_projections_and_one_dispatcher_swa
     monkeypatch.setattr(quantization_transform, "swap_token_dispatcher", counted_swap)
     transform = NVFP4GroupedLinearTransform(fqns=["w"], pad_multiple=256)
     converted = transform.transform(config)
-    quantized_cls = _get_nvfp4_grouped_linear_cls(GroupedLinear)
+    quantized_cls = get_nvfp4_grouped_linear_cls(GroupedLinear)
     assert isinstance(converted.w13, quantized_cls.Config)
     assert isinstance(converted.w2, quantized_cls.Config)
     assert has_quantization(converted)
@@ -971,7 +971,7 @@ def test_nvfp4_grouped_linear_forwards_flattened_w13_and_runtime_state(monkeypat
         nvfp4_experts, "_to_nvfp4_rht_rs_then_scaled_grouped_mm", grouped_mm
     )
     module = (
-        _get_nvfp4_grouped_linear_cls(GroupedLinear)
+        get_nvfp4_grouped_linear_cls(GroupedLinear)
         .Config(
             group_size=2,
             in_features=128,
@@ -1022,7 +1022,7 @@ def test_deepseek_nvfp4_recipes_preserve_quantization_and_routing(
     assert config.model.local_compile.regions == ["loss"]
     grouped = list(config.model.traverse(GroupedLinear.Config))
     assert grouped
-    quantized_cls = _get_nvfp4_grouped_linear_cls(GroupedLinear)
+    quantized_cls = get_nvfp4_grouped_linear_cls(GroupedLinear)
     assert all(
         isinstance(projection, quantized_cls.Config)
         == (int(fqn.split(".")[1]) < num_nvfp4_layers)
@@ -1074,3 +1074,101 @@ def test_deepseek_nvfp4_recipes_preserve_quantization_and_routing(
             assert routed.token_dispatcher.non_blocking_capacity_factor == (
                 0.1875 if recipe == "deepseek_v3_16b_nvfp4_ffn_mxfp8_attn" else 0.03125
             )
+
+
+@pytest.mark.skipif(MXFP8Linear is None, reason="MXFP8Linear requires torchao")
+def test_flex_shard_validates_mxfp8_and_rejects_unsupported_quantization(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from torchtitan.config.validation import validate_model_training_config
+    from torchtitan.distributed.storage_sharding import FlexShardConfig
+    from torchtitan.models.common.param_init import skip_param_init
+    from torchtitan_recipes.tests.models.deepseek_v3 import deepseek_v3_debugmodel
+    from torchtitan_recipes.tests.models.llama3 import (
+        llama3_debugmodel_mxfp8,
+        llama3_debugmodel_nvfp4,
+    )
+
+    monkeypatch.setattr(quantization_transform, "has_cuda_capability", lambda *_: True)
+    monkeypatch.setattr(
+        "torchtitan.distributed.storage_sharding.flex_shard.find_spec",
+        lambda *_: object(),
+    )
+
+    def validate(config) -> None:
+        config.parallelism.storage_sharding = FlexShardConfig()
+        config.training.disable_accelerator_graphs = True
+        validate_model_training_config(
+            config.model,
+            parallelism=config.parallelism,
+            training=config.training,
+            debug=config.debug,
+            activation_remat=config.activation_remat,
+            max_num_documents=config.dataloader.max_num_documents,
+        )
+
+    monkeypatch.setattr("torchtitan.quantization.utils.find_spec", lambda _: object())
+    mxfp8_cfg = llama3_debugmodel_mxfp8()
+    # A model can also supply MXFP8Linear.Config without running the transform.
+    capability = (
+        "torchtitan.distributed.storage_sharding.flex_shard.has_cuda_capability"
+    )
+    for major in (9, 11):
+        monkeypatch.setattr(capability, lambda m, n, major=major: (major, 0) >= (m, n))
+        with pytest.raises(ValueError, match="outside SM 10.x"):
+            validate(mxfp8_cfg)
+    monkeypatch.setattr(capability, lambda m, n: (10, 0) >= (m, n))
+    validate(mxfp8_cfg)
+
+    def missing_runtime(name):
+        if name == "cutlass.cute":
+            raise ModuleNotFoundError("No module named 'cutlass'")
+        return None if name == "tvm_ffi" else object()
+
+    monkeypatch.setattr("torchtitan.quantization.utils.find_spec", missing_runtime)
+    with pytest.raises(ImportError, match="nvidia-cutlass-dsl, apache-tvm-ffi"):
+        validate(mxfp8_cfg)
+    monkeypatch.setattr("torchtitan.quantization.utils.find_spec", lambda _: object())
+
+    # Unwrapping replaces FSDP sharded parameter subclasses with plain parameters.
+    with torch.device("meta"):
+        model = mxfp8_cfg.model.build()
+    assert any(type(p) is not torch.nn.Parameter for p in model.parameters())
+    unwrapped = [
+        module.unwrap_fsdp_weight_()
+        for module in model.modules()
+        if isinstance(module, MXFP8Linear)
+    ]
+    assert unwrapped
+    assert all(type(p) is torch.nn.Parameter for p in model.parameters())
+
+    # Tied weights work when lm_head stays unquantized, and raise when lm_head is MXFP8.
+    tied_layers_only = llama3_debugmodel_mxfp8()
+    tied_layers_only.model.lm_head = Linear.Config(
+        in_features=tied_layers_only.model.lm_head.in_features,
+        out_features=tied_layers_only.model.lm_head.out_features,
+        param_init=tied_layers_only.model.lm_head.param_init,
+        sharding_config=tied_layers_only.model.lm_head.sharding_config,
+    )
+    tied_layers_only.model.enable_weight_tying = True
+    tied_layers_only.model.tok_embeddings.param_init = {"weight": skip_param_init}
+    validate(tied_layers_only)
+
+    tied_lm_head = llama3_debugmodel_mxfp8()
+    tied_lm_head.model.enable_weight_tying = True
+    tied_lm_head.model.tok_embeddings.param_init = {"weight": skip_param_init}
+    with pytest.raises(ValueError, match="MXFP8 lm_head with enable_weight_tying=True"):
+        validate(tied_lm_head)
+
+    # MXFP8 grouped linears and NVFP4 weights remain explicitly rejected.
+    moe_cfg = deepseek_v3_debugmodel()
+    moe_cfg.model = transform_model_config_(
+        moe_cfg.model, [MXFP8GroupedLinearTransform()]
+    )
+    with pytest.raises(ValueError, match="MXFP8 grouped linear weights"):
+        validate(moe_cfg)
+
+    if NVFP4Linear is not None:
+        nvfp4_cfg = llama3_debugmodel_nvfp4()
+        with pytest.raises(ValueError, match="NVFP4 weights"):
+            validate(nvfp4_cfg)

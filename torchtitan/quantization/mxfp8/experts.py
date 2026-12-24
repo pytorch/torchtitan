@@ -11,7 +11,7 @@ from dataclasses import dataclass
 _mxfp8_grouped_linear_cache: dict[type, type] = {}
 
 
-def _get_mxfp8_grouped_linear_cls(parent_cls: type) -> type:
+def get_mxfp8_grouped_linear_cls(parent_cls: type) -> type:
     """Get or create an MXFP8-quantized subclass of *parent_cls*.
 
     Works for any ``GroupedLinear`` subclass. The returned class has a proper
@@ -56,3 +56,11 @@ def _get_mxfp8_grouped_linear_cls(parent_cls: type) -> type:
     MXFP8GroupedLinear.__qualname__ = f"MXFP8{parent_cls.__name__}"
     _mxfp8_grouped_linear_cache[parent_cls] = MXFP8GroupedLinear
     return MXFP8GroupedLinear
+
+
+def mxfp8_grouped_linear_configs() -> tuple[type, ...]:
+    """Return ``Config`` classes registered for MXFP8 grouped linear modules."""
+    return tuple(
+        cls.Config  # type: ignore[attr-defined]
+        for cls in _mxfp8_grouped_linear_cache.values()
+    )
