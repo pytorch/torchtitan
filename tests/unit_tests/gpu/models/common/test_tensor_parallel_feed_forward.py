@@ -8,7 +8,6 @@ import copy
 import unittest
 from unittest.mock import patch
 
-import spmd_types as spmd
 import torch
 from spmd_types.checker import typecheck
 from torch.testing._internal.distributed._tensor.common_dtensor import (
@@ -29,7 +28,7 @@ from torchtitan.models.common.decoder_sharding import (
 )
 
 
-@unittest.skipUnless(torch.cuda.device_count() >= 2, "requires two CUDA devices")
+@unittest.skipUnless(torch.accelerator.device_count() >= 2, "requires 2 accelerators")
 class TestTensorParallelFeedForwardNumerics(DTensorTestBase):
     @property
     def world_size(self) -> int:
@@ -37,6 +36,8 @@ class TestTensorParallelFeedForwardNumerics(DTensorTestBase):
 
     @with_comms
     def test_matches_unsharded_with_and_without_sequence_parallel(self):
+        import spmd_types as spmd
+
         device = self.device_type
         dim, hidden_dim, num_tokens = 64, 128, 16
         init = {"weight": torch.nn.init.zeros_}
@@ -125,6 +126,8 @@ class TestTensorParallelFeedForwardNumerics(DTensorTestBase):
 
     @with_comms
     def test_shared_expert_without_sp_reduces_at_parent_boundary(self):
+        import spmd_types as spmd
+
         device = self.device_type
         dim, hidden_dim, num_tokens = 64, 128, 16
         init = {"weight": torch.nn.init.zeros_}
@@ -200,6 +203,8 @@ class TestTensorParallelFeedForwardNumerics(DTensorTestBase):
 
     @with_comms
     def test_shared_expert_with_sp_reduce_scatters_at_w2_boundary(self):
+        import spmd_types as spmd
+
         device = self.device_type
         dim, hidden_dim, num_tokens = 64, 128, 16
         init = {"weight": torch.nn.init.zeros_}

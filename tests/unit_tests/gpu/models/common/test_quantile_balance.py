@@ -7,7 +7,6 @@
 import unittest
 
 import pytest
-import spmd_types as spmd
 import torch
 import torch.nn as nn
 from spmd_types.checker import typecheck
@@ -35,18 +34,16 @@ from torchtitan.models.common.moe.token_dispatcher import LocalTokenDispatcher
 
 
 @pytest.mark.multi_gpu
-@unittest.skipUnless(torch.cuda.device_count() >= 2, "requires two CUDA devices")
+@unittest.skipUnless(torch.accelerator.device_count() >= 2, "requires 2 accelerators")
 class TestQuantileBalancingDistributed(DTensorTestBase):
     @property
     def world_size(self) -> int:
         return 2
 
-    @property
-    def device_type(self) -> str:
-        return "cuda"
-
     @with_comms
     def test_distributed_quantile_balancing(self) -> None:
+        import spmd_types as spmd
+
         device = torch.device(self.device_type, self.rank)
         parallelism_context = ParallelismContext(
             dp_replicate=1,
