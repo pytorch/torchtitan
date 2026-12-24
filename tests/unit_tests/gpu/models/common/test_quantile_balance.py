@@ -42,6 +42,7 @@ class TestQuantileBalancingDistributed(DTensorTestBase):
 
     @with_comms
     def test_distributed_quantile_balancing(self) -> None:
+        # Keep the spmd alias local so torch initializes device backends before spmd_types.
         import spmd_types as spmd
 
         device = torch.device(self.device_type, self.rank)

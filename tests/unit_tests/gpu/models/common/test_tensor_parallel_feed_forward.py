@@ -36,6 +36,7 @@ class TestTensorParallelFeedForwardNumerics(DTensorTestBase):
 
     @with_comms
     def test_matches_unsharded_with_and_without_sequence_parallel(self):
+        # Keep the spmd alias local so torch initializes device backends before spmd_types.
         import spmd_types as spmd
 
         device = self.device_type
