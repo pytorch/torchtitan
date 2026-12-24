@@ -114,7 +114,7 @@ def test_qwen35_vision_projections_are_not_dense_tp_boundaries() -> None:
         assert sharding is not None
         output_layout = sharding.output_shardings
         assert isinstance(output_layout, SpmdType)
-        assert output_layout.local_type[MeshAxisName.CP] == spmd.R
+        assert output_layout.local_type[MeshAxisName.CP] == spmd.I
         assert output_layout.local_type[MeshAxisName.TP] == spmd.I
 
 
@@ -262,6 +262,8 @@ def test_qwen35_always_calls_vision_encoder_twice(
         grid_thw=image_grid,
         grid_thw_videos=video_grid,
         special_tokens={"image_id": 1, "video_id": 2},
+        image_vision_bank_indices_T=None,
+        video_vision_bank_indices_T=None,
     )
     inputs_TD.sum().backward()
 
