@@ -14,13 +14,16 @@ import torch.nn as nn
 
 from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.models.base.sharding import ShardingConfig
+from torchtitan.models.common.attention.sparse_indexer import (
+    InnerIndexer,
+    SparseIndexerLoss,
+)
 from torchtitan.models.common.decoder_sharding import (
     dense_param_placement,
     mla_attention_local_spmd_sharding_config,
     replicated_state_sharding_config,
 )
 from torchtitan.models.common.nn_modules import LayerNorm
-from torchtitan.models.deepseek_v4.compressor import InnerIndexer, SparseIndexerLoss
 from torchtitan.models.kimi_k3.attention import KimiMLAAttention
 
 from torchtitan.models.kimi_k3.dsa import (
@@ -103,7 +106,6 @@ def _dsa_config(
                     reduce_mesh="loss",
                     softmax_scale=(qk_nope_head_dim + qk_rope_head_dim) ** -0.5,
                     num_heads=num_heads,
-                    compress_ratio=1,
                 )
                 if indexer_loss_coeff > 0
                 else None
