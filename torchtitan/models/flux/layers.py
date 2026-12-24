@@ -131,13 +131,11 @@ def apply_rope(xq: Tensor, xk: Tensor, freqs_cis: Tensor) -> tuple[Tensor, Tenso
 class EmbedND(Module):
     @dataclass(kw_only=True, slots=True)
     class Config(Module.Config):
-        dim: int
         theta: int
         axes_dim: tuple
 
     def __init__(self, config: Config):
         super().__init__()
-        self.dim = config.dim
         self.theta = config.theta
         self.axes_dim = config.axes_dim
 
@@ -187,8 +185,6 @@ class MLPEmbedder(Module):
     class Config(Module.Config):
         in_layer: Linear.Config
         out_layer: Linear.Config
-        in_dim: int
-        hidden_dim: int
 
     def __init__(self, config: Config):
         super().__init__()
@@ -225,7 +221,6 @@ class SelfAttention(Module):
         qkv: Linear.Config
         proj: Linear.Config
         norm: QKNorm.Config
-        qkv_bias: bool = False
 
     def __init__(self, config: Config):
         super().__init__()
@@ -278,7 +273,6 @@ class DoubleStreamBlock(Module):
         txt_mlp_in: Linear.Config
         txt_mlp_out: Linear.Config
         mlp_ratio: float = 4.0
-        qkv_bias: bool = False
         inner_attention: VarlenInnerAttention.Config = field(
             default_factory=VarlenInnerAttention.Config
         )
@@ -406,7 +400,6 @@ class SingleStreamBlock(Module):
         modulation: Modulation.Config
         norm: QKNorm.Config
         mlp_ratio: float = 4.0
-        qk_scale: float | None = None
         inner_attention: VarlenInnerAttention.Config = field(
             default_factory=VarlenInnerAttention.Config
         )
@@ -415,8 +408,6 @@ class SingleStreamBlock(Module):
         super().__init__()
         self.hidden_dim = config.hidden_size
         self.num_heads = config.num_heads
-        head_dim = config.hidden_size // config.num_heads
-        self.scale = config.qk_scale or head_dim**-0.5
 
         self.mlp_hidden_dim = int(config.hidden_size * config.mlp_ratio)
         # qkv and mlp_in
@@ -472,8 +463,6 @@ class LastLayer(Module):
         linear: Linear.Config
         adaln_linear: Linear.Config
         hidden_size: int
-        patch_size: int
-        out_channels: int
 
     def __init__(self, config: Config):
         super().__init__()

@@ -60,7 +60,6 @@ def _make_double_block_config(
         hidden_size=hs,
         num_heads=num_heads,
         mlp_ratio=mlp_ratio,
-        qkv_bias=qkv_bias,
         img_mod=Modulation.Config(
             double=True,
             lin=Linear.Config(
@@ -80,7 +79,6 @@ def _make_double_block_config(
             ),
         ),
         img_attn=SelfAttention.Config(
-            qkv_bias=qkv_bias,
             qkv=Linear.Config(
                 in_features=hs,
                 out_features=hs * 3,
@@ -105,7 +103,6 @@ def _make_double_block_config(
             ),
         ),
         txt_attn=SelfAttention.Config(
-            qkv_bias=qkv_bias,
             qkv=Linear.Config(
                 in_features=hs,
                 out_features=hs * 3,
@@ -231,18 +228,12 @@ def _flux_dev(*, seq_len: int) -> FluxModel.Config:
     )
     return FluxModel.Config(
         max_context_length=seq_len,
-        in_channels=in_channels,
-        out_channels=64,
-        vec_in_dim=vec_in_dim,
-        context_in_dim=context_in_dim,
         hidden_size=hidden_size,
         mlp_ratio=mlp_ratio,
         num_heads=num_heads,
         depth=depth,
         depth_single_blocks=depth_single_blocks,
         axes_dim=(16, 56, 56),
-        theta=10_000,
-        qkv_bias=qkv_bias,
         img_in=Linear.Config(
             in_features=in_channels,
             out_features=hidden_size,
@@ -268,10 +259,8 @@ def _flux_dev(*, seq_len: int) -> FluxModel.Config:
         ),
         clip_encoder=FluxEmbedder.Config(version=_CLIP_ENCODER_VERSION),
         t5_encoder=FluxEmbedder.Config(version=_T5_ENCODER_VERSION),
-        pe_config=EmbedND.Config(dim=128, theta=10_000, axes_dim=(16, 56, 56)),
+        pe_config=EmbedND.Config(theta=10_000, axes_dim=(16, 56, 56)),
         time_in_config=MLPEmbedder.Config(
-            in_dim=256,
-            hidden_dim=hidden_size,
             in_layer=Linear.Config(
                 in_features=256,
                 out_features=hidden_size,
@@ -286,8 +275,6 @@ def _flux_dev(*, seq_len: int) -> FluxModel.Config:
             ),
         ),
         vector_in_config=MLPEmbedder.Config(
-            in_dim=vec_in_dim,
-            hidden_dim=hidden_size,
             in_layer=Linear.Config(
                 in_features=vec_in_dim,
                 out_features=hidden_size,
@@ -305,8 +292,6 @@ def _flux_dev(*, seq_len: int) -> FluxModel.Config:
         single_blocks=[deepcopy(single_tmpl) for _ in range(depth_single_blocks)],
         final_layer_config=LastLayer.Config(
             hidden_size=hidden_size,
-            patch_size=1,
-            out_channels=64,
             linear=Linear.Config(
                 in_features=hidden_size,
                 out_features=1 * 1 * 64,
@@ -346,18 +331,12 @@ def _flux_schnell(*, seq_len: int) -> FluxModel.Config:
     )
     return FluxModel.Config(
         max_context_length=seq_len,
-        in_channels=in_channels,
-        out_channels=64,
-        vec_in_dim=vec_in_dim,
-        context_in_dim=context_in_dim,
         hidden_size=hidden_size,
         mlp_ratio=mlp_ratio,
         num_heads=num_heads,
         depth=depth,
         depth_single_blocks=depth_single_blocks,
         axes_dim=(16, 56, 56),
-        theta=10_000,
-        qkv_bias=qkv_bias,
         img_in=Linear.Config(
             in_features=in_channels,
             out_features=hidden_size,
@@ -383,10 +362,8 @@ def _flux_schnell(*, seq_len: int) -> FluxModel.Config:
         ),
         clip_encoder=FluxEmbedder.Config(version=_CLIP_ENCODER_VERSION),
         t5_encoder=FluxEmbedder.Config(version=_T5_ENCODER_VERSION),
-        pe_config=EmbedND.Config(dim=128, theta=10_000, axes_dim=(16, 56, 56)),
+        pe_config=EmbedND.Config(theta=10_000, axes_dim=(16, 56, 56)),
         time_in_config=MLPEmbedder.Config(
-            in_dim=256,
-            hidden_dim=hidden_size,
             in_layer=Linear.Config(
                 in_features=256,
                 out_features=hidden_size,
@@ -401,8 +378,6 @@ def _flux_schnell(*, seq_len: int) -> FluxModel.Config:
             ),
         ),
         vector_in_config=MLPEmbedder.Config(
-            in_dim=vec_in_dim,
-            hidden_dim=hidden_size,
             in_layer=Linear.Config(
                 in_features=vec_in_dim,
                 out_features=hidden_size,
@@ -420,8 +395,6 @@ def _flux_schnell(*, seq_len: int) -> FluxModel.Config:
         single_blocks=[deepcopy(single_tmpl) for _ in range(depth_single_blocks)],
         final_layer_config=LastLayer.Config(
             hidden_size=hidden_size,
-            patch_size=1,
-            out_channels=64,
             linear=Linear.Config(
                 in_features=hidden_size,
                 out_features=1 * 1 * 64,
@@ -461,18 +434,12 @@ def _flux_debug(*, seq_len: int) -> FluxModel.Config:
     )
     return FluxModel.Config(
         max_context_length=seq_len,
-        in_channels=in_channels,
-        out_channels=64,
-        vec_in_dim=vec_in_dim,
-        context_in_dim=context_in_dim,
         hidden_size=hidden_size,
         mlp_ratio=mlp_ratio,
         num_heads=num_heads,
         depth=depth,
         depth_single_blocks=depth_single_blocks,
         axes_dim=(16, 56, 56),
-        theta=10_000,
-        qkv_bias=qkv_bias,
         img_in=Linear.Config(
             in_features=in_channels,
             out_features=hidden_size,
@@ -498,10 +465,8 @@ def _flux_debug(*, seq_len: int) -> FluxModel.Config:
         ),
         clip_encoder=FluxEmbedder.Config(version=_CLIP_ENCODER_VERSION),
         t5_encoder=FluxEmbedder.Config(version=_T5_ENCODER_VERSION),
-        pe_config=EmbedND.Config(dim=128, theta=10_000, axes_dim=(16, 56, 56)),
+        pe_config=EmbedND.Config(theta=10_000, axes_dim=(16, 56, 56)),
         time_in_config=MLPEmbedder.Config(
-            in_dim=256,
-            hidden_dim=hidden_size,
             in_layer=Linear.Config(
                 in_features=256,
                 out_features=hidden_size,
@@ -516,8 +481,6 @@ def _flux_debug(*, seq_len: int) -> FluxModel.Config:
             ),
         ),
         vector_in_config=MLPEmbedder.Config(
-            in_dim=vec_in_dim,
-            hidden_dim=hidden_size,
             in_layer=Linear.Config(
                 in_features=vec_in_dim,
                 out_features=hidden_size,
@@ -535,8 +498,6 @@ def _flux_debug(*, seq_len: int) -> FluxModel.Config:
         single_blocks=[deepcopy(single_tmpl) for _ in range(depth_single_blocks)],
         final_layer_config=LastLayer.Config(
             hidden_size=hidden_size,
-            patch_size=1,
-            out_channels=64,
             linear=Linear.Config(
                 in_features=hidden_size,
                 out_features=1 * 1 * 64,
