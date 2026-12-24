@@ -16,7 +16,7 @@ safetensors
 einops
 pillow
 spmd_types == 0.3.1
-attn-gym[linear]==0.0.21
+attn-gym[linear]==0.0.22
 # TODO: pin a release once torch_remat publishes one with SavedTensorInfo.region
 # (meta-pytorch/remat 6c05e8d), which per-region activation offload needs.
 torch_remat @ git+https://github.com/meta-pytorch/remat.git@6c05e8d8d6895a60dcc02674af0774b28155b5af
