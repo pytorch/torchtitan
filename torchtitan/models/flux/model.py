@@ -224,8 +224,6 @@ class FluxModel(BaseModel):
             raise ValueError(
                 f"Got {config.axes_dim} but expected positional dim {pe_dim}"
             )
-        self.hidden_size = config.hidden_size
-        self.num_heads = config.num_heads
         self.pe_embedder = config.pe_config.build()
         self.img_in = config.img_in.build()
         self.time_in = config.time_in_config.build()

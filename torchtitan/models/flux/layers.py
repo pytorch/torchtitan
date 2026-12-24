@@ -281,7 +281,6 @@ class DoubleStreamBlock(Module):
         super().__init__()
 
         self.num_heads = config.num_heads
-        self.hidden_size = config.hidden_size
         ln_cfg = LayerNorm.Config(
             normalized_shape=config.hidden_size,
             elementwise_affine=False,
@@ -406,7 +405,6 @@ class SingleStreamBlock(Module):
 
     def __init__(self, config: Config):
         super().__init__()
-        self.hidden_dim = config.hidden_size
         self.num_heads = config.num_heads
 
         self.mlp_hidden_dim = int(config.hidden_size * config.mlp_ratio)
