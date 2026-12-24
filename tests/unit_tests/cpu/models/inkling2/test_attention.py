@@ -13,6 +13,7 @@ import torch.nn.functional as F
 from torchtitan.config import DebugConfig
 from torchtitan.distributed.local_compile import LocalCompileConfig
 from torchtitan.distributed.utils import set_determinism
+from torchtitan.models.common.attention import create_varlen_metadata_for_document
 from torchtitan.models.inkling2 import attention
 from torchtitan.models.inkling2.attention import short_convolution
 
@@ -53,7 +54,8 @@ def test_packed_short_convolution_matches_independent_depthwise_convolutions():
     x = torch.randn(sum(lengths), 5, requires_grad=True)
     weight = torch.randn(5, 1, 4, requires_grad=True)
     positions = torch.cat([torch.arange(length) for length in lengths])
-    result = short_convolution(x, weight, positions)
+    cu_seqlens = create_varlen_metadata_for_document(positions).cu_seq_q
+    result = short_convolution(x, weight, cu_seqlens=cu_seqlens)
     expected = torch.cat(
         [
             (F.conv1d(doc.T, weight, groups=5, padding=3)[:, : len(doc)].T + doc)
