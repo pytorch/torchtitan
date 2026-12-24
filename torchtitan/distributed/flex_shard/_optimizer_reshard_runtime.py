@@ -19,7 +19,6 @@ import math
 from collections import deque
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
-from functools import partial
 from types import ModuleType
 from typing import Any, Generic, TypeAlias
 
@@ -35,7 +34,6 @@ from ._optimizer_reshard_schedule import (
     _RedistributionBucketPlan,
     _TensorRegion,
 )
-
 
 __all__: list[str] = []
 
@@ -260,6 +258,22 @@ class _BucketWork(Generic[_ItemT]):
     storage_buffer: Tensor
     compute_fragment_buffer: Tensor
 
+    def unpack(self, index: int, tensor: Tensor) -> None:
+        _unpack_compute_tensor(
+            tensor,
+            buffer=self.compute_fragment_buffer,
+            spans=self.plan.storage_to_compute_schedule.output_spans_by_parameter[
+                index
+            ],
+        )
+
+    def pack(self, index: int, tensor: Tensor) -> None:
+        _pack_compute_tensor(
+            tensor,
+            buffer=self.compute_fragment_buffer[self.plan.compute_to_storage_offset :],
+            spans=self.plan.compute_to_storage_schedule.input_spans_by_parameter[index],
+        )
+
 
 @dataclass(slots=True)
 class _CommunicationContext:
@@ -291,17 +305,6 @@ class _CommunicationContext:
         )
 
 
-def _include_compute_scratch_requirement(
-    requirements: dict[_BufferKey, _BufferRequirements],
-    item: _ItemT,
-    local_tensor_spec: Callable[[_ItemT], tuple[torch.Size, torch.dtype, torch.device]],
-) -> None:
-    shape, dtype, device = local_tensor_spec(item)
-    requirements.setdefault(
-        (device, dtype), _BufferRequirements()
-    ).include_compute_scratch(math.prod(shape))
-
-
 class _BucketedRedistributionRuntime(Generic[_ItemT]):
     """Execute bucket plans with a rolling communication prefetch window.
 
@@ -312,6 +315,8 @@ class _BucketedRedistributionRuntime(Generic[_ItemT]):
     Tensor metadata and cross-stream events stay alive. One slot holds the
     current bucket and the other prefetches the next redistributed bucket.
 
+    Jobs can combine local and received items in one scratch tensor. Planning and
+    execution use the same job shapes, including when staging from the host.
     ``prepare`` writes an optimizer input into runtime-owned scratch, ``compute``
     updates its runtime-owned input in place, and ``finalize`` consumes a
     runtime-owned result before reuse. Callbacks run under the stream selected
@@ -346,9 +351,7 @@ class _BucketedRedistributionRuntime(Generic[_ItemT]):
         self,
         plans: Sequence[_BucketPlan[_ItemT]],
         *,
-        local_tensor_spec: Callable[
-            [_ItemT], tuple[torch.Size, torch.dtype, torch.device]
-        ],
+        bucket_jobs: _BucketJobs[_ItemT],
     ) -> None:
         """Prepare fixed capacities, staging host buffers, and events per plan."""
         context = self._context
@@ -368,17 +371,23 @@ class _BucketedRedistributionRuntime(Generic[_ItemT]):
         local_requirements: dict[_BufferKey, _BufferRequirements] = {}
         staging_requirements: dict[_BufferKey, _BufferRequirements] = {}
         slot_requirements = tuple({} for _ in context.slots) if context else ()
+
+        def include_jobs(
+            plan: _BucketPlan[_ItemT],
+            requirements: dict[_BufferKey, _BufferRequirements],
+        ) -> None:
+            if self._host_stager is not None:
+                requirements = staging_requirements
+            for phase in bucket_jobs(plan, None):
+                for job in phase:
+                    requirements.setdefault(
+                        (self._device, job.dtype), _BufferRequirements()
+                    ).include_compute_scratch(math.prod(job.shape))
+
         redistributed_index = 0
         for plan in plans:
             if isinstance(plan, _LocalBucketPlan):
-                for item in plan.items:
-                    _include_compute_scratch_requirement(
-                        local_requirements
-                        if self._host_stager is None
-                        else staging_requirements,
-                        item,
-                        local_tensor_spec,
-                    )
+                include_jobs(plan, local_requirements)
                 continue
 
             assert context is not None
@@ -410,22 +419,7 @@ class _BucketedRedistributionRuntime(Generic[_ItemT]):
                 storage_requirements.include_storage_scratch(
                     math.prod(storage_partition.tensor_shape)
                 )
-                compute_partition = redistribution_plan.compute_partition(participant)
-                if compute_numel := math.prod(compute_partition.tensor_shape):
-                    compute_requirements = (
-                        wire_requirements
-                        if self._host_stager is None
-                        else staging_requirements.setdefault(
-                            (plan.device, plan.compute_dtype), _BufferRequirements()
-                        )
-                    )
-                    compute_requirements.include_compute_scratch(compute_numel)
-            for item in plan.unredistributed_items:
-                _include_compute_scratch_requirement(
-                    requirements if self._host_stager is None else staging_requirements,
-                    item,
-                    local_tensor_spec,
-                )
+            include_jobs(plan, requirements)
 
         self._local_slot.reserve(local_requirements)
         if self._host_stager is not None:
@@ -460,11 +454,8 @@ class _BucketedRedistributionRuntime(Generic[_ItemT]):
         self,
         plans: Sequence[_BucketPlan[_ItemT]],
         *,
-        local_tensor_spec: Callable[
-            [_ItemT], tuple[torch.Size, torch.dtype, torch.device]
-        ],
+        bucket_jobs: _BucketJobs[_ItemT],
         prepare: Callable[[_ItemT, Tensor], None],
-        compute: Callable[[_ItemT, Tensor], None],
         finalize: Callable[[_ItemT, Tensor], None],
     ) -> None:
         context = self._context
@@ -521,15 +512,9 @@ class _BucketedRedistributionRuntime(Generic[_ItemT]):
                     else:
                         assert not prefetched
                     with handle.stream(caller):
-                        self._compute_without_redistribution(
-                            plan.items,
-                            self._local_slot,
-                            local_tensor_spec=local_tensor_spec,
-                            prepare=prepare,
-                            compute=compute,
-                            finalize=finalize,
-                            host_stager=self._host_stager,
-                        )
+                        ready, pending = bucket_jobs(plan, None)
+                        assert not pending
+                        self._run_jobs(ready, self._local_slot)
                     next_plan_to_prefetch = max(next_plan_to_prefetch, plan_index + 1)
                     continue
 
@@ -569,10 +554,7 @@ class _BucketedRedistributionRuntime(Generic[_ItemT]):
                     work.slot,
                     caller,
                     context,
-                    local_tensor_spec=local_tensor_spec,
-                    prepare=prepare,
-                    compute=compute,
-                    finalize=finalize,
+                    bucket_jobs=bucket_jobs,
                 )
                 if self._device.type != "cpu" and previous_work is not None:
                     self._release(previous_work, caller, finalize=finalize)
@@ -640,34 +622,17 @@ class _BucketedRedistributionRuntime(Generic[_ItemT]):
         caller_stream: torch.Stream,
         context: _CommunicationContext,
         *,
-        local_tensor_spec: Callable[
-            [_ItemT], tuple[torch.Size, torch.dtype, torch.device]
-        ],
-        prepare: Callable[[_ItemT, Tensor], None],
-        compute: Callable[[_ItemT, Tensor], None],
-        finalize: Callable[[_ItemT, Tensor], None],
+        bucket_jobs: _BucketJobs[_ItemT],
     ) -> None:
         handle = context.device_handle
         with handle.stream(caller_stream):
-            _BucketedRedistributionRuntime._compute_without_redistribution(
-                work.plan.unredistributed_items,
-                slot.buffers,
-                local_tensor_spec=local_tensor_spec,
-                prepare=prepare,
-                compute=compute,
-                finalize=finalize,
-                host_stager=self._host_stager,
-            )
+            ready, pending = bucket_jobs(work.plan, work)
+            self._run_jobs(ready, slot.buffers)
             if slot.pending_work is not None:
                 slot.pending_work.wait()
                 slot.pending_work = None
             caller_stream.wait_event(slot.compute_input_ready)
-            _compute_redistributed(
-                work,
-                slot.buffers,
-                compute=compute,
-                host_stager=self._host_stager,
-            )
+            self._run_jobs(pending, slot.buffers)
             slot.compute_done.record(caller_stream)
 
     def _enqueue_compute_to_storage(
@@ -707,38 +672,17 @@ class _BucketedRedistributionRuntime(Generic[_ItemT]):
             _finalize_redistributed(work, work.slot.buffers, finalize=finalize)
         caller_stream.wait_event(work.slot.done)
 
-    @staticmethod
-    def _compute_without_redistribution(
-        items: Sequence[_ItemT],
-        slot: _BufferSlot,
-        *,
-        local_tensor_spec: Callable[
-            [_ItemT], tuple[torch.Size, torch.dtype, torch.device]
-        ],
-        prepare: Callable[[_ItemT, Tensor], None],
-        compute: Callable[[_ItemT, Tensor], None],
-        finalize: Callable[[_ItemT, Tensor], None],
-        host_stager: _HostComputeStager | None,
-    ) -> None:
-        if host_stager is not None:
-            host_stager.run(
-                [
-                    _StagedJob(
-                        *local_tensor_spec(item)[:2],
-                        partial(prepare, item),
-                        partial(compute, item),
-                        partial(finalize, item),
-                    )
-                    for item in items
-                ]
-            )
+    def _run_jobs(self, jobs: Sequence[_TensorJob], slot: _BufferSlot) -> None:
+        if self._host_stager is not None:
+            self._host_stager.run(jobs)
             return
-        for item in items:
-            shape, dtype, device = local_tensor_spec(item)
-            prepared = slot.compute_buffer(shape, dtype=dtype, device=device)
-            prepare(item, prepared)
-            compute(item, prepared)
-            finalize(item, prepared)
+        for job in jobs:
+            prepared = slot.compute_buffer(
+                job.shape, dtype=job.dtype, device=self._device
+            )
+            job.prepare(prepared)
+            job.compute(prepared)
+            job.finalize(prepared)
 
 
 def _prepare_redistributed(
@@ -773,69 +717,6 @@ def _prepare_redistributed(
             _tensor_region_view(prepared, span.region).reshape(-1) for span in spans
         )
         _batched_copy_(packed_views, prepared_views)
-
-
-def _compute_redistributed(
-    work: _BucketWork[_ItemT],
-    slot: _BufferSlot,
-    *,
-    compute: Callable[[_ItemT, Tensor], None],
-    host_stager: _HostComputeStager | None,
-) -> None:
-    plan = work.plan
-    participant = plan.group.local_participant
-    to_compute = plan.storage_to_compute_schedule
-    to_storage = plan.compute_to_storage_schedule
-    returned_fragment_buffer = work.compute_fragment_buffer[
-        plan.compute_to_storage_offset :
-    ]
-    jobs = [] if host_stager is not None else None
-    for index, (item, redistribution_plan) in enumerate(
-        zip(
-            plan.redistributed_items,
-            plan.redistribution_plans,
-            strict=True,
-        )
-    ):
-        partition = redistribution_plan.compute_partition(participant)
-        if not math.prod(partition.tensor_shape):
-            continue
-        received_spans = to_compute.output_spans_by_parameter[index]
-        output_spans = to_storage.input_spans_by_parameter[index]
-        if jobs is not None:
-            jobs.append(
-                _StagedJob(
-                    partition.tensor_shape,
-                    plan.compute_dtype,
-                    partial(
-                        _unpack_compute_tensor,
-                        buffer=work.compute_fragment_buffer,
-                        spans=received_spans,
-                    ),
-                    partial(compute, item),
-                    partial(
-                        _pack_compute_tensor,
-                        buffer=returned_fragment_buffer,
-                        spans=output_spans,
-                    ),
-                )
-            )
-            continue
-        compute_tensor = slot.compute_buffer(
-            partition.tensor_shape,
-            dtype=plan.compute_dtype,
-            device=plan.device,
-        )
-        _unpack_compute_tensor(
-            compute_tensor, buffer=work.compute_fragment_buffer, spans=received_spans
-        )
-        compute(item, compute_tensor)
-        _pack_compute_tensor(
-            compute_tensor, buffer=returned_fragment_buffer, spans=output_spans
-        )
-    if host_stager is not None:
-        assert jobs is not None
-        host_stager.run(jobs)
 
 
 def _unpack_compute_tensor(
@@ -930,12 +811,20 @@ def _tensor_region_view(tensor: Tensor, region: _TensorRegion) -> Tensor:
 
 
 @dataclass
-class _StagedJob:
+class _TensorJob:
     shape: torch.Size | tuple[int, ...]
     dtype: torch.dtype
     prepare: Callable[[Tensor], None]
     compute: Callable[[Tensor], None]
     finalize: Callable[[Tensor], None]
+
+
+# The first list runs while communication is in flight. Only the second
+# may read received spans. Reservation only inspects shapes and dtypes.
+_BucketJobs: TypeAlias = Callable[
+    [_BucketPlan[_ItemT], _BucketWork[_ItemT] | None],
+    tuple[list[_TensorJob], list[_TensorJob]],
+]
 
 
 @dataclass
@@ -982,7 +871,7 @@ class _HostComputeStager:
             )
 
     @torch.no_grad()
-    def run(self, jobs: Sequence[_StagedJob]) -> None:
+    def run(self, jobs: Sequence[_TensorJob]) -> None:
         if not jobs:
             return
         compute = self.handle.current_stream(self._device)

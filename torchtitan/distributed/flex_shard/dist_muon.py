@@ -22,10 +22,15 @@ from torch.distributed.tensor._utils import _compute_local_shape_and_global_offs
 from torch.distributed.tensor.placement_types import _StridedShard
 from torch.optim import Optimizer
 
-from ._optimizer_reshard_runtime import _BucketedRedistributionRuntime
+from ._optimizer_reshard_runtime import (
+    _BucketedRedistributionRuntime,
+    _BucketWork,
+    _TensorJob,
+)
 
 from ._optimizer_reshard_schedule import (
     _bind_bucket_configs,
+    _BucketPlan,
     _BucketPlanningContext,
     _build_bucket_plans,
     _build_region_redistribution_plan,
@@ -178,7 +183,7 @@ def _initialize_dist_muon(
     )
     optimizer._redistribution_runtime.reserve_buffers(
         optimizer._bucket_plans,
-        local_tensor_spec=optimizer._local_tensor_spec,
+        bucket_jobs=optimizer._bucket_jobs,
     )
     optimizer.register_load_state_dict_post_hook(_after_load_state_dict, prepend=True)
 
@@ -200,7 +205,9 @@ class DistMuon(Optimizer):
     DistMuon does not create communicators or choose their initialization
     options.
 
-    Matrix-batch compute views use batched BF16 kernels. They implement the
+    Same-shaped views in one bucket on one rank can share a Newton-Schulz
+    call. For example, two [2, 4, 8] views can run as one [4, 4, 8] batch.
+    Each matrix keeps its own norm. Batched BF16 kernels implement the
     same mathematical update as ``torch.optim.Muon`` running one matrix at a
     time, but bitwise equality across the two kernel schedules is not part of
     the contract.
@@ -216,7 +223,7 @@ class DistMuon(Optimizer):
 
     ``ns_device`` selects where Newton-Schulz runs. ``None`` keeps the storage
     device, where each parameter's local shard lives (the host under FSDP2 CPU
-    offload). ``"accelerator"`` copies each compute view to the current
+    offload). ``"accelerator"`` copies each packed input to the current
     accelerator, of any type, runs Newton-Schulz there and copies the result
     back.
     Momentum, parameters, gradients and redistribution buffers stay where they
@@ -234,6 +241,7 @@ class DistMuon(Optimizer):
 
     _specs: tuple[_BucketSpec, ...]
     _matrix_views_by_fqn: dict[str, tuple[_MatrixBatchView, ...]]
+    _compute_batches: dict[str, list[_ComputeBatch]]
     _direction_row_scale_by_fqn: dict[str, Tensor]
     _redistribution_runtime: _BucketedRedistributionRuntime[_ParameterComputeLayout]
     _param_groups_frozen: bool
@@ -325,9 +333,8 @@ class DistMuon(Optimizer):
         self._preflight_step()
         self._redistribution_runtime.run(
             self._bucket_plans,
-            local_tensor_spec=self._local_tensor_spec,
+            bucket_jobs=self._bucket_jobs,
             prepare=self._prepare_local,
-            compute=self._compute_update,
             finalize=self._apply_update,
         )
         self._redistribution_runtime.release_buffers()
@@ -468,26 +475,38 @@ class DistMuon(Optimizer):
 
         matrix_views_by_fqn = {}
         direction_row_scale_by_fqn = {}
+        self._compute_batches = {}
         for bucket in result.plans:
-            if isinstance(bucket, _LocalBucketPlan):
-                for item in bucket.items:
-                    matrix_views_by_fqn[item.fqn] = build_views(item, None)
-            else:
-                for item in bucket.unredistributed_items:
-                    matrix_views_by_fqn[item.fqn] = build_views(item, None)
-                for item, plan in zip(
-                    bucket.redistributed_items,
-                    bucket.redistribution_plans,
-                    strict=True,
-                ):
-                    matrix_views_by_fqn[item.fqn] = build_views(
-                        item, plan.compute_partition(bucket.group.local_participant)
-                    )
+            local = (
+                bucket.items
+                if isinstance(bucket, _LocalBucketPlan)
+                else bucket.unredistributed_items
+            )
+            inputs = []
+            for item in local:
+                matrix_views_by_fqn[item.fqn] = build_views(item, None)
+                tensor = item.param.to_local()
+                inputs.append(_BatchInput(item, None, tensor.shape, tensor.dtype))
+            if not isinstance(bucket, _LocalBucketPlan):
+                routes = zip(
+                    bucket.redistributed_items, bucket.redistribution_plans, strict=True
+                )
+                for index, (item, plan) in enumerate(routes):
+                    partition = plan.compute_partition(bucket.group.local_participant)
+                    matrix_views_by_fqn[item.fqn] = build_views(item, partition)
+                    shape = torch.Size(partition.tensor_shape)
+                    if shape.numel():
+                        inputs.append(
+                            _BatchInput(item, index, shape, bucket.compute_dtype)
+                        )
                     row_scale = _direction_row_scale(
                         item, adjust_lr_fn=self._group(item)["adjust_lr_fn"]
                     )
                     if row_scale is not None:
                         direction_row_scale_by_fqn[item.fqn] = row_scale
+            self._compute_batches[_bucket_key(bucket)] = _plan_compute_batches(
+                inputs, matrix_views_by_fqn
+            )
         self._bucket_plans = result.plans
         self._parameter_compute_layouts = result.ordered_items
         self._matrix_views_by_fqn = matrix_views_by_fqn
@@ -662,35 +681,38 @@ class DistMuon(Optimizer):
         )
         torch.autograd.graph.increment_version(momentum_state)
 
-    def _compute_update(
-        self, compute_layout: _ParameterComputeLayout, compute: Tensor
-    ) -> None:
-        if compute.numel() == 0:
-            return
-        group = self._group(compute_layout)
-        # Stage onto the Newton-Schulz device only when the compute view lives
-        # elsewhere, e.g. on the host under CPU offload.
-        staged = (
-            compute
-            if self._ns_device is None or compute.device == self._ns_device
-            else compute.to(self._ns_device, non_blocking=False)
-        )
-        _compute_muon_direction(
-            staged,
-            matrix_views=self._matrix_views_by_fqn[compute_layout.fqn],
-            lr_reference_shape=(
-                None
-                if not compute_layout.storage_is_compute_ready
-                else compute_layout.lr_reference_shape
-            ),
-            adjust_lr_fn=group["adjust_lr_fn"],
-            ns_coefficients=group["ns_coefficients"],
-            ns_steps=group["ns_steps"],
-            eps=group["eps"],
-            normalizer=self._normalizer,
-        )
-        if staged is not compute:
-            compute.copy_(staged, non_blocking=False)
+    def _compute_batch(self, batch: _ComputeBatch, packed: Tensor) -> None:
+        # A DistMuon instance has a single group, device and NS schedule.
+        group = self.param_groups[0]
+        for call, direct in zip(batch.calls, batch.direct, strict=True):
+            parts = [direct] if direct is not None else call
+            matrices = [part.matrices(packed) for part in parts]
+            inputs = matrices[0]
+            if len(parts) > 1:
+                matrices = [m.view(-1, *m.shape[-2:]) for m in matrices]
+                inputs = torch.cat(matrices)
+            result = _zeropower_via_newtonschulz(
+                inputs,
+                ns_coefficients=group["ns_coefficients"],
+                ns_steps=group["ns_steps"],
+                eps=group["eps"],
+                normalizer=self._normalizer,
+            )
+            offset = 0
+            for part, target in zip(parts, matrices, strict=True):
+                target.copy_(
+                    result
+                    if len(parts) == 1
+                    else result.narrow(0, offset, target.size(0))
+                )
+                offset += target.size(0)
+                if part.reference is not None:
+                    adjust = group["adjust_lr_fn"]
+                    ref = _adjust_muon_learning_rate(1.0, adjust, part.reference)
+                    ratio = _adjust_muon_learning_rate(1.0, adjust, target.shape[-2:])
+                    if ratio != ref:
+                        target.mul_(ratio / ref)
+            del result, inputs
 
     def _apply_update(
         self, compute_layout: _ParameterComputeLayout, direction: Tensor
@@ -713,13 +735,26 @@ class DistMuon(Optimizer):
         )
         torch.autograd.graph.increment_version(compute_layout.param)
 
-    @staticmethod
-    def _local_tensor_spec(
-        compute_layout: _ParameterComputeLayout,
-    ) -> tuple[torch.Size, torch.dtype, torch.device]:
-        assert compute_layout.storage_is_compute_ready
-        tensor = compute_layout.param.to_local().detach()
-        return tensor.shape, tensor.dtype, tensor.device
+    def _bucket_jobs(
+        self,
+        plan: _BucketPlan[_ParameterComputeLayout],
+        work: _BucketWork[_ParameterComputeLayout] | None,
+    ) -> tuple[list[_TensorJob], list[_TensorJob]]:
+        ready, pending = [], []
+        unpack = work.unpack if work is not None else None
+        pack = work.pack if work is not None else None
+        for batch in self._compute_batches[_bucket_key(plan)]:
+            jobs = pending if batch.needs_exchange else ready
+            jobs.append(
+                _TensorJob(
+                    (batch.nbytes,),
+                    torch.uint8,
+                    partial(batch.transfer, self._prepare_local, unpack),
+                    partial(self._compute_batch, batch),
+                    partial(batch.transfer, self._apply_update, pack),
+                )
+            )
+        return ready, pending
 
 
 @dataclass(frozen=True, slots=True)
@@ -784,6 +819,149 @@ def _matrix_batch_views_from_shape(
         sum(view.shape[0] * view.shape[1] for view in views) == num_rows
     ), "compute row boundaries must preserve complete matrices"
     return tuple(sorted(views, key=lambda view: view.offset))
+
+
+# Limit the packed input, not the size or number of matrices in a parameter.
+# A single larger input is processed intact.
+_MAX_BATCH_BYTES = 1 << 30
+
+
+@dataclass(slots=True)
+class _BatchInput:
+    item: _ParameterComputeLayout
+    index: int | None
+    shape: torch.Size
+    dtype: torch.dtype
+    start: int = 0
+    end: int = 0
+
+    def tensor(self, packed: Tensor) -> Tensor:
+        return packed[self.start : self.end].view(self.dtype).view(self.shape)
+
+
+@dataclass(frozen=True, slots=True)
+class _MatrixPart:
+    source: _BatchInput
+    view: _MatrixBatchView
+    reference: tuple[int, ...] | None
+
+    def matrices(self, packed: Tensor) -> Tensor:
+        return self.view.view_as_matrix_batch(self.source.tensor(packed))
+
+
+def _direct_batch(parts: list[_MatrixPart]) -> _MatrixPart | None:
+    """Reuse packed storage if the matrix views form a single strided batch."""
+    if len(parts) == 1:
+        return parts[0]
+    first = parts[0]
+    dtype = first.source.dtype
+    rows, cols = first.view.shape[-2:]
+    stride = first.view.strides[-3] if len(first.view.shape) > 2 else rows * cols
+    start = first.source.start // dtype.itemsize + first.view.offset
+    count = 0
+    for part in parts:
+        view = part.view
+        n = math.prod(view.shape[:-2])
+        if (
+            part.reference != first.reference
+            or part.source.dtype != dtype
+            or part.source.start // dtype.itemsize + view.offset
+            != start + count * stride
+            or view.strides[-2:] != (cols, 1)
+            or (n > 1 and view.strides[-3] != stride)
+        ):
+            return None
+        count += n
+    # Address the combined view relative to the first byte of the packed input.
+    end = parts[-1].source.end
+    shape = torch.Size((end // dtype.itemsize,))
+    source = _BatchInput(first.source.item, None, shape, dtype, end=end)
+    return _MatrixPart(
+        source,
+        _MatrixBatchView(torch.Size((count, rows, cols)), (stride, cols, 1), start),
+        first.reference,
+    )
+
+
+class _ComputeBatch:
+    def __init__(
+        self,
+        inputs: list[_BatchInput],
+        needs_exchange: bool,
+        views: Mapping[str, tuple[_MatrixBatchView, ...]],
+    ) -> None:
+        self.inputs = inputs
+        self.nbytes = inputs[-1].end
+        self.needs_exchange = needs_exchange
+        by_shape: dict[torch.Size, list[_MatrixPart]] = {}
+        for src in inputs:
+            reference = src.item.lr_reference_shape if src.index is None else None
+            for view in views[src.item.fqn]:
+                if view.shape.numel():
+                    by_shape.setdefault(view.shape[-2:], []).append(
+                        _MatrixPart(src, view, reference)
+                    )
+        self.calls = list(by_shape.values())
+        self.direct = [_direct_batch(parts) for parts in self.calls]
+
+    def transfer(
+        self,
+        local: Callable[[_ParameterComputeLayout, Tensor], None],
+        remote: Callable[[int, Tensor], None] | None,
+        packed: Tensor,
+    ) -> None:
+        for source in self.inputs:
+            tensor = source.tensor(packed)
+            if source.index is None:
+                local(source.item, tensor)
+            else:
+                assert remote is not None
+                remote(source.index, tensor)
+
+
+def _bucket_key(plan: _BucketPlan[_ParameterComputeLayout]) -> str:
+    if isinstance(plan, _LocalBucketPlan):
+        return plan.items[0].fqn
+    return plan.redistributed_items[0].fqn
+
+
+def _plan_compute_batches(
+    inputs: list[_BatchInput],
+    views: Mapping[str, tuple[_MatrixBatchView, ...]],
+) -> list[_ComputeBatch]:
+    """Group original views after bucket ownership and communication are fixed."""
+    shapes = {
+        src.item.fqn: tuple(v.shape[-2:] for v in views[src.item.fqn]) for src in inputs
+    }
+    # Local inputs sharing any shape (even transitively) with a received
+    # input must wait for it. Independent work can overlap communication.
+    pending = {src.item.fqn for src in inputs if src.index is not None}
+    while pending:
+        remote_shapes = {shape for name in pending for shape in shapes[name]}
+        linked = {
+            name for name, dims in shapes.items() if not remote_shapes.isdisjoint(dims)
+        }
+        if linked <= pending:
+            break
+        pending.update(linked)
+
+    batches = []
+    for needs_exchange in (False, True):
+        phase = [src for src in inputs if (src.item.fqn in pending) == needs_exchange]
+        phase.sort(key=lambda src: shapes[src.item.fqn])
+        group: list[_BatchInput] = []
+        for src in phase:
+            nbytes = src.shape.numel() * src.dtype.itemsize
+            start = (group[-1].end + 15) // 16 * 16 if group else 0
+            if group and start + nbytes > _MAX_BATCH_BYTES:
+                batches.append(_ComputeBatch(group, needs_exchange, views))
+                group, start = [], 0
+            src.start = start
+            src.end = start + nbytes
+            group.append(src)
+        if group:
+            batches.append(_ComputeBatch(group, needs_exchange, views))
+    return batches
 
 
 def _matrix_batch_views_for_regions(
@@ -1825,43 +2003,6 @@ def _prepare_muon_input(
     return out
 
 
-def _compute_muon_direction(
-    prepared: Tensor,
-    *,
-    matrix_views: Sequence[_MatrixBatchView],
-    lr_reference_shape: torch.Size | tuple[int, ...] | None,
-    adjust_lr_fn: str | None,
-    ns_coefficients: _NSCoefficientSchedule,
-    ns_steps: int,
-    eps: float,
-    normalizer: Callable[[Tensor, Tensor, float], None] | None = None,
-) -> Tensor:
-    """Compute independent matrix directions with relative shape scaling."""
-    reference_ratio = (
-        None
-        if lr_reference_shape is None
-        else _adjust_muon_learning_rate(1.0, adjust_lr_fn, lr_reference_shape)
-    )
-    for view in matrix_views:
-        matrices = view.view_as_matrix_batch(prepared)
-        matrices.copy_(
-            _zeropower_via_newtonschulz(
-                matrices,
-                ns_coefficients=ns_coefficients,
-                ns_steps=ns_steps,
-                eps=eps,
-                normalizer=normalizer,
-            )
-        )
-        if reference_ratio is None:
-            continue
-        ratio = _adjust_muon_learning_rate(1.0, adjust_lr_fn, matrices.shape[-2:])
-        # Preserve the original update arithmetic when the shape factors match.
-        if ratio != reference_ratio:
-            matrices.mul_(ratio / reference_ratio)
-    return prepared
-
-
 def _block_row_spans(
     block_shard: BlockShard, row_start: int, row_end: int
 ) -> Iterable[tuple[int, int]]:
@@ -2059,7 +2200,7 @@ def _after_load_state_dict(optimizer: Optimizer) -> None:
     muon._validate_plan_across_ranks()
     muon._redistribution_runtime.reserve_buffers(
         muon._bucket_plans,
-        local_tensor_spec=muon._local_tensor_spec,
+        bucket_jobs=muon._bucket_jobs,
     )
     # init_optim_state may have validated placeholder state before the load.
     muon._first_step_validated = False

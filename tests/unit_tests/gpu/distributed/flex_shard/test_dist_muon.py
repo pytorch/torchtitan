@@ -469,13 +469,15 @@ class TestDistMuonNativeMatrixBatch(DTensorTestBase):
                 reference.grad = reference_grad.clone()
 
             with mock.patch.object(
-                optimizer, "_compute_update", wraps=optimizer._compute_update
+                dist_muon_module,
+                "_zeropower_via_newtonschulz",
+                wraps=dist_muon_module._zeropower_via_newtonschulz,
             ) as compute_update:
                 optimizer.step()
             if compute_sharding == Shard(0):
                 self.assertEqual(compute_update.call_count, int(self.rank < 2))
                 if self.rank < 2:
-                    self.assertEqual(compute_update.call_args.args[1].shape, (1, 7, 5))
+                    self.assertEqual(compute_update.call_args.args[0].shape, (1, 7, 5))
             reference_optimizer.step()
 
             expected = torch.stack(
@@ -606,14 +608,16 @@ class TestDistMuonInitialExpertStorageContract(DTensorTestBase):
         )
         captured_compute = None
 
-        def capture_compute(_compute_layout, compute):
+        def capture_compute(batch, packed):
             nonlocal captured_compute
+            (source,) = batch.inputs
+            compute = source.tensor(packed)
             captured_compute = compute.clone()
             compute.mul_(0.5).add_(0.25)
 
         with mock.patch.object(
             optimizer,
-            "_compute_update",
+            "_compute_batch",
             side_effect=capture_compute,
         ):
             optimizer.step()
@@ -689,6 +693,7 @@ class TestDistMuonCpuOffload(DTensorTestBase):
         return "cuda"
 
     @with_comms(backend="cpu:gloo,cuda:nccl")
+    @mock.patch.object(dist_muon_module, "_MAX_BATCH_BYTES", 512)
     def test_accelerator_ns_device_matches_gpu_resident_run(self):
         mesh = init_device_mesh(
             self.device_type, (self.world_size,), mesh_dim_names=("dp_shard",)
@@ -698,7 +703,7 @@ class TestDistMuonCpuOffload(DTensorTestBase):
                 shardings_by_mesh_axis={
                     "dp_shard": (
                         BlockShard(dim=0, block_sizes=(4,))
-                        if index in (5, 6)
+                        if index in (0, 2, 3, 4, 5, 6)
                         else Owned()
                     )
                 },
@@ -720,9 +725,8 @@ class TestDistMuonCpuOffload(DTensorTestBase):
             optimizer = DistMuon(
                 [{"params": list(params), "param_names": list(names)}],
                 compute_sharding_by_fqn=compute_sharding_by_fqn,
-                # Five owned matrices and one compute-ready matrix exercise
-                # staging-slot reuse in a mixed bucket, followed by a local-only
-                # bucket and another redistribution.
+                # Five local 256-byte shards form three jobs at the test cap,
+                # exercising staging-slot reuse while layer 1 is redistributed.
                 bucket_configs=[
                     BucketConfig(
                         patterns=tuple(f"layers.{index}.weight" for index in range(6))
@@ -737,16 +741,19 @@ class TestDistMuonCpuOffload(DTensorTestBase):
                 ns_device=ns_device,
             )
             ns_devices: list[torch.device] = []
+            local_shapes = []
             step_stream = torch.cuda.Stream()
-            original = dist_muon_module._compute_muon_direction
+            original = dist_muon_module._zeropower_via_newtonschulz
 
             def record_device(prepared, **kwargs):
                 ns_devices.append(prepared.device)
+                if prepared.shape[-2:] in ((4, 8), (4, 16)):
+                    local_shapes.append(tuple(prepared.shape))
                 self.assertEqual(torch.cuda.current_stream(), step_stream)
                 return original(prepared, **kwargs)
 
             with mock.patch.object(
-                dist_muon_module, "_compute_muon_direction", record_device
+                dist_muon_module, "_zeropower_via_newtonschulz", record_device
             ):
                 for step in range(3):
                     if step == 1:
@@ -758,6 +765,10 @@ class TestDistMuonCpuOffload(DTensorTestBase):
                         optimizer.step()
                     caller.wait_stream(step_stream)
                     optimizer.zero_grad()
+            # Layers 3 and 5 share a batch. Layer 6 stays in its own bucket.
+            self.assertEqual(
+                local_shapes, [(4, 4, 8), (2, 4, 16), (1, 4, 16), (1, 4, 16)] * 3
+            )
             return params, optimizer, ns_devices
 
         gpu_params, gpu_optimizer, gpu_ns_devices = run(offload=False, ns_device=None)
@@ -900,20 +911,22 @@ class TestDistMuonTensorParallelCudaGraph(DTensorTestBase):
             matrices = tensor.reshape(-1, *matrix_shape)
             return matrices.cumsum(dim=-2).cumsum(dim=-1).reshape_as(tensor)
 
-        def make_direction(compute_layout, compute):
-            matrix_shape = (
-                (matrix_rows, compute_layout.param.shape[-1])
-                if type(compute_layout.compute_sharding) is BlockShard
-                else tuple(compute_layout.param.shape[-2:])
-            )
-            # Match the NS conversion even when the local scratch is FP32.
-            prepared = compute.to(torch.bfloat16)
-            captured_compute_by_fqn[compute_layout.fqn] = prepared.detach().clone()
-            compute.copy_(matrix_dependent_direction(prepared, matrix_shape))
+        def make_direction(batch, packed):
+            for source in batch.inputs:
+                layout = source.item
+                matrix_shape = (
+                    (matrix_rows, layout.param.shape[-1])
+                    if type(layout.compute_sharding) is BlockShard
+                    else tuple(layout.param.shape[-2:])
+                )
+                compute = source.tensor(packed)
+                prepared = compute.to(torch.bfloat16)
+                captured_compute_by_fqn[layout.fqn] = prepared.detach().clone()
+                compute.copy_(matrix_dependent_direction(prepared, matrix_shape))
 
         with mock.patch.object(
             optimizer,
-            "_compute_update",
+            "_compute_batch",
             side_effect=make_direction,
         ):
             optimizer.step()
