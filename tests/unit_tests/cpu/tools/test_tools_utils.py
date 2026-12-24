@@ -4,7 +4,7 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-from unittest.mock import Mock
+from unittest.mock import call, Mock
 
 import pytest
 import torch
@@ -96,6 +96,37 @@ def test_get_cuda_flash_attention_impl_without_cuda(monkeypatch):
     assert get_cuda_flash_attention_impl() is None
 
 
+@pytest.mark.parametrize("capability", [(9, 0), (9, 1)])
+def test_get_cuda_flash_attention_impl_hopper_fa4_fallback(monkeypatch, capability):
+    monkeypatch.setattr(
+        "torchtitan.tools.utils.has_cuda_capability",
+        lambda major, minor: capability >= (major, minor),
+    )
+    monkeypatch.setattr(torch.version, "hip", None)
+    find_spec = Mock(
+        side_effect=lambda name: object() if name == "flash_attn.cute" else None
+    )
+    monkeypatch.setattr("importlib.util.find_spec", find_spec)
+
+    assert get_cuda_flash_attention_impl() == "FA4"
+    find_spec.assert_has_calls(
+        [call("flash_attn_interface"), call("flash_attn.cute")]
+    )
+
+
+def test_get_cuda_flash_attention_impl_hopper_prefers_fa3(monkeypatch):
+    monkeypatch.setattr(
+        "torchtitan.tools.utils.has_cuda_capability",
+        lambda major, minor: (9, 0) >= (major, minor),
+    )
+    monkeypatch.setattr(torch.version, "hip", None)
+    find_spec = Mock(return_value=object())
+    monkeypatch.setattr("importlib.util.find_spec", find_spec)
+
+    assert get_cuda_flash_attention_impl() == "FA3"
+    find_spec.assert_called_once_with("flash_attn_interface")
+
+
 def test_get_cuda_flash_attention_impl_on_rocm(monkeypatch):
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(torch.version, "hip", "7.0")
@@ -104,12 +135,20 @@ def test_get_cuda_flash_attention_impl_on_rocm(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    ("capability", "impl", "module"),
-    [((9, 0), "FA3", "flash_attn_interface"), ((10, 0), "FA4", "flash_attn.cute")],
+    ("capability", "impl", "modules", "install_phrase"),
+    [
+        (
+            (9, 0),
+            "FA3",
+            ["flash_attn_interface", "flash_attn.cute"],
+            "Install a compatible FA3 or FA4 wheel",
+        ),
+        ((10, 0), "FA4", ["flash_attn.cute"], "Install a compatible FA4 wheel"),
+    ],
 )
 @pytest.mark.parametrize("missing_parent", [False, True])
 def test_missing_flash_attention_raises(
-    monkeypatch, capability, impl, module, missing_parent
+    monkeypatch, capability, impl, modules, install_phrase, missing_parent
 ):
     monkeypatch.setattr(
         "torchtitan.tools.utils.has_cuda_capability",
@@ -124,9 +163,10 @@ def test_missing_flash_attention_raises(
 
     with pytest.raises(ValueError, match=f"{impl} is required") as exc:
         get_cuda_flash_attention_impl()
-    find_spec.assert_called_once_with(module)
-    assert module in str(exc.value)
-    assert f"Install a compatible {impl} wheel" in str(exc.value)
+    find_spec.assert_has_calls([call(module) for module in modules])
+    for module in modules:
+        assert module in str(exc.value)
+    assert install_phrase in str(exc.value)
 
 
 @pytest.mark.parametrize(
