@@ -80,7 +80,6 @@ def _make_double_block_config(
             ),
         ),
         img_attn=SelfAttention.Config(
-            num_heads=num_heads,
             qkv_bias=qkv_bias,
             qkv=Linear.Config(
                 in_features=hs,
@@ -103,13 +102,9 @@ def _make_double_block_config(
                     normalized_shape=head_dim,
                     param_init=_NORM_INIT,
                 ),
-            ),
-            inner_attention=VarlenInnerAttention.Config(
-                sharding_config=flux_inner_attention_sharding_config(),
             ),
         ),
         txt_attn=SelfAttention.Config(
-            num_heads=num_heads,
             qkv_bias=qkv_bias,
             qkv=Linear.Config(
                 in_features=hs,
@@ -132,9 +127,6 @@ def _make_double_block_config(
                     normalized_shape=head_dim,
                     param_init=_NORM_INIT,
                 ),
-            ),
-            inner_attention=VarlenInnerAttention.Config(
-                sharding_config=flux_inner_attention_sharding_config(),
             ),
         ),
         img_mlp_in=Linear.Config(

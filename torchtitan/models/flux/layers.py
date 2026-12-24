@@ -218,38 +218,20 @@ class QKNorm(Module):
 
 
 class SelfAttention(Module):
+    """One stream's qkv, norm and proj; DoubleStreamBlock runs the joint attention."""
+
     @dataclass(kw_only=True, slots=True)
     class Config(Module.Config):
         qkv: Linear.Config
         proj: Linear.Config
         norm: QKNorm.Config
-        num_heads: int = 8
         qkv_bias: bool = False
-        inner_attention: VarlenInnerAttention.Config = field(
-            default_factory=VarlenInnerAttention.Config
-        )
 
     def __init__(self, config: Config):
         super().__init__()
-        self.num_heads = config.num_heads
         self.qkv = config.qkv.build()
         self.norm = config.norm.build()
         self.proj = config.proj.build()
-        self.inner_attention = config.inner_attention.build()
-
-    def forward(
-        self, x: Tensor, pe: Tensor, *, attention_metadata: VarlenAttentionMetadata
-    ) -> Tensor:
-        qkv = self.qkv(x)
-        q, k, v = rearrange(qkv, "B L (K H D) -> K B L H D", K=3, H=self.num_heads)
-        q, k = self.norm(q, k, v)
-        q, k = apply_rope(q, k, pe)
-        x = _varlen_attention(
-            self.inner_attention, q, k, v, attention_metadata=attention_metadata
-        )
-        x = rearrange(x, "B L H D -> B L (H D)")
-        x = self.proj(x)
-        return x
 
 
 @dataclass
