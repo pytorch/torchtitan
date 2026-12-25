@@ -46,6 +46,8 @@ MODULE=torchtitan_recipes.models.deepseek_v3 CONFIG=deepseek_v3_671b ./run_train
 
 `DeepSeekV3StateDictAdapter` converts between Hugging Face safetensors and DCP offline, on CPU plain tensors. Both directions are supported.
 
+For FP8 checkpoints, keep `model.safetensors.index.json` alongside the shards. The converter uses the index to pair each weight with its `weight_scale_inv` tensor and applies the block scales before writing DCP.
+
 HF to DCP:
 ```bash
 python scripts/checkpoint_conversion/convert_from_hf.py <hf_checkpoints_dir> <dcp_output_dir> --model_name deepseek_v3 --model_flavor 671B
