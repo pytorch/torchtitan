@@ -50,6 +50,7 @@ from torchtitan.models.common.moe import (
     MicrobatchWiseLoadBalanceLoss,
     MoE,
 )
+from torchtitan.models.common.moe.moe import _microbatch_load_balance_local_stats
 from torchtitan.models.gpt_oss import build_model_config as gpt_oss_build_model_config
 from torchtitan.models.qwen3 import build_model_config as qwen3_build_model_config
 
@@ -89,6 +90,28 @@ def _reference_loss(
     return (f_E * p_E).sum() * T * coeff
 
 
+def _unbiased_reference_loss(
+    scores_TE: torch.Tensor,
+    top_k: int,
+    *,
+    coeff: float = 1.0,
+    padding_mask_T: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """NVIDIA MLPerf sequence loss: counts from plain top-k of normalized scores.
+
+    Scores are normalized by ``sum + 1e-20``; the counted experts ignore the
+    router's dispatch map.
+    """
+    probs_TE = scores_TE / (scores_TE.sum(dim=-1, keepdim=True) + 1e-20)
+    ids_TK = probs_TE.topk(top_k, dim=-1, sorted=False).indices
+    selected_TE = _routing_map(ids_TK, scores_TE.size(-1))
+    if padding_mask_T is not None:
+        selected_TE = selected_TE & ~padding_mask_T.unsqueeze(-1)
+        probs_TE = probs_TE * ~padding_mask_T.unsqueeze(-1)
+    f_E = F.normalize(selected_TE.sum(dim=0).to(scores_TE.dtype), p=1, dim=0)
+    return (f_E * scores_TE.size(-1) * probs_TE.sum(dim=0)).sum() * coeff
+
+
 def _routing_map(ids_TK: torch.Tensor, num_experts: int) -> torch.Tensor:
     """One-hot routing map for ``(T, K)`` expert ids."""
     return torch.zeros(ids_TK.shape[0], num_experts, dtype=torch.bool).scatter_(
@@ -104,7 +127,7 @@ def _make_inputs(T: int, E: int, K: int):
 
 
 def _make_loss(
-    coeff: float, per_step_denominator: int
+    coeff: float, per_step_denominator: int, count_unbiased_top_k: bool = False
 ) -> MicrobatchWiseLoadBalanceLoss:
     """Loss with the given coeff and an explicit step denominator.
 
@@ -112,7 +135,9 @@ def _make_loss(
     it is the step's int64 ``global_loss_token_counts``.
     """
     loss = MicrobatchWiseLoadBalanceLoss(
-        MicrobatchWiseLoadBalanceLoss.Config(coeff=coeff)
+        MicrobatchWiseLoadBalanceLoss.Config(
+            coeff=coeff, count_unbiased_top_k=count_unbiased_top_k
+        )
     )
     loss.test_denominator = torch.tensor(
         float(per_step_denominator), dtype=torch.float64
@@ -241,6 +266,72 @@ class TestMicrobatchWiseLoadBalanceLoss(_AuxLossTestCase):
             (scores_TE.grad - ref_scores_TE.grad).abs().max().item(),
             1e-10,
         )
+
+    def test_unbiased_top_k_edge_cases(self):
+        """A 1-ULP lead counts the larger raw score (the reference's normalized
+        ranking can round it to a tie), and a row whose scores sum below
+        F.normalize's 1e-12 clamp is normalized by the reference's sum + 1e-20."""
+        lead = torch.tensor(0.7)
+        near_tie_TE = torch.stack(
+            [
+                torch.nextafter(lead, torch.tensor(0.0)),
+                lead,
+                torch.tensor(0.6789944767951965),
+            ]
+        ).unsqueeze(0)
+        counts_E, _ = _microbatch_load_balance_local_stats(
+            near_tie_TE, torch.zeros(1, 3, dtype=torch.bool), None, 1
+        )
+        torch.testing.assert_close(counts_E, torch.tensor([0.0, 1.0, 0.0]))
+
+        tiny_TE = torch.full((1, 8), 4.0e-18)
+        tiny_TE[0, :2] = torch.sigmoid(torch.tensor(-33.0))
+        _, score_sums_E = _microbatch_load_balance_local_stats(
+            tiny_TE, torch.zeros(1, 8, dtype=torch.bool), None, 1
+        )
+        torch.testing.assert_close(
+            score_sums_E, (tiny_TE / (tiny_TE.sum() + 1e-20)).squeeze(0)
+        )
+
+    def test_unbiased_top_k_ignores_dispatch_map(self):
+        """With count_unbiased_top_k the counts come from plain top-K of the
+        normalized scores (K from the carrier), not from the (here forced
+        round-robin) dispatch map, padding rows contribute nothing, and value
+        and gradient match the reference."""
+        scores_TE, _, _ = _make_inputs(self.T, self.E, self.K)
+        forced_ids_TK = torch.arange(self.T * self.K).view(self.T, self.K) % self.E
+        forced_map_TE = _routing_map(forced_ids_TK, self.E)
+        carrier_TK = scores_TE.gather(dim=-1, index=forced_ids_TK)
+        padding_mask_T = torch.arange(self.T) % 4 == 0
+        loss = _make_loss(self.coeff, self.denominator, count_unbiased_top_k=True)
+
+        out_TK = loss(
+            scores_TE,
+            forced_map_TE,
+            carrier=carrier_TK,
+            padding_mask_T=padding_mask_T,
+            denominator=loss.test_denominator,
+        )
+        out_TK.sum().backward()
+        _zero_aux_losses([loss])
+
+        ref_scores_TE = scores_TE.detach().clone().requires_grad_(True)
+        ref_aux = _unbiased_reference_loss(
+            ref_scores_TE,
+            self.K,
+            coeff=self.coeff / self.denominator,
+            padding_mask_T=padding_mask_T,
+        )
+        (ref_aux + (ref_scores_TE * forced_map_TE).sum()).backward()
+        ref_metric = _unbiased_reference_loss(
+            scores_TE.detach(), self.K, padding_mask_T=padding_mask_T
+        )
+        self.assertAlmostEqual(
+            AuxLoss.group_acc[_METRIC_KEY].item(),
+            ref_metric.item() / self.denominator,
+            places=4,
+        )
+        self.assertLess((scores_TE.grad - ref_scores_TE.grad).abs().max().item(), 1e-10)
 
     def test_no_double_count_with_remat_checkpointing(self):
         """inject() keeps the accumulation in its own retained remat region, so
@@ -564,12 +655,18 @@ class TestLoadBalanceLossSpmdTypes(DTensorTestBase):
         self.assertAlmostEqual(metrics[f"{_METRIC_KEY[1]}/mean"].item(), 2.0, places=6)
         _clear_aux_loss_registry()
 
-    def _run_reduction_case(self, *, use_typecheck: bool):
+    def _run_reduction_case(self, *, use_typecheck: bool, count_unbiased_top_k: bool):
         """Compare one distributed layout with the per-DP-rank reference."""
         parallelism_context, dense_mesh = self._setup_mesh()
         from torchtitan.distributed.spmd_types import set_current_spmd_mesh
 
         T, E, K, dp, cp, tp = 128, 8, 2, 2, 2, 2
+
+        def reference(scores_TE, routing_map_TE, *, coeff=1.0):
+            if count_unbiased_top_k:
+                return _unbiased_reference_loss(scores_TE, K, coeff=coeff)
+            return _reference_loss(scores_TE, routing_map_TE, K, coeff=coeff)
+
         dp_rank = self.rank // (cp * tp)
         cp_rank = (self.rank // tp) % cp
         tp_rank = self.rank % tp
@@ -603,7 +700,9 @@ class TestLoadBalanceLossSpmdTypes(DTensorTestBase):
             spmd.assert_type(local_map, placement)
 
             loss = MicrobatchWiseLoadBalanceLoss(
-                MicrobatchWiseLoadBalanceLoss.Config(coeff=_COEFF)
+                MicrobatchWiseLoadBalanceLoss.Config(
+                    coeff=_COEFF, count_unbiased_top_k=count_unbiased_top_k
+                )
             )
             local_scores.requires_grad_(True)
             carrier_TK = local_scores.gather(dim=-1, index=local_ids_TK)
@@ -623,11 +722,11 @@ class TestLoadBalanceLossSpmdTypes(DTensorTestBase):
                 dp_ids_TK = global_ids_TK[dp_start : dp_start + t_dp]
                 dp_map = _routing_map(dp_ids_TK, E)
                 # The metric accumulator is float32 (the reference float64).
-                ref_raw = _reference_loss(dp_scores, dp_map, K).item()
+                ref_raw = reference(dp_scores, dp_map).item()
                 self.assertAlmostEqual(loss.instance_acc.item(), ref_raw, places=4)
 
                 ref_scores = dp_scores.detach().clone().requires_grad_(True)
-                ref_aux = _reference_loss(ref_scores, dp_map, K, coeff=_COEFF)
+                ref_aux = reference(ref_scores, dp_map, coeff=_COEFF)
                 (ref_aux + (ref_scores * dp_map).sum()).backward()
                 ref_local_grad = ref_scores.grad[shard * t_blk : (shard + 1) * t_blk]
                 self.assertLess(
@@ -642,9 +741,7 @@ class TestLoadBalanceLossSpmdTypes(DTensorTestBase):
         for stream in range(dp):
             stream_scores = global_scores_TE[stream * t_dp : (stream + 1) * t_dp]
             stream_ids_TK = global_ids_TK[stream * t_dp : (stream + 1) * t_dp]
-            ref_total += _reference_loss(
-                stream_scores, _routing_map(stream_ids_TK, E), K
-            ).item()
+            ref_total += reference(stream_scores, _routing_map(stream_ids_TK, E)).item()
         metrics = collect_aux_loss_metrics(parallelism_context)
         self.assertAlmostEqual(
             metrics[f"{_METRIC_KEY[1]}/mean"].item(), ref_total, places=4
@@ -654,10 +751,18 @@ class TestLoadBalanceLossSpmdTypes(DTensorTestBase):
     @with_comms
     def test_reduction_matches_reference(self):
         """Loss, gradient and collected metric match the per-DP-rank reference:
-        P->I over CP and TP, with and without the typechecker."""
+        P->I over CP and TP, for both objectives, with and without the
+        typechecker."""
         for use_typecheck in (True, False):
-            with self.subTest(use_typecheck=use_typecheck):
-                self._run_reduction_case(use_typecheck=use_typecheck)
+            for count_unbiased_top_k in (False, True):
+                with self.subTest(
+                    use_typecheck=use_typecheck,
+                    count_unbiased_top_k=count_unbiased_top_k,
+                ):
+                    self._run_reduction_case(
+                        use_typecheck=use_typecheck,
+                        count_unbiased_top_k=count_unbiased_top_k,
+                    )
 
     @with_comms
     def test_batch_wise_reduction_matches_reference(self):
