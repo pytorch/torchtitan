@@ -38,6 +38,10 @@ from collections.abc import Callable
 import torch
 
 from torchtitan.distributed.fsdp import get_fsdp_reshard_after_forward_policy
+from torchtitan.experiments.graph_trainer.comm_overlap_pass import (
+    comm_overlap_pass,
+    validate_comm_overlap_config,
+)
 from torchtitan.experiments.graph_trainer.configs import (
     GraphTrainerCompileConfig,
     MOE_BLOCK_FQN,
@@ -52,9 +56,6 @@ from torchtitan.experiments.graph_trainer.debug_utils import (
     log_graph_diff,
     snapshot_graph,
     tlparse_log_graph_pass,
-)
-from torchtitan.experiments.graph_trainer.deepep_overlap_pass import (
-    deepep_dispatch_overlap_pass,
 )
 from torchtitan.experiments.graph_trainer.ep_eager_chunk import (
     populate_eager_chunk_metadata_pass,
@@ -356,9 +357,6 @@ def compile_time_passes(
             )
         )
 
-    if config.compile.deepep_dispatch_overlap:
-        passes.append(deepep_dispatch_overlap_pass)
-
     enable_fsdp_dense_region_overlap = config.compile.enable_fsdp_dense_region_overlap
     if enable_fsdp_dense_region_overlap and ep_overlap_enabled:
         warnings.warn(
@@ -397,6 +395,25 @@ def compile_time_passes(
 
     if config.compile.enable_async_tensor_parallel:
         passes.append(async_tensor_parallel_pass)
+
+    compile_config = config.compile
+    if compile_config.comm_overlap.enabled:
+        validate_comm_overlap_config(compile_config.comm_overlap)
+    if (
+        compile_config.comm_overlap.enabled or compile_config.deepep_backward_overlap
+    ) and compile_config.inductor_compilation != "regional":
+        raise ValueError(
+            "compile.deepep_backward_overlap or compile.comm_overlap requires "
+            "regional Inductor compilation; full compilation may reorder the overlap window"
+        )
+    if (
+        compile_config.comm_overlap.enabled
+        or compile_config.deepep_dispatch_overlap
+        or compile_config.deepep_backward_overlap
+    ):
+        passes.append(
+            functools.partial(comm_overlap_pass, compile_config=compile_config)
+        )
 
     # Registered passes (e.g. kernel fusions) run last on the joint graph,
     # after memory policy, remat and collective scheduling, and before any

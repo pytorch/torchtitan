@@ -14,7 +14,10 @@ from unittest.mock import MagicMock, patch
 
 import torch
 
-from torchtitan.experiments.graph_trainer.configs import EpOverlapConfig
+from torchtitan.experiments.graph_trainer.configs import (
+    CommOverlapConfig,
+    EpOverlapConfig,
+)
 from torchtitan.experiments.graph_trainer.storage import DiskStorageAdapter
 
 
@@ -80,10 +83,15 @@ class TestDiskStorageAdapter(unittest.TestCase):
 
 @dataclass
 class _StubCompileConfig:
+    enable_passes: bool = True
     extra_passes: list = field(default_factory=list)
     memory_policy: str = "default"
     full_recompute_save_ops: str = ""
     ep_overlap: EpOverlapConfig = field(default_factory=EpOverlapConfig)
+    comm_overlap: CommOverlapConfig = field(default_factory=CommOverlapConfig)
+    deepep_dispatch_overlap: bool = False
+    deepep_backward_overlap: bool = False
+    disable_passes: list = field(default_factory=list)
 
 
 @dataclass
@@ -347,6 +355,32 @@ class TestConfigFingerprint(unittest.TestCase):
             _make_stub_model(), cfg_graph_seq, dims
         )
         self.assertNotEqual(fp_graph_batch, fp_graph_seq)
+
+    def test_comm_overlap_fingerprint(self):
+        from torchtitan.experiments.graph_trainer.precompile import (
+            compute_config_fingerprint,
+        )
+
+        cfg = _StubCompileConfig()
+        model, dims = _make_stub_model(), _StubParallelismContext()
+
+        def fingerprint():
+            return compute_config_fingerprint(model, cfg, dims)
+
+        versions = [fingerprint()]
+        cfg.enable_passes = False
+        versions.append(fingerprint())
+        cfg.enable_passes = True
+        cfg.disable_passes = ["reassign_collective_pgs_pass"]
+        versions.append(fingerprint())
+        cfg.disable_passes = []
+        cfg.comm_overlap.enabled = True
+        versions.append(fingerprint())
+        cfg.comm_overlap.strategy = "both"
+        versions.append(fingerprint())
+        cfg.disable_passes = ["comm_overlap_pass"]
+        versions.append(fingerprint())
+        self.assertEqual(len(set(versions)), len(versions))
 
     def test_pass_order_sensitive(self):
         from torchtitan.experiments.graph_trainer.precompile import (

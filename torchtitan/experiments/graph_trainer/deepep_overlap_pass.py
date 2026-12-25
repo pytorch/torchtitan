@@ -17,7 +17,7 @@ This pass moves forward work that does not depend on the wait -- in the common
 MoE layout the shared experts, which eager code computes after the combine -- in
 front of the wait, directly after the launch. The GPU then runs that work while
 the dispatch is in flight. It is a scheduler only: no node is added, removed, or
-changed, and every data dependency is kept by a stable topological sort.
+changed, and all other nodes retain their relative order.
 
 Contract
 ========
@@ -25,10 +25,11 @@ For each forward ``wait_dispatch`` node W with launch node L:
 
 * the window is the graph order between L and the first consumer of the output
   of the ``deepep.combine`` node fed by W (the end of the MoE layer);
-* filler is every window node that is not W, does not depend on W, has no side
+* filler comes after W, does not depend on W, has no side
   effect (no mutating schema, no DeepEP op, no effect token), and whose inputs
   are either before L or filler themselves, so it is computable before W;
-* filler never reads a tensor that a window node mutates;
+* we stop at mutations, random ops, and opaque calls other than the matched
+  combine, and never move work across unrelated collectives;
 * the new order keeps L, then the filler, then W; all other nodes keep their
   relative order.
 
@@ -45,8 +46,6 @@ from dataclasses import dataclass
 
 import torch
 import torch.fx as fx
-from torch._dynamo.graph_deduplication import _stable_topological_sort
-from torch.utils._ordered_set import OrderedSet
 
 from torchtitan.experiments.graph_trainer.common_utils import _is_backward_node
 from torchtitan.experiments.graph_trainer.ep_pass_utils import ordered_nodes
@@ -124,25 +123,27 @@ def _descendants(node: fx.Node) -> set[fx.Node]:
     return result
 
 
-def _is_mutating(node: fx.Node) -> bool:
-    target = node.target
-    return isinstance(target, torch._ops.OpOverload) and target._schema.is_mutable
-
-
-def _is_pure_forward_call(node: fx.Node) -> bool:
-    """Whether a node may move: a forward call without side effects."""
-    if node.op != "call_function" or _is_backward_node(node):
+def _is_movable(node: fx.Node) -> bool:
+    if node.op != "call_function":
         return False
-    if node.target is torch.ops.higher_order.with_effects:
-        return False
-    target = node.target
-    if target is operator.getitem:
+    if node.target in (
+        operator.getitem,
+        operator.add,
+        operator.sub,
+        operator.mul,
+        operator.floordiv,
+        operator.mod,
+        operator.neg,
+    ):
         return True
-    if not isinstance(target, torch._ops.OpOverload):
-        return False
-    if target.namespace == "deepep" or target._schema.is_mutable:
-        return False
-    return True
+    target = node.target
+    return (
+        isinstance(target, torch._ops.OpOverload)
+        and target.namespace in {"aten", "prims"}
+        and not target._schema.is_mutable
+        and not node.is_impure()
+        and torch.Tag.nondeterministic_seeded not in target.tags
+    )
 
 
 def _collect_filler(
@@ -150,25 +151,22 @@ def _collect_filler(
     *,
     launch: fx.Node,
     wait: fx.Node,
+    combine: fx.Node,
     wait_descendants: set[fx.Node],
     order: dict[fx.Node, int],
 ) -> list[fx.Node]:
-    mutated: set[fx.Node] = set()
-    for node in window:
-        if _is_mutating(node):
-            mutated.update(node.all_input_nodes)
     filler: list[fx.Node] = []
     filler_set: set[fx.Node] = set()
     launch_order = order[launch]
     for node in window:
-        if node is wait or node in wait_descendants:
+        if order[node] <= order[wait] or node is combine:
             continue
-        if not _is_pure_forward_call(node):
+        if not _is_movable(node) or _is_backward_node(node):
+            break
+        if node in wait_descendants:
             continue
         inputs = node.all_input_nodes
         if any(order[inp] > launch_order and inp not in filler_set for inp in inputs):
-            continue
-        if any(inp in mutated for inp in inputs):
             continue
         filler.append(node)
         filler_set.add(node)
@@ -189,7 +187,6 @@ def deepep_dispatch_overlap_pass(
 
     order = ordered_nodes(gm)
     nodes = list(gm.graph.nodes)
-    deps: dict[fx.Node, OrderedSet[fx.Node]] = {}
     records: list[DeepEPOverlapRecord] = []
     expected: list[tuple[fx.Node, list[fx.Node], fx.Node]] = []
     for wait in nodes:
@@ -217,6 +214,7 @@ def deepep_dispatch_overlap_pass(
             window,
             launch=launch,
             wait=wait,
+            combine=combine,
             wait_descendants=wait_descendants,
             order=order,
         )
@@ -232,8 +230,7 @@ def deepep_dispatch_overlap_pass(
         if not filler:
             continue
         for node in filler:
-            deps.setdefault(node, OrderedSet()).add(launch)
-        deps.setdefault(wait, OrderedSet()).update(filler)
+            wait.prepend(node)
         expected.append((launch, filler, wait))
 
     gm.meta["deepep_dispatch_overlap"] = records
@@ -244,7 +241,6 @@ def deepep_dispatch_overlap_pass(
         )
         return gm
 
-    _stable_topological_sort(gm.graph, deps)
     gm.graph.lint()
     gm.recompile()
     new_order = ordered_nodes(gm)

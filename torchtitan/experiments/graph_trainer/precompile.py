@@ -114,6 +114,22 @@ def compute_config_fingerprint(
     h.update(
         f"compile:ep_overlap:module_fqn:{compile_config.ep_overlap.module_fqn}\n".encode()
     )
+    if (
+        compile_config.comm_overlap.enabled
+        or compile_config.deepep_dispatch_overlap
+        or compile_config.deepep_backward_overlap
+    ):
+        h.update(f"compile:comm_overlap:{compile_config.comm_overlap!r}\n".encode())
+        h.update(
+            f"compile:deepep_dispatch_overlap:{compile_config.deepep_dispatch_overlap}\n".encode()
+        )
+        h.update(
+            f"compile:deepep_backward_overlap:{compile_config.deepep_backward_overlap}\n".encode()
+        )
+    if not compile_config.enable_passes:
+        h.update(b"compile:enable_passes:False\n")
+    if compile_config.disable_passes:
+        h.update(f"compile:disable_passes:{compile_config.disable_passes}\n".encode())
     h.update(f"torch_version:{torch.__version__}\n".encode())
 
     if torch.cuda.is_available():

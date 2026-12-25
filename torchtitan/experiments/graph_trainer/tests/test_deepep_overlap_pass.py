@@ -94,6 +94,24 @@ def test_filler_does_not_cross_a_mutation_of_its_input():
     assert records[0].num_filler == 0
 
 
+@pytest.mark.parametrize(
+    ("target", "args"),
+    [
+        (torch.ops.aten.rand_like.default, ()),
+        (torch.ops.aten.zero_.default, ()),
+        (torch.ops._c10d_functional.all_reduce.default, ("sum", "group")),
+    ],
+)
+def test_filler_does_not_cross_side_effects(target, args):
+    gm, n = _build_moe_layer_graph()
+    with gm.graph.inserting_before(n["shared"]):
+        gm.graph.call_function(target, (n["routed"], *args))
+    before = list(gm.graph.nodes)
+    deepep_dispatch_overlap_pass(gm)
+    assert list(gm.graph.nodes) == before
+    assert gm.meta["deepep_dispatch_overlap"][0].num_filler == 0
+
+
 def test_backward_waits_are_ignored():
     gm, n = _build_moe_layer_graph()
     n["wait"].meta["autograd_backward"] = True

@@ -173,6 +173,41 @@ repeated name in `compile.extra_passes` raises at trainer init. A replacement
 node should copy the meta of the node it replaces, which carries the fake
 value, module FQN, and forward/backward marker that later passes read.
 
+### Generic communication overlap
+
+GraphTrainer registers a single `comm_overlap_pass` after the communication
+rewrites and before Inductor. The pass is opt-in and uses data dependencies,
+not model names or module paths. For example, to schedule supported operations
+with the default wait-sinking strategy:
+
+```python
+config.compile.inductor_compilation = "regional"
+config.compile.comm_overlap.enabled = True
+# Optional: restrict the operations and the search window.
+config.compile.comm_overlap.ops = ["all_reduce", "deepep_combine_bwd"]
+config.compile.comm_overlap.max_scan_nodes = 256
+```
+
+- `sink_wait` places independent later work before the wait.
+- `hoist_launch` places independent earlier work after the launch.
+- `both` searches both sides. Configure these with
+  `config.compile.comm_overlap.strategy`.
+
+By default the pass recognizes direct single-use functional C10d
+`all_reduce`, `all_gather_into_tensor`, `reduce_scatter_tensor` and
+`all_to_all_single` results consumed by `wait_tensor`. In-place and out variants
+are excluded. It also supports `deepep_combine_bwd`, a cached gradient
+dispatch, which is split only if independent work can be scheduled.
+Unrecognized calls, mutations, random operations and other collectives
+bound the search. A graph without matching windows is unchanged.
+
+The independent `deepep_dispatch_overlap` and `deepep_backward_overlap`
+options still select the original forward dispatch and backward combine
+schedules. They share the same pipeline entry and do not require enabling
+`comm_overlap`. Use `config.compile.disable_passes = ["comm_overlap_pass"]`
+to disable the entire entry. The separate chunked EP schedule below has its
+own partitioning contract.
+
 ### Expert Parallel Overlap
 
 EP overlap is an experimental graph-trainer optimization for MoE models with
@@ -237,6 +272,28 @@ full feature isolates the scheduling benefit. Append to `disable_passes` if
 other passes are already disabled. The pass is forward-only and is independent
 of `ep_overlap`: DeepEP has one communication buffer, so the second in-flight
 exchange that `ep_overlap` chunking needs is not available.
+
+### DeepEP Backward Overlap
+
+```python
+config.compile.deepep_backward_overlap = True
+```
+
+splits each traced `deepep.dispatch_bwd` into an asynchronous combine launch and
+a deferred epilogue wait. Within the matching backward interval, the pass queues
+the activation and routing-score gradient dependencies first, launches the
+combine, then runs independent compute such as expert weight gradients before
+waiting. Mutation, random operations, collectives, and opaque calls are scheduling
+barriers. The ordered effect chain prevents another exchange from reusing the
+single DeepEP buffer before the wait.
+
+This experimental option requires DeepEP v2.5 or newer and regional Inductor
+compilation; full compilation may reorder the overlap window. It is disabled by
+default and can be enabled independently of forward dispatch overlap. Validate exact
+loss/gradient equivalence and profile communication overlap on the target
+configuration before measuring speedup. For an API-only diagnostic, call
+`deepep_backward_overlap_pass(..., schedule_compute=False)` to split launch/wait
+without moving compute.
 
 ### Experimental AutoParallel Sharding
 
