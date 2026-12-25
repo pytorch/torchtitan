@@ -304,22 +304,14 @@ def _precompile_aot_fx_trace(
     from torchtitan.experiments.graph_trainer.passes import (
         apply_graph_passes,
         compile_time_passes,
-        construct_mandatory_graph_passes,
     )
 
-    if compile_config.enable_passes:
-        passes = compile_time_passes(
-            traced_result, config, parallelism_context=parallelism_context
-        )
-    else:
-        passes = construct_mandatory_graph_passes()
+    passes = compile_time_passes(
+        traced_result, config, parallelism_context=parallelism_context
+    )
 
     traced_result.gm = apply_graph_passes(
-        traced_result.gm,
-        traced_result.example_inputs,
-        passes,
-        compile_config=compile_config,
-        respect_disable_passes=compile_config.enable_passes,
+        traced_result.gm, traced_result.example_inputs, passes
     )
     logger.info(
         f"Applied {len(passes)} precompile graph passes, "

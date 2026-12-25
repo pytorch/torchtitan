@@ -190,15 +190,11 @@ def test_weight_gradient_moves_after_launch_with_exact_compute(effects):
 @pytest.mark.parametrize("barrier", ["mutation", "random", "collective", "opaque"])
 def test_weight_gradient_does_not_cross_barrier(barrier):
     gm, nodes = _build_backward_graph(barrier=barrier)
+    before = list(gm.graph.nodes)
     deepep_backward_overlap_pass(gm)
-    order = ordered_nodes(gm)
-    launch = next(
-        n
-        for n in gm.graph.nodes
-        if _call_target(n) is torch.ops.deepep.launch_dispatch_bwd.default
-    )
-    assert order[nodes["wgrad"]] < order[nodes["fence"]] < order[launch]
-    assert gm.meta["deepep_backward_overlap"][0].num_filler == 0
+    assert list(gm.graph.nodes) == before
+    assert _call_target(nodes["dispatch"]) is torch.ops.deepep.dispatch_bwd.default
+    assert gm.meta["deepep_backward_overlap"] == []
 
 
 def test_split_without_scheduling_preserves_compute_order():
@@ -243,39 +239,3 @@ def test_interleaved_independent_chain_keeps_its_order(effects):
     launch = next(n for n in graph.nodes if n.name == record.launch)
     assert order[launch] < order[nodes["wgrad"]] < order[extra] < order[wait]
     assert record.num_filler == 3
-
-
-@pytest.mark.parametrize("effects", [False, True])
-def test_comm_overlap_splits_cached_dispatch_only_with_independent_work(effects):
-    from torchtitan.experiments.graph_trainer.comm_overlap_pass import comm_overlap_pass
-    from torchtitan.experiments.graph_trainer.configs import GraphTrainerCompileConfig
-    from torchtitan.experiments.graph_trainer.deepep_overlap_pass import _op_args
-
-    gm, nodes = _build_backward_graph(effects=effects)
-    config = GraphTrainerCompileConfig()
-    config.comm_overlap.enabled = True
-    config.deepep_backward_overlap = True
-    first = nodes["combine"]
-    terminal = nodes["next_communication"]
-    # Unlike the wgrad, this computation feeds the next communication.
-    # The existing dispatch-backward scheduler cannot use it as filler.
-    dgrad = nodes["dgrad"]
-    with gm.graph.inserting_before(dgrad):
-        weight = dgrad.args[1]
-        independent = gm.graph.call_function(
-            torch.ops.aten.mm.default, (weight, weight)
-        )
-    dgrad.replace_input_with(weight, independent)
-    comm_overlap_pass(gm, compile_config=config)
-    gm.graph.lint()
-    assert _call_target(terminal) is torch.ops.deepep.combine_bwd.default
-    assert _call_target(first) is torch.ops.deepep.wait_combine_bwd.default
-    pending = _op_args(first)[1]
-    launch = pending.args[0] if effects else pending
-    assert _call_target(launch) is torch.ops.deepep.launch_combine_bwd.default
-    assert launch < independent < first < nodes["dispatch"]
-    assert len(gm.meta["comm_overlap"]) == 1
-    assert len(gm.meta["deepep_backward_overlap"]) == 1
-    if effects:
-        assert first.args[0].args == (launch, 0)
-        assert pending.args == (launch, 1)

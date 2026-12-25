@@ -79,8 +79,6 @@ _pending_dispatch_cache: dict = {}
 # Deferred backward combines between ``launch_dispatch_bwd`` and
 # ``wait_dispatch_bwd``. Keep each event alive until its reduce epilogue runs.
 _pending_dispatch_bwd_cache: dict = {}
-# Cached gradient dispatches retain their output and event until the wait.
-_pending_combine_bwd_cache: dict = {}
 
 
 def _get_next_handle_id() -> torch.Tensor:
@@ -161,10 +159,7 @@ _lib.define(
 _lib.define(
     "combine_bwd(Tensor grad_combined, Tensor handle_id, SymInt num_recv_tokens) -> Tensor"
 )
-_lib.define("launch_combine_bwd(Tensor grad_combined, Tensor handle_id) -> Tensor")
-_lib.define(
-    "wait_combine_bwd(Tensor grad_combined, Tensor pending_id, SymInt num_recv_tokens) -> Tensor"
-)
+
 # Ordered effects, so graph-level selective checkpointing (the graph trainer's memory
 # policy) saves both ops instead of replaying them in backward. DeepEP assigns receive
 # slots with atomics, so a replayed dispatch can receive rows in another order, while
@@ -180,8 +175,6 @@ for _op_name in (
     "wait_dispatch_bwd",
     "combine",
     "combine_bwd",
-    "launch_combine_bwd",
-    "wait_combine_bwd",
 ):
     _lib._register_effectful_op(f"deepep::{_op_name}", torch.library.EffectType.ORDERED)
 
@@ -497,7 +490,7 @@ def _launch_dispatch_bwd_op_impl(
     handle = _handle_cache.get(handle_id.item())
     assert handle is not None, f"Handle not found for handle_id={handle_id.item()}"
 
-    compute_stream = torch.cuda.current_stream()
+    compute_stream = torch.cuda.current_stream(grad_recv_x.device)
     try:
         event = buffer.combine(
             grad_recv_x,
@@ -648,71 +641,22 @@ def _combine_bwd_op_impl(
 ) -> torch.Tensor:
     """Backward for combine: a dispatch of the gradient over the cached layout."""
     del num_recv_tokens  # the output shape comes from the handle; the fake kernel needs it
-    return _dispatch_cached_grad(grad_combined, handle_id, async_op=False)[0]
-
-
-def _dispatch_cached_grad(
-    grad_combined: torch.Tensor, handle_id: torch.Tensor, *, async_op: bool
-) -> tuple:
     buffer = _buffer
     assert buffer is not None, "Buffer must be initialized before dispatch"
     handle = _handle_cache.get(handle_id.item())
     assert handle is not None, "Handle not found in combine backward"
-    # The automatic SM heuristic runs before num_experts is inferred from
-    # the cached handle, so reuse the SM count selected by forward dispatch.
-    return buffer.dispatch(
+
+    # Reuse the dispatch layout via the cached handle (no CPU sync, topk_idx/weights None).
+    # Pass num_sms from the handle: with a cached handle, dispatch's automatic
+    # get_theoretical_num_sms(num_experts, ...) runs BEFORE num_experts is inferred from the
+    # handle, so it would hit num_experts=None. handle.num_sms reuses the dispatch SM count.
+    grad_x, _idx, _scores, _handle, _event = buffer.dispatch(
         grad_combined,
         handle=handle,
         num_sms=handle.num_sms,
         do_cpu_sync=False,
-        async_with_compute_stream=async_op,
     )
-
-
-def _drain_combine_bwd(key: int, stream: torch.cuda.Stream) -> None:
-    pending = _pending_combine_bwd_cache.pop(key, None)
-    if pending is not None:
-        with torch.cuda.stream(stream):
-            pending[-1].current_stream_wait()
-
-
-@torch.library.impl(_lib, "launch_combine_bwd", "CUDA")
-def _launch_combine_bwd_op_impl(
-    grad_combined: torch.Tensor, handle_id: torch.Tensor
-) -> torch.Tensor:
-    """Dispatch over the cached layout on the DeepEP communication stream."""
-    pending_id = _get_next_handle_id()
-    key = int(pending_id.item())
-    stream = torch.cuda.current_stream(grad_combined.device)
-    # Keep both input and dispatch result alive until the deterministic
-    # post-wait hook finishes, including when record_stream is disabled.
-    result = _dispatch_cached_grad(grad_combined, handle_id, async_op=True)
-    _pending_combine_bwd_cache[key] = (grad_combined, *result)
-    weakref.finalize(pending_id, _drain_combine_bwd, key, stream)
-    return pending_id
-
-
-@torch.library.register_fake("deepep::launch_combine_bwd")
-def _launch_combine_bwd_op_fake(
-    grad_combined: torch.Tensor, handle_id: torch.Tensor
-) -> torch.Tensor:
-    return torch.empty(1, dtype=torch.int64, device="cpu")
-
-
-@torch.library.impl(_lib, "wait_combine_bwd", "CUDA")
-def _wait_combine_bwd_op_impl(
-    grad_combined: torch.Tensor, pending_id: torch.Tensor, num_recv_tokens: int
-) -> torch.Tensor:
-    pending = _pending_combine_bwd_cache.pop(pending_id.item())
-    pending[-1].current_stream_wait()
-    return pending[1]
-
-
-@torch.library.register_fake("deepep::wait_combine_bwd")
-def _wait_combine_bwd_op_fake(
-    grad_combined: torch.Tensor, pending_id: torch.Tensor, num_recv_tokens: int
-) -> torch.Tensor:
-    return grad_combined.new_empty((num_recv_tokens, grad_combined.shape[1]))
+    return grad_x
 
 
 @torch.library.register_fake("deepep::combine_bwd")

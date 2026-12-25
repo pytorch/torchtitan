@@ -173,58 +173,6 @@ repeated name in `compile.extra_passes` raises at trainer init. A replacement
 node should copy the meta of the node it replaces, which carries the fake
 value, module FQN, and forward/backward marker that later passes read.
 
-### Generic communication overlap
-
-GraphTrainer registers a single `comm_overlap_pass` after the communication
-rewrites and before Inductor. The pass is opt-in and uses data dependencies,
-not model names or module paths. For example, to schedule supported operations
-with the default wait-sinking strategy:
-
-```python
-config.compile.inductor_compilation = "regional"
-config.compile.comm_overlap.enabled = True
-# Optional: restrict the operations and the search window.
-config.compile.comm_overlap.ops = ["all_reduce", "deepep_combine_bwd"]
-config.compile.comm_overlap.max_scan_nodes = 256
-```
-
-- `sink_wait` places independent later work before the wait.
-- `hoist_launch` places independent earlier work after the launch.
-- `both` searches both sides. Configure these with
-  `config.compile.comm_overlap.strategy`.
-
-By default the pass recognizes direct single-use functional C10d
-`all_reduce`, `all_gather_into_tensor`, `reduce_scatter_tensor` and
-`all_to_all_single` results consumed by `wait_tensor`. In-place and out variants
-are excluded. It also supports `deepep_combine_bwd`, a cached gradient
-dispatch, which is split only if independent work can be scheduled.
-Unrecognized calls, mutations, random operations and other collectives
-bound the search. A graph without matching windows is unchanged.
-
-Set `config.compile.comm_overlap.parallel_ffn = True` with the pass enabled
-to schedule independent feed-forward branches on CUDA streams. This option
-defaults to off. Within a pure region of at most `max_scan_nodes` operations,
-the pass looks for disconnected components with at least two matrix
-multiplications and a GELU, SiLU or corresponding backward op. All components
-must use the same device. Connected operations stay together.
-
-The pass uses one stream per eligible component up to `max_ffn_streams`
-(default 4, including the caller). Three independent branches can use three
-streams. Five branches with a limit of three share three streams in round-robin
-order. A single component stays unchanged even if it processes multiple
-modalities. All side streams rejoin the caller before any result is used.
-
-This option requires regional compilation of an unpartitioned joint graph
-without precompiled artifacts. Benchmark representative shapes before enabling
-it, since the branches can compete for GPU resources.
-
-The independent `deepep_dispatch_overlap` and `deepep_backward_overlap`
-options still select the original forward dispatch and backward combine
-schedules. They share the same pipeline entry and do not require enabling
-`comm_overlap`. Use `config.compile.disable_passes = ["comm_overlap_pass"]`
-to disable the entire entry. The separate chunked EP schedule below has its
-own partitioning contract.
-
 ### Expert Parallel Overlap
 
 EP overlap is an experimental graph-trainer optimization for MoE models with
@@ -265,7 +213,8 @@ Current limitations:
 
 With the DeepEP token dispatcher, the compact training dispatch waits on the
 host for the receive counts before the received tokens exist, and eager code
-queues nothing in between. With DeepEP v2.5 or newer, enable overlap with:
+queues nothing in between. With DeepEP v2.5 or newer and regional
+Inductor compilation, enable overlap with:
 
 ```python
 config.compile.deepep_dispatch_overlap = True
@@ -276,7 +225,7 @@ GraphTrainer automatically splits dispatch into `deepep.launch_dispatch` and
 (the shared experts in the common MoE layout) between the two nodes so it runs
 while dispatch is in flight. The feature defaults to off.
 `graph_trainer_deepseek_v3_debugmodel_deepep` in the test recipes shows the setup.
-For tuning, compare the following configurations with the same model and inputs:
+For online compilation, compare the following configurations with the same model and inputs.
 
 | Configuration | Dispatch | Shared-expert scheduling |
 | --- | --- | --- |
@@ -292,12 +241,15 @@ exchange that `ep_overlap` chunking needs is not available.
 
 ### DeepEP Backward Overlap
 
+To overlap the backward communication with independent work, enable
+
 ```python
 config.compile.deepep_backward_overlap = True
 ```
 
-splits each traced `deepep.dispatch_bwd` into an asynchronous combine launch and
-a deferred epilogue wait. Within the matching backward interval, the pass queues
+The pass splits a traced `deepep.dispatch_bwd` into an asynchronous combine launch and
+a deferred epilogue wait when independent work is available.
+Within the matching backward interval, the pass queues
 the activation and routing-score gradient dependencies first, launches the
 combine, then runs independent compute such as expert weight gradients before
 waiting. Mutation, random operations, collectives, and opaque calls are scheduling
@@ -305,8 +257,9 @@ barriers. The ordered effect chain prevents another exchange from reusing the
 single DeepEP buffer before the wait.
 
 This experimental option requires DeepEP v2.5 or newer and regional Inductor
-compilation; full compilation may reorder the overlap window. It is disabled by
-default and can be enabled independently of forward dispatch overlap. Validate exact
+compilation. Full compilation may reorder the overlap window. Both overlap
+options default to off. When both are enabled, GraphTrainer schedules forward
+dispatch first and backward communication second. Validate exact
 loss/gradient equivalence and profile communication overlap on the target
 configuration before measuring speedup. For an API-only diagnostic, call
 `deepep_backward_overlap_pass(..., schedule_compute=False)` to split launch/wait

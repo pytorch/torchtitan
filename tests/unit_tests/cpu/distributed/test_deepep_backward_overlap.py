@@ -97,9 +97,12 @@ def test_launch_defers_wait_and_preserves_synchronous_outputs(
     expected = deepep._dispatch_bwd_op_impl(
         grad_recv_x, grad_recv_scores, handle_id, 3, 2, input_dtype
     )
+    get_stream = Mock(return_value=cuda_streams.current)
+    monkeypatch.setattr(torch.cuda, "current_stream", get_stream)
     pending_id = deepep._launch_dispatch_bwd_op_impl(
         grad_recv_x, grad_recv_scores, handle_id
     )
+    get_stream.assert_called_once_with(grad_recv_x.device)
     pending_key = pending_id.item()
     assert pending_id.device.type == "cpu"
     assert pending_id.dtype == torch.int64

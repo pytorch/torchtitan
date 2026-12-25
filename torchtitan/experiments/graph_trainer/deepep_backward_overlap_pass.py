@@ -94,15 +94,6 @@ def _split_dispatch_backward(gm: fx.GraphModule, wait: fx.Node) -> fx.Node:
     )
 
 
-def split_combine_backward(gm: fx.GraphModule, wait: fx.Node) -> fx.Node:
-    """Expose the cached gradient dispatch only for a nonempty window."""
-    grad, handle_id, rows = _op_args(wait)
-    launch_op = _deepep_op("launch_combine_bwd")
-    wait_op = _deepep_op("wait_combine_bwd")
-    assert launch_op is not None and wait_op is not None
-    return _split_backward(gm, wait, launch_op, wait_op, (grad, handle_id), (rows,))
-
-
 def _split_backward(
     gm: fx.GraphModule,
     wait: fx.Node,
@@ -176,6 +167,8 @@ def deepep_backward_overlap_pass(
             )
             continue
         filler = _independent_suffix_nodes(combine, wait) if schedule_compute else []
+        if schedule_compute and not filler:
+            continue
         launch = _split_dispatch_backward(gm, wait)
         # The dependency chain already precedes launch. Only move the filler.
         for node in filler:

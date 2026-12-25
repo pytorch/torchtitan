@@ -174,35 +174,6 @@ class PagedStashConfig:
 
 
 @dataclass(kw_only=True, slots=True)
-class CommOverlapConfig:
-    """Schedule pure, independent work around communication in regional FX graphs.
-
-    The default sinks waits. Hoisting a launch instead moves independent
-    preceding work after it. Both strategies stop at unrecognized effects.
-    Only direct functional collectives are supported, not in-place/out variants.
-    """
-
-    enabled: bool = False
-    strategy: Literal["sink_wait", "hoist_launch", "both"] = "sink_wait"
-    parallel_ffn: bool = False
-    """Schedule independent feed-forward branches on separate CUDA streams."""
-    max_ffn_streams: int = 4
-    """Maximum streams per FFN region, including the caller stream."""
-    max_scan_nodes: int = 256
-    """Maximum number of nodes to inspect on each side of a window."""
-    ops: list[str] = field(
-        default_factory=lambda: [
-            "all_reduce",
-            "all_gather_into_tensor",
-            "reduce_scatter_tensor",
-            "all_to_all_single",
-            "deepep_combine_bwd",
-        ]
-    )
-    """Communication targets. Missing operators are ignored."""
-
-
-@dataclass(kw_only=True, slots=True)
 class GraphTrainerCompileConfig:
     enable_async_tensor_parallel: bool = False
     """Whether to pipeline tensor-parallel collectives with matrix multiplications."""
@@ -333,9 +304,6 @@ class GraphTrainerCompileConfig:
 
     ep_overlap: EpOverlapConfig = field(default_factory=EpOverlapConfig)
     """Configuration for EP-overlap chunking and scheduling."""
-
-    comm_overlap: CommOverlapConfig = field(default_factory=CommOverlapConfig)
-    """Generic communication scheduling, independent of the DeepEP flags below."""
 
     deepep_dispatch_overlap: bool = False
     """Schedule independent MoE work (the shared experts) between a DeepEP

@@ -122,22 +122,6 @@ class TestDeepEPBackwardOverlap(DTensorTestBase):
                 )
             self.assertEqual(recv_x.shape[0], expected_recv_tokens)
             self.assertTrue(bool((counts == 0).any()))
-            expected_dispatch = torch.ops.deepep.combine_bwd(
-                x, handle_id, expected_recv_tokens
-            )
-            dispatch_id = torch.ops.deepep.launch_combine_bwd(x, handle_id)
-            independent = left @ right
-            actual_dispatch = torch.ops.deepep.wait_combine_bwd(
-                x, dispatch_id, expected_recv_tokens
-            )
-            self.assertFalse(deepep._pending_combine_bwd_cache)
-            torch.testing.assert_close(
-                actual_dispatch, expected_dispatch, rtol=0, atol=0
-            )
-            torch.testing.assert_close(
-                independent, expected_independent, rtol=0, atol=0
-            )
-
             grad_recv_x = torch.randn(
                 recv_x.shape, device=device, dtype=torch.bfloat16, generator=generator
             )
