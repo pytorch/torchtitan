@@ -23,7 +23,7 @@ import unittest
 import torch
 
 
-@unittest.skipUnless(torch.cuda.is_available(), "flex_attention requires CUDA")
+@unittest.skipUnless(torch.accelerator.is_available(), "requires an accelerator")
 class TestFlexCrossDocumentLeakage(unittest.TestCase):
     def test_packed_documents_do_not_leak(self):
         from torch.nn.attention.flex_attention import and_masks
@@ -36,27 +36,29 @@ class TestFlexCrossDocumentLeakage(unittest.TestCase):
             get_causal_mask_mod,
             get_document_mask_mod,
         )
+        from torchtitan.tools.utils import device_type
 
-        device = "cuda"
         len_a, len_b, n_heads, head_dim = 8, 12, 4, 32
         seq = len_a + len_b
 
         # Packed positions: two documents, position resets to 0 at the boundary.
-        positions = torch.tensor(list(range(len_a)) + list(range(len_b)), device=device)
+        positions = torch.tensor(
+            list(range(len_a)) + list(range(len_b)), device=device_type
+        )
         # The same document-causal BlockMask the model builds in get_attention_metadata.
         mask_mod = and_masks(
             get_causal_mask_mod(),
             get_document_mask_mod(positions),
         )
         block_mask = create_attention_mask(
-            mask_mod, 1, None, seq, seq, device=device, BLOCK_SIZE=128
+            mask_mod, 1, None, seq, seq, device=device_type, BLOCK_SIZE=128
         )
 
         torch.manual_seed(0)
         shape = (1, n_heads, seq, head_dim)  # (batch, heads, seq, dim)
-        q = torch.randn(shape, device=device, dtype=torch.bfloat16)
-        k = torch.randn(shape, device=device, dtype=torch.bfloat16)
-        v = torch.randn(shape, device=device, dtype=torch.bfloat16)
+        q = torch.randn(shape, device=device_type, dtype=torch.bfloat16)
+        k = torch.randn(shape, device=device_type, dtype=torch.bfloat16)
+        v = torch.randn(shape, device=device_type, dtype=torch.bfloat16)
 
         module = torch.nn.Module()  # no num_key_value_groups -> no GQA repeat
         # Output layout is (batch, seq, heads, dim).
