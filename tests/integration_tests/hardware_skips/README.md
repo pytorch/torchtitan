@@ -65,9 +65,7 @@ in-repo example is `torchtitan/experiments/graph_trainer/tests/integration_tests
 
 ```python
 # torchtitan/experiments/graph_trainer/tests/integration_tests.py
-register_hardware_skips(
-    Path(__file__).parent / "hardware_skips" / "skipped_tests.toml"
-)
+register_hardware_skips(HARDWARE_SKIPS_DIR / "graph_trainer.toml")
 run_tests(args, test_list)
 ```
 
