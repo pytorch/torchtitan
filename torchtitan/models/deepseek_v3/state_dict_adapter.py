@@ -13,6 +13,7 @@ import torch
 from torch.distributed.checkpoint import HuggingFaceStorageReader
 from torch.distributed.tensor import DTensor
 
+from torchtitan.distributed.utils import get_local_tensor
 from torchtitan.models.common.moe import MoE
 from torchtitan.models.common.moe.state_dict_adapter import MoEStateDictAdapter
 
@@ -29,11 +30,12 @@ class DeepSeekV3StateDictAdapter(MoEStateDictAdapter):
 
     hf_experts_key_fragment = "mlp.experts"
 
-    # HF checkpoints store embedding and output-head copies under each MTP
-    # layer. TorchTitan shares the native tensors; HF exports need independent
-    # copies because safetensors rejects aliases stored in the same file.
-    _MTP_SHARED_COPIES: dict[str, str] = {
-        "model.layers.{}.embed_tokens.weight": "tok_embeddings.weight",
+    # HF names each MTP layer's embedding and output head separately; TorchTitan
+    # shares the main tensors. Exports write independent copies because
+    # safetensors rejects aliases stored in the same file, while some
+    # checkpoints (e.g. the MLPerf warm checkpoint) store only the source.
+    _MTP_SHARED_COPY_SOURCES: dict[str, str] = {
+        "model.layers.{}.embed_tokens.weight": "model.embed_tokens.weight",
         "model.layers.{}.shared_head.head.weight": "lm_head.weight",
     }
 
@@ -229,16 +231,22 @@ class DeepSeekV3StateDictAdapter(MoEStateDictAdapter):
                 new_key = to_hf_map[key]
                 hf_state_dict[new_key] = value
 
+        for alias, source in self.hf_aliases().items():
+            if source in hf_state_dict:
+                hf_state_dict[alias] = hf_state_dict[source].clone()
+
+        return hf_state_dict
+
+    def hf_aliases(self) -> dict[str, str]:
+        """Map each MTP layer's embedding and output-head names to the main ones."""
         # pyrefly: ignore [missing-attribute]
         num_main_layers = len(self.model_config.layers)
         num_mtp_layers = len(getattr(self.model_config, "mtp_layers", None) or [])
-        for mtp_layer in range(num_mtp_layers):
-            for hf_abstract_key, tt_key in self._MTP_SHARED_COPIES.items():
-                if tt_key in state_dict:
-                    hf_key = hf_abstract_key.format(num_main_layers + mtp_layer)
-                    hf_state_dict[hf_key] = state_dict[tt_key].clone()
-
-        return hf_state_dict
+        return {
+            alias.format(num_main_layers + mtp_layer): source
+            for mtp_layer in range(num_mtp_layers)
+            for alias, source in self._MTP_SHARED_COPY_SOURCES.items()
+        }
 
     def from_hf(
         self, hf_state_dict: dict[str, Any], *, is_quantized_layout: bool = False
@@ -252,20 +260,20 @@ class DeepSeekV3StateDictAdapter(MoEStateDictAdapter):
 
         state_dict = {}
         expert_weights_by_layer = {}  # {layer: {abstract_key: {expert_id: tensor}}}
-        # pyrefly: ignore [missing-attribute]
-        num_main_layers = len(self.model_config.layers)
-        num_mtp_layers = len(getattr(self.model_config, "mtp_layers", None) or [])
-        mtp_shared_copy_keys = {
-            hf_abstract_key.format(num_main_layers + mtp_layer)
-            for mtp_layer in range(num_mtp_layers)
-            for hf_abstract_key in self._MTP_SHARED_COPIES
-        }
+        aliases = self.hf_aliases()
 
         for key, value in hf_state_dict.items():
-            if key in mtp_shared_copy_keys:
-                # Titan uses the main embedding and output head for MTP. Restore
-                # them from model.embed_tokens.weight and lm_head.weight below,
-                # and omit the serialized copies under each MTP layer.
+            if key in aliases:
+                # MTP reuses the main embedding and output head, restored from
+                # their source keys below, so a stored copy must equal its
+                # source. An alias request clones its source, so both have the
+                # same placements and this rank's shards can be compared.
+                source = hf_state_dict[aliases[key]]
+                if not torch.equal(get_local_tensor(value), get_local_tensor(source)):
+                    raise ValueError(
+                        f"{key} differs from {aliases[key]}; TorchTitan's MTP layers "
+                        "share the main embedding and output head."
+                    )
                 continue
             if self.hf_experts_key_fragment in key:
                 abstract_key = re.sub(r"(\d+)", "{}", key, count=2)
