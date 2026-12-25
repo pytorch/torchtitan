@@ -44,17 +44,25 @@ class TextProcessor(SampleProcessor):
     @dataclass(kw_only=True, slots=True)
     class Config(SampleProcessor.Config):
         text_fn: Callable[[dict[str, Any]], str] = _read_text
+        add_bos: bool = True
+        """Prepend the tokenizer's BOS token to each document."""
+        add_eos: bool = True
+        """Append the tokenizer's EOS token to each document."""
 
     def __init__(self, config: Config, *, context: DatasetBuildContext) -> None:
         self._tokenizer = context.tokenizer
         self._text_fn = config.text_fn
+        self._add_bos = config.add_bos
+        self._add_eos = config.add_eos
 
     def __call__(
         self, sample: dict[str, Any], rng: np.random.Generator
     ) -> TextSequence | None:
         del rng
         input_ids = np.asarray(
-            self._tokenizer.encode(self._text_fn(sample), add_bos=True, add_eos=True),
+            self._tokenizer.encode(
+                self._text_fn(sample), add_bos=self._add_bos, add_eos=self._add_eos
+            ),
             dtype=np.int64,
         )
         if len(input_ids) < 2:
