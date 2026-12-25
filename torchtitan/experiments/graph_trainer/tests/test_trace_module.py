@@ -25,7 +25,7 @@ from torchtitan.experiments.graph_trainer.common_utils import (
     accumulate_param_grads_,
     disable_inplace_wgrad_accum,
     get_simple_fsdp_mesh,
-    maybe_register_blockmask_pytree_node,
+    maybe_register_attention_metadata_pytree_nodes,
 )
 from torchtitan.experiments.graph_trainer.make_fx_tracer import (
     _copy_fwd_metadata_to_bw_nodes,
@@ -170,11 +170,13 @@ class TestGraphGradientAccumulation(unittest.TestCase):
 
         engine = object.__new__(GraphTrainingEngine)
         engine.config = SimpleNamespace(
-            parallelism=SimpleNamespace(fsdp_defer_gradient_reduction=True)
+            parallelism=SimpleNamespace(
+                storage_sharding=SimpleNamespace(defer_gradient_reduction=True)
+            )
         )
 
         with self.assertRaisesRegex(
-            ValueError, "does not support fsdp_defer_gradient_reduction"
+            ValueError, "does not support parallelism.storage_sharding.defer_gradient"
         ):
             engine._initialize_forward_backward()
 
@@ -186,9 +188,11 @@ class TestGraphGradientAccumulation(unittest.TestCase):
 
         engine = object.__new__(GraphTrainingEngine)
         engine.config = SimpleNamespace(
-            compile=SimpleNamespace(memory_policy="none"),
+            compile=SimpleNamespace(memory_policy="none", trace_optimizer_step=False),
             dist_moe_runtime=None,
-            parallelism=SimpleNamespace(fsdp_defer_gradient_reduction=False),
+            parallelism=SimpleNamespace(
+                storage_sharding=SimpleNamespace(defer_gradient_reduction=False)
+            ),
             profiler=Profiler.Config(),
             sdc_replayer=None,
             training=SimpleNamespace(
@@ -239,6 +243,7 @@ class TestGraphGradientAccumulation(unittest.TestCase):
             device=engine.device,
             loss_fn=engine.loss_fn,
             trainer_config=engine.config,
+            optimizer_step=None,
         )
 
     def test_aot_fx_runs_multi_microbatch_group_through_graph_runtime(self):
@@ -976,8 +981,8 @@ class TestTraceModule(unittest.TestCase):
         train_step = make_train_step(model_ref, loss_fn)
         traced = minimal_fx_tracer(train_step, module=model_ref)(tokens, labels)
 
-        opt_ref = torch.optim.Adam(model_ref.parameters(), lr=self.LR)
-        opt_copy = torch.optim.Adam(model_test.parameters(), lr=self.LR)
+        opt_ref = torch.optim.Adam(model_ref.parameters(), lr=self.LR, foreach=True)
+        opt_copy = torch.optim.Adam(model_test.parameters(), lr=self.LR, foreach=True)
 
         for step in range(1, self.NUM_STEPS + 1):
             logits_ref = model_ref(tokens)
@@ -1032,9 +1037,9 @@ class TestTraceModule(unittest.TestCase):
 
     def test_optimizer_passed_without_module_raises(self):
         model = SimpleMLP().to(device=self.DEVICE, dtype=self.DTYPE)
-        opt = torch.optim.Adam(model.parameters())
+        opt = torch.optim.Adam(model.parameters(), foreach=True)
         with self.assertRaises(ValueError, msg="optimizer"):
-            minimal_fx_tracer(lambda: None, optimizer=opt)
+            minimal_fx_tracer(lambda: None, optimizers=[opt])
 
     def test_kwargs_roundtrip(self):
         model = SimpleMLP().to(device=self.DEVICE, dtype=self.DTYPE)
@@ -1130,7 +1135,7 @@ class TestTraceModule(unittest.TestCase):
             flex_attention,
         )
 
-        maybe_register_blockmask_pytree_node()
+        maybe_register_attention_metadata_pytree_nodes()
 
         def make_mask_fn(attn_regions, document_ids):
             def mask_mod(b, h, q_idx, kv_idx):
@@ -1297,7 +1302,8 @@ class TestReparametrizeOptimizer(unittest.TestCase):
         weights = [p for n, p in module.named_parameters() if n.endswith("weight")]
         biases = [p for n, p in module.named_parameters() if n.endswith("bias")]
         optimizer = torch.optim.AdamW(
-            [{"params": weights, "lr": 0.1}, {"params": biases, "lr": 0.01}]
+            [{"params": weights, "lr": 0.1}, {"params": biases, "lr": 0.01}],
+            foreach=True,
         )
 
         x = torch.randn(2, 3)
@@ -1311,7 +1317,7 @@ class TestReparametrizeOptimizer(unittest.TestCase):
             optimizer.step()
             return torch.stack([p.detach().sum() for p in module.parameters()])
 
-        traced = minimal_fx_tracer(train_step, module=module, optimizer=optimizer)(x)
+        traced = minimal_fx_tracer(train_step, module=module, optimizers=[optimizer])(x)
 
         model_sd = deepcopy(module.state_dict())
         optim_sd = deepcopy(optimizer.state_dict())
@@ -1321,12 +1327,239 @@ class TestReparametrizeOptimizer(unittest.TestCase):
 
         module.load_state_dict(model_sd)
         optimizer.load_state_dict(optim_sd)
-        traced_out = run_traced(traced, module=module, optimizer=optimizer)(x)
+        traced_out = run_traced(traced, module=module, optimizers=[optimizer])(x)
         traced_params = [p.detach().clone() for p in module.parameters()]
 
         self.assertTrue(torch.equal(eager_out, traced_out))
         for ep, tp in zip(eager_params, traced_params, strict=True):
             self.assertTrue(torch.equal(ep, tp))
+
+
+class TestTracedOptimizerStep(unittest.TestCase):
+    def test_dead_code_elimination_keeps_optimizer_step_assert(self):
+        from torch.fx.traceback import annotate
+
+        from torchtitan.experiments.graph_trainer.common_utils import (
+            OPTIMIZER_STEP_META,
+        )
+        from torchtitan.experiments.graph_trainer.remove_noop_passes import (
+            eliminate_dead_code_pass,
+        )
+
+        def fn(x):
+            torch._assert_async(torch.isfinite(x).all(), "runtime guard")
+            with annotate({OPTIMIZER_STEP_META: True}):
+                torch._assert_async(torch.isfinite(x).all(), "optimizer guard")
+            return x * 2
+
+        gm = eliminate_dead_code_pass(minimal_fx_tracer(fn)(torch.ones(2)).gm)
+        messages = [
+            node.args[1]
+            for node in gm.graph.nodes
+            if node.target is torch.ops.aten._assert_async.msg
+        ]
+        self.assertEqual(messages, ["optimizer guard"])
+
+    def test_make_optimizer_capturable_keeps_lr_on_device(self):
+        from torchtitan.experiments.graph_trainer.traced_optimizer import (
+            make_optimizer_capturable,
+        )
+
+        param = nn.Parameter(torch.ones(2))
+        optimizer = torch.optim.AdamW([param], lr=0.5)
+        scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lambda step: 0.5)
+        make_optimizer_capturable(optimizer)
+        lr = optimizer.param_groups[0]["lr"]
+
+        self.assertTrue(optimizer.param_groups[0]["capturable"])
+        self.assertIsInstance(lr, torch.Tensor)
+        scheduler.step()
+        self.assertIs(optimizer.param_groups[0]["lr"], lr)
+        self.assertEqual(optimizer.state_dict()["param_groups"][0]["lr"], 0.25)
+
+    def test_make_optimizer_capturable_rejects_unsupported_optimizer(self):
+        from torchtitan.experiments.graph_trainer.traced_optimizer import (
+            make_optimizer_capturable,
+        )
+
+        optimizer = torch.optim.Adagrad([nn.Parameter(torch.ones(2))])
+        with self.assertRaisesRegex(ValueError, "capturable"):
+            make_optimizer_capturable(optimizer)
+
+    def test_waits_for_staging_before_traced_update(self):
+        from unittest.mock import MagicMock, patch
+
+        from torchtitan.experiments.graph_trainer.trainer import GraphTrainingEngine
+        from torchtitan.training_engine import TrainingEngine
+
+        events = []
+        engine = object.__new__(GraphTrainingEngine)
+        engine._optimizer_step = MagicMock()
+        engine.checkpointer = MagicMock()
+        engine.checkpointer.maybe_wait_for_staging.side_effect = lambda: events.append(
+            "wait"
+        )
+
+        with patch.object(
+            TrainingEngine,
+            "forward_backward",
+            side_effect=lambda *args, **kwargs: events.append("step"),
+        ):
+            engine.forward_backward(
+                microbatch_groups=[],
+                global_loss_token_counts=1,
+                global_routing_token_counts=torch.zeros(1),
+            )
+
+        self.assertEqual(events, ["wait", "step"])
+
+
+@unittest.skipUnless(torch.accelerator.is_available(), "accelerator required")
+class TestTraceCapturableOptimizers(unittest.TestCase):
+    def test_minimal_fx_tracer_with_capturable_optimizer_list(self):
+        """Trace several capturable optimizers with a device ``lr`` tensor.
+
+        The ``state_dict`` hook mirrors ``OptimizersContainer``, which saves the
+        device ``lr`` as a host float. Tracing must ignore it so ``lr`` stays a
+        graph input that later in-place scheduler updates reach.
+
+        ``foreach=False`` pins eager to the single-tensor implementation, which
+        ``torch.optim`` also selects for the plain fake tensors seen at trace time.
+        """
+
+        def save_host_lr(_optimizer, state_dict):
+            for group in state_dict["param_groups"]:
+                group["lr"] = float(group["lr"])
+            return state_dict
+
+        device = torch.accelerator.current_accelerator()
+        torch.manual_seed(0)
+        module = nn.Sequential(nn.Linear(3, 5), nn.ReLU(), nn.Linear(5, 7)).to(device)
+        weights = [p for n, p in module.named_parameters() if n.endswith("weight")]
+        biases = [p for n, p in module.named_parameters() if n.endswith("bias")]
+        optimizers = [
+            torch.optim.AdamW(
+                params,
+                lr=torch.tensor(lr, device=device),
+                capturable=True,
+                foreach=False,
+            )
+            for params, lr in ((weights, 0.1), (biases, 0.01))
+        ]
+        for optimizer in optimizers:
+            optimizer.register_state_dict_post_hook(save_host_lr)
+
+        x = torch.randn(2, 3, device=device)
+        module(x).sum().backward()
+        for optimizer in optimizers:
+            optimizer.step()
+            optimizer.zero_grad(set_to_none=True)
+
+        def train_step(x):
+            for optimizer in optimizers:
+                optimizer.zero_grad(set_to_none=True)
+            module(x).sum().backward()
+            for optimizer in optimizers:
+                optimizer.step()
+            return torch.stack([p.detach().sum() for p in module.parameters()])
+
+        traced = minimal_fx_tracer(train_step, module=module, optimizers=optimizers)(x)
+        self.assertEqual(traced.num_static_inputs, len(traced.example_inputs) - 1)
+
+        for optimizer in optimizers:
+            optimizer.param_groups[0]["lr"].fill_(0.05)
+        params = [p.detach().clone() for p in module.parameters()]
+        states = [
+            {p: {k: v.clone() for k, v in s.items()} for p, s in opt.state.items()}
+            for opt in optimizers
+        ]
+
+        eager_out = train_step(x)
+        eager_params = [p.detach().clone() for p in module.parameters()]
+
+        with torch.no_grad():
+            for p, saved in zip(module.parameters(), params, strict=True):
+                p.copy_(saved)
+        for optimizer, saved_state in zip(optimizers, states, strict=True):
+            for p, saved in saved_state.items():
+                for k, v in saved.items():
+                    optimizer.state[p][k].copy_(v)
+        traced_out = run_traced(traced, module=module, optimizers=optimizers)(x)
+        traced_params = [p.detach().clone() for p in module.parameters()]
+
+        self.assertTrue(torch.equal(eager_out, traced_out))
+        for ep, tp in zip(eager_params, traced_params, strict=True):
+            self.assertTrue(torch.equal(ep, tp))
+
+    def test_tied_dtensor_parameter_updates_with_full_gradient(self):
+        import torch.distributed as dist
+        from torch.distributed.device_mesh import init_device_mesh
+        from torch.distributed.tensor import distribute_tensor, DTensor, Replicate
+
+        class TiedModel(nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.embed = nn.Embedding(8, 4)
+                self.head = nn.Linear(4, 8, bias=False)
+
+            def forward(self, tokens):
+                return self.head(self.embed(tokens))
+
+        device = torch.accelerator.current_accelerator()
+        created_group = not dist.is_initialized()
+        if created_group:
+            dist.init_process_group(
+                backend=dist.get_default_backend_for_device(device),
+                init_method="tcp://localhost:12361",
+                world_size=1,
+                rank=0,
+            )
+        try:
+            mesh = init_device_mesh(device.type, (1,))
+            torch.manual_seed(0)
+            module = TiedModel().to(device)
+            weight = nn.Parameter(
+                distribute_tensor(module.embed.weight.detach(), mesh, [Replicate()])
+            )
+            module.embed.weight = weight
+            module.head.weight = weight
+            optimizer = torch.optim.AdamW(
+                [weight],
+                lr=torch.tensor(0.1, device=device),
+                capturable=True,
+                foreach=False,
+            )
+            tokens = DTensor.from_local(
+                torch.randint(0, 8, (2, 5), device=device), mesh, [Replicate()]
+            )
+
+            def train_step(tokens):
+                optimizer.zero_grad(set_to_none=True)
+                loss = module(tokens).sum()
+                loss.backward()
+                optimizer.step()
+                return loss.detach()
+
+            train_step(tokens)
+            traced = minimal_fx_tracer(
+                train_step, module=module, optimizers=[optimizer]
+            )(tokens)
+
+            saved_weight = weight.detach().clone()
+            saved_state = {k: v.clone() for k, v in optimizer.state[weight].items()}
+            train_step(tokens)
+            eager_weight = weight.detach().full_tensor().clone()
+
+            with torch.no_grad():
+                weight.copy_(saved_weight)
+            for k, v in saved_state.items():
+                optimizer.state[weight][k].copy_(v)
+            run_traced(traced, module=module, optimizers=[optimizer])(tokens)
+
+            self.assertTrue(torch.equal(eager_weight, weight.detach().full_tensor()))
+        finally:
+            if created_group:
+                dist.destroy_process_group()
 
 
 @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
@@ -1720,7 +1953,7 @@ class TestTraceModels(unittest.TestCase):
         fwd_kwargs = fwd_kwargs or {}
         train_step = make_train_step(model_ref, get_loss, fwd_kwargs=fwd_kwargs)
 
-        maybe_register_blockmask_pytree_node()
+        maybe_register_attention_metadata_pytree_nodes()
         traced: TracedResult = minimal_fx_tracer(train_step, module=model_ref)(
             *fwd_args, labels
         )
@@ -1744,8 +1977,8 @@ class TestTraceModels(unittest.TestCase):
         if use_regional_inductor:
             _apply_regional_inductor(traced)
 
-        opt_ref = torch.optim.Adam(model_ref.parameters(), lr=lr)
-        opt_copy = torch.optim.Adam(model_test.parameters(), lr=lr)
+        opt_ref = torch.optim.Adam(model_ref.parameters(), lr=lr, foreach=True)
+        opt_copy = torch.optim.Adam(model_test.parameters(), lr=lr, foreach=True)
 
         for step in range(1, num_steps + 1):
             logits_ref = model_ref(*fwd_args, **fwd_kwargs)
@@ -1927,11 +2160,7 @@ class TestTraceModels(unittest.TestCase):
                     qk_nope_head_dim=qk_nope_head_dim,
                     qk_rope_head_dim=rope_dim,
                     v_head_dim=v_head_dim,
-                    rope=ComplexRoPE.Config(
-                        dim=rope_dim,
-                        max_context_length=seq_len,
-                        scaling="none",
-                    ),
+                    rope=ComplexRoPE.Config(dim=rope_dim, max_context_length=seq_len),
                     q_norm=RMSNorm.Config(normalized_shape=1),
                     kv_norm=RMSNorm.Config(normalized_shape=kv_lora_rank),
                     wq=Linear.Config(
@@ -2003,7 +2232,7 @@ class TestTraceModels(unittest.TestCase):
         )(FlexInnerAttention.forward)
         try:
             train_step = make_train_step(model, get_loss)
-            maybe_register_blockmask_pytree_node()
+            maybe_register_attention_metadata_pytree_nodes()
             traced = minimal_fx_tracer(train_step, module=model)(
                 tokens, block_mask, labels
             )
@@ -2022,38 +2251,6 @@ class TestTraceModels(unittest.TestCase):
                     custom,
                     f"{node.name} missing compile_with_inductor annotation",
                 )
-
-    # TODO: Fix scatter() dtype mismatch — scatter_add expects self.dtype == src.dtype
-    # but GptOss produces mismatched dtypes during tracing.
-    @unittest.skip("scatter(): Expected self.dtype to be equal to src.dtype")
-    def test_gpt_oss(self):
-        from torchtitan.models.gpt_oss import MODEL_FLAVORS
-        from torchtitan.models.gpt_oss.model import GptOssModel
-
-        build_config, max_context_length = MODEL_FLAVORS["debugmodel"]
-        config = build_config(
-            attn_backend="flex",
-            seq_len=max_context_length,
-            parallelism=ParallelismConfig(),
-        )
-        vocab_size = config.vocab_size
-        model_ref = create_model(GptOssModel, config, self.DEVICE, self.DTYPE)
-        model_test = create_model(GptOssModel, config, self.DEVICE, self.DTYPE)
-        model_test.load_state_dict(model_ref.state_dict())
-        num_tokens = self.BATCH_SIZE * self.SEQ_LEN
-        tokens = torch.randint(0, vocab_size, (num_tokens,), device=self.DEVICE)
-        labels = torch.randint(0, vocab_size, (num_tokens,), device=self.DEVICE)
-        positions = torch.arange(num_tokens, device=self.DEVICE)
-        attention_metadata = model_ref._get_attention_metadata(positions)
-        self._run_bitwise_test(
-            model_ref,
-            model_test,
-            (tokens, positions, attention_metadata),
-            labels,
-            use_regional_inductor=True,
-            num_steps=self.NUM_STEPS,
-            lr=self.LR,
-        )
 
     def test_flex_attention_annotations(self):
         from torchtitan.experiments.graph_trainer.common_utils import (
@@ -2076,7 +2273,7 @@ class TestTraceModels(unittest.TestCase):
         positions = torch.arange(num_tokens, device=self.DEVICE)
         attention_metadata = model._get_attention_metadata(positions)
         aux_loss_denominators = torch.tensor([num_tokens], device=self.DEVICE)
-        maybe_register_blockmask_pytree_node()
+        maybe_register_attention_metadata_pytree_nodes()
 
         def forward(tokens, positions, attention_metadata, aux_loss_denominators):
             return model(
@@ -2184,7 +2381,7 @@ class TestTraceFSDP(FSDPTest):
         fwd_kwargs = fwd_kwargs or {}
         train_step = make_train_step(model_ref, get_loss, fwd_kwargs=fwd_kwargs)
 
-        maybe_register_blockmask_pytree_node()
+        maybe_register_attention_metadata_pytree_nodes()
         traced = minimal_fx_tracer(train_step, module=model_ref)(*fwd_args, labels)
 
         ag = sum(
@@ -2203,8 +2400,8 @@ class TestTraceFSDP(FSDPTest):
         if use_regional_inductor:
             _apply_regional_inductor(traced)
 
-        opt_ref = torch.optim.Adam(model_ref.parameters(), lr=1e-3)
-        opt_copy = torch.optim.Adam(model_test.parameters(), lr=1e-3)
+        opt_ref = torch.optim.Adam(model_ref.parameters(), lr=1e-3, foreach=True)
+        opt_copy = torch.optim.Adam(model_test.parameters(), lr=1e-3, foreach=True)
 
         for step in range(1, 6):
             logits_ref = model_ref(*fwd_args, **fwd_kwargs)
@@ -2279,25 +2476,6 @@ class TestTraceFSDP(FSDPTest):
             use_regional_inductor=True,
             dtype=torch.bfloat16,
             fwd_kwargs={"aux_loss_denominators": torch.tensor([256.0], device="cuda")},
-        )
-
-    # TODO: Fix scatter() dtype mismatch — same root cause as TestTraceModels.test_gpt_oss.
-    @unittest.skip("scatter(): Expected self.dtype to be equal to src.dtype")
-    def test_gpt_oss_fsdp(self):
-        from torchtitan.models.gpt_oss import MODEL_FLAVORS
-        from torchtitan.models.gpt_oss.model import GptOssModel
-
-        build_config, max_context_length = MODEL_FLAVORS["debugmodel"]
-        config = build_config(
-            attn_backend="flex",
-            seq_len=max_context_length,
-            parallelism=ParallelismConfig(),
-        )
-        self._run_fsdp_model_test(
-            GptOssModel,
-            config,
-            use_attention_metadata=True,
-            use_regional_inductor=True,
         )
 
 

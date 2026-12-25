@@ -70,6 +70,11 @@ class FluxTrainer(Trainer):
 
         def __post_init__(self) -> None:
             Trainer.Config.__post_init__(self)
+            if self.parallelism.pipeline_parallel_degree > 1:
+                raise ValueError(
+                    "Flux does not support pipeline parallelism. Set "
+                    "parallelism.pipeline_parallel_degree to 1."
+                )
             if (
                 self.parallelism.context_parallel_degree > 1
                 and self.parallelism.context_parallel_load_balancer is not None
@@ -146,8 +151,8 @@ class FluxTrainer(Trainer):
             clip_model=self.clip_encoder,
             parallelism_context=self.engine.parallelism_context,
             precision=config.precision,
-            cpu_offload=config.parallelism.fsdp_enable_cpu_offloading,
-            symm_mem_scope=config.parallelism.fsdp_symm_mem_scope,
+            cpu_offload=config.parallelism.storage_sharding.enable_cpu_offloading,
+            symm_mem_scope=config.parallelism.storage_sharding.symm_mem_scope,
         )
         self.engine.preprocess_inputs_kwargs = {
             "autoencoder": self.autoencoder,

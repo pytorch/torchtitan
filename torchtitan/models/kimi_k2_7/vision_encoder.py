@@ -15,6 +15,7 @@ Shape suffixes:
 - D = vision dim
 - M = merged tokens
 - K = merged feature dim (kh*kw*D)
+- C = two spatial coordinates (row, column)
 """
 
 from dataclasses import dataclass, field
@@ -31,12 +32,14 @@ from torchtitan.models.common import Linear
 
 from torchtitan.models.common.flops import active_parameter_flops_per_token
 from torchtitan.models.common.nn_modules import GELU, LayerNorm, RMSNorm
-from torchtitan.models.common.rope import ComplexRoPE
 from torchtitan.models.common.vision_encoder import (
-    create_block_diagonal_mask,
+    create_block_diagonal_varlen_metadata,
     get_packed_vision_grids,
     VisionTransformerBlock,
 )
+
+
+_PATCH_MERGER_SPMD_TYPE = {"dp": spmd.V, "cp": spmd.I, "tp": spmd.I}
 
 
 def _get_temporal_pos_embed(
@@ -129,64 +132,97 @@ def _compute_learned_pos_embeds(
     return packed_pos
 
 
-def _compute_2d_rope_cache(
-    freq_table: torch.Tensor,
-    grids: list[list[int]],
-    head_dim: int,
-) -> torch.Tensor:
-    """Compute the packed 2D-RoPE complex ``freqs_cis`` cache in raster order.
+def _compute_2d_positions(grids: list[list[int]], device: torch.device) -> torch.Tensor:
+    """Compute packed 2D RoPE coordinates in raster order.
 
-    For head-dim pair index ``k`` (``k`` in ``[0, head_dim/4)``), even output
-    pairs are rotated by the *column* (x) position and odd pairs by the *row*
-    (y) position. The per-axis angle for a position ``p`` is ``p * inv_freq[k]``;
-    this looks it up by gathering row ``p`` of ``freq_table`` (built once by
-    ``VisionRotaryEmbedding2D`` and cached by the encoder) rather than
-    recomputing ``p * inv_freq`` each call. Frames repeat the spatial pattern.
-
-    Returns a complex cache consumed by ``ComplexRoPE.apply_rotary_emb``; only
-    the cache is 2D/per-grid, which is why it is built here rather than by the
-    1D ``ComplexRoPE`` cache machinery.
+    Frames repeat the spatial pattern.
 
     Args:
-        freq_table: ``(max_hw, head_dim/4)`` position-to-frequency table, where
-            ``freq_table[p, k] = p * inv_freq[k]``.
         grids: per-item ``[t, h, w]`` patch counts as host ints (``grid_thw``
             read to CPU once by the caller, so the per-item loop adds no syncs).
-        head_dim: Attention head dim (must be divisible by 4).
+        device: Device for the position indices.
 
     Returns:
-        ``(total_num_patches, 1, head_dim/2)`` complex64. The singleton head
-        axis broadcasts over attention heads.
+        ``(total_num_patches, 2)`` row/column coordinates.
     """
-    device = freq_table.device
-
-    angles: dict[int, torch.Tensor] = {}
-
-    # Group by (h, w) so the per-resolution angle grid is built once.
+    positions: dict[int, torch.Tensor] = {}
+    # Group by (h, w) so the per-resolution coordinate grid is built once.
     hw_to_indices: dict[tuple[int, int], list[int]] = {}
     for i, (_, h, w) in enumerate(grids):
         hw_to_indices.setdefault((h, w), []).append(i)
 
     for (h, w), indices in hw_to_indices.items():
-        # Raster order: position p -> (row = p // w, col = p % w). Gather each
-        # axis's angles from the precomputed table (freq_table[pos] = pos*inv_freq).
-        flat = torch.arange(h * w, device=device)
+        # Raster order: position p -> (row = p // w, col = p % w).
+        flat_T = torch.arange(h * w, device=device)
         if spmd.is_type_checking():
-            flat = spmd.mutate_type(flat, "tp", src=spmd.R, dst=spmd.I)
-            flat = spmd.mutate_type(flat, "cp", src=spmd.R, dst=spmd.I)
-        x_ang = freq_table[flat % w]  # (h*w, head_dim/4) column
-        y_ang = freq_table[flat // w]  # (h*w, head_dim/4) row
-        # Interleave x/y so pair 2k uses x-position, pair 2k+1 uses y-position.
-        ang = torch.stack([x_ang, y_ang], dim=-1).reshape(h * w, head_dim // 2)
+            flat_T = spmd.mutate_type(flat_T, "tp", src=spmd.R, dst=spmd.I)
+            flat_T = spmd.mutate_type(flat_T, "cp", src=spmd.R, dst=spmd.I)
+        spatial_TC = torch.stack((flat_T // w, flat_T % w), dim=-1)
         for i in indices:
-            t = grids[i][0]
-            angles[i] = ang.repeat(t, 1)
+            positions[i] = spatial_TC.repeat(grids[i][0], 1)
 
-    # Complex unit-modulus cache; unsqueeze the head axis for broadcast.
-    packed_angles = torch.cat([angles[i] for i in range(len(grids))], dim=0)
+    positions_TC = torch.cat([positions[i] for i in range(len(grids))], dim=0)
     if spmd.is_type_checking():
-        packed_angles = spmd.mutate_type(packed_angles, "dp", src=spmd.R, dst=spmd.V)
-    return torch.polar(torch.ones_like(packed_angles), packed_angles).unsqueeze(1)
+        positions_TC = spmd.mutate_type(positions_TC, "dp", src=spmd.R, dst=spmd.V)
+    return positions_TC
+
+
+@spmd.local_map(
+    in_types=(_PATCH_MERGER_SPMD_TYPE,),
+    out_types=_PATCH_MERGER_SPMD_TYPE,
+)
+def _merge_single_frame_patches(
+    hidden_TD: torch.Tensor,
+    *,
+    grids: list[list[int]],
+    merge_kernel_size: tuple[int, int],
+) -> torch.Tensor:
+    kh, kw = merge_kernel_size
+    templates: dict[tuple[int, int], torch.Tensor] = {}
+    indices: list[torch.Tensor] = []
+    offset = 0
+    for _, h, w in grids:
+        if (h, w) not in templates:
+            templates[h, w] = (
+                torch.arange(h * w, dtype=torch.long, device="cpu")
+                .view(h // kh, kh, w // kw, kw)
+                .permute(0, 2, 1, 3)
+                .reshape(-1)
+            )
+        indices.append(templates[h, w] + offset)
+        offset += h * w
+    index_T = torch.cat(indices).to(hidden_TD.device, non_blocking=True)
+    if spmd.is_type_checking():
+        # The CPU factories infer R, but the grid metadata is rank-local.
+        index_T = spmd.mutate_type(index_T, src=spmd.R, dst=_PATCH_MERGER_SPMD_TYPE)
+    return hidden_TD.index_select(0, index_T).reshape(-1, kh * kw * hidden_TD.shape[-1])
+
+
+@spmd.local_map(
+    in_types=(_PATCH_MERGER_SPMD_TYPE,),
+    out_types=_PATCH_MERGER_SPMD_TYPE,
+)
+def _merge_patches_per_item(
+    hidden_TD: torch.Tensor,
+    *,
+    grids: list[list[int]],
+    merge_kernel_size: tuple[int, int],
+) -> torch.Tensor:
+    d_model = hidden_TD.shape[-1]
+    kh, kw = merge_kernel_size
+    merged_dim = kh * kw * d_model
+
+    # Share one split backward across the rank-local items.
+    lengths = [t * h * w for t, h, w in grids]
+    chunks = hidden_TD.split(lengths, dim=0)
+    merged: list[torch.Tensor] = []
+    for seq, (t, h, w) in zip(chunks, grids, strict=True):
+        new_h, new_w = h // kh, w // kw
+        # (t, new_h, kh, new_w, kw, D) -> mean over t -> group spatial kernel.
+        seq = seq.view(t, new_h, kh, new_w, kw, d_model)
+        seq = seq.permute(0, 1, 3, 2, 4, 5).mean(dim=0)
+        merged.append(seq.reshape(new_h * new_w, merged_dim))
+    return torch.cat(merged, dim=0)
 
 
 def _tpool_patch_merger(
@@ -212,77 +248,13 @@ def _tpool_patch_merger(
         ``(sum_i((h_i/kh)*(w_i/kw)), kh*kw*D)``. Each item's token count is
         ``(h/kh) * (w/kw)``.
     """
-    d_model = hidden_TD.shape[-1]
-    kh, kw = merge_kernel_size
-    merged_dim = kh * kw * d_model
-
-    merged: list[torch.Tensor] = []
-    offset = 0
-    for t, h, w in grids:
-        num_patches = t * h * w
-        seq = hidden_TD[offset : offset + num_patches]
-        offset += num_patches
-        new_h, new_w = h // kh, w // kw
-        # (t, new_h, kh, new_w, kw, D) -> mean over t -> group spatial kernel.
-        seq = seq.view(t, new_h, kh, new_w, kw, d_model)
-        seq = seq.permute(0, 1, 3, 2, 4, 5).mean(dim=0)
-        merged.append(seq.reshape(new_h * new_w, merged_dim))
-
-    packed_merged = torch.cat(merged, dim=0)
-    return packed_merged
-
-
-class VisionRotaryEmbedding2D(Module):
-    """2D rotary position embedding for the vision tower.
-
-    Holds the per-axis frequencies ``inv_freq`` (``head_dim/4`` of them, shared
-    by the row and column axes). ``forward(seqlen)`` returns the
-    position-to-frequency table ``freq_table[p, k] = p * inv_freq[k]`` for
-    positions up to ``seqlen``; ``_compute_2d_rope_cache`` gathers per-patch
-    row/col angles from it, and ``ComplexRoPE.apply_rotary_emb`` applies them.
-    ``head_dim`` must be divisible by 4.
-    """
-
-    @dataclass(kw_only=True, slots=True)
-    class Config(Module.Config):
-        head_dim: int
-        theta: float = 10000.0
-
-    def __init__(self, config: Config):
-        super().__init__()
-        if config.head_dim % 4 != 0:
-            raise ValueError(
-                f"2D RoPE requires head_dim divisible by 4, got {config.head_dim}."
-            )
-        self.head_dim = config.head_dim
-        self.theta = config.theta
-        self.register_buffer("inv_freq", self._compute_inv_freq(), persistent=False)
-
-    def _compute_inv_freq(self, *, device: torch.device | None = None) -> torch.Tensor:
-        # inv_freq[k] = theta**(-4k/head_dim) for k in [0, head_dim/4); the
-        # step of 4 leaves room for the row/col split of the 2D rotation.
-        return 1.0 / (
-            self.theta
-            ** (
-                torch.arange(0, self.head_dim, 4, dtype=torch.float32, device=device)
-                / self.head_dim
-            )
+    if all(t == 1 for t, _, _ in grids):
+        return _merge_single_frame_patches(
+            hidden_TD, grids=grids, merge_kernel_size=merge_kernel_size
         )
-
-    def _init_self_buffers(self, *, buffer_device: torch.device | None = None) -> None:
-        """Re-compute inv_freq on the target device after to_empty()."""
-        device = buffer_device or self.inv_freq.device
-        self.inv_freq = self._compute_inv_freq(device=device)
-
-    def forward(self, seqlen: int) -> torch.Tensor:
-        """Frequency table ``(seqlen, head_dim/4)`` for positions ``[0, seqlen)``."""
-        seq = torch.arange(
-            seqlen, device=self.inv_freq.device, dtype=self.inv_freq.dtype
-        )
-        if spmd.is_type_checking():
-            seq = spmd.mutate_type(seq, "tp", src=spmd.R, dst=spmd.I)
-            seq = spmd.mutate_type(seq, "cp", src=spmd.R, dst=spmd.I)
-        return torch.outer(seq, self.inv_freq)
+    return _merge_patches_per_item(
+        hidden_TD, grids=grids, merge_kernel_size=merge_kernel_size
+    )
 
 
 class VisionProjector(Module):
@@ -342,7 +314,6 @@ class MoonViTEncoder(Module):
 
         # Sub-modules.
         patch_embed_proj: Linear.Config
-        rotary_pos_emb: VisionRotaryEmbedding2D.Config
         block: VisionTransformerBlock.Config
         final_norm: LayerNorm.Config | RMSNorm.Config
         projector: Module.Config
@@ -360,8 +331,6 @@ class MoonViTEncoder(Module):
                 config.init_pos_emb_height, config.init_pos_emb_width, config.dim
             )
         )
-        self.rotary_pos_emb = config.rotary_pos_emb.build()
-        self._cached_freq_table: torch.Tensor | None = None
         self.layers = ModuleDict(
             {str(idx): config.block.build() for idx in range(config.num_layers)}
         )
@@ -371,36 +340,25 @@ class MoonViTEncoder(Module):
     def compute_position_embeddings(
         self, grids: list[list[int]]
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Compute both position embeddings for packed visual patches.
+        """Compute both position inputs for packed visual patches.
 
         Delegates to two standalone helpers:
         - ``_compute_learned_pos_embeds``: interpolated learnable spatial table
           (plus a runtime sinusoidal temporal term for videos).
-        - ``_compute_2d_rope_cache``: 2D RoPE complex cache, gathering from the
-          RoPE frequency table (cached here, regrown only when a larger side
-          appears).
+        - ``_compute_2d_positions``: packed row/column coordinates for RoPE.
 
         Args:
             grids: per-item ``[t, h, w]`` patch counts as host ints (``grid_thw``
                 read to CPU once by ``forward``).
         Returns:
             learned_pos: ``(total_num_patches, dim)`` additive positions.
-            rope_cache: ``(total_num_patches, 1, head_dim/2)`` complex RoPE
-                cache for ``ComplexRoPE.apply_rotary_emb``.
+            positions: ``(total_num_patches, 2)`` row/column coordinates.
         """
-        max_hw = max(max(h, w) for _, h, w in grids)
-        if self._cached_freq_table is None or self._cached_freq_table.shape[0] < max_hw:
-            self._cached_freq_table = self.rotary_pos_emb(max_hw)
-
-        learned_pos = _compute_learned_pos_embeds(
+        learned_pos_TD = _compute_learned_pos_embeds(
             self.pos_embed, grids, self.interpolation_mode
         )
-        rope_cache = _compute_2d_rope_cache(
-            self._cached_freq_table,
-            grids,
-            self.rotary_pos_emb.head_dim,
-        )
-        return learned_pos, rope_cache
+        positions_TC = _compute_2d_positions(grids, self.pos_embed.device)
+        return learned_pos_TD, positions_TC
 
     # Vision activations are never sequence-sharded, so they stay TP-invariant.
     @disable_dense_sp()
@@ -444,23 +402,19 @@ class MoonViTEncoder(Module):
                 f"describes {expected_tokens}."
             )
 
-        learned_pos, rope_cache = self.compute_position_embeddings(grids)
-        x = self.patch_embed(pixel_values) + learned_pos
+        learned_pos_TD, positions_TC = self.compute_position_embeddings(grids)
+        x = self.patch_embed(pixel_values) + learned_pos_TD
 
-        # BlockMask creation and use in FlexInnerAttention are blackboxed from
-        # typechecking.
+        # Attention metadata creation is blackboxed from typechecking.
         with spmd.no_typecheck():
-            attention_mask = create_block_diagonal_mask(
-                segment_lengths,
-                total_tokens,
-                x.device,
+            attention_mask = create_block_diagonal_varlen_metadata(
+                segment_lengths, max_segment_length=max(t * h * w for t, h, w in grids)
             )
 
         for block in self.layers.values():
             x = block(
                 x,
-                rope_cache=rope_cache,
-                rope_apply=ComplexRoPE.apply_rotary_emb,
+                positions=positions_TC,
                 attention_mask=attention_mask,
             )
 

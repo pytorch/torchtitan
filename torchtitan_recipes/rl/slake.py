@@ -55,12 +55,12 @@ from torchtitan.rl.generator.types import SamplingConfig
 from torchtitan.rl.generator.vllm.config import VLLMCudaGraphConfig
 from torchtitan.rl.generator.vllm.engine import VLLMEngine
 from torchtitan.rl.rollout.data import IterableRolloutDataLoader
-from torchtitan.rl.rollout.rollouter import Rollouter, RolloutWorker
+from torchtitan.rl.rollout.rollouter import MessageEnvRolloutWorker, Rollouter
 from torchtitan.rl.rollout.rubric import Rubric
 from torchtitan.rl.rollout.token_env import TokenEnv
-from torchtitan.rl.trainer.batcher import Batcher
 from torchtitan.rl.trainer.losses import GRPOLoss
 from torchtitan.rl.trainer.trainer import Trainer
+from torchtitan.rl.trainer.training_batch_builder import TrainingBatchBuilder
 from torchtitan.rl.trainer.training_sample_builder import TrainingSampleBuilder
 
 from torchtitan_recipes.rl.model_configs import build_rl_model_configs
@@ -109,8 +109,8 @@ def rl_muse_spark_816b_a42b_slake_lora_gb300(
     share one NVLink domain.
 
     Data: SLAKE's English closed and open questions, with the Muse Spark SLAKE SFT recipe's
-    short-answer instruction. Validation: greedy answers on the English test questions
-    before the first and after the last training step.
+    short-answer instruction. Validation: answers on the English test questions before the
+    first and after the last training step.
     """
     max_total_tokens = 8192
     trainer_parallelism = ParallelismConfig(
@@ -147,7 +147,7 @@ def rl_muse_spark_816b_a42b_slake_lora_gb300(
             num_samples_per_prompt=16,
             target_offpolicy_steps=target_offpolicy_steps,
             validation=ValidationConfig(steps=_NUM_SLAKE_TEST_QUESTIONS),
-            batcher=Batcher.Config(
+            training_batch_builder=TrainingBatchBuilder.Config(
                 training_sample_builder=TrainingSampleBuilder.Config(
                     drop_zero_std_reward_groups=True
                 ),
@@ -160,7 +160,7 @@ def rl_muse_spark_816b_a42b_slake_lora_gb300(
             validation_dataset=SlakeDataset.Config(
                 data_dir=slake_data_dir, split="test", seed=99
             ),
-            worker=RolloutWorker.Config(
+            worker=MessageEnvRolloutWorker.Config(
                 rubric=Rubric.Config(reward_fns=[RewardSlakeAnswer.Config(weight=1.0)]),
                 message_env=SlakeEnv.Config(),
                 token_env=TokenEnv.Config(
@@ -187,6 +187,7 @@ def rl_muse_spark_816b_a42b_slake_lora_gb300(
             ),
             training=TrainingConfig(
                 disable_accelerator_graphs=True,
+                preprocess_microbatch_groups_lazily=True,
                 num_tokens_per_microbatch_per_dp_rank=max_total_tokens,
             ),
             parallelism=trainer_parallelism,

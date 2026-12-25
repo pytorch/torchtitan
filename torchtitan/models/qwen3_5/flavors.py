@@ -16,10 +16,6 @@ import torch.nn as nn
 
 from torchtitan.components.data.multimodal.vision_processor import PixelBudgetResize
 from torchtitan.config.parallelism import ParallelismConfig
-from torchtitan.config.transform import (
-    ModelConfigConverter,
-    validate_converter_compatibility,
-)
 
 from torchtitan.models.base.sharding import ShardingConfig
 
@@ -33,7 +29,7 @@ from torchtitan.models.common import (  # noqa: F401
     Softmax,
     VocabParallelEmbedding,
 )
-from torchtitan.models.common.attention import FlexInnerAttention
+from torchtitan.models.common.attention import DeterministicVarlenInnerAttention
 from torchtitan.models.common.attention.gdn import GDN, GDNKernel, InnerGDN
 from torchtitan.models.common.config_utils import (
     fused_gate_up_param_init,
@@ -58,6 +54,7 @@ from torchtitan.models.common.decoder_sharding import (
 from torchtitan.models.common.moe.sharding import shared_experts_sharding_config
 from torchtitan.models.common.nn_modules import LayerNorm
 from torchtitan.models.common.param_init import depth_scaled_std  # noqa: F401
+from torchtitan.models.common.rope import CosSinVisionRoPE
 from torchtitan.models.common.vision_encoder import (
     VisionAttention,
     VisionMLP,
@@ -69,15 +66,21 @@ from torchtitan.models.common.vision_encoder_sharding import (
     vision_colwise_sharding_config,
     vision_inner_attention_sharding_config,
     vision_invariant_linear_sharding_config,
+    vision_rope_sharding_config,
     vision_rowwise_sharding_config,
 )
-from .model import OffsetRMSNorm, Qwen35Attention, Qwen35Model, Qwen35TransformerBlock
+from .model import (
+    OffsetRMSNorm,
+    Qwen35Attention,
+    Qwen35Model,
+    Qwen35MultimodalModel,
+    Qwen35TransformerBlock,
+)
 from .moe import SigmoidGatedFeedForward
 from .rope import MRoPE
 from .sharding import (
     attention_sharding_config,
     conv_weight_sharding_config,
-    decoder_norm_sharding_config,
     gated_delta_net_sharding_config,
     gated_rms_norm_sharding_config,
     inner_gated_delta_net_sharding_config,
@@ -86,13 +89,13 @@ from .sharding import (
     transformer_block_sharding_config,
     vision_encoder_sharding_config,
     vision_merger_sharding_config,
-    vision_rotary_embedding_sharding_config,
 )
 
-from .vision_encoder import PatchMerger, Qwen35VisionEncoder, VisionRotaryEmbedding
+from .vision_encoder import PatchMerger, Qwen35VisionEncoder
 
 __all__ = [
     "Qwen35Model",
+    "Qwen35MultimodalModel",
     "MODEL_FLAVORS",
     "QWEN3_5_SPECIAL_TOKENS",
     "QWEN3_5_VISION_PROCESSOR_KWARGS",
@@ -245,7 +248,7 @@ def _shared_experts_config(
     )
 
 
-def _qwen35_vision_encoder_config(
+def make_qwen35_vision_encoder_config(
     *,
     dim: int,
     ffn_dim: int,
@@ -258,6 +261,8 @@ def _qwen35_vision_encoder_config(
     num_position_embeddings: int,
     layer_norm_eps: float = 1e-6,
     rope_theta: float = 10000.0,
+    # The default 16M-pixel budget with aspect ratio < 200 gives <= 3,620 patches per side.
+    max_rope_positions: int = 4096,
     in_channels: int = 3,
 ) -> Qwen35VisionEncoder.Config:
     """Build a fully-specified Qwen35VisionEncoder.Config."""
@@ -287,6 +292,12 @@ def _qwen35_vision_encoder_config(
             attn=VisionAttention.Config(
                 dim=dim,
                 num_heads=num_heads,
+                rope=CosSinVisionRoPE.Config(
+                    dim=head_dim,
+                    max_context_length=max_rope_positions,
+                    theta=rope_theta,
+                    sharding_config=vision_rope_sharding_config(),
+                ),
                 wq=_linear(
                     dim,
                     dim,
@@ -303,20 +314,15 @@ def _qwen35_vision_encoder_config(
                     sharding_config=vision_colwise_sharding_config(input_tp=spmd.R),
                 ),
                 proj=_vision_row_parallel_linear(dim, dim),
-                inner_attention=FlexInnerAttention.Config(
+                inner_attention=DeterministicVarlenInnerAttention.Config(
                     sharding_config=vision_inner_attention_sharding_config()
                 ),
-                sharding_config=vision_attention_sharding_config(rope_cache_dp=spmd.V),
+                sharding_config=vision_attention_sharding_config(positions_dp=spmd.V),
             ),
             mlp=VisionMLP.Config(
                 fc1=_vision_column_parallel_linear(dim, ffn_dim),
                 fc2=_vision_row_parallel_linear(ffn_dim, dim),
             ),
-        ),
-        rotary_pos_emb=VisionRotaryEmbedding.Config(
-            dim=head_dim // 2,
-            theta=rope_theta,
-            sharding_config=vision_rotary_embedding_sharding_config(),
         ),
         merger=PatchMerger.Config(
             spatial_merge_size=spatial_merge_size,
@@ -393,7 +399,7 @@ def _qwen35_attention_config(
     )
 
 
-def _qwen35_deltanet_config(
+def make_qwen35_deltanet_config(
     *,
     dim: int,
     n_key_heads: int,
@@ -517,7 +523,7 @@ def _build_qwen35_layers(
                 enable_sp=enable_sp,
             )
             if is_full
-            else _qwen35_deltanet_config(
+            else make_qwen35_deltanet_config(
                 dim=dim,
                 n_key_heads=n_key_heads,
                 n_value_heads=n_value_heads,
@@ -539,8 +545,7 @@ def _build_qwen35_layers(
                     enable_sp=enable_sp,
                 ),
                 attention_norm=_offset_norm(
-                    dim,
-                    sharding_config=decoder_norm_sharding_config(enable_sp=enable_sp),
+                    dim, sharding_config=norm_sharding_config(enable_sp=enable_sp)
                 ),
                 ffn_norm=_offset_norm(
                     dim, sharding_config=norm_sharding_config(enable_sp=enable_sp)
@@ -591,7 +596,7 @@ def _build_qwen35_moe_layers(
                 enable_sp=enable_sp,
             )
             if is_full
-            else _qwen35_deltanet_config(
+            else make_qwen35_deltanet_config(
                 dim=dim,
                 n_key_heads=n_key_heads,
                 n_value_heads=n_value_heads,
@@ -634,8 +639,7 @@ def _build_qwen35_moe_layers(
                     enable_sp=enable_sp,
                 ),
                 attention_norm=_offset_norm(
-                    dim,
-                    sharding_config=decoder_norm_sharding_config(enable_sp=enable_sp),
+                    dim, sharding_config=norm_sharding_config(enable_sp=enable_sp)
                 ),
                 ffn_norm=_offset_norm(
                     dim, sharding_config=norm_sharding_config(enable_sp=enable_sp)
@@ -644,6 +648,15 @@ def _build_qwen35_moe_layers(
             )
         )
     return layers
+
+
+def _model_config(
+    *, vision_encoder: Qwen35VisionEncoder.Config | None, **fields: Any
+) -> Qwen35Model.Config:
+    """Return the multimodal config with a vision encoder, else the text-only one."""
+    if vision_encoder is None:
+        return Qwen35Model.Config(**fields)
+    return Qwen35MultimodalModel.Config(vision_encoder=vision_encoder, **fields)
 
 
 def _debugmodel(
@@ -661,11 +674,10 @@ def _debugmodel(
     vocab_size = 248320
     # mrope_section sum must equal rotary_dim / 2 (8 for rotary_dim=16).
     # Real models use [11, 11, 10] with rotary_dim=64.
-    return Qwen35Model.Config(
+    return _model_config(
         max_context_length=seq_len,
         vocab_size=vocab_size,
         dim=dim,
-        # pyrefly: ignore [bad-argument-type]
         norm=_offset_norm(
             dim,
             sharding_config=norm_sharding_config(
@@ -709,7 +721,7 @@ def _debugmodel(
             enable_sp=parallelism.enable_sequence_parallel,
         ),
         vision_encoder=(
-            _qwen35_vision_encoder_config(
+            make_qwen35_vision_encoder_config(
                 dim=256,
                 ffn_dim=512,
                 num_layers=4,
@@ -739,11 +751,10 @@ def _debugmodel_moe(
     rotary_dim = 16
     n_layers = 4
     vocab_size = 248320
-    return Qwen35Model.Config(
+    return _model_config(
         max_context_length=seq_len,
         vocab_size=vocab_size,
         dim=dim,
-        # pyrefly: ignore [bad-argument-type]
         norm=_offset_norm(
             dim,
             sharding_config=norm_sharding_config(
@@ -790,7 +801,7 @@ def _debugmodel_moe(
             enable_ep=parallelism.expert_parallel_degree > 1,
         ),
         vision_encoder=(
-            _qwen35_vision_encoder_config(
+            make_qwen35_vision_encoder_config(
                 dim=256,
                 ffn_dim=512,
                 num_layers=2,
@@ -824,11 +835,10 @@ def _0_8b(
     rotary_dim = 64  # partial_rotary_factor=0.25 → head_dim * 0.25
     n_layers = 24
     vocab_size = 248320
-    return Qwen35Model.Config(
+    return _model_config(
         max_context_length=seq_len,
         vocab_size=vocab_size,
         dim=dim,
-        # pyrefly: ignore [bad-argument-type]
         norm=_offset_norm(
             dim,
             sharding_config=norm_sharding_config(
@@ -872,7 +882,7 @@ def _0_8b(
             enable_sp=parallelism.enable_sequence_parallel,
         ),
         vision_encoder=(
-            _qwen35_vision_encoder_config(
+            make_qwen35_vision_encoder_config(
                 dim=768,
                 ffn_dim=3072,
                 num_layers=12,
@@ -906,11 +916,10 @@ def _2b(
     rotary_dim = 64  # partial_rotary_factor=0.25
     n_layers = 24
     vocab_size = 248320
-    return Qwen35Model.Config(
+    return _model_config(
         max_context_length=seq_len,
         vocab_size=vocab_size,
         dim=dim,
-        # pyrefly: ignore [bad-argument-type]
         norm=_offset_norm(
             dim,
             sharding_config=norm_sharding_config(
@@ -954,7 +963,7 @@ def _2b(
             enable_sp=parallelism.enable_sequence_parallel,
         ),
         vision_encoder=(
-            _qwen35_vision_encoder_config(
+            make_qwen35_vision_encoder_config(
                 dim=1024,
                 ffn_dim=4096,
                 num_layers=24,
@@ -988,11 +997,10 @@ def _4b(
     rotary_dim = 64
     n_layers = 32
     vocab_size = 248320
-    return Qwen35Model.Config(
+    return _model_config(
         max_context_length=seq_len,
         vocab_size=vocab_size,
         dim=dim,
-        # pyrefly: ignore [bad-argument-type]
         norm=_offset_norm(
             dim,
             sharding_config=norm_sharding_config(
@@ -1036,7 +1044,7 @@ def _4b(
             enable_sp=parallelism.enable_sequence_parallel,
         ),
         vision_encoder=(
-            _qwen35_vision_encoder_config(
+            make_qwen35_vision_encoder_config(
                 dim=1024,
                 ffn_dim=4096,
                 num_layers=24,
@@ -1066,11 +1074,10 @@ def _9b(
     rotary_dim = 64
     n_layers = 32
     vocab_size = 248320
-    return Qwen35Model.Config(
+    return _model_config(
         max_context_length=seq_len,
         vocab_size=vocab_size,
         dim=dim,
-        # pyrefly: ignore [bad-argument-type]
         norm=_offset_norm(
             dim,
             sharding_config=norm_sharding_config(
@@ -1113,7 +1120,7 @@ def _9b(
             enable_sp=parallelism.enable_sequence_parallel,
         ),
         vision_encoder=(
-            _qwen35_vision_encoder_config(
+            make_qwen35_vision_encoder_config(
                 dim=1152,
                 ffn_dim=4304,
                 num_layers=27,
@@ -1143,11 +1150,10 @@ def _27b(
     rotary_dim = 64
     n_layers = 64
     vocab_size = 248320
-    return Qwen35Model.Config(
+    return _model_config(
         max_context_length=seq_len,
         vocab_size=vocab_size,
         dim=dim,
-        # pyrefly: ignore [bad-argument-type]
         norm=_offset_norm(
             dim,
             sharding_config=norm_sharding_config(
@@ -1190,7 +1196,7 @@ def _27b(
             enable_sp=parallelism.enable_sequence_parallel,
         ),
         vision_encoder=(
-            _qwen35_vision_encoder_config(
+            make_qwen35_vision_encoder_config(
                 dim=1152,
                 ffn_dim=4304,
                 num_layers=27,
@@ -1220,11 +1226,10 @@ def _35b_a3b(
     rotary_dim = 64
     n_layers = 40
     vocab_size = 248320
-    return Qwen35Model.Config(
+    return _model_config(
         max_context_length=seq_len,
         vocab_size=vocab_size,
         dim=dim,
-        # pyrefly: ignore [bad-argument-type]
         norm=_offset_norm(
             dim,
             sharding_config=norm_sharding_config(
@@ -1271,7 +1276,7 @@ def _35b_a3b(
             enable_ep=parallelism.expert_parallel_degree > 1,
         ),
         vision_encoder=(
-            _qwen35_vision_encoder_config(
+            make_qwen35_vision_encoder_config(
                 dim=1152,
                 ffn_dim=4304,
                 num_layers=27,
@@ -1301,11 +1306,10 @@ def _122b_a10b(
     rotary_dim = 64
     n_layers = 48
     vocab_size = 248320
-    return Qwen35Model.Config(
+    return _model_config(
         max_context_length=seq_len,
         vocab_size=vocab_size,
         dim=dim,
-        # pyrefly: ignore [bad-argument-type]
         norm=_offset_norm(
             dim,
             sharding_config=norm_sharding_config(
@@ -1352,7 +1356,7 @@ def _122b_a10b(
             enable_ep=parallelism.expert_parallel_degree > 1,
         ),
         vision_encoder=(
-            _qwen35_vision_encoder_config(
+            make_qwen35_vision_encoder_config(
                 dim=1152,
                 ffn_dim=4304,
                 num_layers=27,
@@ -1382,11 +1386,10 @@ def _397b_a17b(
     rotary_dim = 64
     n_layers = 60
     vocab_size = 248320
-    return Qwen35Model.Config(
+    return _model_config(
         max_context_length=seq_len,
         vocab_size=vocab_size,
         dim=dim,
-        # pyrefly: ignore [bad-argument-type]
         norm=_offset_norm(
             dim,
             sharding_config=norm_sharding_config(
@@ -1433,7 +1436,7 @@ def _397b_a17b(
             enable_ep=parallelism.expert_parallel_degree > 1,
         ),
         vision_encoder=(
-            _qwen35_vision_encoder_config(
+            make_qwen35_vision_encoder_config(
                 dim=1152,
                 ffn_dim=4304,
                 num_layers=27,
@@ -1480,7 +1483,6 @@ def build_model_config(
     parallelism: ParallelismConfig,
     seq_len: int | None = None,
     attn_backend: str = "varlen",
-    converters: list[ModelConfigConverter.Config] | None = None,
 ) -> Qwen35Model.Config:
     get_config, max_context_len = MODEL_FLAVORS[flavor]
     context_len = seq_len or max_context_len
@@ -1494,8 +1496,4 @@ def build_model_config(
         seq_len=context_len,
         parallelism=parallelism,
     )
-    if converters is not None:
-        validate_converter_compatibility(converters)
-        for c in converters:
-            config = c.build().convert(config)
     return config

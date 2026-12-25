@@ -10,7 +10,7 @@ https://github.com/sgl-project/sglang/blob/e0c0c0a45cb1bda90392bfa2bba4184f5b063
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 import spmd_types as spmd
@@ -28,7 +28,10 @@ from torchtitan.distributed.spmd_types import (
     spmd_mesh_size,
 )
 from torchtitan.models.common.attention import AttentionMetadataMap
-from torchtitan.models.common.decoder_sharding import decoder_input_sharding
+from torchtitan.models.common.decoder_sharding import (
+    decoder_input_sharding,
+    loss_kwarg_sharding,
+)
 from torchtitan.models.common.linear import maybe_gather_tp_input
 from torchtitan.models.common.multimodal import (
     add_zero_vision_dependency,
@@ -40,15 +43,22 @@ from torchtitan.models.common.multimodal import (
 )
 from torchtitan.models.common.vision_encoder_sharding import multimodal_input_sharding
 from torchtitan.models.deepseek_v3.model import DeepSeekV3Model
-from torchtitan.models.deepseek_v3.mtp import MTPDecoder
 
 from .state_dict_adapter import KimiK25StateDictAdapter
 from .vision_encoder import KimiK25VisionEncoder
 
 
-class KimiK25Model(MultimodalModel, MTPDecoder):
+def _local_compile_config() -> LocalCompileConfig:
+    # TODO: Check Moonlight and Kimi K2.5 numerics before enabling the other
+    # DeepSeek-V3 compile regions.
+    return LocalCompileConfig(regions=["score_scale"])
+
+
+class KimiK2Model(DeepSeekV3Model):
+    """Kimi K2 language model: a DeepSeek-V3 decoder (MLA + MoE) trained with QK
+    clipping. ``KimiK25Model`` adds the vision encoder."""
+
     state_dict_adapter_cls = KimiK25StateDictAdapter
-    multimodal_encoder_fqns = ("vision_encoder",)
 
     @classmethod
     def _register_optimizer_hooks(
@@ -60,9 +70,13 @@ class KimiK25Model(MultimodalModel, MTPDecoder):
         register_moe_load_balancing_hook(optimizers, model_parts, parallelism_context)
         register_qk_clip_hook(optimizers, model_parts, parallelism_context)
 
-    pipeline_first_stage_module_fqns = ("vision_encoder",)
+    @dataclass(kw_only=True, slots=True)
+    class Config(DeepSeekV3Model.Config):
+        local_compile: LocalCompileConfig = field(default_factory=_local_compile_config)
 
-    """Kimi K2.5: DeepSeekV3 language model with a MoonViT3d vision encoder.
+
+class KimiK25Model(MultimodalModel, KimiK2Model):
+    """Kimi K2.5: Kimi K2 language model with a MoonViT3d vision encoder.
 
     Forward pass flow::
 
@@ -75,25 +89,24 @@ class KimiK25Model(MultimodalModel, MTPDecoder):
           +-- norm -> lm_head                      -> logits
     """
 
+    multimodal_encoder_fqns = ("vision_encoder",)
+    pipeline_first_stage_module_fqns = ("vision_encoder",)
+
     @dataclass(kw_only=True, slots=True)
-    class Config(MultimodalModel.Config, DeepSeekV3Model.Config):
-        vision_encoder: KimiK25VisionEncoder.Config | None = None
+    class Config(MultimodalModel.Config, KimiK2Model.Config):
+        vision_encoder: KimiK25VisionEncoder.Config
+        # MultimodalModel.Config otherwise overrides the KimiK2Model default.
+        local_compile: LocalCompileConfig = field(default_factory=_local_compile_config)
 
     def __init__(self, config: Config):
         tp = spmd_mesh_size("tp")
-        if (
-            tp > 1
-            and config.vision_encoder is not None
-            and config.vision_encoder.num_heads % tp != 0
-        ):
+        if tp > 1 and config.vision_encoder.num_heads % tp != 0:
             raise ValueError(
                 f"tensor parallel degree ({tp}) must divide "
                 f"vision num_heads ({config.vision_encoder.num_heads})."
             )
         super().__init__(config)
-        self.vision_encoder = (
-            config.vision_encoder.build() if config.vision_encoder is not None else None
-        )
+        self.vision_encoder = config.vision_encoder.build()
 
     def parallelize(
         self,
@@ -146,7 +159,9 @@ class KimiK25Model(MultimodalModel, MTPDecoder):
             **decoder_input_sharding(),
             **multimodal_input_sharding(),
         }
-        input_shardings.update(dict.fromkeys(loss_kwargs, input_shardings["labels"]))
+        input_shardings.update(
+            loss_kwarg_sharding(loss_kwargs, input_shardings["labels"])
+        )
         input_dict.update(loss_kwargs)
         if parallelism_context.cp_enabled:
             input_dict = self._cp_shard(
@@ -186,8 +201,7 @@ class KimiK25Model(MultimodalModel, MTPDecoder):
         # the full sequence. Without SP this is a type change to Replicate, so
         # the vision rows' gradient is all-reduced once, by the encoder output's
         # invariant_to_replicate, and not again by layer 0's input gather.
-        if self.vision_encoder is not None:
-            inputs_embeds = maybe_gather_tp_input(self.tok_embeddings, inputs_embeds)
+        inputs_embeds = maybe_gather_tp_input(self.tok_embeddings, inputs_embeds)
 
         modalities = []
         if pixel_values is not None and grid_thw is not None:
@@ -197,8 +211,6 @@ class KimiK25Model(MultimodalModel, MTPDecoder):
 
         is_dummy = not modalities
         if is_dummy:
-            if self.vision_encoder is None:
-                return inputs_embeds
             kernel_h, kernel_w = self.vision_encoder.merge_kernel_size
             modalities.append(
                 build_dummy_vision_inputs(
@@ -212,9 +224,6 @@ class KimiK25Model(MultimodalModel, MTPDecoder):
         # runs stay modality-agnostic and this branch goes away.
         assert len(modalities) == 1, "mixed image+video batches not yet supported"
         pixels, grid = modalities[0]
-        # A non-empty modalities list means a multimodal run, so the vision
-        # encoder is present (text-only configs never populate pixels).
-        assert self.vision_encoder is not None
 
         # Patches arrive float32; match the encoder's compute dtype for the matmul.
         pixels = pixels.to(self.vision_encoder.patch_embed.weight.dtype)
@@ -293,7 +302,7 @@ class KimiK25Model(MultimodalModel, MTPDecoder):
             else:
                 x = tokens
 
-        if self.tok_embeddings is not None and self.vision_encoder is not None:
+        if self.tok_embeddings is not None:
             if spmd.is_type_checking():
                 # The scatter restores a token-aligned tensor, so text-model DP
                 # resumes as global batch sharding after the multimodal region.

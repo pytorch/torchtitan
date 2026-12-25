@@ -94,6 +94,11 @@ def run_linear_attention(
     object.__setattr__(layer, "dt_bias", dt_bias)
     forward_batch = get_forward_batch()
     num_tokens = forward_batch.out_cache_loc.shape[0]
+    if num_tokens == 0:
+        # An idle attention-DP rank: only padding rows, and no attention metadata.
+        return mixed_qkv_TC.new_zeros(
+            mixed_qkv_TC.shape[0], layer.num_v_heads, layer.head_v_dim
+        )
     num_padding = mixed_qkv_TC.shape[0] - num_tokens
     out_THV = layer(
         forward_batch, mixed_qkv_TC[:num_tokens], a[:num_tokens], b[:num_tokens]
@@ -121,6 +126,43 @@ class TorchTitanLinearAttnBackend(MambaAttnBackendBase):
     slots, in place, as the vLLM engine's adapters do. Slot 0 is SGLang's padding slot,
     which the kernels skip. Speculative decoding is not supported.
     """
+
+    # The extend reads only forward_metadata and static batch buffers, on grids the
+    # token count fixes, so SGLang's full prefill CUDA graphs can capture it.
+    supports_full_prefill_cuda_graph = True
+
+    def __init__(self, model_runner) -> None:
+        super().__init__(model_runner)
+        # SGLang's extend tracking reads the conv window length (W - 1) as the last
+        # dim of conv_states_shape; the pool keeps [W - 1, C] per slot, as SGLang's KDA
+        # backend does, which exposes the transposed shape too.
+        self.conv_states_shape = (
+            self.state_pool.mamba_cache.conv[0].transpose(-1, -2).shape
+        )
+
+    def track_extend_states(
+        self, forward_batch, mixed_qkv_TC: torch.Tensor, conv_state: torch.Tensor
+    ) -> dict[str, torch.Tensor]:
+        """Prepare the prefix-cache snapshots for SGLang's ``extra_buffer`` strategy.
+
+        For each request SGLang tracks in this extend, the snapshot is taken at the
+        last 64-token boundary of its new tokens and stored in the request's track
+        slot:
+
+        - the conv history is copied there directly;
+        - the recurrent state is written there by the ``paged_gdn`` / ``paged_kda``
+          kernels, from the returned ``checkpoint_slots`` and ``checkpoint_lens``.
+
+        Returns ``{}`` when no request is tracked.
+        """
+        checkpoint_slots = self.extend_track_slots(forward_batch)
+        if checkpoint_slots is None:
+            return {}
+        self.track_conv_states_extend(forward_batch, mixed_qkv_TC, conv_state)
+        return {
+            "checkpoint_slots": checkpoint_slots.to(torch.int32),
+            "checkpoint_lens": forward_batch.mamba_track_aligned_lens().to(torch.int32),
+        }
 
     def convolve_extend(
         self,

@@ -34,9 +34,10 @@ until they have been validated end to end. User-owned recipes can use the
 corresponding `assets/hf/Qwen3.5-<variant>` directory; for example, flavor
 `35B-A3B` conventionally uses `assets/hf/Qwen3.5-35B-A3B`.
 
-Each flavor name above is text-only: it builds the decoder without the vision
-encoder and reads the language model from a multimodal checkpoint. Append
-`_mm` (e.g. `9B_mm`, `35B-A3B_mm`) for the flavor with the vision encoder.
+Each flavor name above is text-only: it builds `Qwen35Model`, the decoder
+without the vision encoder, and reads the language model from a multimodal
+checkpoint. Append `_mm` (e.g. `9B_mm`, `35B-A3B_mm`) for
+`Qwen35MultimodalModel`, which adds the vision encoder.
 
 ### Dense
 
@@ -73,7 +74,7 @@ encoder and reads the language model from a multimodal checkpoint. Append
 | Tensor Parallelism (TP) | With Sequence Parallel; head-sharded TP on GatedDeltaNet projections |
 | Expert Parallelism (EP) | For MoE variants |
 | Pipeline Parallel (PP) | Vision encoder assigned to first stage; 1F1B and Interleaved1F1B schedules |
-| Context Parallelism (CP) | Attention Gym native CP for GatedDeltaNet; full attention supports K/V all-gather with contiguous, head-tail, or PTRR partitions and Ulysses with contiguous partitions. |
+| Context Parallelism (CP) | Attention Gym native CP for GatedDeltaNet; full attention supports K/V all-gather with contiguous, head-tail, or PTRR partitions and Ulysses with contiguous partitions. See `UlyssesInnerAttention` for the Ulysses head count rules. |
 | Sample Packing | Opt-in via `MMSamplePackingConfig` |
 
 ## Numerical Parity

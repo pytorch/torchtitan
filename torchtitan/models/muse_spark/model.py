@@ -6,7 +6,6 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any, cast, Literal
 
@@ -34,9 +33,11 @@ from torchtitan.models.common.attention import (
     QKVLinear,
     VarlenAttentionMetadata,
 )
-from torchtitan.models.common.aux_loss import AuxLoss
-from torchtitan.models.common.decoder import TransformerBlock
-from torchtitan.models.common.decoder_sharding import decoder_input_sharding
+from torchtitan.models.common.decoder import Decoder, TransformerBlock
+from torchtitan.models.common.decoder_sharding import (
+    decoder_input_sharding,
+    loss_kwarg_sharding,
+)
 from torchtitan.models.common.embedding import VocabParallelEmbedding
 from torchtitan.models.common.linear import Linear
 from torchtitan.models.common.linear.hi_mid_lo_linear import HiMidLoLinear
@@ -213,11 +214,13 @@ class MuseSparkAttention(GQAttention):
 
     # Limit 16: RoPE and no-RoPE layers share this region and use 8 graphs, exactly the default limit.
     # No pointwise autotuning, as in ComplexRoPE.forward: RoPE is inlined here, so this region's options apply.
+    # combo_kernels launches the independent q-norm, k-norm and v-copy kernels together.
     @local_compile(
         "muse_spark_attention_qk",
-        batch_invariant=False,
+        is_batch_invariant=False,
+        is_bitwise=False,
         recompile_limit=16,
-        options={"triton.autotune_pointwise": False},
+        options={"triton.autotune_pointwise": False, "combo_kernels": True},
     )
     def _prepare_query_key_value(
         self,
@@ -261,7 +264,9 @@ class MuseSparkAttention(GQAttention):
             query_TNH, key_TKH = self.rope(query_TNH, key_TKH, positions)
         return query_TNH, key_TKH, value_TKH
 
-    @local_compile("muse_spark_attention_output", batch_invariant=False)
+    @local_compile(
+        "muse_spark_attention_output", is_batch_invariant=False, is_bitwise=False
+    )
     def _flatten_attention_output(
         self,
         output_TNH: torch.Tensor,
@@ -305,7 +310,12 @@ class MuseSparkRMSNorm(RMSNorm):
     # graphs (weight or none, 8192- or 4096-wide weight, FSDP-wrapped or plain). An RL trainer adds a
     # no_grad log-prob pass and micro-batches of varying token counts: 22 graphs measured on Muse Spark
     # with the dapo_math recipe's LoRA setup, so 16 fails the first training step (fullgraph=True).
-    @local_compile("muse_spark_rmsnorm", batch_invariant=False, recompile_limit=32)
+    @local_compile(
+        "muse_spark_rmsnorm",
+        is_batch_invariant=False,
+        is_bitwise=False,
+        recompile_limit=32,
+    )
     def forward(self, input: torch.Tensor) -> torch.Tensor:
         input_dtype = input.dtype
         effective_weight_D = self._get_effective_weight()
@@ -327,7 +337,9 @@ class MuseSparkRMSNormWithInputScale(MuseSparkRMSNorm):
     class Config(MuseSparkRMSNorm.Config):
         pass
 
-    @local_compile("muse_spark_input_scaled_rmsnorm", batch_invariant=False)
+    @local_compile(
+        "muse_spark_input_scaled_rmsnorm", is_batch_invariant=False, is_bitwise=False
+    )
     def forward(self, input: torch.Tensor) -> torch.Tensor:
         input_dtype = input.dtype
         effective_weight_D = self._get_effective_weight()
@@ -335,12 +347,6 @@ class MuseSparkRMSNormWithInputScale(MuseSparkRMSNorm):
             input = effective_weight_D * input
         output_TD = F.rms_norm(input, self.normalized_shape, None, self.eps)
         return output_TD.to(input_dtype)
-
-    def to_dist_moe_postprocess(
-        self,
-    ) -> Callable[[torch.Tensor], torch.Tensor]:
-        """Return the learned RMSNorm as an eager Dist-MoE callback."""
-        return self
 
 
 class MuseSparkNormPreservingResidualConnection(Module):
@@ -365,7 +371,7 @@ class MuseSparkNormPreservingResidualConnection(Module):
         alpha_1D = torch.sqrt(torch.clamp(alpha_squared_1D, min=self.eps))
         return alpha_1D, beta_1D
 
-    @local_compile("muse_spark_residual", batch_invariant=True)
+    @local_compile("muse_spark_residual", is_batch_invariant=True, is_bitwise=False)
     def forward(
         self,
         stream_TD: torch.Tensor,
@@ -412,7 +418,9 @@ class MuseSparkLMHead(HiMidLoLinear):
     # dz * temp * (1 - tanh^2) * (1/temp) * mult (4 fp32 roundings). A custom
     # autograd.Function bwd (recompute tanh from the saved fp32 logits) can cancel
     # temp * (1/temp) into dz * mult * (1 - tanh^2) (2 roundings).
-    @local_compile("muse_spark_logit_postprocess", batch_invariant=True)
+    @local_compile(
+        "muse_spark_logit_postprocess", is_batch_invariant=True, is_bitwise=False
+    )
     def postprocess_logits(self, logits_TV: torch.Tensor) -> torch.Tensor:
         """Apply Muse Spark Open's output scaling and smooth logit cap."""
         scaled_logits_TV = logits_TV * self.output_multiplier
@@ -484,17 +492,13 @@ class MuseSparkTransformerBlock(TransformerBlock):
         return self.ffn_residual(stream_TD, ffn_branch_TD)
 
 
-class MuseSparkModel(MultimodalModel):
-    state_dict_adapter_cls = MuseSparkStateDictAdapter
-    multimodal_encoder_fqns = ("vision_encoder", "audio_encoder")
+class MuseSparkModel(Decoder):
+    """Muse Spark language model.
 
-    pipeline_first_stage_module_fqns = (
-        "vision_encoder",
-        "vision_adapter",
-        "vision_projection",
-        "audio_encoder",
-        "perception_emb_norm",
-    )
+    ``MuseSparkMultimodalModel`` adds the vision and audio encoders.
+    """
+
+    state_dict_adapter_cls = MuseSparkStateDictAdapter
 
     @classmethod
     def _register_optimizer_hooks(
@@ -505,23 +509,7 @@ class MuseSparkModel(MultimodalModel):
         register_moe_load_balancing_hook(optimizers, model_parts, parallelism_context)
 
     @dataclass(kw_only=True, slots=True)
-    class Config(MultimodalModel.Config):
-        """Configure stage modalities consistently across ranks.
-
-        ``dataset_modalities`` is the union of modalities the current dataset can
-        supply, shared across ranks. Listed encoders always run, using dummy
-        inputs when locally absent, even on steps with no media on any rank.
-        Static participation and zero-valued dependencies keep FSDP all-gathers
-        and reduce-scatters aligned without a media-presence collective.
-        Unlisted encoders are skipped but retained in checkpoints.
-
-        TODO: Build only required encoders once checkpoint saving can preserve
-        weights for omitted encoders. Model-only loading supports omitted
-        encoders, but saving without an encoder drops its weights from subsequent
-        checkpoints. A decoder-only fine-tune would therefore lose pretrained
-        encoder weights needed for a later multimodal fine-tune.
-        """
-
+    class Config(Decoder.Config):
         local_compile: LocalCompileConfig = field(
             default_factory=lambda: LocalCompileConfig(
                 regions=[
@@ -529,6 +517,7 @@ class MuseSparkModel(MultimodalModel):
                     "fused_binary_activation",
                     "fp32_to_bf16_split",
                     "moe_masked_output_postprocess",
+                    "score_scale",
                     "rope",
                     "muse_spark_attention_output",
                     "muse_spark_attention_qk",
@@ -545,7 +534,92 @@ class MuseSparkModel(MultimodalModel):
         layers: list[MuseSparkTransformerBlock.Config]
         residual_dtype: torch.dtype = torch.float32
         final_norm_input_dtype: torch.dtype | None = None
-        dataset_modalities: tuple[Literal["vision", "audio"], ...] = ()
+
+        def __post_init__(self) -> None:
+            super(MuseSparkModel.Config, self).__post_init__()
+            if self.enable_weight_tying:
+                raise ValueError(
+                    "Muse Spark does not support token embedding weight tying"
+                )
+
+    def __init__(self, config: Config) -> None:
+        super().__init__(config)
+        self.residual_dtype = config.residual_dtype
+        self.final_norm_input_dtype = config.final_norm_input_dtype
+
+    def forward_embeddings(
+        self,
+        h: torch.Tensor,
+        positions: torch.Tensor | None = None,
+        attention_metadata: AttentionMetadataMap | None = None,
+        *,
+        padding_mask: torch.Tensor | None = None,
+        aux_loss_denominators: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """`Decoder.forward_embeddings` with Muse Spark's residual and final-norm dtypes."""
+        hidden_TD = h.to(self.residual_dtype)
+
+        with spmd.no_typecheck():
+            aux_loss_denominator = (
+                None if aux_loss_denominators is None else aux_loss_denominators[0]
+            )
+        for layer in self.layers.values():
+            layer_attention_metadata = (
+                None
+                if attention_metadata is None
+                else attention_metadata.get(type(layer.attention.inner_attention))
+            )
+            hidden_TD = layer(
+                hidden_TD,
+                layer_attention_metadata,
+                positions,
+                padding_mask=padding_mask,
+                aux_loss_denominator=aux_loss_denominator,
+            )
+
+        if self.norm is not None:
+            final_norm_input_dtype = (
+                self.final_norm_input_dtype
+                if self.final_norm_input_dtype is not None
+                else torch.bfloat16
+            )
+            hidden_TD = self._pre_lm_head_norm_and_gather(
+                hidden_TD.to(final_norm_input_dtype)
+            ).to(torch.bfloat16)
+
+        if self._skip_lm_head:
+            return hidden_TD
+        lm_head = self.lm_head
+        if lm_head is None:
+            return hidden_TD
+        return lm_head(hidden_TD.to(lm_head.weight.dtype))
+
+
+class MuseSparkMultimodalModel(MuseSparkModel, MultimodalModel):
+    """Muse Spark with its vision and audio encoders.
+
+    ``dataset_modalities`` is the union of modalities the current dataset can
+    supply, shared across ranks; it lists at least one (text-only training uses
+    ``MuseSparkModel``). Listed encoders always run, using dummy inputs when
+    locally absent, even on steps with no media on any rank. Static
+    participation and zero-valued dependencies keep FSDP all-gathers and
+    reduce-scatters aligned without a media-presence collective. Unlisted
+    encoders are skipped but retained in checkpoints.
+    """
+
+    multimodal_encoder_fqns = ("vision_encoder", "audio_encoder")
+
+    pipeline_first_stage_module_fqns = (
+        "vision_encoder",
+        "vision_adapter",
+        "vision_projection",
+        "audio_encoder",
+        "perception_emb_norm",
+    )
+
+    @dataclass(kw_only=True, slots=True)
+    class Config(MuseSparkModel.Config, MultimodalModel.Config):
+        dataset_modalities: tuple[Literal["vision", "audio"], ...]
         audio_encoder: MuseSparkAudioEncoder.Config | None = None
         vision_encoder: NaViTEncoder.Config | None = None
         vision_adapter: MuseSparkNaViTAdapter.Config | None = None
@@ -553,10 +627,11 @@ class MuseSparkModel(MultimodalModel):
         perception_emb_norm: MuseSparkRMSNorm.Config | None = None
 
         def __post_init__(self) -> None:
-            MultimodalModel.Config.__post_init__(self)
-            if self.enable_weight_tying:
+            super(MuseSparkMultimodalModel.Config, self).__post_init__()
+            if not self.dataset_modalities:
                 raise ValueError(
-                    "Muse Spark does not support token embedding weight tying"
+                    "dataset_modalities must list at least one modality; use "
+                    "MuseSparkModel (a text-only flavor) for text-only training."
                 )
             encoders = {"vision": self.vision_encoder, "audio": self.audio_encoder}
             for modality in self.dataset_modalities:
@@ -576,13 +651,15 @@ class MuseSparkModel(MultimodalModel):
         ) -> FlopsEstimator:
             from torchtitan.models.common.flops import active_parameter_flops_per_token
 
-            model = cast(MuseSparkModel, model)
+            model = cast(MuseSparkMultimodalModel, model)
             vision_outputs = (
                 model.vision_adapter,
                 model.vision_projection,
                 model.perception_emb_norm,
             )
-            base_estimate = super(MuseSparkModel.Config, self).build_flops_estimator(
+            base_estimate = super(
+                MuseSparkMultimodalModel.Config, self
+            ).build_flops_estimator(
                 model,
                 seq_len=seq_len,
                 excluded_submodules=(*vision_outputs, *excluded_submodules),
@@ -618,8 +695,6 @@ class MuseSparkModel(MultimodalModel):
 
     def __init__(self, config: Config) -> None:
         super().__init__(config)
-        self.residual_dtype = config.residual_dtype
-        self.final_norm_input_dtype = config.final_norm_input_dtype
         self.vision_encoder: NaViTEncoder | None = (
             config.vision_encoder.build() if config.vision_encoder is not None else None
         )
@@ -706,7 +781,9 @@ class MuseSparkModel(MultimodalModel):
             "audio_bank_indices_T",
         ):
             input_sharding[bank_indices_name] = bank_indices_placement
-        input_sharding.update(dict.fromkeys(loss_kwargs, input_sharding["labels"]))
+        input_sharding.update(
+            loss_kwarg_sharding(loss_kwargs, input_sharding["labels"])
+        )
         batch.update(loss_kwargs)
         if parallelism_context.cp_enabled:
             batch = self._cp_shard(
@@ -738,7 +815,7 @@ class MuseSparkModel(MultimodalModel):
         loss_kwargs = {name: batch.pop(name) for name in loss_kwargs}
         inputs = batch.pop("input")
         labels = batch.pop("labels")
-        if next(self.config.traverse(AuxLoss.Config), None) is not None:
+        if self._uses_aux_loss:
             batch["aux_loss_denominators"] = global_routing_token_counts
         return inputs, labels, batch, loss_kwargs
 
@@ -893,7 +970,9 @@ class MuseSparkModel(MultimodalModel):
     ) -> torch.Tensor:
         is_dummy = waveforms is None
         if waveforms is None:
-            audio_config = cast(MuseSparkModel.Config, self.config).audio_encoder
+            audio_config = cast(
+                MuseSparkMultimodalModel.Config, self.config
+            ).audio_encoder
             assert audio_config is not None
             waveforms, waveform_padded_lengths = build_dummy_audio_inputs(
                 patch_size=audio_config.patch_size,
@@ -930,7 +1009,7 @@ class MuseSparkModel(MultimodalModel):
     ) -> torch.Tensor:
         """Fuse active perception banks, using dummies for absent local inputs."""
         dataset_modalities = cast(
-            "MuseSparkModel.Config", self.config
+            "MuseSparkMultimodalModel.Config", self.config
         ).dataset_modalities
         if (
             pixel_values is not None or pixel_values_videos is not None
@@ -1005,50 +1084,3 @@ class MuseSparkModel(MultimodalModel):
             padding_mask=padding_mask,
             aux_loss_denominators=aux_loss_denominators,
         )
-
-    def forward_embeddings(
-        self,
-        h: torch.Tensor,
-        positions: torch.Tensor | None = None,
-        attention_metadata: AttentionMetadataMap | None = None,
-        *,
-        padding_mask: torch.Tensor | None = None,
-        aux_loss_denominators: torch.Tensor | None = None,
-    ) -> torch.Tensor:
-        """`Decoder.forward_embeddings` with Muse Spark's residual and final-norm dtypes."""
-        hidden_TD = h.to(self.residual_dtype)
-
-        with spmd.no_typecheck():
-            aux_loss_denominator = (
-                None if aux_loss_denominators is None else aux_loss_denominators[0]
-            )
-        for layer in self.layers.values():
-            layer_attention_metadata = (
-                None
-                if attention_metadata is None
-                else attention_metadata.get(type(layer.attention.inner_attention))
-            )
-            hidden_TD = layer(
-                hidden_TD,
-                layer_attention_metadata,
-                positions,
-                padding_mask=padding_mask,
-                aux_loss_denominator=aux_loss_denominator,
-            )
-
-        if self.norm is not None:
-            final_norm_input_dtype = (
-                self.final_norm_input_dtype
-                if self.final_norm_input_dtype is not None
-                else torch.bfloat16
-            )
-            hidden_TD = self._pre_lm_head_norm_and_gather(
-                hidden_TD.to(final_norm_input_dtype)
-            ).to(torch.bfloat16)
-
-        if self._skip_lm_head:
-            return hidden_TD
-        lm_head = self.lm_head
-        if lm_head is None:
-            return hidden_TD
-        return lm_head(hidden_TD.to(lm_head.weight.dtype))

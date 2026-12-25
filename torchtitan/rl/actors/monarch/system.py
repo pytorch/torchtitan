@@ -13,12 +13,10 @@ import logging
 from dataclasses import dataclass
 from typing import Any
 
-import torchstore as ts
 from monarch.actor import ProcMesh
 
 from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.observability import structured_logger as sl
-from torchtitan.rl.actors.monarch.batcher import BatcherActor
 from torchtitan.rl.actors.monarch.generator import GeneratorActor
 from torchtitan.rl.actors.monarch.provisioning import (
     compute_generator_world_size,
@@ -33,13 +31,19 @@ from torchtitan.rl.actors.monarch.rollout_worker import RolloutWorkerActor
 from torchtitan.rl.actors.monarch.router import InterGeneratorRouterActor
 from torchtitan.rl.actors.monarch.torch_elastic import setup_torch_elastic_env
 from torchtitan.rl.actors.monarch.trainer import TrainerActor
+from torchtitan.rl.actors.monarch.training_batch_builder import (
+    TrainingBatchBuilderActor,
+)
 from torchtitan.rl.actors.system import ActorSystem, ServiceHandle, TrainerHandle
 from torchtitan.rl.generator.generator import Generator
 from torchtitan.rl.generator.parallelism import InferenceParallelismConfig
-from torchtitan.rl.rollout.rollouter import RolloutWorker
+from torchtitan.rl.rollout.rollouter import BaseRolloutWorker
 from torchtitan.rl.routing.inter_generator import InterGeneratorRouter
-from torchtitan.rl.trainer.batcher import Batcher
 from torchtitan.rl.trainer.trainer import Trainer
+from torchtitan.rl.transport.model_state_dict import (
+    ModelStateDictTransport,
+    shared_rank_layouts,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -51,7 +55,7 @@ class MonarchActorSystem(ActorSystem):
     partitioned with ``CUDA_VISIBLE_DEVICES``, or on the ``host_meshes`` a
     launcher passes in (e.g. ``MonarchControllerWithLauncher`` in
     ``launcher/base.py``, with the hosts of a submitted job). The router, the
-    batcher and the rollout worker pool get CPU procs on this host.
+    training batch builder and the rollout worker pool get CPU procs on this host.
 
     Example: a ``Controller`` subclass that allocated its hosts as
     ``self.host_meshes``::
@@ -75,7 +79,7 @@ class MonarchActorSystem(ActorSystem):
         self._trainer_mesh: ProcMesh | None = None
         self._generator_meshes: list[ProcMesh] = []
         self._router_mesh: ProcMesh | None = None
-        self._batcher_mesh: ProcMesh | None = None
+        self._training_batch_builder_mesh: ProcMesh | None = None
         self._rollout_worker_mesh: ProcMesh | None = None
         self._trainer: Any | None = None
         self._generators: list[ServiceHandle] = []
@@ -98,9 +102,9 @@ class MonarchActorSystem(ActorSystem):
         # controller's process so routing does not contend with the training
         # loop for the controller's GIL.
         self._router_mesh = spawn_cpu_procs(1)
-        # Same for the batcher: build + pack would contend for the controller's GIL.
-        # It drops its own buffers (maybe_release_oldest_batch): Monarch's drop must run on the owner's host.
-        self._batcher_mesh = spawn_cpu_procs(1)
+        # Same for the training batch builder: build + pack would contend for the controller's GIL.
+        # It drops its own buffers (maybe_release_oldest_batch): the owner pool lives in that process.
+        self._training_batch_builder_mesh = spawn_cpu_procs(1)
 
         await setup_torch_elastic_env(self._trainer_mesh)
         for generator_mesh in self._generator_meshes:
@@ -166,12 +170,22 @@ class MonarchActorSystem(ActorSystem):
             generators=self._generators,
         )
 
-    async def spawn_batcher(self, config: Batcher.Config, **kwargs: Any) -> Any:
-        assert self._batcher_mesh is not None, "provision before spawning"
-        return self._batcher_mesh.spawn("batcher", BatcherActor, config, **kwargs)
+    async def spawn_training_batch_builder(
+        self, config: TrainingBatchBuilder.Config, **kwargs: Any
+    ) -> Any:
+        assert (
+            self._training_batch_builder_mesh is not None
+        ), "provision before spawning"
+        return self._training_batch_builder_mesh.spawn(
+            "training_batch_builder", TrainingBatchBuilderActor, config, **kwargs
+        )
 
     async def spawn_rollout_workers(
-        self, config: RolloutWorker.Config, *, num_workers: int, num_threads: int
+        self,
+        config: BaseRolloutWorker.Config,
+        *,
+        num_workers: int,
+        num_threads: int,
     ) -> Any:
         self._rollout_worker_mesh = spawn_cpu_procs(num_workers)
         return self._rollout_worker_mesh.spawn(
@@ -188,26 +202,35 @@ class MonarchActorSystem(ActorSystem):
         if worker_mesh is not None:
             await worker_mesh.stop()
 
-    async def initialize_torchstore(self) -> None:
-        # StorageVolumes are spawned on the trainer mesh so they are colocated
-        # with the weight source for faster data access in the non-RDMA path.
-        # https://github.com/meta-pytorch/torchstore
-        await ts.initialize(
-            mesh=self._trainer_mesh,
-            strategy=ts.TorchStoreStrategy(),
-            client_type=ts.ClientType.ROUTING,
-        )
-        # TorchStore clients are cached per process. Initialize every actor
-        # rank before the role-less state-dict APIs use that cache.
+    async def initialize_model_state_dict_transport(
+        self, config: ModelStateDictTransport.Config
+    ) -> None:
         assert self._trainer is not None, "spawn the trainer first"
-        await asyncio.gather(
-            self._trainer.initialize_torchstore_client.call(),
+        results = await asyncio.gather(
             *(
-                generator.all_ranks.initialize_torchstore_client.call(
-                    requester_index=requester_index
+                generator.all_ranks.model_state_dict_layout.call()
+                for generator in self._generators
+            )
+        )
+        generator_rank_layouts = shared_rank_layouts(
+            [list(r.values()) for r in results]
+        )
+        trainer_sources = list(
+            (
+                await self._trainer.register_model_state_dict_source.call(
+                    config, generator_rank_layouts=generator_rank_layouts
                 )
-                for requester_index, generator in enumerate(self._generators)
-            ),
+            ).values()
+        )
+        await asyncio.gather(
+            *(
+                generator.all_ranks.connect_model_state_dict_transport.call(
+                    config,
+                    trainer_sources=trainer_sources,
+                    generator_index=generator_index,
+                )
+                for generator_index, generator in enumerate(self._generators)
+            )
         )
 
     async def stop(self) -> None:
@@ -215,13 +238,13 @@ class MonarchActorSystem(ActorSystem):
             mesh
             for mesh in (
                 self._router_mesh,
-                self._batcher_mesh,
+                self._training_batch_builder_mesh,
                 self._trainer_mesh,
                 *self._generator_meshes,
             )
             if mesh is not None
         ]
-        self._router_mesh, self._batcher_mesh = None, None
+        self._router_mesh, self._training_batch_builder_mesh = None, None
         self._trainer_mesh, self._generator_meshes = None, []
         self._trainer, self._generators = None, []
         for i, mesh in enumerate(meshes):

@@ -11,7 +11,6 @@ import spmd_types as spmd
 import torch
 import torch.nn as nn
 from spmd_types.checker import typecheck
-from torch.nn.attention.flex_attention import create_mask
 from torchtitan.components.data.multimodal.mm_collator import MultiModalCollator
 from torchtitan.components.data.multimodal.vision_processor import (
     PixelBudgetResize,
@@ -27,16 +26,15 @@ from torchtitan.models.common.multimodal import (
     scatter_vision_embeds,
 )
 from torchtitan.models.common.nn_modules import LayerNorm
-from torchtitan.models.common.vision_encoder import create_block_diagonal_mask
 from torchtitan.models.kimi_k2_7.model import KimiK25Model
 from torchtitan.models.kimi_k2_7.vision_encoder import (
-    _compute_2d_rope_cache as _compute_kimi_2d_rope_cache,
+    _compute_2d_positions as _compute_kimi_2d_positions,
     _compute_learned_pos_embeds as _compute_kimi_learned_pos_embeds,
     _tpool_patch_merger,
 )
-from torchtitan.models.kimi_k3.model import KimiK3Model
+from torchtitan.models.kimi_k3.model import KimiK3MultimodalModel
 from torchtitan.models.qwen3_5.vision_encoder import (
-    _compute_2d_rope_cache,
+    _compute_2d_positions,
     _compute_learned_pos_embeds,
     PatchMerger,
 )
@@ -121,7 +119,7 @@ class TestPackedVision(unittest.TestCase):
                 self.num_calls += 1
                 return self.patch_embed(pixel_values)
 
-        for model_type in (KimiK25Model, KimiK3Model):
+        for model_type in (KimiK25Model, KimiK3MultimodalModel):
             with self.subTest(model_type=model_type.__name__):
                 model = model_type.__new__(model_type)
                 nn.Module.__init__(model)
@@ -155,6 +153,7 @@ class TestPackedVision(unittest.TestCase):
             max_context_length=4,
             num_mtp_layers=0,
             vision_processor=None,
+            build_mrope_positions=False,
         )
         collator = MultiModalCollator.Config().build(context=context)
         batch = [
@@ -185,6 +184,7 @@ class TestPackedVision(unittest.TestCase):
             max_context_length=4,
             num_mtp_layers=0,
             vision_processor=None,
+            build_mrope_positions=False,
         )
         collator = MultiModalCollator.Config().build(context=context)
         batch = [
@@ -223,6 +223,7 @@ class TestPackedVision(unittest.TestCase):
                 max_context_length=0,
                 num_mtp_layers=0,
                 vision_processor=vision_processor,
+                build_mrope_positions=False,
             )
         )
         # Three frames at two frames per temporal patch are two vision entries.
@@ -230,30 +231,6 @@ class TestPackedVision(unittest.TestCase):
 
         with self.assertRaisesRegex(ValueError, "2 vision entries"):
             collator(batch)
-
-    def test_block_diagonal_mask_respects_segments(self) -> None:
-        mask = create_block_diagonal_mask(
-            torch.tensor([3, 2]), total_tokens=5, device=torch.device("cpu")
-        )
-        dense_mask = create_mask(
-            mask.mask_mod,
-            B=1,
-            H=1,
-            Q_LEN=5,
-            KV_LEN=5,
-            device="cpu",
-        )[0, 0]
-        expected = torch.tensor(
-            [
-                [1, 1, 1, 0, 0],
-                [1, 1, 1, 0, 0],
-                [1, 1, 1, 0, 0],
-                [0, 0, 0, 1, 1],
-                [0, 0, 0, 1, 1],
-            ],
-            dtype=torch.bool,
-        )
-        torch.testing.assert_close(dense_mask, expected)
 
     def test_qwen_position_embeddings_are_packed(self) -> None:
         grids = [[1, 2, 2], [2, 2, 2]]
@@ -264,15 +241,16 @@ class TestPackedVision(unittest.TestCase):
             spatial_merge_size=1,
             dim=4,
         )
-        rope_cache = _compute_2d_rope_cache(
-            torch.randn(2, 2),
+        positions = _compute_2d_positions(
             grids,
             spatial_merge_size=1,
-            head_dim=8,
+            device=torch.device("cpu"),
         )
 
         self.assertEqual(learned_pos.shape, (12, 4))
-        self.assertEqual(rope_cache.shape, (12, 1, 16))
+        torch.testing.assert_close(
+            positions, torch.tensor([[0, 0], [0, 1], [1, 0], [1, 1]]).repeat(3, 1)
+        )
 
     def test_qwen_patch_merger_keeps_packed_order(self) -> None:
         merger = PatchMerger(
@@ -299,13 +277,15 @@ class TestPackedVision(unittest.TestCase):
         learned_pos = _compute_kimi_learned_pos_embeds(
             torch.randn(2, 2, 4), grids, interpolation_mode="bicubic"
         )
-        rope_cache = _compute_kimi_2d_rope_cache(torch.randn(2, 2), grids, head_dim=8)
+        positions = _compute_kimi_2d_positions(grids, device=torch.device("cpu"))
 
         self.assertEqual(learned_pos.shape, (12, 4))
-        self.assertEqual(rope_cache.shape, (12, 1, 4))
+        torch.testing.assert_close(
+            positions, torch.tensor([[0, 0], [0, 1], [1, 0], [1, 1]]).repeat(3, 1)
+        )
 
     def test_kimi_temporal_pool_and_spatial_merge_are_packed(self) -> None:
-        hidden_TD = torch.arange(12, dtype=torch.float32).view(12, 1)
+        hidden_TD = torch.arange(12, dtype=torch.float32).view(12, 1).requires_grad_()
 
         merged_MK = _tpool_patch_merger(
             hidden_TD,
@@ -314,7 +294,33 @@ class TestPackedVision(unittest.TestCase):
         )
 
         expected_MK = torch.tensor([[0.0, 1.0, 2.0, 3.0], [6.0, 7.0, 8.0, 9.0]])
-        torch.testing.assert_close(merged_MK, expected_MK)
+        torch.testing.assert_close(merged_MK, expected_MK, rtol=0, atol=0)
+
+        grad_MK = torch.tensor([[1.0, 2.0, 3.0, 4.0], [6.0, 8.0, 10.0, 12.0]])
+        merged_MK.backward(grad_MK)
+        expected_grad_TD = torch.tensor(
+            [1.0, 2.0, 3.0, 4.0, 3.0, 4.0, 5.0, 6.0, 3.0, 4.0, 5.0, 6.0]
+        ).view_as(hidden_TD)
+        torch.testing.assert_close(hidden_TD.grad, expected_grad_TD, rtol=0, atol=0)
+
+    def test_kimi_single_frame_merge_order_and_gradients(self) -> None:
+        hidden_TD = torch.arange(32, dtype=torch.float32).view(16, 2).requires_grad_()
+
+        merged_MK = _tpool_patch_merger(
+            hidden_TD,
+            grids=[[1, 2, 4], [1, 2, 4]],
+            merge_kernel_size=(2, 2),
+        )
+
+        patch_order = [0, 1, 4, 5, 2, 3, 6, 7, 8, 9, 12, 13, 10, 11, 14, 15]
+        expected_MK = hidden_TD.detach()[patch_order].reshape(4, 8)
+        torch.testing.assert_close(merged_MK, expected_MK, rtol=0, atol=0)
+
+        grad_MK = torch.arange(1, 33, dtype=torch.float32).view(4, 8)
+        merged_MK.backward(grad_MK)
+        expected_grad_TD = torch.empty_like(hidden_TD)
+        expected_grad_TD[patch_order] = grad_MK.view_as(hidden_TD)
+        torch.testing.assert_close(hidden_TD.grad, expected_grad_TD, rtol=0, atol=0)
 
     def test_scatter_vision_embeds_uses_packed_layout(self) -> None:
         inputs_TD = torch.zeros(5, 2)

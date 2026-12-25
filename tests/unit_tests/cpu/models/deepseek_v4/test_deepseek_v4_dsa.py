@@ -13,9 +13,15 @@ from unittest.mock import patch
 
 import torch
 
-from torchtitan.models.common.attention import VarlenAttentionMetadata
 from torchtitan.models.common.aux_loss import AuxLoss
-from torchtitan.models.deepseek_v4.compressor import Indexer
+from torchtitan.models.deepseek_v4.attention import (
+    CompressedSparseAttention,
+    DeepSeekV4CompressedSparseAttentionMetadata,
+)
+from torchtitan.models.deepseek_v4.compressor import (
+    compressed_gather_indices,
+    InnerIndexer,
+)
 from torchtitan_recipes.tests.models import deepseek_v4 as config_registry
 
 
@@ -30,8 +36,16 @@ class TestIndexerSelect(unittest.TestCase):
         idx_k = torch.randn(n_cmp, 32, generator=g, device=device)
         idx_w = torch.randn(seqlen, 8, generator=g, device=device)
 
-        selected, selected_scores = Indexer.select(
-            idx_q, idx_k, idx_w, max_seqlen=seqlen, ratio=ratio, topk=topk
+        metadata = CompressedSparseAttention.Config(
+            window_size=1, compress_ratio=ratio, softmax_scale=0.1
+        ).build_attention_metadata(torch.arange(seqlen))
+        indexer = InnerIndexer.Config(ratio=ratio, topk=topk).build()
+        selected, selected_scores = indexer(
+            idx_q,
+            idx_k,
+            idx_w,
+            attention_metadata=metadata,
+            return_scores=True,
         )
 
         # Old formulation: causal-masked scores -> topk -> map invalid to -1.
@@ -71,7 +85,7 @@ class TestDSVPackedDocuments(unittest.TestCase):
         metadata = model._get_attention_metadata(positions, padding_mask=padding_mask)
         self.assertTrue(metadata)
         for value in metadata.values():
-            self.assertIsInstance(value, VarlenAttentionMetadata)
+            self.assertIsInstance(value, DeepSeekV4CompressedSparseAttentionMetadata)
             self.assertEqual(value.cu_seq_q.tolist(), [0, 3, 8, 10])
 
     def test_preprocess_inputs_passes_document_offsets(self):
@@ -114,13 +128,10 @@ class TestDSVPackedDocuments(unittest.TestCase):
         # Exactly-zero indexer scores (every head's relu at 0) tie, and top-k
         # breaks ties by layout; let CSA select every causal candidate instead
         # (the longest document below has 384 // 4 compressed entries).
-        attention_configs[4].inner_attention.index_topk = 96
-        # Group-aligned lengths also compare against the unpacked path; the
-        # others cover partial groups and documents shorter than a group.
-        for lengths, reference in (
-            ([256, 128, 384], "unpacked"),
-            ([300, 37, 150, 5], "packed alone"),
-        ):
+        attention_configs[4].indexer.inner_indexer.topk = 96
+        # Group-aligned lengths exercise exact groups; the others cover partial
+        # groups and documents shorter than a group.
+        for lengths in ([256, 128, 384], [300, 37, 150, 5]):
             positions = torch.cat([torch.arange(n) for n in lengths])
             for attention_config in attention_configs.values():
                 with torch.device("meta"):
@@ -145,9 +156,7 @@ class TestDSVPackedDocuments(unittest.TestCase):
                     for x_doc in x.split(lengths):
                         doc_positions = torch.arange(len(x_doc))
                         doc_metadata = (
-                            None
-                            if reference == "unpacked"
-                            else attention_config.inner_attention.build_attention_metadata(
+                            attention_config.inner_attention.build_attention_metadata(
                                 doc_positions
                             )
                         )
@@ -160,6 +169,32 @@ class TestDSVPackedDocuments(unittest.TestCase):
                             )
                         )
                     torch.testing.assert_close(packed, torch.cat(docs))
+
+    def test_compressed_gather_indices_preserves_int32(self):
+        # Docs of 8 (2 comp), 3 (0 comp), 12 (3 comp), and 3 trailing (0 comp).
+        positions = torch.cat(
+            [torch.arange(8), torch.arange(3), torch.arange(12), torch.arange(3)]
+        )
+        metadata = CompressedSparseAttention.Config(
+            window_size=1, compress_ratio=4, softmax_scale=0.1
+        ).build_attention_metadata(positions)
+        topk = torch.tensor(
+            [[0, -1, 1]] * 8
+            + [[-1, -1, -1]] * 3
+            + [[0, 2, -1]] * 12
+            + [[-1, -1, -1]] * 3,
+            dtype=torch.int32,
+        )
+        topk_before = topk.clone()
+
+        got = compressed_gather_indices(topk, metadata, ratio=4)
+
+        expected = torch.tensor(
+            [[0, 0, 1]] * 8 + [[0, 0, 0]] * 3 + [[2, 4, 0]] * 12 + [[0, 0, 0]] * 3,
+            dtype=torch.int32,
+        )
+        torch.testing.assert_close(got, expected)
+        torch.testing.assert_close(topk, topk_before)
 
 
 if __name__ == "__main__":

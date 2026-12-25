@@ -32,9 +32,9 @@ from vllm.model_executor.layers.attention.mla_attention import (
     MLACommonPrefillMetadata,
     QueryLenSupport,
 )
-from vllm.utils.torch_utils import is_quantized_kv_cache
 from vllm.v1.attention.backend import AttentionCGSupport, AttentionLayer, MultipleOf
 from vllm.v1.attention.backends.mla.prefill.base import MLAPrefillBackend
+from vllm.v1.kv_cache_interface import is_quantized_kv_cache, KVCacheSpec
 
 from torchtitan.models.base.module import Module
 from torchtitan.models.base.sharding import ShardingConfig
@@ -102,8 +102,13 @@ class TorchTitanMLAMetadataBuilder(MLACommonMetadataBuilder[TorchTitanMLAMetadat
         query_start_loc_cpu: torch.Tensor,
         query_start_loc_device: torch.Tensor,
         num_decode_tokens: int,
+        max_query_len: int,
         dcp_tot_seq_lens_device: torch.Tensor | None,
     ) -> TorchTitanMLADecodeMetadata:
+        # vLLM passes min(the batch's longest query, reorder_batch_threshold). The
+        # decode rows' own longest query below is tighter (1 for plain decode) and
+        # picks the 1-token MLA decode kernel.
+        del max_query_len
         query_lens_cpu = query_start_loc_cpu[1:] - query_start_loc_cpu[:-1]
         return TorchTitanMLADecodeMetadata(
             block_table=block_table_tensor,
@@ -130,7 +135,10 @@ class TorchTitanMLABackend(MLACommonBackend):
         return TorchTitanMLAMetadataBuilder
 
     @staticmethod
-    def get_supported_kernel_block_sizes() -> list[int | MultipleOf]:
+    def get_supported_kernel_block_sizes(
+        kv_cache_spec: KVCacheSpec | None = None,
+    ) -> list[int | MultipleOf]:
+        # Any multiple of 16, whatever the layer's KV cache spec.
         return [MultipleOf(16)]
 
 
@@ -271,9 +279,9 @@ class _VLLMNativeMLAAttention(VLLMNativeMLAAttention, Module):
     sync's in-place copy updates them without re-deriving.
     """
 
-    def process_weights_after_loading(self, act_dtype: torch.dtype) -> None:
+    def process_weights_after_loading(self) -> None:
         """Derive the absorbed decode weights as non-persistent views of ``wkv_b``."""
-        super().process_weights_after_loading(act_dtype)
+        super().process_weights_after_loading()
         wkv_b_storage = self.kv_b_proj.weight.untyped_storage().data_ptr()
         for name in ("W_UK_T", "W_UV"):
             weight = self._parameters.pop(name)
@@ -402,7 +410,7 @@ class VLLMMLAAttention(MLAAttention):
                 f"(num_linears={config.wkv_b.num_linears}, bias={config.wkv_b.bias}). "
                 "MXFP8/NVFP4 quantization and LoRA on wkv_b are not supported "
                 "on this path yet; exclude wkv_b from the quantization "
-                "converter's FQNs."
+                "transform's FQNs."
             )
         self.wkv_b = config.wkv_b.build()
         self.inner_attention = config.inner_attention.build(kv_b_proj=self.wkv_b)

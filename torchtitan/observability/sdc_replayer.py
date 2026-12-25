@@ -30,8 +30,8 @@ checksummed matmuls). It trades extra forward/backward time on checked
 steps for an in-training, hardware-agnostic check, and requires fully
 deterministic execution (``debug.deterministic``).
 
-Unregistered execution scratch state is intentionally outside the replay
-contract when each invocation overwrites it before reading it.
+Register state that accumulates across microbatches as a module buffer so
+replay restores it. Unregistered scratch state must be overwritten before use.
 """
 
 from __future__ import annotations
@@ -115,6 +115,14 @@ def _hash_tensor(tensor: torch.Tensor) -> torch.Tensor:
     local = _local_tensor(tensor).detach()
     if local.numel() == 0:
         return torch.zeros((), dtype=torch.int64, device=local.device)
+    if local.layout == torch.sparse_coo:
+        # TODO: Use torch.hash_tensor directly when it supports torch.sparse_coo.
+        # See https://github.com/pytorch/pytorch/issues/207685
+        coalesced = local.coalesce()
+        index_digest = _hash_tensor(coalesced.indices())
+        value_digest = _hash_tensor(coalesced.values())
+        # The 64-bit FNV prime gives the index and value digests different weights.
+        return index_digest * 0x100000001B3 + value_digest
     if local.is_complex():
         # for RoPE caches
         local = torch.view_as_real(local)

@@ -9,14 +9,17 @@
 from __future__ import annotations
 
 import abc
-from collections.abc import Callable, Iterable
+from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Literal
+from typing import Literal, TYPE_CHECKING
 
 import torch
 
 from torchtitan.config import Configurable
 from torchtitan.rl.generator.types import EngineRequest, FinishedRequest
+
+if TYPE_CHECKING:
+    from torchtitan.rl.transport.model_state_dict import TensorShard
 
 
 ModelStateDictLoadMode = Literal["cpu_prefetch", "gpu_fetch"]
@@ -39,6 +42,7 @@ class GenerationEngine(Configurable, abc.ABC):
         model_path: Path to the HF model checkpoint (tokenizer assets and, with a
             ``checkpointer``, initial weights).
         max_num_seqs: Upper bound on concurrently scheduled sequences.
+        max_num_topk_logprobs: Upper bound on a request's ``RequestSampling.num_topk_logprobs``.
         precision: The trainer's parameter and compute dtypes, which the engine's model
             mirrors: it computes in ``param_dtype`` and receives the trainer's weights
             in the dtypes the trainer sends them.
@@ -56,14 +60,21 @@ class GenerationEngine(Configurable, abc.ABC):
             ``prefetched_model_state_dict``; ``"gpu_fetch"`` does not.
         vision_processor: Preprocesses image prompts' files (`PromptImage.data`). None:
             text only; requests with images are rejected.
+        mooncake_master_address: ``host:port`` of the Mooncake Store master the
+            controller started when ``config.uses_mooncake_store``, else None.
         rank: Global rank of this process.
-        generator_name: Name of the generator, for engine metrics.
+        generator_name: Name of the generator, unique within a run and shared by its
+            ranks; names engine metrics and per-generator connector resources.
         output_dir: Output directory, for engine metrics.
     """
 
     @dataclass(kw_only=True, slots=True)
     class Config(Configurable.Config):
-        pass
+        @property
+        def uses_mooncake_store(self) -> bool:
+            """Whether the generators share a Mooncake Store. The controller then
+            starts its master and builds the engines with its address."""
+            return False
 
     @property
     @abc.abstractmethod
@@ -82,6 +93,12 @@ class GenerationEngine(Configurable, abc.ABC):
         a model state dict load. Safe to fill from any thread while no load runs. None with
         ``model_state_dict_load_mode="gpu_fetch"``."""
 
+    @property
+    @abc.abstractmethod
+    def model_state_dict_load_groups(self) -> list[dict[str, TensorShard]]:
+        """The ``shard_layout`` of the tensors of each ``fetch`` call of a model state
+        dict load, in load order."""
+
     @abc.abstractmethod
     def add_requests(
         self, requests: list[EngineRequest]
@@ -91,7 +108,11 @@ class GenerationEngine(Configurable, abc.ABC):
 
     @abc.abstractmethod
     def has_unfinished_requests(self) -> bool:
-        """Whether any admitted request is still running."""
+        """Whether requests or their remaining engine work need more steps.
+
+        All ranks must call this together before stepping: implementations may
+        synchronize local work so every rank makes the same continue/idle decision.
+        """
 
     @abc.abstractmethod
     def step(self) -> list[FinishedRequest]:
@@ -99,14 +120,14 @@ class GenerationEngine(Configurable, abc.ABC):
 
     @abc.abstractmethod
     def load_model_state_dict(
-        self, fetch: Callable[[dict[str, torch.Tensor]], Iterable[str]]
+        self, fetch: Callable[[dict[str, torch.Tensor]], None]
     ) -> None:
         """Load a model state dict by having ``fetch`` fill the model's weights in place, and
         reset the KV cache when configured.
 
         Args:
             fetch: Fills each tensor of the given subset of the model state dict in place
-                with the new weights and returns the keys it filled.
+                with the new weights.
         """
 
     @property

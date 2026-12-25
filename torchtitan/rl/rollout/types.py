@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import traceback
 from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any, Protocol, TYPE_CHECKING
@@ -17,13 +18,7 @@ from torchtitan.rl.observability import metrics as m
 
 if TYPE_CHECKING:
     # Type-only: importing the generator module here would pull in vLLM at import time.
-    from torchtitan.rl.generator.types import SamplingConfig
-
-
-_TRUNCATED = frozenset(
-    {"truncated_length", "truncated_prompt_too_long", "truncated_max_turns"}
-)
-_ERROR = frozenset({"error_parse", "error_timeout", "error_abort", "error"})
+    from torchtitan.rl.generator.types import RequestSampling
 
 
 @dataclass(frozen=True, kw_only=True, slots=True)
@@ -149,8 +144,14 @@ class Completion:
     ordered completions or map by id."""
     token_ids: list[int]
     token_logprobs: list[float]
+    topk_token_ids: np.ndarray | None = None
+    """[num_tokens, k] int32 ids of the generator's k most likely tokens at each position;
+    None unless `RequestSampling.num_topk_logprobs` > 0."""
+    topk_logprobs: np.ndarray | None = None
+    """[num_tokens, k] float32 generator logprobs of `topk_token_ids`; -inf pads a row shorter
+    than k (a kept set, with top-k/top-p sampling)."""
     finish_reason: str | None = None
-    """vLLM `CompletionOutput.finish_reason` ("stop" | "length" | "abort")"""
+    """vLLM `CompletionOutput.finish_reason` ("stop" | "length" | "abort" | "error")"""
 
     metrics: list[m.Metric] = field(default_factory=list)
     """Per-generation metrics measured by the generator (latencies); the
@@ -171,7 +172,7 @@ class GenerateFn(Protocol):
         request_id: str,
         group_id: int,
         routing_session_id: str | None = None,
-        sampling_config: SamplingConfig | None = None,
+        sampling_config: RequestSampling,
     ) -> Completion | None:
         """Run one generation.
 
@@ -183,7 +184,7 @@ class GenerateFn(Protocol):
             routing_session_id: Optional stable key for the routing session this call
                 belongs to. A router may use it for session affinity, routing same-key
                 calls to the same generator when possible. `None` means no affinity.
-            sampling_config: Optional per-call sampling overrides.
+            sampling_config: This call's sampling (`RequestSampling`).
 
         Returns:
             The generated `Completion`, or `None` if none is produced.
@@ -191,10 +192,10 @@ class GenerateFn(Protocol):
 
 
 class ReleaseSessionFn(Protocol):
-    """Tell the generator side that a routing session makes no more calls.
+    """Tell the generator side that a routing session makes no more model calls.
 
-    The Rollouter calls this once per rollout, after its last turn, so a router can drop the
-    session's affinity.
+    Called once per routing session, after its last call, so the generator side can release the
+    session's resources, e.g. its KV cache. Never raises: a failed release is logged.
     """
 
     async def __call__(self, *, routing_session_id: str) -> None:
@@ -205,24 +206,77 @@ class ReleaseSessionFn(Protocol):
         """
 
 
+# TODO: let users add a status, change what is trainable, without editing this file
 class RolloutStatus(StrEnum):
-    """Per-rollout status."""
+    """How a rollout ended. Used to debug and decide if a rollout is trainable."""
+
+    COMPLETED = "completed"
+    """The env ended the episode."""
+
+    DROPPED = "dropped"
+    """Declined by the env's grader (e.g. bad reference answer). Not trained, not an error."""
+
+    ERROR = "error"
+    """Any other failure the policy may have caused, e.g. it killed its own agent's process."""
+
+    ERROR_INFRA = "error_infra"
+    """A failure outside the policy, e.g. an unreachable generator or a crashed env."""
+
+    ERROR_PARSE = "error_parse"
+    """The completion couldn't be parsed, e.g. a malformed tool call."""
+
+    ERROR_TIMEOUT = "error_timeout"
+    """A deadline passed, e.g. the policy ran a command that never ends. Counts as the policy's
+    failure."""
+
+    ERROR_UNKNOWN = "error_unknown"
+    """The env can't tell how the rollout ended, e.g. a stop it doesn't map. Not trained, so a
+    wrong guess can't train."""
+
+    FIRST_PROMPT_TOO_LONG = "first_prompt_too_long"
+    """The first prompt alone reached `max_rollout_tokens`, so the policy never answered. A data
+    problem."""
 
     ONGOING = "ongoing"
-    COMPLETED = "completed"
+    """Still running."""
+
     TRUNCATED_LENGTH = "truncated_length"
-    TRUNCATED_PROMPT_TOO_LONG = "truncated_prompt_too_long"
+    """The rollout ran out of tokens: its last completion hit its limit, or the env's token budget
+    ran out."""
+
     TRUNCATED_MAX_TURNS = "truncated_max_turns"
-    ERROR_PARSE = "error_parse"
-    ERROR_TIMEOUT = "error_timeout"
-    ERROR_ABORT = "error_abort"
-    ERROR = "error"
+    """The turn limit was reached."""
+
+    TRUNCATED_PROMPT_TOO_LONG = "truncated_prompt_too_long"
+    """A later prompt reached `max_rollout_tokens`, e.g. after a long tool result: it leaves no
+    room for one output token."""
 
     def is_truncated(self) -> bool:
-        return self.value in _TRUNCATED
+        return self in (
+            RolloutStatus.TRUNCATED_LENGTH,
+            RolloutStatus.TRUNCATED_PROMPT_TOO_LONG,
+            RolloutStatus.TRUNCATED_MAX_TURNS,
+        )
 
     def is_error(self) -> bool:
-        return self.value in _ERROR
+        return self in (
+            RolloutStatus.ERROR,
+            RolloutStatus.ERROR_INFRA,
+            RolloutStatus.ERROR_PARSE,
+            RolloutStatus.ERROR_TIMEOUT,
+            RolloutStatus.ERROR_UNKNOWN,
+            RolloutStatus.FIRST_PROMPT_TOO_LONG,
+        )
+
+    def is_trainable(self) -> bool:
+        """False for a status that is never scored or trained, e.g. ERROR_INFRA: a failure
+        outside the policy says nothing about the policy."""
+        return self not in (
+            RolloutStatus.DROPPED,
+            RolloutStatus.ERROR_INFRA,
+            RolloutStatus.ERROR_UNKNOWN,
+            RolloutStatus.FIRST_PROMPT_TOO_LONG,
+        )
 
     def is_terminal(self) -> bool:
         return self is not RolloutStatus.ONGOING
@@ -278,6 +332,13 @@ class RolloutTurn:
     completion_logprobs: np.ndarray  # [num_completion_tokens] float32
     """This turn's completion token logprobs generated by the generator policy."""
 
+    completion_topk_token_ids: np.ndarray | None = None  # [num_completion_tokens, k]
+    """The generator's top-k int32 token ids at each completion position (`Completion.topk_token_ids`)."""
+
+    completion_topk_logprobs: np.ndarray | None = None  # [num_completion_tokens, k]
+    """The generator's float32 logprobs of `completion_topk_token_ids`; -inf pads a row shorter
+    than k (a kept set with top-k/top-p sampling, or a Verifiers head shortened by a tie)."""
+
     # Filtering
     min_policy_version: int | None = None
     """Oldest policy version this turn was sampled under; `None` if no generation happened."""
@@ -311,7 +372,9 @@ class RolloutTurn:
         return self.prompt_prefix_len + len(self.prompt_delta_token_ids)
 
 
-def split_prompt(prompt: Prompt, previous: Prompt) -> tuple[int, np.ndarray]:
+def split_prompt(
+    prompt: Prompt | np.ndarray, previous: Prompt | np.ndarray
+) -> tuple[int, np.ndarray]:
     """Split a prompt into the part shared with the previous turn and the new part.
 
     The shared prefix is the longest run of equal tokens that also shows the same images. An
@@ -320,18 +383,21 @@ def split_prompt(prompt: Prompt, previous: Prompt) -> tuple[int, np.ndarray]:
     changed image is in the new part.
 
     Args:
-        prompt: this turn's full prompt.
-        previous: the previous turn's prompt + completion, with the previous prompt's images;
-            ``Prompt(token_ids=[])`` on the first turn.
+        prompt: this turn's full prompt: a `Prompt`, or a text prompt's token ids as an array.
+        previous: the previous turn's prompt + completion, of the same type as `prompt`, with the
+            previous prompt's images; `Prompt(token_ids=[])` or an empty array on the first turn.
 
     Returns:
         `(prompt_prefix_len, prompt_delta_token_ids)`: the length of the shared prefix, and the
         prompt after it.
 
-    Example (``Prompt(...)`` abbreviated to its token ids where it has no images):
+    Example (a list here is short for `Prompt(token_ids=list)`; a plain list raises):
         split_prompt([0, 1, 2, 3, 4, 5], previous=[0, 1, 2, 3])  # -> (4, array([4, 5])): continues
         split_prompt([0, 1, 9, 3], previous=[0, 1, 2, 3])        # -> (2, array([9, 3])): history edited
         split_prompt([0, 1, 2], previous=[])                     # -> (0, array([0, 1, 2])): first turn
+
+        # Token ids as arrays:
+        split_prompt(np.array([0, 1, 9, 3]), previous=np.array([0, 1, 2, 3]))  # -> (2, array([9, 3]))
 
         # Tokens 1-2 are image placeholders in both, but the image changed from a to b:
         split_prompt(
@@ -339,6 +405,13 @@ def split_prompt(prompt: Prompt, previous: Prompt) -> tuple[int, np.ndarray]:
             previous=Prompt(token_ids=[0, 7, 7, 3], images=(a,), image_placeholders=(PlaceholderRange(1, 2),)),
         )  # -> (1, array([7, 7, 3]))
     """
+    if isinstance(prompt, np.ndarray):
+        # Text-only array fast path: find the first mismatch with one vectorized compare.
+        shared_len = min(len(prompt), len(previous))
+        mismatches = np.flatnonzero(prompt[:shared_len] != previous[:shared_len])
+        prefix_len = int(mismatches[0]) if mismatches.size else shared_len
+        return prefix_len, prompt[prefix_len:].astype(np.int32, copy=False)
+
     prompt_token_ids, previous_token_ids = prompt.token_ids, previous.token_ids
     # Common case: the prompt extends the previous turn. One list compare, no Python loop.
     if prompt_token_ids[: len(previous_token_ids)] == previous_token_ids:
@@ -386,8 +459,10 @@ class Rollout:
     status: RolloutStatus
     """Rollout-level terminal status."""
 
+    # TODO: make it per token, e.g. to give each turn of a multi-turn rollout its own reward.
+    #   Not done yet: `RubricOutput.reward` and the advantage estimators give one float per rollout.
     reward: float | None = None
-    """Final weighted reward, filled by the rubric."""
+    """Final weighted reward, filled by the rubric. None if the rollout wasn't scored."""
 
     reward_breakdown: dict[str, float] = field(default_factory=dict)
     """Raw per-reward-function values, filled by the rubric."""
@@ -397,8 +472,25 @@ class Rollout:
     """Advantage for this sample."""
 
     logs: dict[str, Any] = field(default_factory=dict)
-    """Rollouter-specific debug record, e.g. why the rollout failed. Saved with the rollout
-    by `RolloutSampleRecorder`; not used for training."""
+    """Rollouter-specific debug record, e.g. why the rollout failed. `logs["errors"]`, if set, is a
+    list of `error_entry` dicts, counted in `<prefix>/errors/<type>`. Saved with the rollout by
+    `RolloutSampleRecorder`; not used for training."""
+
+
+# TODO: consider typed errors (`RolloutError`: type, message, traceback)
+# as Verifiers' `Trace.errors` and `Trace.info`
+def error_entry(error: Exception) -> dict[str, str]:
+    """One `Rollout.logs["errors"]` entry for an exception.
+
+    Example:
+        error_entry(ConnectionError("generator unreachable"))
+        # -> {"type": "ConnectionError", "message": "generator unreachable", "traceback": "Traceback ..."}
+    """
+    return {
+        "type": type(error).__name__,
+        "message": str(error),
+        "traceback": "".join(traceback.format_exception(error)),
+    }
 
 
 @dataclass(kw_only=True, slots=True)

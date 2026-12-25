@@ -17,7 +17,6 @@ import torch
 import torch.distributed as dist
 import torch.nn as nn
 from torch.distributed._composable.fsdp import FSDPModule
-from torch.distributed._state_dict_utils import _create_cpu_state_dict
 from torch.distributed.tensor import DTensor
 
 # Registers the "loss" local-compile region. The generator shares the trainer's
@@ -40,6 +39,11 @@ from torchtitan.models.common.moe.token_dispatcher import (
 from torchtitan.quantization._fsdp_tensor import _ShardedFSDPTensor
 from torchtitan.rl.generator.engine import ModelStateDictLoadMode
 from torchtitan.rl.generator.parallelism import InferenceParallelismConfig
+from torchtitan.rl.transport.model_state_dict import (
+    prefetch_buffers,
+    shard_layout,
+    TensorShard,
+)
 from torchtitan.tools.utils import set_default_dtype
 
 logger = logging.getLogger(__name__)
@@ -67,7 +71,6 @@ def build_inference_model(
     parallelism: InferenceParallelismConfig,
     precision: PrecisionConfig,
     device: torch.device,
-    keep_vision_encoder: bool = False,
 ) -> tuple[Decoder, ParallelismContext, frozenset[str]]:
     """Build, parallelize and materialize the generator's model, without its weights.
 
@@ -81,23 +84,12 @@ def build_inference_model(
         parallelism: The generator's parallelism.
         precision: The trainer's dtypes, which the model mirrors.
         device: The device to materialize the model on.
-        keep_vision_encoder: Whether the engine serves image prompts and so keeps
-            the model's vision encoder. A text-only engine (False) requires a model
-            config without one.
 
     Returns:
         ``(model, parallelism_context, frozen_param_keys)``: the model, its buffers
         initialized, and the canonical FQNs of the parameters its config freezes (e.g. a
         LoRA base), which the trainer never sends.
     """
-    if not keep_vision_encoder and getattr(model_config, "vision_encoder", None):
-        raise ValueError(
-            "This generator serves text-only prompts, but the model config has a "
-            "vision encoder. Use a text-only flavor for the trainer and generator "
-            "(e.g. Qwen3.5 '9B'), or configure a vision processor to serve "
-            "image prompts."
-        )
-
     # Translate the inference parallelism into torchtitan's full
     # ParallelismConfig that ParallelismContext and model.parallelize consume.
     training_parallelism = parallelism.to_training()
@@ -114,6 +106,9 @@ def build_inference_model(
         ep=training_parallelism.expert_parallel_degree,
         world_size=dist.get_world_size(),
         enable_sequence_parallel=training_parallelism.enable_sequence_parallel,
+        # Decoder._apply_fsdp shards with the context's config, so it must carry
+        # the generator's options, e.g. reshard_after_forward="never".
+        storage_sharding=training_parallelism.storage_sharding,
     )
 
     # Build model on meta device to avoid allocating full model on every GPU.
@@ -432,7 +427,7 @@ def _load_initial_weights(
     # caching allocator, so the later CUDA-graph capture (which needs its own private
     # pool) has room. Without this, large models (e.g. 235B) OOM capture even though
     # the live weights fit.
-    torch.cuda.empty_cache()
+    torch.accelerator.empty_cache()
 
 
 class ModelStateDictLoader:
@@ -486,9 +481,11 @@ class ModelStateDictLoader:
                 model, checkpointer_config, hf_assets_path=hf_assets_path
             )
         self._model = model
-        self._fsdp_load_groups, self._buffer_keys = _fsdp_load_groups(
-            model, frozen_param_keys=frozen_param_keys
-        )
+        (
+            self._fsdp_load_groups,
+            self._persistent_param_keys,
+            self._buffer_keys,
+        ) = _fsdp_load_groups(model, frozen_param_keys=frozen_param_keys)
         if model_state_dict_load_mode == "gpu_fetch":
             # gpu_fetch writes into the sharded parameter itself, not a quantized
             # parameter's high-precision _tensor.
@@ -499,14 +496,35 @@ class ModelStateDictLoader:
                             "model_state_dict_load_mode='gpu_fetch' does not support "
                             f"quantized parameters ({key})"
                         )
+        self.model_state_dict_load_groups: list[dict[str, TensorShard]] = [
+            shard_layout({key: fsdp_param.sharded_param for key, fsdp_param in params})
+            for _, params, _ in self._fsdp_load_groups
+        ]
+        """Shard layouts in fetch order. ``gpu_fetch`` reads one group at a time;
+        both load modes use their union to tell the trainer which shards to stage.
+        """
+        if self._persistent_param_keys:
+            self.model_state_dict_load_groups.append(
+                shard_layout(
+                    {
+                        key: model.get_parameter(key)
+                        for key in self._persistent_param_keys
+                    }
+                )
+            )
+        if self._buffer_keys:
+            self.model_state_dict_load_groups.append(
+                shard_layout({key: model.get_buffer(key) for key in self._buffer_keys})
+            )
 
         self.prefetched_model_state_dict: dict[str, torch.Tensor] | None = None
         """The pinned CPU buffers a model state dict is prefetched into, and loaded from
-        by ``load``. None with ``model_state_dict_load_mode="gpu_fetch"``."""
+        by ``load``: views of one buffer. None with
+        ``model_state_dict_load_mode="gpu_fetch"``."""
         if model_state_dict_load_mode == "cpu_prefetch":
             # Built while the model is still sharded. The sharded state dict has the
-            # dtypes the trainer sends (see `Trainer._put_model_state_dict`);
-            # torchstore's RDMA transport copies bytes and asserts matching dtypes.
+            # dtypes the trainer sends (see `Trainer.register_model_state_dict_source`);
+            # `ModelStateDictTransport` copies bytes and rejects mismatched dtypes.
             # No buffers for the frozen parameters: they would pin a second
             # copy of them in host memory (~100 GB per GPU for an 816B model on 16
             # GPUs) that no load fills.
@@ -515,16 +533,13 @@ class ModelStateDictLoader:
                 for key, value in model.state_dict().items()
                 if canonical_fqn(key) not in frozen_param_keys
             }
-            with torch.device("cpu"):
-                self.prefetched_model_state_dict = _create_cpu_state_dict(
-                    trainable_state_dict, pin_memory=True
-                )
+            self.prefetched_model_state_dict = prefetch_buffers(trainable_state_dict)
 
         for module in model.modules():
             if isinstance(module, FSDPModule):
                 _unshard_and_free_sharded_params(module)
 
-    def load(self, fetch: Callable[[dict[str, torch.Tensor]], Iterable[str]]) -> None:
+    def load(self, fetch: Callable[[dict[str, torch.Tensor]], None]) -> None:
         """Fetch new weights into the model, allocating one FSDP group's sharded buffers at a time.
 
         Each group is allocated, filled by `fetch`, then unsharded and freed:
@@ -550,11 +565,13 @@ class ModelStateDictLoader:
         Args:
             fetch: Fills each tensor of the given subset of the model's state dict
                 (each in its own dtype, as the trainer sends it) in place with the
-                new weights and returns the keys it filled, e.g. a
-                copy from the generator's pinned CPU buffers or a TorchStore read. Each
+                new weights, e.g. a
+                copy from the generator's pinned CPU buffers or an RDMA read. Each
                 group's sharded storage is reallocated just before its fetch, so a
                 fetch writing outside the current stream (e.g. RDMA) must first wait
                 for queued device work, and must finish writing before it returns.
+                Writes on the current stream (e.g. copies) may still be queued when
+                it returns: the unshard that follows runs on the same stream.
         """
         error = None
         for module, trainable_params, frozen_params in self._fsdp_load_groups:
@@ -572,21 +589,22 @@ class ModelStateDictLoader:
                         key: fsdp_param.sharded_param
                         for key, fsdp_param in trainable_params
                     }
-                    # An unfilled parameter would load its just-reallocated,
-                    # uninitialized storage.
-                    missing = params.keys() - fetch(params)
-                    if missing:
-                        raise RuntimeError(
-                            f"fetch did not fill {len(missing)} weights, e.g. "
-                            f"{sorted(missing)[:5]}"
-                        )
+                    fetch(params)
                 except Exception as e:
                     error = e
             _unshard_and_free_sharded_params(module)
         if error is not None:
             raise error
+        # Parameters that no FSDP group manages already own persistent storage
+        # (e.g. a row-sharded embedding). Load their local shards without gathering.
+        if self._persistent_param_keys:
+            params = {
+                key: self._model.get_parameter(key)
+                for key in self._persistent_param_keys
+            }
+            fetch(params)
         # Buffers load after every FSDP collective, so a failure here cannot hang
-        # peers. A fetch that skips unpublished keys (gpu_fetch) leaves them as is.
+        # peers.
         if self._buffer_keys:
             fetch({key: self._model.get_buffer(key) for key in self._buffer_keys})
 
@@ -685,7 +703,9 @@ def _unshard_and_free_sharded_params(module: FSDPModule) -> None:
 
 def _fsdp_load_groups(
     model: nn.Module, *, frozen_param_keys: frozenset[str] = frozenset()
-) -> tuple[list[tuple[FSDPModule, list[tuple[str, Any]], list[Any]]], list[str]]:
+) -> tuple[
+    list[tuple[FSDPModule, list[tuple[str, Any]], list[Any]]], list[str], list[str]
+]:
     """Group ``model.state_dict()`` keys by the FSDP group whose sharded parameters hold them.
 
     Must run while every group is sharded, so the state dict holds the sharded
@@ -696,11 +716,12 @@ def _fsdp_load_groups(
             out. `_restore_sharded_params` refills them.
 
     Returns:
-        ``(groups, buffer_keys)``: one ``(module, trainable_params, frozen_params)``
+        ``(groups, persistent_param_keys, buffer_keys)``: one ``(module, trainable_params, frozen_params)``
         per FSDP group that loads fill, in module order, where ``module`` is the
         group's first module, ``trainable_params`` the ``(key, fsdp_param)`` pairs
         loads fill, and ``frozen_params`` the FSDP parameters of ``frozen_param_keys``;
-        and the keys of the buffers. Groups of only frozen parameters are not listed:
+        the keys of the trainable parameters that no FSDP group manages, which loads
+        fill in place; and the keys of the buffers. Groups of only frozen parameters are not listed:
         no load reshards them, so they stay unsharded from setup on (nothing calls the
         model's ``state_dict()`` after setup, whose pre-hook would mark them sharded).
     """
@@ -727,13 +748,20 @@ def _fsdp_load_groups(
         module: {} for module in group_modules.values()
     }
     buffers = {id(buffer) for buffer in model.buffers()}
+    parameters = {id(parameter) for parameter in model.parameters()}
+    persistent_param_keys = []
     buffer_keys = []
     for key, value in model.state_dict(keep_vars=True).items():
         group = sharded_param_to_group.get(id(value))
         if group is None:
-            # A parameter here would be loaded outside the reshard/unshard sequence.
-            assert id(value) in buffers, f"{key} is neither FSDP-sharded nor a buffer"
-            buffer_keys.append(key)
+            if id(value) in parameters:
+                if canonical_fqn(key) not in frozen_param_keys:
+                    persistent_param_keys.append(key)
+            else:
+                assert (
+                    id(value) in buffers
+                ), f"{key} is neither a parameter nor a buffer"
+                buffer_keys.append(key)
             continue
         module, fsdp_param = group
         if canonical_fqn(key) not in frozen_param_keys:
@@ -752,4 +780,4 @@ def _fsdp_load_groups(
                     "its quantized unsharded weight."
                 )
         groups.append((module, trainable, list(frozen_by_module[module])))
-    return groups, buffer_keys
+    return groups, persistent_param_keys, buffer_keys

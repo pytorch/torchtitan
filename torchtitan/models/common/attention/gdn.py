@@ -27,7 +27,7 @@ from torchtitan.models.common.attn_gym import (
     _ChunkGDN,
     causal_conv1d,
     chunk_gdn,
-    ChunkGdnCudnnPacked,
+    ChunkGdnWarpdrivePacked,
     ContextParallelRouting,
     is_missing_kernel,
     l2norm,
@@ -47,7 +47,7 @@ from .linear_attention import (
 # The Attention Gym kernels run on rank-local heads inside local SPMD regions.
 # ContextParallelInnerGDN handles cross-rank sequence dependencies
 # before invoking them.
-for _kernel_function in (_ChunkGDN, ChunkGdnCudnnPacked):
+for _kernel_function in (_ChunkGDN, ChunkGdnWarpdrivePacked):
     if not is_missing_kernel(_kernel_function):
         spmd.register_local_autograd_function(_kernel_function)
 
@@ -177,6 +177,7 @@ def _chunk_gdn_gradients(
             cu_seqlens=cu_seqlens,
             scale=inputs[0].shape[-1] ** -0.5,
             impl="fused",
+            kernel_options=chunk_kernel_options(normalized_q_BTHK),
         )
         grad_q, grad_k, grad_v, grad_g, grad_beta = torch.autograd.grad(
             output_BTHV, inputs, grad_output
@@ -248,7 +249,8 @@ def _split_grouped_in_proj(
 # picks a source per element; combo_kernels launches the remaining copies as one kernel.
 @local_compile(
     "gdn_split_in_proj",
-    batch_invariant=True,
+    is_batch_invariant=True,
+    is_bitwise=True,
     options={
         "max_pointwise_cat_inputs": 0,
         "max_complex_pointwise_cat_inputs": 0,
@@ -264,7 +266,10 @@ def _split_in_proj_with_grad(
 # No backward (generator, no_grad): the q|k|v cat and the a, b, gate copies run as one
 # combo kernel. Per-input cat copies would add launches, which dominate at decode sizes.
 @local_compile(
-    "gdn_split_in_proj", batch_invariant=True, options={"combo_kernels": True}
+    "gdn_split_in_proj",
+    is_batch_invariant=True,
+    is_bitwise=True,
+    options={"combo_kernels": True},
 )
 def _split_in_proj_no_grad(
     projected_TC: torch.Tensor, split_sizes: list[int], value_head_dim: int
@@ -481,8 +486,7 @@ class InnerGDN(InnerAttention):
             cu_seqlens=convolution_offsets,
             routing=routing,
         ).reshape(num_tokens, -1, value_head_dim)
-        g_TH = -torch.exp(A_log_H.float()) * F.softplus(a_TH.float() + dt_bias_H)
-        beta_TH = torch.sigmoid(b_TH)
+        g_TH, beta_TH = self._compute_gdn_gates(a_TH, b_TH, A_log_H, dt_bias_H)
         return self.gdn_core(
             xq_THK,
             xk_THK,
@@ -492,6 +496,25 @@ class InnerGDN(InnerAttention):
             cu_seqlens=cu_seqlens if use_varlen_kernels else None,
             routing=routing,
         )
+
+    # combo_kernels packs the independent decay-gate and beta-sigmoid kernels into one launch.
+    @staticmethod
+    @local_compile(
+        "gdn_gate",
+        is_batch_invariant=True,
+        is_bitwise=False,
+        options={"combo_kernels": True},
+    )
+    def _compute_gdn_gates(
+        a_TH: torch.Tensor,
+        b_TH: torch.Tensor,
+        A_log_H: torch.Tensor,
+        dt_bias_H: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Fuse the decay ``g_TH`` and the update gate ``beta_TH``."""
+        g_TH = -torch.exp(A_log_H.float()) * F.softplus(a_TH.float() + dt_bias_H)
+        beta_TH = torch.sigmoid(b_TH)
+        return g_TH, beta_TH
 
     def short_convolution(
         self,
@@ -603,6 +626,11 @@ class GDN(LinearAttention):
 
         def __post_init__(self):
             LinearAttention.Config.__post_init__(self)
+            # Before the modulo: 0 raises ZeroDivisionError, and 4 % -2 == 0.
+            if self.n_key_heads < 1:
+                raise ValueError(
+                    f"n_key_heads must be positive, got {self.n_key_heads}"
+                )
             if self.n_heads % self.n_key_heads != 0:
                 raise ValueError(
                     f"n_heads ({self.n_heads}) must be divisible by "
@@ -615,10 +643,11 @@ class GDN(LinearAttention):
                     f"n_key_heads * sum(in_proj_split_sizes) ({in_proj_rows})"
                 )
 
-        def flops_per_token(self, seq_len: int) -> int:
+        def flops(self, positions: torch.Tensor) -> int:
             from torchtitan.models.common.flops import delta_rule_flops_per_token
 
-            return delta_rule_flops_per_token(
+            # The recurrent state has a fixed size, so every query costs the same.
+            return positions.numel() * delta_rule_flops_per_token(
                 num_heads=self.n_heads,
                 key_head_dim=self.key_head_dim,
                 v_head_dim=self.value_head_dim,

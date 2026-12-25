@@ -11,10 +11,9 @@ from __future__ import annotations
 import asyncio
 import concurrent.futures
 import enum
-import gc
 import logging
 import threading
-from collections.abc import Callable, Iterable
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import TypeVar
 
@@ -133,7 +132,7 @@ class EngineLoop:
         max_engine_steps_between_decisions: ``Generator.Config``'s field.
         reset_kv_cache_on_model_state_dict_load: ``Generator.Config``'s field.
         fetch_model_state_dict: Fills the given model state dict tensors in place with the new
-            weights and returns the keys it filled.
+            weights.
     """
 
     def __init__(
@@ -146,7 +145,7 @@ class EngineLoop:
         broadcast_group: dist.ProcessGroup,
         max_engine_steps_between_decisions: int,
         reset_kv_cache_on_model_state_dict_load: bool,
-        fetch_model_state_dict: Callable[[dict[str, torch.Tensor]], Iterable[str]],
+        fetch_model_state_dict: Callable[[dict[str, torch.Tensor]], None],
     ):
         self._engine: GenerationEngine | None = engine
         self._fetch_model_state_dict = fetch_model_state_dict
@@ -298,6 +297,9 @@ class EngineLoop:
         # Loop state (rank 0): model state dict loads taken off the queue but not yet applied. They
         # carry across decisions only while a drain waits for admitted requests to finish.
         pending_load_messages: list[ModelStateDictLoadMessage] = []
+        # The last all-rank step check. A burst ending after a step stays awake
+        # until the next check confirms that requests and cleanup have drained.
+        has_unfinished_requests = False
         try:
             # One-time dispatcher setup before the loop starts.
             self._request_dispatcher.setup(self._rank0_result_drain_failed)
@@ -305,7 +307,9 @@ class EngineLoop:
                 # Rank 0 decides next decision; followers pass None and learn from the broadcast.
                 decision = (
                     await self._decide_next_action(
-                        pending_engine_requests, pending_load_messages
+                        pending_engine_requests,
+                        pending_load_messages,
+                        has_unfinished_requests=has_unfinished_requests,
                     )
                     if self._rank == 0
                     else None
@@ -379,7 +383,13 @@ class EngineLoop:
                 # new requests and avoid a prefill in between every engine decode step, which is inefficient.
                 with sl.log_trace_span("vllm_engine_step_burst"):
                     for _ in range(self._max_engine_steps_between_decisions):
-                        if not self._engine.has_unfinished_requests():
+                        # After a full burst this is the value from before the last step.
+                        # If that step finished all work, rank 0 decides once more without
+                        # waiting and broadcasts an empty STEP, whose first check breaks.
+                        # Cheaper than rechecking after every full burst, a collective on
+                        # the busy path with multi-rank KV offload.
+                        has_unfinished_requests = self._engine.has_unfinished_requests()
+                        if not has_unfinished_requests:
                             break
                         finished_requests = self._engine.step()
                         self._request_dispatcher.process_finished_requests(
@@ -424,18 +434,21 @@ class EngineLoop:
         self,
         pending_engine_requests: list[EngineRequest],
         pending_load_messages: list[ModelStateDictLoadMessage],
+        *,
+        has_unfinished_requests: bool,
     ) -> LoopDecision:
         """RANK 0: takes everything off the queue and picks the next action. Sleeps until there is
         something to do.
         """
-        # * If there are outstanding generations, we empty the queue and make the next decision right away,
-        #   so outstanding generations can keep stepping.
+        # * If there are outstanding generations, or KV transfers still running after final outputs, we
+        #   empty the queue and make the next decision right away, so they can keep stepping.
         # * If a draining load is pending, decide right away too: its last admitted request may just
         #   have finished, and nothing else may arrive to wake the loop.
         # * Otherwise there is nothing to step, so we wait on the queue for the next decision.
         messages: list[EngineLoopMessage]
         if (
             self._request_dispatcher.rank0_num_outstanding_generations()
+            or has_unfinished_requests
             or pending_load_messages
         ):
             messages = []
@@ -497,8 +510,7 @@ class EngineLoop:
             )
         elif pending_load_messages:
             # Pending loads are coalesced into one, at the highest version: every load reads the
-            # latest push from one TorchStore key, so the weights read are at least as new as any
-            # version requested.
+            # latest push, so the weights read are at least as new as any version requested.
             decision = LoopDecision(
                 action=LoopAction.LOAD_MODEL_STATE_DICT,
                 requests_per_dp_rank=[],
@@ -534,7 +546,7 @@ class EngineLoop:
         wait for every rank to finish, and bump the policy version.
 
         Rank 0 replies to the load right after this returns, and the trainer may then
-        overwrite the StorageVolume snapshot the other ranks read from. A fetch that fails on
+        overwrite the staging buffers the other ranks read from. A fetch that fails on
         one rank stops every rank here instead of leaving the others in the next decision
         broadcast; a failure in an FSDP reshard or unshard relies on collective timeouts.
         """
@@ -552,7 +564,6 @@ class EngineLoop:
         if failed.item():
             raise RuntimeError("model state dict load failed on another generator rank")
         self.policy_version = version
-        gc.collect()
 
     async def _release_resources(self) -> None:
         """Stop the dispatcher, fail the replies it left unresolved, and drop the engine. No-op

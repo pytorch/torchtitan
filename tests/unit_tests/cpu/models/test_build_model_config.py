@@ -6,14 +6,17 @@
 
 """Contracts shared by every model's ``build_model_config``."""
 
-import copy
 import importlib
-from dataclasses import dataclass
+from unittest import mock
 
 import pytest
+import spmd_types as spmd
+import torch
+import torch.distributed as dist
+from torch.testing._internal.distributed.fake_pg import FakeStore
 
 from torchtitan.config.parallelism import ParallelismConfig
-from torchtitan.config.transform import ModelConfigConverter
+from torchtitan.distributed.parallelism_context import ParallelismContext
 from torchtitan.models.common.attention import (
     Attention,
     InnerAttention,
@@ -33,18 +36,26 @@ _MODELS = [
     "qwen3_5",
     "qwen3_6",
     "qwen3_8",
+    "qwen3_8_flash_next",
     "deepseek_v3",
     "deepseek_v4",
     "gpt_oss",
     "kimi_k2_7",
     "kimi_k3",
+    "kimi_k3_1",
     "muse_glimmer",
     "flux",
 ]
 
 
 @pytest.mark.parametrize(
-    "model", [name for name in _MODELS if name not in ("deepseek_v4", "kimi_k2_7")]
+    "model",
+    [
+        name
+        for name in _MODELS
+        # Their sparse attention layers build their own document metadata.
+        if name not in ("deepseek_v4", "kimi_k2_7", "qwen3_8_flash_next", "kimi_k3_1")
+    ],
 )
 def test_model_defaults_to_varlen(model):
     module = importlib.import_module(f"torchtitan.models.{model}")
@@ -74,7 +85,9 @@ def test_model_defaults_to_varlen(model):
     )
 
 
-@pytest.mark.parametrize("model", ["qwen3_5", "qwen3_6", "qwen3_8", "kimi_k3"])
+@pytest.mark.parametrize(
+    "model", ["qwen3_5", "qwen3_6", "qwen3_8", "qwen3_8_flash_next", "kimi_k3"]
+)
 def test_hybrid_layers_have_one_attention_config(model):
     module = importlib.import_module(f"torchtitan.models.{model}")
     config = module.build_model_config("debugmodel", parallelism=ParallelismConfig())
@@ -123,36 +136,66 @@ def test_first_full_attention_skips_sliding_window(backend):
     assert config.first_full_attention is None
 
 
-class _ReplaceRootConverter(ModelConfigConverter):
-    """Return a new root config and remember it."""
+@pytest.fixture
+def tp2_without_sp():
+    """CPU meshes on a four-rank fake process group: dp_shard=2, TP=2, SP off.
+    With TP smaller than the world, type errors name the ``tp`` axis.
+    """
+    dist.init_process_group("fake", store=FakeStore(), rank=0, world_size=4)
+    try:
+        context = ParallelismContext(
+            dp_replicate=1,
+            dp_shard=2,
+            cp=1,
+            tp=2,
+            pp=1,
+            ep=1,
+            world_size=4,
+            enable_sequence_parallel=False,
+        )
+        with mock.patch(
+            "torchtitan.distributed.parallelism_context.device_type", "cpu"
+        ):
+            context.build_mesh()
+        yield context
+    finally:
+        dist.destroy_process_group()
 
-    returned: list = []
 
-    @dataclass(kw_only=True, slots=True)
-    class Config(ModelConfigConverter.Config):
-        pass
-
-    def __init__(self, config: Config):
-        self.config = config
-
-    def convert(self, model_config):
-        replacement = copy.copy(model_config)
-        _ReplaceRootConverter.returned.append(replacement)
-        return replacement
-
-
-@pytest.mark.parametrize("model", _MODELS)
-def test_build_model_config_returns_the_converted_root(model):
-    """A converter may replace the root config; the builder must return it."""
-    module = importlib.import_module(f"torchtitan.models.{model}")
-    flavor = next(iter(module.MODEL_FLAVORS))
-    _ReplaceRootConverter.returned.clear()
-
-    config = module.build_model_config(
+@pytest.mark.parametrize(
+    "model, flavor, get_module_config",
+    [
+        ("qwen3_5", "debugmodel", lambda config: config.layers[0].attention_norm),
+        ("qwen3_5", "debugmodel_moe", lambda config: config.layers[0].attention_norm),
+        ("deepseek_v3", "debugmodel", lambda config: config.mtp_layers[0].eh_proj),
+    ],
+    ids=[
+        "qwen3_5_attention_norm",
+        "qwen3_5_moe_attention_norm",
+        "deepseek_v3_mtp_eh_proj",
+    ],
+)
+def test_residual_stream_weight_typechecks_without_sp(
+    model, flavor, get_module_config, tp2_without_sp
+):
+    """Run a module on the TP-I residual stream under spmd_types type checking
+    at TP=2 with SP off. A TP-R weight there is a type error (R mixed with I):
+    its gradient would be all-reduced over TP on top of the full per-rank one.
+    """
+    kwargs = {"num_mtp_layers": 1} if model == "deepseek_v3" else {}
+    config = importlib.import_module(f"torchtitan.models.{model}").build_model_config(
         flavor,
-        parallelism=ParallelismConfig(),
-        converters=[_ReplaceRootConverter.Config()],
+        parallelism=ParallelismConfig(
+            tensor_parallel_degree=2, enable_sequence_parallel=False
+        ),
+        **kwargs,
     )
-
-    assert _ReplaceRootConverter.returned
-    assert config is _ReplaceRootConverter.returned[-1]
+    module_config = get_module_config(config)
+    module = module_config.build()
+    module._parallelize(tp2_without_sp)
+    # The residual stream requires grad in training. spmd_types lets an input
+    # that gets no gradient stand in for R or I, which would hide the mix.
+    x = torch.randn(8, module.weight.shape[-1], requires_grad=True)
+    with tp2_without_sp.activate_spmd(typechecking=True):
+        spmd.assert_type(x, module_config.sharding_config.input_shardings["input"])
+        module(x)

@@ -8,6 +8,8 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 import numpy as np
 import pytest
 from renderers import PlaceholderRange
@@ -362,11 +364,19 @@ def test_prefix_that_is_not_the_longest_raises(
         ([], [1, 2], (0, [])),  # empty prompt
     ],
 )
-def test_split_prompt(prompt, previous, expected) -> None:
-    prompt_prefix_len, prompt_delta_token_ids = split_prompt(
-        Prompt(token_ids=prompt), previous=Prompt(token_ids=previous)
-    )
+@pytest.mark.parametrize("token_ids_as", ["prompt", "array"])
+def test_split_prompt(prompt, previous, expected, token_ids_as) -> None:
+    # The native rollout passes `Prompt`s; the Verifiers converter passes int32 arrays.
+    if token_ids_as == "prompt":
+        prompt_prefix_len, prompt_delta_token_ids = split_prompt(
+            Prompt(token_ids=prompt), previous=Prompt(token_ids=previous)
+        )
+    else:
+        prompt_prefix_len, prompt_delta_token_ids = split_prompt(
+            np.array(prompt, np.int32), previous=np.array(previous, np.int32)
+        )
     assert (prompt_prefix_len, prompt_delta_token_ids.tolist()) == expected
+    assert prompt_delta_token_ids.dtype == np.int32
 
 
 @pytest.mark.parametrize(
@@ -398,63 +408,162 @@ def test_split_prompt_ends_the_prefix_at_a_changed_image(
     assert (prompt_prefix_len, prompt_delta_token_ids.tolist()) == expected
 
 
-def test_empty_completion_on_a_later_turn_raises() -> None:
-    # An empty completion is only expected on the first turn (initial prompt too long). On any later
-    # turn it is an anomaly, so building the training samples raises.
-    rollout = _scored_rollout(
+@pytest.mark.parametrize(
+    "completions",
+    [
+        [[4], []],  # turn 1's generate fn returned no tokens
+        [[], [4]],  # turn 0's did
+        [],  # no turn at all
+    ],
+)
+def test_build_from_group_drops_a_rollout_with_an_empty_completion(
+    completions: list[list[int]],
+) -> None:
+    # A rollout with an empty turn, or no turn, is a rollouter bug: drop that rollout and count it;
+    # keep the others.
+    prompts = [[1, 2], [1, 2, 4, 8]]
+    empty = _scored_rollout(
         [
-            _turn(prompt_token_ids=[1, 2], completion_token_ids=[4], version=1),
-            _turn(prompt_token_ids=[1, 2, 4, 8], completion_token_ids=[], version=1),
-        ],
-        reward=0.0,
-        advantage=0.0,
-    )
-    with pytest.raises(ValueError, match="no completion"):
-        rollout_to_training_samples(rollout)
-
-
-def test_build_from_group_drops_a_rollout_with_an_empty_later_completion() -> None:
-    # e.g. turn 1 aborted before its first token: drop that rollout and count it, keep the others
-    empty_later = _scored_rollout(
-        [
-            _turn(prompt_token_ids=[1, 2], completion_token_ids=[4], version=1),
-            _turn(prompt_token_ids=[1, 2, 4, 8], completion_token_ids=[], version=1),
+            _turn(prompt_token_ids=prompt, completion_token_ids=completion, version=1)
+            for prompt, completion in zip(prompts, completions)
         ],
         reward=0.0,
         advantage=1.0,
     )
-    kept = _scored_rollout(
-        [_turn(prompt_token_ids=[1, 2], completion_token_ids=[5], version=1)],
-        reward=1.0,
-        advantage=1.0,
-    )
-    kept.rollout_id = 1
+    kept = []
+    for rollout_id, reward in [(1, 1.0), (2, 0.0)]:
+        rollout = _scored_rollout(
+            [_turn(prompt_token_ids=[1, 2], completion_token_ids=[5], version=1)],
+            reward=reward,
+            advantage=1.0,
+        )
+        rollout.rollout_id = rollout_id
+        kept.append(rollout)
 
     group = (
         TrainingSampleBuilder.Config()
         .build()
         .build_from_group(
-            rollout_group=RolloutGroup(group_id=_GROUP_ID, rollouts=[empty_later, kept])
+            rollout_group=RolloutGroup(group_id=_GROUP_ID, rollouts=[empty, *kept])
         )
     )
 
-    assert [sample.rollout_id.rollout_id for sample in group.training_samples] == [1]
+    assert [sample.rollout_id.rollout_id for sample in group.training_samples] == [1, 2]
     [dropped] = [
         metric
         for metric in group.metrics
-        if metric.key == "training_sample_builder/num_rollouts_dropped_empty_completion"
+        if metric.key == "training_sample_builder/num_rollouts_dropped/empty_turn"
     ]
     assert dropped.value.value == 1.0
 
 
-def test_empty_completion_on_first_turn_is_skipped() -> None:
-    # First turn with no completion = initial prompt too long; expected, so the rollout yields no samples.
-    rollout = _scored_rollout(
-        [_turn(prompt_token_ids=[1, 2, 4, 8], completion_token_ids=[], version=1)],
-        reward=0.0,
+def test_build_from_group_trains_a_zero_advantage_rollout_and_counts_it() -> None:
+    # Rewards [1, 0, 0.5]: the 0.5 rollout sits at the group's mean reward, so its advantage is 0.
+    rollouts = []
+    for rollout_id, (reward, advantage) in enumerate(
+        [(1.0, 0.5), (0.0, -0.5), (0.5, 0.0)]
+    ):
+        rollout = _scored_rollout(
+            [_turn(prompt_token_ids=[1, 2], completion_token_ids=[5], version=1)],
+            reward=reward,
+            advantage=advantage,
+        )
+        rollout.rollout_id = rollout_id
+        rollouts.append(rollout)
+
+    group = (
+        TrainingSampleBuilder.Config()
+        .build()
+        .build_from_group(
+            rollout_group=RolloutGroup(group_id=_GROUP_ID, rollouts=rollouts)
+        )
+    )
+
+    trained = [sample.rollout_id.rollout_id for sample in group.training_samples]
+    assert trained == [0, 1, 2]
+    [zero_advantage_frac] = [
+        metric
+        for metric in group.metrics
+        if metric.key == "training_sample_builder/zero_advantage_frac"
+    ]
+    # 1 of the 3 trained rollouts has advantage 0.
+    assert zero_advantage_frac.value.value == 1.0
+    assert zero_advantage_frac.value.count == 3
+
+
+@pytest.mark.parametrize(
+    "status, completions, reason",
+    [
+        # its code raised before the first turn ended
+        (RolloutStatus.ERROR_INFRA, [], "untrainable"),
+        # it raised after a turn
+        (RolloutStatus.ERROR_INFRA, [[5]], "untrainable"),
+        # a rollouter bug: trainable, no advantage
+        (RolloutStatus.COMPLETED, [[5]], "no_advantage"),
+    ],
+)
+def test_build_from_group_skips_an_unscored_rollout_but_trains_its_siblings(
+    status: RolloutStatus, completions: list[list[int]], reason: str
+) -> None:
+    # A rollout with no advantage isn't trained, and is counted by reason. Its siblings still train.
+    failed = Rollout(
+        group_id=_GROUP_ID,
+        rollout_id=0,
+        status=status,
+        turns=[
+            _turn(prompt_token_ids=[1, 2], completion_token_ids=completion, version=1)
+            for completion in completions
+        ],
+    )
+    siblings = []
+    for rollout_id, reward in [(1, 0.0), (2, 1.0)]:
+        sibling = _scored_rollout(
+            [_turn(prompt_token_ids=[1, 2], completion_token_ids=[5], version=1)],
+            reward=reward,
+            advantage=reward - 0.5,
+        )
+        sibling.rollout_id = rollout_id
+        siblings.append(sibling)
+
+    group = (
+        TrainingSampleBuilder.Config()
+        .build()
+        .build_from_group(
+            rollout_group=RolloutGroup(group_id=_GROUP_ID, rollouts=[failed, *siblings])
+        )
+    )
+
+    assert [sample.rollout_id.rollout_id for sample in group.training_samples] == [1, 2]
+    [dropped] = [
+        metric
+        for metric in group.metrics
+        if metric.key == f"training_sample_builder/num_rollouts_dropped/{reason}"
+    ]
+    assert dropped.value.value == 1.0
+
+
+def test_build_from_group_drops_a_group_left_with_one_scored_rollout() -> None:
+    # 1 of 2 siblings raised: the one left has advantage 0, so the group teaches nothing.
+    failed = Rollout(group_id=_GROUP_ID, rollout_id=0, status=RolloutStatus.ERROR_INFRA)
+    left = _scored_rollout(
+        [_turn(prompt_token_ids=[1, 2], completion_token_ids=[5], version=1)],
+        reward=1.0,
         advantage=0.0,
     )
-    assert rollout_to_training_samples(rollout) == []
+    left.rollout_id = 1
+
+    group = (
+        TrainingSampleBuilder.Config()
+        .build()
+        .build_from_group(
+            rollout_group=RolloutGroup(group_id=_GROUP_ID, rollouts=[failed, left])
+        )
+    )
+
+    assert group.training_samples == []
+    assert "training_sample_builder/num_groups_dropped_zero_std" in [
+        metric.key for metric in group.metrics
+    ]
 
 
 def test_group_filters_preserve_group_id_for_commit() -> None:
@@ -503,3 +612,28 @@ def test_group_filters_preserve_group_id_for_commit() -> None:
     filtered_groups = [failed, untrainable, zero_std, no_valid_tokens]
     assert [group.group_id for group in filtered_groups] == [7, 8, 9, 10]
     assert all(not group.training_samples for group in filtered_groups)
+
+
+def test_topk_rows_follow_loss_tokens_across_turns() -> None:
+    first = replace(
+        _turn(prompt_token_ids=[1, 2], completion_token_ids=[4, 5], version=0),
+        completion_topk_token_ids=np.array([[4, 9], [5, 8]], dtype=np.int32),
+        completion_topk_logprobs=np.array([[-0.1, -2.0], [-0.2, -3.0]], np.float32),
+    )
+    second = replace(
+        _turn(prompt_token_ids=[1, 2, 4, 5, 9], completion_token_ids=[7], version=0),
+        completion_topk_token_ids=np.array([[7, 3]], dtype=np.int32),
+        completion_topk_logprobs=np.array([[-0.3, -1.5]], np.float32),
+    )
+
+    [training_sample] = rollout_to_training_samples(
+        _scored_rollout([first, second], reward=1.0, advantage=0.5)
+    )
+
+    # One row per loss token; the prompt and the env reply (token 9) get none.
+    assert training_sample.token_ids.tolist() == [1, 2, 4, 5, 9, 7]
+    assert training_sample.loss_mask.tolist() == [False, False, True, True, False, True]
+    assert training_sample.topk_token_ids.tolist() == [[4, 9], [5, 8], [7, 3]]
+    np.testing.assert_allclose(
+        training_sample.topk_logprobs, [[-0.1, -2.0], [-0.2, -3.0], [-0.3, -1.5]]
+    )

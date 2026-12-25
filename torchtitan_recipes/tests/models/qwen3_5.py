@@ -66,7 +66,7 @@ def qwen35_debugmodel(
         parallelism=parallelism,
         dataloader=GrainDataLoader.Config(
             dataset=MM_DATASETS["cc12m-test"],
-            collator=MultiModalCollator.Config(build_mrope_positions=True),
+            collator=MultiModalCollator.Config(),
             streaming_shuffle_buffer_size=128,
         ),
         optim=Optim.Config(
@@ -97,7 +97,7 @@ def qwen35_debugmodel_video(
     config.dataloader = replace(
         config.dataloader,
         dataset=dataset,
-        collator=MultiModalCollator.Config(build_mrope_positions=True),
+        collator=MultiModalCollator.Config(),
     )
     config.training.disable_accelerator_graphs = True
     return config
@@ -149,7 +149,7 @@ def qwen35_debugmodel_moe(
         model=model_config,
         dataloader=GrainDataLoader.Config(
             dataset=MM_DATASETS["cc12m-test"],
-            collator=MultiModalCollator.Config(build_mrope_positions=True),
+            collator=MultiModalCollator.Config(),
             streaming_shuffle_buffer_size=128,
         ),
         optim=Optim.Config(
@@ -182,6 +182,27 @@ def qwen35_debugmodel_moe_lora(
                 rank=8,
                 alpha=16.0,
                 target_modules=["w13", "w2"],
+            )
+        ],
+    )
+
+
+def qwen35_debugmodel_moe_lora_shared_outer(
+    seq_len: int | None = DEFAULT_DEBUG_MODEL_SEQ_LEN,
+    *,
+    parallelism: ParallelismConfig | None = None,
+) -> Trainer.Config:
+    """Routed-expert adapters in the shared-outer layout: one lora_a for every
+    expert's w13 and one lora_b for every expert's w2."""
+    config = qwen35_debugmodel_moe(seq_len=seq_len, parallelism=parallelism)
+    return apply_transforms(
+        config,
+        [
+            LoRATransform(
+                rank=8,
+                alpha=16.0,
+                target_modules=["w13", "w2"],
+                expert_adapter_layout="shared_outer",
             )
         ],
     )

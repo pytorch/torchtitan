@@ -14,6 +14,7 @@ from dataclasses import dataclass
 
 import spmd_types as spmd
 import torch
+from torch.export import register_dataclass
 
 from torchtitan.distributed.batch_invariant import is_in_batch_invariant_mode
 from torchtitan.models.common.attn_gym import (
@@ -54,20 +55,29 @@ class LinearAttentionMetadata:
             self.varlen.annotate_spmd_types()
 
 
-def chunk_kernel_options(q: torch.Tensor) -> KernelOptions:
-    """Attention Gym chunk-kernel options: cuDNN where it runs, fused elsewhere.
+# Expose tensor fields to pytree so CUDA graph replay copies fresh offsets.
+register_dataclass(LinearAttentionMetadata)
 
-    The cuDNN chunk kernels take packed (batch 1) fp16/bf16 inputs on SM100/SM103, where
-    they are 2.3-3.9x faster than the fused ones (Qwen3.5-27B GDN fwd+bwd on GB300).
-    Fused stays in deterministic mode (cuDNN's backward is not checked for
-    determinism) and in batch-invariant mode (paged KDA replay requires fused).
+
+def chunk_kernel_options(q: torch.Tensor) -> KernelOptions:
+    """Select Attention Gym's chunk backend: ``"auto"`` where warpdrive may run, else ``"fused"``.
+
+    Attention Gym's default backend (``"auto"``) picks warpdrive on supported GPUs,
+    where it is 2.3-3.9x faster than fused (Qwen3.5-27B GDN fwd+bwd on GB300).
+    ``"auto"`` ignores deterministic mode, batch-invariant mode, batch size, and
+    dtype, so pass these options to every chunk call.
+
+    Example:
+        packed (B=1) CUDA fp16/bf16 -> ``{"backend": "auto"}``
+        deterministic mode          -> ``{"backend": "fused"}`` (warpdrive backward is not checked for determinism)
+        batch-invariant mode        -> ``{"backend": "fused"}`` (matches fused decode; warpdrive plans vary with shape)
+        CPU, batch > 1, or fp32     -> ``{"backend": "fused"}`` (warpdrive needs packed fp16/bf16 CUDA)
     """
-    use_cudnn = (
+    allow_warpdrive = (
         q.is_cuda
         and not torch.are_deterministic_algorithms_enabled()
         and not is_in_batch_invariant_mode()
         and q.shape[0] == 1
         and q.dtype in (torch.float16, torch.bfloat16)
-        and torch.cuda.get_device_capability(q.device) in ((10, 0), (10, 3))
     )
-    return KernelOptions(backend="cudnn" if use_cudnn else "fused")
+    return KernelOptions(backend="auto" if allow_warpdrive else "fused")

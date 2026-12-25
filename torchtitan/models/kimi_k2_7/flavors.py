@@ -15,10 +15,6 @@ import torch.nn as nn
 
 from torchtitan.components.data.multimodal.vision_processor import NaViTPatchGridResize
 from torchtitan.config.parallelism import ParallelismConfig
-from torchtitan.config.transform import (
-    ModelConfigConverter,
-    validate_converter_compatibility,
-)
 from torchtitan.models.base.sharding import ShardingConfig
 from torchtitan.models.common import (
     ColumnParallelLinear,
@@ -30,7 +26,7 @@ from torchtitan.models.common import (
     Softmax,
     VocabParallelEmbedding,
 )
-from torchtitan.models.common.attention import FlexInnerAttention
+from torchtitan.models.common.attention import DeterministicVarlenInnerAttention
 from torchtitan.models.common.decoder_sharding import (
     lm_head_sharding_config,
     norm_sharding_config,
@@ -38,6 +34,7 @@ from torchtitan.models.common.decoder_sharding import (
 )
 from torchtitan.models.common.nn_modules import LayerNorm
 from torchtitan.models.common.param_init import depth_scaled_std
+from torchtitan.models.common.rope import ComplexVisionRoPE, YaRNScalingConfig
 from torchtitan.models.common.vision_encoder import (
     VisionAttention,
     VisionMLP,
@@ -49,29 +46,22 @@ from torchtitan.models.common.vision_encoder_sharding import (
     vision_colwise_sharding_config,
     vision_inner_attention_sharding_config,
     vision_invariant_linear_sharding_config,
+    vision_rope_sharding_config,
     vision_rowwise_sharding_config,
 )
 from torchtitan.models.deepseek_v3.flavors import build_mla_moe_layers
 from torchtitan.models.deepseek_v3.model import DeepSeekV3TransformerBlock
-from .model import KimiK25Model
+from .model import KimiK25Model, KimiK2Model
 from .qk_clip import QKClipFlexInnerAttention
-from .sharding import (
-    moonvit_encoder_sharding_config,
-    moonvit_projector_sharding_config,
-    moonvit_rotary_sharding_config,
-)
+from .sharding import moonvit_encoder_sharding_config, moonvit_projector_sharding_config
 
-from .vision_encoder import (
-    KimiK25VisionEncoder,
-    VisionProjector,
-    VisionRotaryEmbedding2D,
-)
+from .vision_encoder import KimiK25VisionEncoder, VisionProjector
 
 __all__ = [
+    "KimiK2Model",
     "KimiK25Model",
     "KimiK25VisionEncoder",
     "VisionProjector",
-    "VisionRotaryEmbedding2D",
     "build_model_config",
     "MODEL_FLAVORS",
     "KIMI_K2_5_SPECIAL_TOKENS",
@@ -95,13 +85,17 @@ KIMI_K2_5_SPECIAL_TOKENS = {
 # are not in the Hugging Face config: ``resize`` reimplements the NaViT
 # patch-grid resize in the processor's code, and ``patch_order`` is the raster
 # layout MoonViT3d expects.
+_MAX_PATCHES_PER_SIDE = 512
+
 KIMI_K2_5_VISION_PROCESSOR_KWARGS: dict[str, Any] = {
     "patch_size": 14,
     "temporal_patch_size": 1,
     "spatial_merge_size": 2,
     "image_mean": (0.5, 0.5, 0.5),
     "image_std": (0.5, 0.5, 0.5),
-    "resize": NaViTPatchGridResize.Config(max_patches=16_384, max_patches_per_side=512),
+    "resize": NaViTPatchGridResize.Config(
+        max_patches=16_384, max_patches_per_side=_MAX_PATCHES_PER_SIDE
+    ),
     "patch_order": "raster",
 }
 
@@ -191,6 +185,7 @@ def _vision_encoder_config(
     init_pos_emb_height: int = 64,
     init_pos_emb_width: int = 64,
     rope_theta: float = 10000.0,
+    max_rope_positions: int = _MAX_PATCHES_PER_SIDE,
     merge_kernel_size: list[int] | None = None,
     text_hidden_size: int = 7168,
 ) -> KimiK25VisionEncoder.Config:
@@ -207,6 +202,13 @@ def _vision_encoder_config(
         attn=VisionAttention.Config(
             dim=dim,
             num_heads=num_heads,
+            rope=ComplexVisionRoPE.Config(
+                dim=head_dim,
+                max_context_length=max_rope_positions,
+                theta=rope_theta,
+                pair_layout="interleaved",
+                sharding_config=vision_rope_sharding_config(),
+            ),
             wq=_vl_linear(
                 dim,
                 dim,
@@ -223,10 +225,10 @@ def _vision_encoder_config(
                 sharding_config=vision_colwise_sharding_config(input_tp=spmd.R),
             ),
             proj=_vision_row_parallel_linear(dim, dim),
-            inner_attention=FlexInnerAttention.Config(
+            inner_attention=DeterministicVarlenInnerAttention.Config(
                 sharding_config=vision_inner_attention_sharding_config()
             ),
-            sharding_config=vision_attention_sharding_config(rope_cache_dp=spmd.V),
+            sharding_config=vision_attention_sharding_config(positions_dp=spmd.V),
         ),
         mlp=VisionMLP.Config(
             fc1=_vision_column_parallel_linear(dim, ffn_dim),
@@ -247,11 +249,6 @@ def _vision_encoder_config(
         param_init=_POS_EMB_INIT,
         patch_embed_proj=_vl_linear(
             patch_dim, dim, sharding_config=vision_invariant_linear_sharding_config()
-        ),
-        rotary_pos_emb=VisionRotaryEmbedding2D.Config(
-            head_dim=head_dim,
-            theta=rope_theta,
-            sharding_config=moonvit_rotary_sharding_config(),
         ),
         block=block,
         final_norm=_vl_layernorm(dim),
@@ -330,11 +327,7 @@ def _debugmodel(
             dim=rope_dim,
             max_context_length=seq_len,
             theta=10000.0,
-            scaling="yarn",
-            rope_factor=40.0,
-            beta_fast=32.0,
-            beta_slow=1.0,
-            original_seq_len=4096,
+            scaling=YaRNScalingConfig(factor=40.0),
         ),
         enable_sp=enable_sp,
         enable_ep=parallelism.expert_parallel_degree > 1,
@@ -380,9 +373,9 @@ def _moonlight_16b_a3b_config(
     attn_backend: str,
     rope_theta: float,
     max_context_length: int,
-    vision_encoder: "KimiK25VisionEncoder.Config | None" = None,
+    vision_encoder: "KimiK25VisionEncoder.Config | None",
     parallelism: ParallelismConfig,
-) -> KimiK25Model.Config:
+) -> KimiK2Model.Config:
     """Shared Moonshot 16B-A3B DeepSeekV3 text tower (MLA + sigmoid-routed MoE).
 
     Used by both Moonlight (text-only) and Kimi-VL (with a vision encoder): they
@@ -420,7 +413,7 @@ def _moonlight_16b_a3b_config(
         enable_sp=enable_sp,
         enable_ep=parallelism.expert_parallel_degree > 1,
     )
-    return KimiK25Model.Config(
+    fields: dict[str, Any] = dict(
         max_context_length=max_context_length,
         vocab_size=vocab_size,
         dim=dim,
@@ -442,8 +435,10 @@ def _moonlight_16b_a3b_config(
             sharding_config=lm_head_sharding_config(),
         ),
         layers=layers,
-        vision_encoder=vision_encoder,
     )
+    if vision_encoder is None:
+        return KimiK2Model.Config(**fields)
+    return KimiK25Model.Config(vision_encoder=vision_encoder, **fields)
 
 
 def _moonlight_16b_a3b(
@@ -451,7 +446,7 @@ def _moonlight_16b_a3b(
     *,
     seq_len: int,
     parallelism: ParallelismConfig,
-) -> KimiK25Model.Config:
+) -> KimiK2Model.Config:
     """Build the text-only Moonlight 16B-A3B sibling without a vision tower."""
     return _moonlight_16b_a3b_config(
         attn_backend=attn_backend,
@@ -490,6 +485,7 @@ def _kimi_vl_a3b(
         ),
         parallelism=parallelism,
     )
+    assert isinstance(config, KimiK25Model.Config)
     return config
 
 
@@ -544,11 +540,7 @@ def _kimi_k2_5(
             dim=rope_dim,
             max_context_length=seq_len,
             theta=50000.0,
-            scaling="yarn",
-            rope_factor=64.0,
-            beta_fast=32.0,
-            beta_slow=1.0,
-            original_seq_len=4096,
+            scaling=YaRNScalingConfig(factor=64.0),
         ),
         enable_sp=enable_sp,
         enable_ep=parallelism.expert_parallel_degree > 1,
@@ -602,8 +594,7 @@ def build_model_config(
     parallelism: ParallelismConfig,
     seq_len: int | None = None,
     attn_backend: str = "flex",
-    converters: list[ModelConfigConverter.Config] | None = None,
-) -> KimiK25Model.Config:
+) -> KimiK2Model.Config:
     get_config, max_context_len = MODEL_FLAVORS[flavor]
     context_len = seq_len or max_context_len
     if context_len > max_context_len:
@@ -616,8 +607,4 @@ def build_model_config(
         seq_len=context_len,
         parallelism=parallelism,
     )
-    if converters is not None:
-        validate_converter_compatibility(converters)
-        for c in converters:
-            config = c.build().convert(config)
     return config

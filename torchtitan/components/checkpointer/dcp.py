@@ -14,7 +14,7 @@ import threading
 import time
 from concurrent.futures import Future
 from dataclasses import dataclass
-from typing import Any, cast, Literal, TYPE_CHECKING
+from typing import Any, cast, TYPE_CHECKING
 
 import torch
 import torch.distributed as dist
@@ -37,9 +37,9 @@ from .base import (
     BaseCheckpointManager,
     EMA,
     export_state_dict,
+    FilesystemCheckpointStorage,
     LR_SCHEDULER,
     MODEL,
-    ModelWrapper,
     OPTIMIZER,
     purge_thread,
 )
@@ -64,27 +64,6 @@ class AsyncMode(str, enum.Enum):
     DISABLED = "disabled"
     ASYNC = "async"
     ASYNC_WITH_PINNED_MEM = "async_with_pinned_mem"
-
-
-class _FilesystemCheckpointStorage:
-    """``CheckpointStorage`` backed by ``torchtitan.tools.filesystem``.
-
-    Local paths go through ``os``/``shutil`` and remote fsspec URIs through
-    fsspec, so DCP keeps reading and writing remote checkpoint folders exactly
-    as it did before.
-    """
-
-    def isdir(self, path: str) -> bool:
-        return filesystem.isdir(path)
-
-    def isfile(self, path: str) -> bool:
-        return filesystem.isfile(path)
-
-    def listdir(self, path: str) -> list[str]:
-        return filesystem.listdir(path)
-
-    def remove(self, path: str) -> None:
-        filesystem.rmtree(path)
 
 
 class CheckpointManager(BaseCheckpointManager):
@@ -136,19 +115,26 @@ class CheckpointManager(BaseCheckpointManager):
 
     @dataclass(kw_only=True, slots=True)
     class Config(BaseCheckpointManager.Config):
-        async_mode: Literal["disabled", "async", "async_with_pinned_mem"] = "disabled"
-        """DCP save mode: synchronous, threaded async, or pinned-memory async."""
-
         def __post_init__(self) -> None:
             BaseCheckpointManager.Config.__post_init__(self)
-            async_lowered = self.async_mode.lower()
-            if async_lowered not in (
-                "disabled",
-                "async",
-                "async_with_pinned_mem",
+            # DCP's Hugging Face storage reads and writes local paths only, so
+            # reject a remote URI up front instead of failing deep in DCP.
+            # TODO: drop once https://github.com/pytorch/pytorch/issues/205015
+            # is fixed in the nightly CI uses.
+            if self.last_save_in_hf and filesystem.is_remote(self.folder):
+                raise ValueError(
+                    "last_save_in_hf is not supported with a remote "
+                    f"checkpointer.folder: {self.folder}"
+                )
+            if (
+                self.initial_load_in_hf
+                and self.initial_load_path
+                and filesystem.is_remote(self.initial_load_path)
             ):
-                raise ValueError(f"Invalid async_mode: {async_lowered}")
-            self.async_mode = async_lowered
+                raise ValueError(
+                    "initial_load_in_hf is not supported with a remote "
+                    f"initial_load_path: {self.initial_load_path}"
+                )
 
     def __init__(
         self,
@@ -165,13 +151,18 @@ class CheckpointManager(BaseCheckpointManager):
 
         self.folder = filesystem.join(base_folder, config.folder)
         self.interval = config.interval
-        self._storage = _FilesystemCheckpointStorage()
+        self._storage = FilesystemCheckpointStorage()
 
         self._validate_extra_state_keys(extra_states)
+        (
+            model,
+            self._resume_base_model_view,
+            self._fresh_start_model_view,
+        ) = self._build_model_views(model_parts, config)
         self.states = dict(extra_states)
         self.states.update(
             {
-                MODEL: ModelWrapper(model_parts),
+                MODEL: model,
                 OPTIMIZER: optimizers,
                 LR_SCHEDULER: lr_schedulers,
             }
@@ -341,13 +332,6 @@ class CheckpointManager(BaseCheckpointManager):
 
         # Post-Processing
         if to_hf and fqn_to_index_mapping:
-            # Each rank's to_hf output holds only its own PP stage and experts;
-            # the save's global metadata lists the tensors of every rank.
-            assert self.sd_adapter is not None and isinstance(ret, Metadata)
-            fqn_to_index_mapping = self.sd_adapter.fqn_to_index_mapping_for_save(
-                ret.state_dict_metadata
-            )
-            assert fqn_to_index_mapping is not None
             consolidate_safetensors_files_on_every_rank(
                 input_dir=os.path.join(checkpoint_id, "sharded"),
                 output_dir=checkpoint_id,
@@ -638,7 +622,7 @@ class CheckpointManager(BaseCheckpointManager):
 
         checkpoint_id = self._create_last_step_id(curr_step)
         if self.last_save_model_only:
-            model = self.states[MODEL]
+            model = self._full_model()
             states = export_state_dict(
                 model.state_dict(), dtype=self.export_dtype, model_parts=model.model
             )

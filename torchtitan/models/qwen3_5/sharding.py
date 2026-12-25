@@ -45,16 +45,6 @@ def transformer_block_sharding_config(*, enable_sp: bool) -> ShardingConfig:
     )
 
 
-def decoder_norm_sharding_config(*, enable_sp: bool) -> ShardingConfig:
-    """Pre-attention norm: Replicate weight, residual-layout activations."""
-    activation_layout = residual_activation_placement(enable_sp=enable_sp)
-    return ShardingConfig(
-        state_shardings={"weight": dense_param_placement(tp=spmd.R)},
-        input_shardings={"input": activation_layout},
-        output_shardings=activation_layout,
-    )
-
-
 def attention_sharding_config(*, enable_sp: bool) -> ShardingConfig:
     """Full-attention boundary: ``x_TD`` in and out in the residual layout."""
     layout = residual_activation_placement(enable_sp=enable_sp)
@@ -161,13 +151,4 @@ def vision_merger_sharding_config() -> ShardingConfig:
     """Merger output: TP- and CP-invariant."""
     return ShardingConfig(
         output_shardings=SpmdType({DP: spmd.V, CP: spmd.I, TP: spmd.I}),
-    )
-
-
-def vision_rotary_embedding_sharding_config() -> ShardingConfig:
-    """Vision rotary embedding; TP-replicated like the decoder RoPE cache."""
-    state_placement = SpmdType({DP: spmd.R, CP: spmd.I, TP: spmd.R})
-    return ShardingConfig(
-        state_shardings={"inv_freq": state_placement},
-        output_shardings=state_placement,
     )

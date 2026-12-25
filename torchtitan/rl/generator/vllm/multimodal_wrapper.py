@@ -38,10 +38,11 @@ vLLM requires a registered processor for a multimodal model (`register_multimoda
 it serves only vLLM's startup: the vision processor's largest image (`_largest_patch_grid`)
 sizes the encoder budget, and a dummy image of that size profiles the encoder's memory.
 
-Supported models: a ``vision_encoder`` behind ``get_vision_embeds`` and merged patches as
-placeholder tokens; image tokens take 3D positions with ``MRoPE.Config`` attention
-(Qwen3.5) and 1D positions otherwise (Muse Spark). Before the engine is built, the
-controller checks that the model is a `MultimodalModel` with a vision encoder.
+Supported models: a `MultimodalModel` with a ``vision_encoder`` behind ``get_vision_embeds``
+(``Qwen35MultimodalModel``, ``MuseSparkMultimodalModel``, ``MuseGlimmerMultimodalModel``) and
+merged patches as placeholder tokens; image tokens take 3D positions with ``MRoPE.Config``
+attention (Qwen3.5) and 1D positions otherwise (Muse Spark, Muse Glimmer). Before the engine is
+built, the controller checks that the model is a `MultimodalModel` with a vision encoder.
 """
 
 from __future__ import annotations
@@ -86,45 +87,6 @@ _IMAGE_FIELDS = {
     # (3,) raw patch grid, stacked to (num_images, 3).
     "image_grid_thw": MultiModalFieldConfig.batched("image"),
 }
-
-
-def keep_prefix_cached_image_data() -> None:
-    """Make vLLM's scheduler send every new request's image data to its worker. Idempotent.
-
-    Without it, vLLM's V1 model runner crashes when a request whose image was prefix-cached
-    is preempted:
-
-    1. GRPO samples of a group share a prompt, so every sample after the first hits the
-       prefix cache over its image. The scheduler sends such a request to the worker
-       without the image's data (`strip_covered_mm_data`): its KV is cached, so the image
-       needs no encoder run.
-    2. Under KV pressure the request is preempted, and its blocks can be evicted before it
-       resumes.
-    3. On resume the image is no longer cached, so the scheduler schedules its encoder
-       run. The V1 worker resumes the request from its own copy, which has no image data:
-       it skips the run, and ``_gather_mm_embeddings`` raises "Encoder cache miss", which
-       kills the engine loop.
-
-    The V2 model runner is not affected: it resends a resumed request as a new one, whose
-    data is stripped against the prefix-cache hit at resume.
-
-    The engine core and its worker run in this process, so the worker's features are the
-    scheduler's own objects: keeping the data costs no memory.
-
-    TODO: remove once the generator runs on the V2 model runner
-    (https://github.com/pytorch/torchtitan/pull/5956).
-    """
-    import vllm.v1.core.sched.output as vllm_scheduler_output
-
-    vllm_scheduler_output.strip_covered_mm_data = _keep_mm_features
-
-
-def _keep_mm_features(
-    mm_features: list[MultiModalFeatureSpec],
-    num_computed_tokens: int,
-    uses_mrope: bool = False,
-) -> list[MultiModalFeatureSpec]:
-    return mm_features
 
 
 def image_prompt_to_engine_input(
@@ -358,9 +320,9 @@ class VLLMMultimodalModelWrapper(VLLMModelWrapper, SupportsMultiModal, SupportsM
     Implements vLLM's multimodal (`embed_multimodal`, `embed_input_ids`) and M-RoPE
     (`get_mrope_input_positions`) interfaces for models with a ``vision_encoder`` reached
     through the model's ``get_vision_embeds`` and merged patches as placeholder tokens:
-    Qwen3.5, whose image tokens take 3D M-RoPE positions, and Muse Spark, whose take 1D
-    positions like text (vLLM then never calls `get_mrope_input_positions`). vLLM feeds
-    multimodal models embeddings, also for text-only steps.
+    Qwen3.5, whose image tokens take 3D M-RoPE positions, and Muse Spark / Muse Glimmer,
+    whose take 1D positions like text (vLLM then never calls `get_mrope_input_positions`).
+    vLLM feeds multimodal models embeddings, also for text-only steps.
 
     """
 
@@ -413,7 +375,7 @@ class VLLMMultimodalModelWrapper(VLLMModelWrapper, SupportsMultiModal, SupportsM
         # vLLM orders the embeddings as the placeholder tokens appear in the batch, the
         # order masked_scatter_ fills them in. Unlike assigning through a boolean mask,
         # whose nonzero syncs the host when the mask is on the GPU, masked_scatter_
-        # never syncs (vLLM's V1 runner passes a pinned CPU mask).
+        # never syncs (vLLM's runner passes a pinned CPU mask).
         inputs_embeds.masked_scatter_(
             is_multimodal.to(inputs_embeds.device, non_blocking=True).unsqueeze(-1),
             torch.cat(list(multimodal_embeddings)).to(inputs_embeds.dtype),
@@ -436,6 +398,10 @@ class VLLMMultimodalModelWrapper(VLLMModelWrapper, SupportsMultiModal, SupportsM
             inputs_embeds: ``(num_tokens, dim)`` from `embed_input_ids`.
         """
         assert inputs_embeds is not None and positions is not None
+        num_tokens = inputs_embeds.shape[0]
+        inputs_embeds, positions = self._pad_for_expert_sequence_parallel(
+            inputs_embeds, positions
+        )
         if positions.ndim == 2:
             # TorchTitan's MRoPE takes (num_tokens, 3).
             positions = positions.transpose(0, 1)
@@ -445,7 +411,7 @@ class VLLMMultimodalModelWrapper(VLLMModelWrapper, SupportsMultiModal, SupportsM
                 positions,
                 **self._prepare_step_kwargs(inputs_embeds.shape[0]),
             )
-        return h
+        return h[:num_tokens]
 
     def get_mrope_input_positions(
         self,
@@ -457,8 +423,8 @@ class VLLMMultimodalModelWrapper(VLLMModelWrapper, SupportsMultiModal, SupportsM
         every token after the prompt.
 
         `get_mrope_positions` computes them from each image's placeholder offset and grid,
-        as the batcher does for the trainer, so the generator's and the trainer's positions
-        match.
+        as the training batch builder does for the trainer, so the generator's and the trainer's
+        positions match.
         """
         vision_items = []
         for feature in mm_features:

@@ -36,12 +36,11 @@ TORCHTITAN_ARCHITECTURE = "TorchTitanForCausalLM"
 # ``ServerArgs.model_config_parser`` value selecting the TorchTitan config parser.
 TORCHTITAN_CONFIG_PARSER = "torchtitan"
 
-# SGLang caps a request at context_len - 1 tokens and rejects prompts of
-# context_len - 6 tokens or more (max_req_len and max_req_input_len in its
-# TpModelWorker). SGLangEngine sets SGLang's context length this many tokens above
-# the model's max_context_length, so SGLang accepts the prompts vLLM accepts (up to
-# max_context_length - 1 tokens), and caps each request's output itself.
-CONTEXT_LENGTH_MARGIN = 6
+# SGLang accepts prompts of at most context_len - 6 tokens (max_req_input_len in
+# its TpModelWorker). SGLangEngine sets SGLang's context length this many tokens
+# above the model's max_context_length, so SGLang accepts the prompts vLLM accepts
+# (up to max_context_length - 1 tokens), and caps each request's output itself.
+CONTEXT_LENGTH_MARGIN = 5
 
 
 def _model_config_to_hf_config_dict(cfg: Decoder.Config) -> dict[str, Any]:
@@ -146,6 +145,44 @@ def _patch_hybrid_full_attention_v_head_dim() -> None:
     KVCacheConfigurator._hybrid_full_attention_pool_class = (
         _hybrid_full_attention_pool_class
     )
+
+
+def _patch_attention_backend_allow_lists() -> None:
+    """Let ``TorchTitanVarlenAttnBackend`` pass SGLang's by-name backend checks for
+    unified memory (``enable_unified_memory``): it is SGLang's FlashAttention backend
+    with PyTorch's varlen FlashAttention kernel (FA3 or FA4), so check it as ``fa3`` in
+    ``handle_page_major_kv_layout`` (per-layer K/V views with a page stride) and
+    ``handle_unified_memory_pool`` (full prefill CUDA graphs, else eager prefill).
+
+    TODO(https://github.com/sgl-project/sglang/pull/49681): register the backend
+    with ``page_major_kv_layout=True, full_prefill_cuda_graph=True`` and drop this
+    patch once the pinned SGLang has that PR.
+    """
+    from sglang.srt.arg_groups import kv_cache_hook
+
+    from torchtitan.rl.generator.sglang.attention.attention import (
+        TORCHTITAN_VARLEN_ATTENTION_BACKEND,
+    )
+
+    backends_of = kv_cache_hook.attention_backends_of
+
+    def backends_as_fa3(cfg: Any) -> tuple:
+        return tuple(
+            "fa3" if backend == TORCHTITAN_VARLEN_ATTENTION_BACKEND else backend
+            for backend in backends_of(cfg)
+        )
+
+    for name in ("handle_page_major_kv_layout", "handle_unified_memory_pool"):
+        original = getattr(kv_cache_hook, name)
+
+        def checked_as_fa3(server_args: Any, original=original) -> None:
+            kv_cache_hook.attention_backends_of = backends_as_fa3
+            try:
+                original(server_args)
+            finally:
+                kv_cache_hook.attention_backends_of = backends_of
+
+        setattr(kv_cache_hook, name, checked_as_fa3)
 
 
 def register_to_sglang(
@@ -295,14 +332,10 @@ def register_to_sglang(
         )
 
         _patch_hybrid_full_attention_v_head_dim()
-        # TODO(https://github.com/sgl-project/sglang/issues/48463): support SGLang's
-        # extra_buffer mamba cache strategy (support_mamba_cache_extra_buffer).
-        # Without it, SGLang turns overlap scheduling off for these models, and
-        # caches a request's state only at the end of its cached prefix, so a prefix
-        # shared at an earlier position (e.g. a rollout group's prompt) is
-        # recomputed. It needs Attention Gym's chunked kernels to return the states
-        # at chunk boundaries, as SGLang's own GDN kernel does (gdn_track_ssm_state):
-        # https://github.com/meta-pytorch/attention-gym/issues/735
+        _patch_attention_backend_allow_lists()
+        # SGLang's extra_buffer mamba radix cache strategy keeps overlap scheduling
+        # and snapshots each request's state at chunk boundaries mid-prompt, into the
+        # track slots the backends fill (TorchTitanLinearAttnBackend).
         for config_class, backend_class in (
             (TorchTitanGDNConfig, TorchTitanGDNAttnBackend),
             (TorchTitanKDAConfig, TorchTitanKDAAttnBackend),
@@ -315,6 +348,7 @@ def register_to_sglang(
                     ),
                     uses_mamba_radix_cache=True,
                     support_mamba_cache=True,
+                    support_mamba_cache_extra_buffer=True,
                 )
             )
 

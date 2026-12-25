@@ -20,16 +20,14 @@ import gc
 import logging
 import threading
 import weakref
-from collections.abc import Callable, Iterable
+from collections.abc import Callable
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import Mock
+from unittest.mock import AsyncMock
 
 import pytest
-import torch
 
 import torchtitan.rl.generator.engine_loop as engine_loop_module
-import torchtitan.rl.generator.generator as generator_module
 from torchtitan.rl.generator.dispatcher import (
     _FinishedRequests,
     _RejectedRequests,
@@ -52,7 +50,7 @@ from torchtitan.rl.generator.types import (
     EngineRequest,
     FinishedRequest,
     RequestMetricsInputs,
-    SamplingConfig,
+    RequestSampling,
 )
 from torchtitan.rl.rollout.types import Prompt
 from torchtitan.rl.routing.intra_generator import IntraGeneratorRouter
@@ -103,7 +101,7 @@ def _bare_loop(
     dp_size: int = 1,
     dp_routing_strategy: RoutingStrategy.Config | None = None,
     reset_kv_cache_on_model_state_dict_load: bool = False,
-    fetch_model_state_dict: Callable[[dict], Any] = lambda weights: weights.keys(),
+    fetch_model_state_dict: Callable[[dict], Any] = lambda weights: None,
 ) -> EngineLoop:
     # _decide_next_action delegates the in-flight check and routing to the
     # dispatcher, so wire up a bare one (no engine / GPU needed here).
@@ -136,7 +134,7 @@ def _request(
     return EngineRequest(
         request_id=request_id,
         prompt=Prompt(token_ids=prompt_token_ids or [1, 2]),
-        sampling=SamplingConfig(stop_token_ids=[]),
+        sampling=RequestSampling(stop_token_ids=[], num_topk_logprobs=0, seed=None),
         group_id=group_id,
         routing_session_id=routing_session_id or request_id,
         arrival_time=0.0,
@@ -176,6 +174,7 @@ def _decide(
     pending_engine_requests: list[EngineRequest],
     *messages: EngineLoopMessage | EngineRequest,
     pending_load_messages: list[ModelStateDictLoadMessage] | None = None,
+    has_unfinished_requests: bool = False,
 ) -> LoopDecision:
     """Puts `messages` on the queue, then runs one decision."""
 
@@ -185,6 +184,7 @@ def _decide(
             engine_loop._decide_next_action(
                 pending_engine_requests,
                 [] if pending_load_messages is None else pending_load_messages,
+                has_unfinished_requests=has_unfinished_requests,
             ),
             _TIMEOUT_S,
         )
@@ -446,11 +446,21 @@ def test_step_drains_the_queue(runner) -> None:
     assert engine_loop._request_dispatcher._rank0_dp_router is None
 
 
-def test_step_with_empty_queue_when_only_in_flight_work_remains(runner) -> None:
-    # No message, but an outstanding generation means a request is still in flight
-    # (possibly in a peer DP rank), so rank 0 must keep issuing STEP.
-    engine_loop = _bare_loop(event_loop=runner.get_loop(), inflight=True)
-    decision = _decide(runner, engine_loop, [])
+@pytest.mark.parametrize("has_unfinished_requests", [False, True])
+def test_step_with_empty_queue_when_only_in_flight_work_remains(
+    runner, has_unfinished_requests
+) -> None:
+    # Either an outstanding response or the preceding all-rank work check keeps
+    # rank 0 awake. This rank-0-only path must not query the collective again.
+    engine_loop = _bare_loop(
+        event_loop=runner.get_loop(), inflight=not has_unfinished_requests
+    )
+    engine_loop._engine.has_unfinished_requests = lambda: pytest.fail(
+        "rank 0 must use the previous all-rank result"
+    )
+    decision = _decide(
+        runner, engine_loop, [], has_unfinished_requests=has_unfinished_requests
+    )
     assert decision.action is LoopAction.STEP and decision.requests_per_dp_rank == [[]]
 
 
@@ -459,7 +469,9 @@ def test_idle_decision_waits_for_the_next_message(runner) -> None:
     request = _request()
 
     async def run() -> LoopDecision:
-        decision = asyncio.create_task(engine_loop._decide_next_action([], []))
+        decision = asyncio.create_task(
+            engine_loop._decide_next_action([], [], has_unfinished_requests=False)
+        )
         await asyncio.sleep(0.1)
         assert not decision.done()
         await _put(engine_loop, request)
@@ -805,6 +817,44 @@ def test_close_releases_the_engine() -> None:
         _stop_engine_thread(engine_thread)
 
 
+@pytest.mark.parametrize("burst_size", [1, 16])
+def test_background_cache_work_progresses_after_last_output(
+    engine_thread, burst_size
+) -> None:
+    drained = threading.Event()
+
+    class SavingEngine(_FakeEngine):
+        remaining_steps = 0
+
+        def has_unfinished_requests(self):
+            return super().has_unfinished_requests() or self.remaining_steps > 0
+
+        def step(self):
+            if self.running:
+                # More than one step burst: exercise both the inner step gate
+                # and the rank-0 decision not to sleep on the empty queue.
+                self.remaining_steps = 20
+            else:
+                self.remaining_steps -= 1
+            outputs = super().step()
+            if self.remaining_steps == 0:
+                drained.set()
+            return outputs
+
+    async def run():
+        engine = SavingEngine()
+        loop = engine_thread(engine)
+        loop._max_engine_steps_between_decisions = burst_size
+        loop.start()
+        result = await asyncio.wait_for(_generate(loop, "r0"), _TIMEOUT_S)
+        assert result.request_id == "r0"
+        assert await asyncio.to_thread(drained.wait, _TIMEOUT_S)
+        assert engine.remaining_steps == 0
+        await asyncio.wait_for(loop.close(), _TIMEOUT_S)
+
+    asyncio.run(run())
+
+
 def test_actor_loop_takes_calls_while_the_engine_steps(engine_thread) -> None:
     gate = _StepGate()
     engine = _FakeEngine(gate)
@@ -866,7 +916,7 @@ def test_load_runs_on_the_engine_thread(engine_thread, monkeypatch) -> None:
     asyncio.run(run())
 
 
-def test_generate_endpoint_queues_a_request_with_the_default_sampling(
+def test_generate_endpoint_queues_the_request_with_its_sampling(
     engine_thread,
 ) -> None:
     engine = _FakeEngine()
@@ -875,30 +925,28 @@ def test_generate_endpoint_queues_a_request_with_the_default_sampling(
         admitted.append(request),
         _FakeEngine.admit(engine, request),
     )
-    sampling = SamplingConfig(temperature=0.0, stop_token_ids=[9])
+    sampling = RequestSampling(
+        temperature=0.0, stop_token_ids=[9], num_topk_logprobs=0, seed=None
+    )
 
     async def run() -> None:
+        async def close_transport() -> None:
+            assert engine.shutdowns
+
         # The generator's endpoints around the engine loop, without building vLLM.
         generator = object.__new__(Generator)
-        generator.config = SimpleNamespace(sampling=sampling)
+        transport_close = AsyncMock(side_effect=close_transport)
+        generator._model_state_dict_transport = SimpleNamespace(close=transport_close)
         generator._engine_loop = engine_thread(engine)
         await generator.start_engine_loop()
         waiting = asyncio.create_task(generator.wait_engine_loop())
-        with pytest.raises(AssertionError, match="stop_token_ids must be set"):
-            await generator.generate(
-                Prompt(token_ids=[1, 2]),
-                request_id="r0",
-                group_id=4,
-                routing_session_id="s0",
-                sampling_config=SamplingConfig(),
-            )
-
         completion = await asyncio.wait_for(
             generator.generate(
                 Prompt(token_ids=[1, 2, 3]),
                 request_id="r1",
                 group_id=4,
                 routing_session_id="s1",
+                sampling_config=sampling,
             ),
             _TIMEOUT_S,
         )
@@ -911,20 +959,20 @@ def test_generate_endpoint_queues_a_request_with_the_default_sampling(
         await generator.release_groups([4])
         assert generator._engine_loop._group_min_policy_versions == {}
         await asyncio.wait_for(generator.close(), _TIMEOUT_S)
+        transport_close.assert_awaited_once_with()
         await asyncio.wait_for(waiting, _TIMEOUT_S)
 
     asyncio.run(run())
 
 
-def test_prefetch_reads_torchstore_on_the_actor_loop_while_the_engine_steps(
+def test_prefetch_reads_on_the_actor_loop_while_the_engine_steps(
     engine_thread, monkeypatch
 ) -> None:
     reads: list[tuple[threading.Thread, asyncio.AbstractEventLoop]] = []
 
-    async def get_state_dict(*args, **kwargs):
+    async def read() -> None:
         reads.append((threading.current_thread(), asyncio.get_running_loop()))
 
-    monkeypatch.setattr(generator_module.ts, "get_state_dict", get_state_dict)
     gate = _StepGate()
     engine = _loading_engine(monkeypatch)
     engine.step_hook = gate
@@ -933,7 +981,11 @@ def test_prefetch_reads_torchstore_on_the_actor_loop_while_the_engine_steps(
         # The generator's endpoints around the engine loop, without building vLLM.
         generator = object.__new__(Generator)
         generator.config = SimpleNamespace(model_state_dict_load_mode="cpu_prefetch")
-        generator._prefetched_model_state_dict = {}
+        generator._model_state_dict_transport = SimpleNamespace(
+            read=read,
+            copy_prefetched_=lambda state_dict: None,
+            close=AsyncMock(),
+        )
         generator._engine_loop = engine_thread(
             engine,
             fetch_model_state_dict=generator._copy_prefetched_model_state_dict,
@@ -948,7 +1000,7 @@ def test_prefetch_reads_torchstore_on_the_actor_loop_while_the_engine_steps(
 
         gate.release()
         await asyncio.wait_for(first, _TIMEOUT_S)
-        # The load applies the prefetched weights without reading TorchStore again.
+        # The load applies the prefetched weights without reading again.
         await asyncio.wait_for(
             generator.load_model_state_dict(4, drain=False), _TIMEOUT_S
         )
@@ -960,22 +1012,8 @@ def test_prefetch_reads_torchstore_on_the_actor_loop_while_the_engine_steps(
     asyncio.run(run())
 
 
-def test_gpu_fetch_reads_torchstore_on_the_actor_loop_during_the_load(
-    engine_thread, monkeypatch
-) -> None:
-    reads: list[tuple] = []
-    current_stream = Mock()
-
-    async def get_state_dict(*args, **kwargs):
-        # Queued GPU work on the weights must finish before the read writes them.
-        current_stream.return_value.synchronize.assert_called_once_with()
-        reads.append(
-            (threading.current_thread(), asyncio.get_running_loop(), args, kwargs)
-        )
-        return kwargs["user_state_dict"]
-
-    monkeypatch.setattr(generator_module.ts, "get_state_dict", get_state_dict)
-    monkeypatch.setattr(torch.accelerator, "current_stream", current_stream)
+def test_gpu_fetch_reads_into_the_weights_during_the_load(engine_thread) -> None:
+    reads: list[dict] = []
     weights = {"weight": object()}
 
     class _GPUFetchEngine(_FakeEngine):
@@ -985,10 +1023,12 @@ def test_gpu_fetch_reads_torchstore_on_the_actor_loop_during_the_load(
     async def run() -> None:
         generator = object.__new__(Generator)
         generator.config = SimpleNamespace(model_state_dict_load_mode="gpu_fetch")
-        generator._torchstore_loop = asyncio.get_running_loop()
+        generator._model_state_dict_transport = SimpleNamespace(
+            read_into=reads.append, close=AsyncMock()
+        )
         generator._engine_loop = engine_thread(
             _GPUFetchEngine(),
-            fetch_model_state_dict=generator._fetch_model_state_dict_from_storage_volume,
+            fetch_model_state_dict=generator._fetch_model_state_dict_into_gpu,
         )
         await generator.start_engine_loop()
 
@@ -998,14 +1038,7 @@ def test_gpu_fetch_reads_torchstore_on_the_actor_loop_during_the_load(
         await asyncio.wait_for(
             generator.load_model_state_dict(4, drain=False), _TIMEOUT_S
         )
-        assert reads == [
-            (
-                threading.current_thread(),
-                asyncio.get_running_loop(),
-                ("model_state_dict",),
-                {"user_state_dict": weights, "strict": False, "direct_rdma": False},
-            )
-        ]
+        assert reads == [weights]
         assert generator.policy_version == 4
 
         await asyncio.wait_for(generator.close(), _TIMEOUT_S)
@@ -1055,10 +1088,9 @@ def test_load_fails_on_every_rank_when_any_rank_fails(
         reduced.append(int(tensor.item()))
         tensor.fill_(1)
 
-    def fetch(weights: dict) -> Iterable[str]:
+    def fetch(weights: dict) -> None:
         if failing_rank == "this":
-            raise RuntimeError("TorchStore is down")
-        return weights.keys()
+            raise RuntimeError("transport is down")
 
     monkeypatch.setattr(engine_loop_module.dist, "all_reduce", all_reduce)
 
@@ -1066,7 +1098,7 @@ def test_load_fails_on_every_rank_when_any_rank_fails(
         engine_loop = engine_thread(_FakeEngine(), fetch_model_state_dict=fetch)
         engine_loop.start()
         error = (
-            "TorchStore is down"
+            "transport is down"
             if failing_rank == "this"
             else "failed on another generator rank"
         )
@@ -1181,7 +1213,7 @@ def test_crash_fails_outstanding_and_queued_calls_and_later_calls(
     async def load_pre_hook():
         reading.set()
         assert await asyncio.to_thread(released.wait, _TIMEOUT_S)
-        raise RuntimeError("TorchStore is down")
+        raise RuntimeError("transport is down")
 
     async def run() -> None:
         engine_loop = engine_thread(_loading_engine(monkeypatch, load_pre_hook))
@@ -1203,15 +1235,15 @@ def test_crash_fails_outstanding_and_queued_calls_and_later_calls(
         released.set()
 
         for call in (failing_load, *queued):
-            with pytest.raises(RuntimeError, match="TorchStore is down"):
+            with pytest.raises(RuntimeError, match="transport is down"):
                 await asyncio.wait_for(call, _TIMEOUT_S)
         with pytest.raises(RuntimeError, match="generator is closed"):
             await asyncio.wait_for(_generate(engine_loop, "r1"), _TIMEOUT_S)
         # `close` only logs the loop's error, so check that failing the queue didn't replace it.
         exc = engine_loop._future.exception(timeout=_TIMEOUT_S)
-        assert isinstance(exc, RuntimeError) and str(exc) == "TorchStore is down"
+        assert isinstance(exc, RuntimeError) and str(exc) == "transport is down"
         assert engine_loop._engine is None  # released by the loop on its way out
-        with pytest.raises(RuntimeError, match="TorchStore is down"):
+        with pytest.raises(RuntimeError, match="transport is down"):
             await asyncio.wait_for(engine_loop.wait(), _TIMEOUT_S)
         await asyncio.wait_for(engine_loop.close(), _TIMEOUT_S)
 

@@ -5,9 +5,14 @@
 # LICENSE file in the root directory of this source tree.
 
 import asyncio
+import os
+import pathlib
+import sys
 from types import SimpleNamespace
 
+import cloudpickle
 import pytest
+import torch
 
 from torchtitan.config import OverrideConfig
 from torchtitan.config.parallelism import ParallelismConfig
@@ -20,7 +25,10 @@ from torchtitan.rl.generator.generator import Generator
 from torchtitan.rl.generator.parallelism import InferenceParallelismConfig
 from torchtitan.rl.generator.types import SamplingConfig
 from torchtitan.rl.rollout.recorder import RolloutSampleRecorder
+from torchtitan.rl.rollout.rollouter import BaseRolloutWorker
+from torchtitan.rl.rollout.types import RolloutGroup
 from torchtitan.rl.routing.inter_generator import InterGeneratorRouter
+from torchtitan.tools.utils import get_visible_devices_env_var
 
 
 class _FakeController:
@@ -121,6 +129,9 @@ def _make_stub_rl_trainer(tmp_path):
     from torchtitan.rl.observability import metrics as m
 
     class _StubRollouter:
+        def __init__(self, *, max_rollouts_in_flight: int):
+            self.max_rollouts_in_flight = max_rollouts_in_flight
+
         async def close(self):
             pass
 
@@ -140,14 +151,15 @@ def _make_stub_rl_trainer(tmp_path):
                 get_stop_token_ids=lambda: []
             )
         )
-        # __init__ reads generator.sampling (a dataclass, for replace) and
+        # __init__ reads generator.sampling (a dataclass, for asdict) and
         # generator.debug.seed; resolve_overrides is stubbed below.
         trainer = SimpleNamespace(model=None)
         generator = SimpleNamespace(
             model=None, sampling=SamplingConfig(), debug=SimpleNamespace(seed=None)
         )
         override = OverrideConfig()
-        rollouter = SimpleNamespace(build=lambda: _StubRollouter())
+        rollouter = SimpleNamespace(build=_StubRollouter)
+        num_topk_logprobs = 0
 
         def to_dict(self):
             return {}
@@ -202,6 +214,13 @@ def test_rl_trainer_shutdown_is_noop_before_meshes_spawn(tmp_path):
     assert trainer.trainer is None
     assert trainer.generator_router is None
     assert trainer.actor_system is None
+
+
+def test_controller_builds_rollouter_with_training_rollouts_in_flight(tmp_path):
+    controller = _make_stub_rl_trainer(tmp_path)
+
+    # Default AsyncLoopConfig: (3 + 1) x 8 = 32 groups in flight, x 8 rollouts per group
+    assert controller._rollouter.max_rollouts_in_flight == 256
 
 
 def test_main_reraises_cancellation_after_shutdown(monkeypatch):
@@ -264,15 +283,19 @@ def _trainer(actor) -> TrainerHandle:
     return TrainerHandle(all_ranks=actor, rank0=actor, by_dp_rank=[actor])
 
 
-def _actor_system(*mesh_names, events, batcher_mesh_name=None) -> MonarchActorSystem:
+def _actor_system(
+    *mesh_names, events, training_batch_builder_mesh_name=None
+) -> MonarchActorSystem:
     """A Monarch actor system holding stub meshes: the router's, the trainer's, then
-    one per generator; and the batcher's if named."""
+    one per generator; and the training batch builder's if named."""
     actor_system = MonarchActorSystem(MonarchActorSystem.Config())
     meshes = [_StubMesh(name, events) for name in mesh_names]
     actor_system._router_mesh, actor_system._trainer_mesh = meshes[0], meshes[1]
     actor_system._generator_meshes = meshes[2:]
-    if batcher_mesh_name is not None:
-        actor_system._batcher_mesh = _StubMesh(batcher_mesh_name, events)
+    if training_batch_builder_mesh_name is not None:
+        actor_system._training_batch_builder_mesh = _StubMesh(
+            training_batch_builder_mesh_name, events
+        )
     return actor_system
 
 
@@ -309,7 +332,7 @@ def test_shutdown_calls_actor_close_before_mesh_stop(tmp_path):
         "mesh.stop[trainer]",
         "mesh.stop[generator]",
         events=events,
-        batcher_mesh_name="mesh.stop[batcher]",
+        training_batch_builder_mesh_name="mesh.stop[training_batch_builder]",
     )
 
     asyncio.run(rl_trainer.close())
@@ -320,7 +343,7 @@ def test_shutdown_calls_actor_close_before_mesh_stop(tmp_path):
         "generator.close",
         "rollouter.close",
         "mesh.stop[router]",
-        "mesh.stop[batcher]",
+        "mesh.stop[training_batch_builder]",
         "mesh.stop[trainer]",
         "mesh.stop[generator]",
     ]
@@ -402,7 +425,7 @@ def test_shutdown_continues_after_generator_close_failure(tmp_path):
 
 
 class _FakeHostMesh:
-    """Records the CUDA_VISIBLE_DEVICES of each proc mesh spawned on it."""
+    """Records the visible devices of each proc mesh spawned on it."""
 
     def __init__(self, num_hosts=1):
         self.num_hosts = num_hosts
@@ -412,7 +435,7 @@ class _FakeHostMesh:
         return self.num_hosts
 
     def spawn_procs(self, *, per_host, bootstrap, bootstrap_command):
-        self.visible_devices.append(bootstrap_command["CUDA_VISIBLE_DEVICES"])
+        self.visible_devices.append(bootstrap_command[get_visible_devices_env_var()])
 
 
 @pytest.fixture
@@ -447,6 +470,62 @@ def test_spawn_proc_mesh_gives_roles_sharing_a_host_mesh_disjoint_gpus(
 
 
 @pytest.mark.parametrize(
+    "visible, expected",
+    [
+        (None, ["0,1", "2", "3"]),
+        ("4,5,6,7", ["4,5", "6", "7"]),
+        # A reordered mask places the trainer on GPUs 0,1,4,5.
+        ("0,1,4,5,2,3,6,7", ["0,1", "4", "5"]),
+    ],
+)
+def test_spawn_proc_mesh_on_this_host_follows_the_visible_devices_mask(
+    bootstrap_cmd_returns_env, monkeypatch, visible, expected
+):
+    """Single-node mode hands out the controller's visible devices in their listed order."""
+    host = _FakeHostMesh()
+    monkeypatch.setattr(provisioning, "this_host", lambda: host)
+    if visible is None:
+        monkeypatch.delenv(get_visible_devices_env_var(), raising=False)
+        monkeypatch.setattr(torch.accelerator, "device_count", lambda: 4)
+    else:
+        monkeypatch.setenv(get_visible_devices_env_var(), visible)
+
+    provisioning.spawn_proc_mesh(
+        trainer_world_size=2, per_generator_world_size=1, num_generators=2
+    )
+
+    assert host.visible_devices == expected
+
+
+@pytest.mark.parametrize(
+    "visible, match",
+    [
+        ("4,5", r"needs 4 GPUs, but only 2 are visible \(.*='4,5'\)"),
+        # An empty mask means the controller sees no GPUs, not "use 0 .. n-1".
+        ("", r"needs 4 GPUs, but only 0 are visible \(.*=''\)"),
+        # No mask on a host that has lost a GPU: 3 exist, not 0 .. 3.
+        (None, r"needs 4 GPUs, but only 3 are visible \(.*=None\)"),
+    ],
+)
+def test_spawn_proc_mesh_on_this_host_needs_enough_visible_devices(
+    bootstrap_cmd_returns_env, monkeypatch, visible, match
+):
+    host = _FakeHostMesh()
+    monkeypatch.setattr(provisioning, "this_host", lambda: host)
+    if visible is None:
+        monkeypatch.delenv(get_visible_devices_env_var(), raising=False)
+        monkeypatch.setattr(torch.accelerator, "device_count", lambda: 3)
+    else:
+        monkeypatch.setenv(get_visible_devices_env_var(), visible)
+
+    with pytest.raises(ValueError, match=match):
+        provisioning.spawn_proc_mesh(
+            trainer_world_size=2, per_generator_world_size=1, num_generators=2
+        )
+    assert host.visible_devices == []
+
+
+@pytest.mark.parametrize(
     "num_hosts, layout, match",
     [
         (1, "AAABBB", "need 5 GPUs per host, but gpus_per_node is 4"),
@@ -474,9 +553,63 @@ def test_spawn_proc_mesh_checks_gpus_per_host_before_spawning(
     assert all(mesh.visible_devices == [] for mesh in meshes.values())
 
 
+class _MarkerWorker(BaseRolloutWorker):
+    """Its `close` leaves a file: the test can't read a worker process's memory."""
+
+    def __init__(self, marker_dir: str) -> None:
+        # No rubric or advantage estimator: this worker never scores.
+        self.marker_dir = marker_dir
+
+    async def setup_async(self, **kwargs) -> None:
+        pass
+
+    async def run_group(self, *, group_id: int, **kwargs) -> RolloutGroup:
+        return RolloutGroup(group_id=group_id, rollouts=[])
+
+    async def close(self) -> None:
+        pathlib.Path(self.marker_dir, f"closed-{os.getpid()}").touch()
+
+
+class _MarkerWorkerConfig:
+    def __init__(self, marker_dir: str) -> None:
+        self.marker_dir = marker_dir
+
+    def build(self) -> _MarkerWorker:
+        return _MarkerWorker(self.marker_dir)
+
+
+def test_the_close_endpoint_reaches_each_worker_process(tmp_path):
+    """Before `setup_async` builds the workers, as after a failed setup, `close` has nothing to close
+    and returns. After it, `close` reaches each worker process."""
+
+    async def run():
+        system = MonarchActorSystem(MonarchActorSystem.Config())
+        # The worker processes can't import this test module, so ship the fakes by value.
+        cloudpickle.register_pickle_by_value(sys.modules[__name__])
+        try:
+            workers = await system.spawn_rollout_workers(
+                _MarkerWorkerConfig(str(tmp_path)),
+                num_workers=2,
+                num_threads=1,
+            )
+            await workers.close.call()
+            assert list(tmp_path.glob("closed-*")) == []
+
+            await workers.setup_async.call(
+                tokenizer_config=None, renderer_config=None, hf_assets_path=""
+            )
+            await workers.close.call()
+            await system.stop_rollout_workers()
+        finally:
+            cloudpickle.unregister_pickle_by_value(sys.modules[__name__])
+
+    asyncio.run(run())
+    assert len(list(tmp_path.glob("closed-*"))) == 2
+
+
 def test_monarch_actor_system_provisions_every_role_before_spawning(monkeypatch):
     """`provision` spawns the GPU meshes on the launcher's hosts, then the router's and
-    the batcher's procs, then sets up torch elastic on each GPU mesh, before any actor
+    the training batch builder's procs, then sets up torch elastic on each GPU mesh, before any actor
     is spawned."""
     events: list[str] = []
 

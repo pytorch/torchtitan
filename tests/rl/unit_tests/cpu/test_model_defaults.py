@@ -30,17 +30,24 @@ _RECIPE_MODULES = [
 ]
 # Reward packages that some recipe modules import (dapo_math, the verifiers recipes).
 _OPTIONAL_PACKAGES = {"math_verify", "verifiers"}
-# Recipes that need an optional package: torchao nightly (MXFP8), dist_moe and SGLang.
+# Recipes that need an optional package: torchao nightly (MXFP8), dist_moe, SGLang and
+# Verifiers.
 _OPTIONAL_PACKAGE_RECIPES = {
+    "rl_grpo_muse_glimmer1_5_30b_terminal_bench",
     "rl_grpo_qwen3_0_6b_varlen_mxfp8",
     "rl_grpo_qwen3_0_6b_varlen_sglang",
+    "rl_cispo_score_centering_qwen3_0_6b_varlen_sglang_top_p",
     "rl_grpo_moe_debug_dist_moe_tp2_ep4",
+    "rl_grpo_qwen3_8_flash_next_debug",
     "rl_dapo_qwen3_30b_a3b_math_8k_mxfp8",
 }
-# SoftCappedLinear head: LMHeadFP32OutputConverter can't convert it (see the recipe's TODO).
+# SoftCappedLinear head: LMHeadFP32OutputTransform can't convert it (see the recipe's TODO).
 _BF16_HEAD_RECIPES = {
     "rl_grpo_muse_glimmer_30b_search_r1",
     "rl_grpo_muse_glimmer_30b_terminal_bench",
+    "rl_grpo_muse_glimmer1_5_30b_search_r1",
+    "rl_grpo_muse_glimmer1_5_30b_terminal_bench",
+    "rl_grpo_muse_glimmer1_5_30b_mm_geometry3k",
 }
 
 
@@ -69,6 +76,9 @@ def test_rl_recipes_get_model_defaults(module_name: str) -> None:
             if name not in _OPTIONAL_PACKAGE_RECIPES:
                 raise
             continue
+        # fp32 master weights. FSDP mixed precision still runs the trainer forward
+        # in precision.param_dtype, which the generator matches.
+        assert config.precision.dtype == "float32", name
         for model in (config.trainer.model, config.generator.model):
             is_fp32_head = isinstance(model.lm_head, HiMidLoLinear.Config)
             assert is_fp32_head == (name not in _BF16_HEAD_RECIPES), name

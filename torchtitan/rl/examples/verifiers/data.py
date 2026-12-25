@@ -20,8 +20,11 @@ from torchtitan.rl.rollout.data import RLDataset
 
 @dataclass(frozen=True, kw_only=True, slots=True)
 class VerifiersTaskSample:
-    """Serialized task data dispatched to a stateless Verifiers EnvServer."""
+    """One task's data; the rollout worker builds the Verifiers task from it."""
 
+    # TODO: Consider sending the task's fields as one lazily deserialized object, decoded
+    # only where the task runs. The hops before it (the controller, a checkpoint of pending
+    # samples) would copy bytes, not a nested dict.
     verifiers_task_data: dict[str, Any]
 
 

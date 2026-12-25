@@ -27,22 +27,10 @@ from torchtitan.rl.generator.model import ModelStateDictLoader
 def _copy_from(new_state_dict: dict[str, torch.Tensor]):
     """A fetch that copies from `new_state_dict`, as the generator's cpu_prefetch fetch does."""
 
-    def fetch(state_dict: dict[str, torch.Tensor]) -> list[str]:
+    def fetch(state_dict: dict[str, torch.Tensor]) -> None:
         with torch.no_grad():
             for key, tensor in state_dict.items():
                 tensor.copy_(new_state_dict[key])
-        return list(state_dict)
-
-    return fetch
-
-
-def _copy_published(new_state_dict: dict[str, torch.Tensor], published: set[str]):
-    """A fetch that fills only the ``published`` keys, as a TorchStore read of a push
-    that left the others out."""
-    copy = _copy_from(new_state_dict)
-
-    def fetch(state_dict: dict[str, torch.Tensor]) -> list[str]:
-        return copy({k: v for k, v in state_dict.items() if k in published})
 
     return fetch
 
@@ -70,15 +58,10 @@ def _build_loader(
         )
 
 
-@pytest.mark.parametrize("loads_checkpoint", [False, True])
-def test_load_model_state_dict_leaves_out_only_frozen_params(
-    tmp_path, loads_checkpoint: bool
-) -> None:
+def test_load_model_state_dict_leaves_out_only_frozen_params(tmp_path) -> None:
     """Every load must fill every parameter, whose storage was just reallocated, except
     the frozen ones (e.g. a LoRA base, held since the checkpoint load), which keep
-    their weight. A group of only frozen parameters (layers.1) is never resharded. An
-    unfilled buffer (e.g. a vLLM attention scale the trainer does not publish) keeps
-    its value."""
+    their weight. A group of only frozen parameters (layers.1) is never resharded."""
     dist.init_process_group(
         "gloo", init_method=f"file://{tmp_path / 'store'}", rank=0, world_size=1
     )
@@ -97,49 +80,32 @@ def test_load_model_state_dict_leaves_out_only_frozen_params(
         params = {name for name, _ in model.named_parameters()}
         loader = _build_loader(
             model,
-            loads_checkpoint=loads_checkpoint,
-            frozen=(
-                frozenset(params - {"layers.0.weight"})
-                if loads_checkpoint
-                else frozenset()
-            ),
+            loads_checkpoint=True,
+            frozen=frozenset(params - {"layers.0.weight"}),
         )
         loaded = {k: v + 1 for k, v in initial_state_dict.items()}
 
-        loader.load(_copy_published(loaded, params))
-        if not loads_checkpoint:
-            with pytest.raises(
-                RuntimeError, match="did not fill 1 weights.*layers.1.bias"
-            ):
-                loader.load(_copy_published(loaded, params - {"layers.1.bias"}))
-            return
+        loader.load(_copy_from(loaded))
         later = {k: v + 2 for k, v in initial_state_dict.items()}
         with mock.patch.object(
             generator_model, "_reshard", wraps=generator_model._reshard
         ) as reshard:
-            loader.load(_copy_published(later, {"layers.0.weight"}))
+            loader.load(_copy_from(later))
         resharded = [call.args[0] for call in reshard.call_args_list]
         assert model.layers[0] in resharded
         assert model.layers[1] not in resharded
 
-        # Published or not, the frozen parameters are never fetched.
+        # The frozen parameters are never fetched.
         for name, param in model.named_parameters():
             expected = later if name == "layers.0.weight" else initial_state_dict
             assert param.equal(expected[name].full_tensor()), name
-        assert model.scale.equal(torch.ones(4))
-        # A trainable parameter is never left out.
-        with pytest.raises(
-            RuntimeError, match="did not fill 1 weights.*layers.0.weight"
-        ):
-            loader.load(_copy_published(later, set()))
+        assert model.scale.equal(later["scale"])
     finally:
         dist.destroy_process_group()
 
 
 @pytest.mark.parametrize("loads_checkpoint", [False, True])
-def test_receive_buffers_skip_frozen_params(
-    tmp_path, monkeypatch, loads_checkpoint: bool
-) -> None:
+def test_receive_buffers_skip_frozen_params(tmp_path, loads_checkpoint: bool) -> None:
     """A generator receives only the trainable parameters (e.g. LoRA adapters) and the
     buffers, so it keeps cpu_prefetch receive buffers for those only. Without frozen
     parameters (and so without a checkpoint load) it receives the whole model."""
@@ -154,12 +120,10 @@ def test_receive_buffers_skip_frozen_params(
         frozen = frozenset({"base.weight", "base.bias"} if loads_checkpoint else ())
         fully_shard(model, mesh=init_device_mesh("cpu", (1,)))
         model.set_keep_unsharded_storage(True)
-        # Pinned host memory needs a GPU; keep the receive buffers' state dict as is.
-        monkeypatch.setattr(
-            generator_model,
-            "_create_cpu_state_dict",
-            lambda state_dict, pin_memory: dict(state_dict),
-        )
+        sharded = {
+            key: (type(value), value.shape, value.dtype)
+            for key, value in model.state_dict().items()
+        }
         loader = _build_loader(
             model,
             loads_checkpoint=loads_checkpoint,
@@ -167,10 +131,19 @@ def test_receive_buffers_skip_frozen_params(
             model_state_dict_load_mode="cpu_prefetch",
         )
 
-        assert loader.prefetched_model_state_dict is not None
-        assert set(loader.prefetched_model_state_dict) == (
+        buffers = loader.prefetched_model_state_dict
+        assert buffers is not None
+        assert set(buffers) == (
             {"base.weight", "base.bias", "lora_a.weight", "scale"} - frozen
         )
+        for key, buffer in buffers.items():
+            assert (type(buffer), buffer.shape, buffer.dtype) == sharded[key], key
+        # The load groups are the subsets loads fetch: the FSDP group, then the
+        # buffers. Delta sync relies on them covering every prefetched key.
+        assert [set(keys) for keys in loader.model_state_dict_load_groups] == [
+            {"base.weight", "base.bias", "lora_a.weight"} - frozen,
+            {"scale"},
+        ]
     finally:
         dist.destroy_process_group()
 
@@ -182,6 +155,44 @@ def test_frozen_params_need_a_checkpoint_load() -> None:
         _build_loader(
             nn.Linear(2, 2), loads_checkpoint=False, frozen=frozenset({"weight"})
         )
+
+
+@pytest.mark.parametrize("frozen_table", [False, True])
+def test_load_persistent_parameter_preserves_storage(tmp_path, frozen_table):
+    """Ignored embedding shards must load in place, or stay frozen after initial load."""
+    dist.init_process_group(
+        "gloo", init_method=f"file://{tmp_path / 'store'}", rank=0, world_size=1
+    )
+    try:
+        model = nn.Module()
+        model.table = nn.Embedding(16, 4)
+        model.projection = nn.Linear(4, 4)
+        mesh = init_device_mesh("cpu", (1,))
+        fully_shard(model, mesh=mesh, ignored_params={model.table.weight})
+        model.set_keep_unsharded_storage(True)
+        initial = {
+            key: value.detach().clone() for key, value in model.state_dict().items()
+        }
+        pointer = model.table.weight.data_ptr()
+        loader = _build_loader(
+            model,
+            loads_checkpoint=frozen_table,
+            frozen=frozenset({"table.weight"}) if frozen_table else frozenset(),
+        )
+        assert (
+            any(
+                "table.weight" in group for group in loader.model_state_dict_load_groups
+            )
+        ) == (not frozen_table)
+        updated = {key: value + 1 for key, value in initial.items()}
+        loader.load(_copy_from(updated))
+        assert model.table.weight.data_ptr() == pointer
+        torch.testing.assert_close(
+            model.table.weight,
+            initial["table.weight"] if frozen_table else updated["table.weight"],
+        )
+    finally:
+        dist.destroy_process_group()
 
 
 def test_load_model_state_dict_fetches_params_in_their_own_dtype(tmp_path) -> None:
@@ -209,9 +220,9 @@ def test_load_model_state_dict_fetches_params_in_their_own_dtype(tmp_path) -> No
         fetched_dtypes = {}
         copy = _copy_from(new_state_dict)
 
-        def fetch(state_dict: dict[str, torch.Tensor]) -> list[str]:
+        def fetch(state_dict: dict[str, torch.Tensor]) -> None:
             fetched_dtypes.update({k: v.dtype for k, v in state_dict.items()})
-            return copy(state_dict)
+            copy(state_dict)
 
         loader.load(fetch)
 
@@ -305,13 +316,13 @@ class TestLoadModelStateDictTwoRanks(DTensorTestBase):
 
             copy = _copy_from(new_state_dict)
 
-            def fetch(state_dict: dict[str, torch.Tensor]) -> list[str]:
+            def fetch(state_dict: dict[str, torch.Tensor]) -> None:
                 fetched_keys.append(sorted(state_dict))
                 # Exactly the fetched group holds sharded buffers; none for buffers.
                 self.assertEqual(
                     sum(map(is_allocated, groups)), int("scale" not in state_dict)
                 )
-                return copy(state_dict)
+                copy(state_dict)
 
             with mock.patch.object(
                 comm_ctx, "get_all_gather_streams", record_all_gather_state
@@ -357,8 +368,8 @@ class TestLoadModelStateDictTwoRanks(DTensorTestBase):
         first = {k: v + 1 for k, v in initial_state_dict.items()}
         second = {k: v + 2 for k, v in initial_state_dict.items()}
 
-        loader.load(_copy_published(first, params))
-        loader.load(_copy_published(second, {"layers.1.weight"}))
+        loader.load(_copy_from(first))
+        loader.load(_copy_from(second))
 
         for name, param in model.named_parameters():
             expected = second if name == "layers.1.weight" else initial_state_dict
@@ -388,11 +399,10 @@ class TestLoadModelStateDictTwoRanks(DTensorTestBase):
         )
         fetched_keys = []
 
-        def fetch(state_dict: dict[str, torch.Tensor]) -> list[str]:
+        def fetch(state_dict: dict[str, torch.Tensor]) -> None:
             fetched_keys.append(sorted(state_dict))
             if self.rank == 1:
                 raise RuntimeError("fetch failed")
-            return list(state_dict)
 
         if self.rank == 1:
             with self.assertRaisesRegex(RuntimeError, "fetch failed"):

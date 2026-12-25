@@ -7,9 +7,13 @@
 """Unit tests for direct rollout worker execution."""
 
 import asyncio
+import logging
 import random
+from dataclasses import dataclass
 from types import SimpleNamespace
 
+import numpy as np
+import pytest
 from renderers import (
     ParsedResponse,
     PlaceholderRange,
@@ -21,11 +25,12 @@ from torchtitan.components.renderer import from_renderers
 
 from torchtitan.components.tokenizer import HuggingFaceTokenizer
 
-from torchtitan.rl.generator.types import SamplingConfig
-from torchtitan.rl.rollout import Prompt, PromptImage, RolloutStatus
+from torchtitan.rl.generator.types import RequestSampling
+from torchtitan.rl.rollout import Prompt, PromptImage, RolloutGroup, RolloutStatus
+from torchtitan.rl.rollout.advantage import AdvantageEstimator
 from torchtitan.rl.rollout.message_env import MessageEnvInitOutput, MessageEnvStepOutput
-from torchtitan.rl.rollout.rollouter import RolloutWorker
-from torchtitan.rl.rollout.rubric import RubricOutput
+from torchtitan.rl.rollout.rollouter import MessageEnvRolloutWorker
+from torchtitan.rl.rollout.rubric import RewardFn, Rubric, RubricOutput
 from torchtitan.rl.rollout.token_env import TokenEnv, TokenEnvOutput
 from torchtitan.rl.rollout.types import Completion
 from torchtitan.rl.trainer.training_sample_builder import TrainingSampleBuilder
@@ -56,6 +61,9 @@ class _TokenEnv:
         )
 
     async def step(self, completion: Completion) -> TokenEnvOutput:
+        if completion.finish_reason == "abort":
+            # What `TokenEnv.step` returns for a response the generator cut short.
+            return TokenEnvOutput(next_prompt=None, status=RolloutStatus.ERROR_INFRA)
         return TokenEnvOutput(
             next_prompt=None,
             status=RolloutStatus.COMPLETED,
@@ -90,7 +98,7 @@ class _AdvantageEstimator:
         return [rollout.reward * 10 for rollout in group.rollouts]
 
 
-class _CustomWorker(RolloutWorker):
+class _CustomWorker(MessageEnvRolloutWorker):
     def __init__(self, config) -> None:
         super().__init__(config)
         self.custom_setting = config.custom_setting
@@ -116,6 +124,8 @@ class _GenerateFn:
             request_id=kwargs["request_id"],
             token_ids=[4],
             token_logprobs=[-0.5],
+            topk_token_ids=np.array([[4, 9]], dtype=np.int32),
+            topk_logprobs=np.array([[-0.5, -1.5]], dtype=np.float32),
             finish_reason="stop",
         )
 
@@ -124,7 +134,7 @@ def test_worker_executes_group_without_actor_mesh() -> None:
     async def run() -> None:
         generate_fn = _GenerateFn()
         token_env_config = _TokenEnvConfig()
-        # A RolloutWorker takes its own config, so the worker is usable without a
+        # A MessageEnvRolloutWorker takes its own config, so the worker is usable without a
         # Rollouter or an actor mesh.
         worker_config = SimpleNamespace(
             custom_setting="custom",
@@ -150,7 +160,7 @@ def test_worker_executes_group_without_actor_mesh() -> None:
             sample="sample",
             group_id=7,
             group_size=2,
-            sampling=SamplingConfig(seed=11),
+            sampling=RequestSampling(stop_token_ids=[], num_topk_logprobs=0, seed=11),
         )
 
         assert group.group_id == 7
@@ -162,6 +172,8 @@ def test_worker_executes_group_without_actor_mesh() -> None:
         assert worker.score_group_called
         assert [rollout.reward for rollout in group.rollouts] == [1.0, 2.0]
         assert [rollout.advantage for rollout in group.rollouts] == [10.0, 20.0]
+        # The generator's top-k rides on the turn, for ScoreCentering.
+        assert group.rollouts[0].turns[0].completion_topk_token_ids.tolist() == [[4, 9]]
         assert all(env.closed for env in token_env_config.envs)
         assert [type(r).__name__ for r in token_env_config.renderers] == [
             "Qwen3Renderer",
@@ -180,6 +192,9 @@ def test_worker_executes_group_without_actor_mesh() -> None:
             {"routing_session_id": "group=7/rollout=0"},
             {"routing_session_id": "group=7/rollout=1"},
         ]
+
+        # Setup started this process's metrics, and `run_group` added them to the training group.
+        assert "rollout_worker/ram_gib" in [metric.key for metric in group.metrics]
 
     asyncio.run(run())
 
@@ -244,11 +259,82 @@ class _CountingMessageEnv:
         pass
 
 
+class _RewardRolloutId(RewardFn):
+    """Rewards rollout_id + 1."""
+
+    @dataclass(kw_only=True, slots=True)
+    class Config(RewardFn.Config):
+        pass
+
+    async def __call__(self, rollout, env_input) -> float:
+        return float(rollout.rollout_id + 1)
+
+
+@pytest.mark.parametrize(
+    "fails_in, errors",
+    [
+        ("generate call", [("ConnectionError", "generator unreachable")]),
+        # Nothing raised: the env step returns ERROR_INFRA (this test's TokenEnv records no error).
+        ("aborted generation", []),
+    ],
+)
+def test_a_failed_rollout_is_kept_logged_once_and_left_out_of_the_advantage(
+    fails_in: str, errors: list[tuple[str, str]], caplog
+) -> None:
+    class _GenerateFnFailingRolloutZero(_GenerateFn):
+        async def __call__(self, prompt, **kwargs) -> Completion:
+            completion = await super().__call__(prompt, **kwargs)
+            if kwargs["request_id"].startswith("group=7/rollout=0/"):
+                if fails_in == "generate call":
+                    raise ConnectionError("generator unreachable")
+                if fails_in == "aborted generation":
+                    completion.finish_reason = "abort"
+            return completion
+
+    async def release_session_fn(**kwargs) -> None:
+        pass
+
+    async def run() -> RolloutGroup:
+        worker = MessageEnvRolloutWorker(
+            SimpleNamespace(
+                # The stock rubric would give rollout 0 reward 1, had it scored it.
+                rubric=Rubric.Config(reward_fns=[_RewardRolloutId.Config()]),
+                message_env=_MessageEnvConfig(),
+                token_env=_TokenEnvConfig(),
+                advantage=AdvantageEstimator.Config(),
+            )
+        )
+        await worker.setup_async(
+            tokenizer_config=HuggingFaceTokenizer.Config(),
+            renderer_config=from_renderers(Qwen3RendererConfig(enable_thinking=False)),
+            hf_assets_path="tests/assets/tokenizer",
+        )
+        return await worker.run_group(
+            generate_fn=_GenerateFnFailingRolloutZero(),
+            release_session_fn=release_session_fn,
+            sample="sample",
+            group_id=7,
+            group_size=3,
+            sampling=RequestSampling(stop_token_ids=[], num_topk_logprobs=0, seed=None),
+        )
+
+    with caplog.at_level(logging.WARNING):
+        failed, *scored = asyncio.run(run()).rollouts
+    assert failed.status is RolloutStatus.ERROR_INFRA
+    assert [
+        (error["type"], error["message"]) for error in failed.logs.get("errors", [])
+    ] == errors
+    assert caplog.text.count("rollout group=7/rollout=0 failed: ERROR_INFRA") == 1
+    assert (failed.reward, failed.advantage) == (None, None)
+    # Rewards 2 and 3, centered on their mean 2.5.
+    assert [rollout.advantage for rollout in scored] == [-0.5, 0.5]
+
+
 def test_delta_prompts_rebuild_the_full_prompt_samples() -> None:
     # TokenEnv returns each prompt as a delta. Delta prompts must pack into the same samples as full
     # prompts: a turn joins the last sample iff its prompt extends the previous turn's prompt + completion.
     rng = random.Random(0)
-    worker = RolloutWorker(
+    worker = MessageEnvRolloutWorker(
         SimpleNamespace(
             rubric=_Config(None),
             message_env=None,
@@ -275,7 +361,7 @@ def test_delta_prompts_rebuild_the_full_prompt_samples() -> None:
     async def run() -> None:
         for rollout_id in range(20):
             renderer = _RewritingRenderer(rng)
-            env = TokenEnv.Config().build(
+            env = TokenEnv.Config(max_rollout_tokens=32768).build(
                 message_env=_CountingMessageEnv(num_turns=rng.randint(1, 6)),
                 renderer=renderer,
             )
@@ -283,7 +369,9 @@ def test_delta_prompts_rebuild_the_full_prompt_samples() -> None:
                 generate_fn=generate_fn,
                 release_session_fn=release_session_fn,
                 env=env,
-                sampling=SamplingConfig(),
+                sampling=RequestSampling(
+                    stop_token_ids=[], num_topk_logprobs=0, seed=None
+                ),
                 group_id=0,
                 rollout_id=rollout_id,
             )
@@ -326,7 +414,7 @@ def test_rollout_sends_and_records_prompt_images() -> None:
                 status=RolloutStatus.ONGOING,
             )
 
-    worker = RolloutWorker(
+    worker = MessageEnvRolloutWorker(
         SimpleNamespace(
             rubric=_Config(None),
             message_env=None,
@@ -344,7 +432,7 @@ def test_rollout_sends_and_records_prompt_images() -> None:
             generate_fn=generate_fn,
             release_session_fn=release_session_fn,
             env=_ImageTokenEnv(),
-            sampling=SamplingConfig(),
+            sampling=RequestSampling(stop_token_ids=[], num_topk_logprobs=0, seed=None),
             group_id=0,
             rollout_id=0,
         )

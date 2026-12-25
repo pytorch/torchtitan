@@ -32,10 +32,10 @@ from torchtitan.models.qwen3_5.renderer import (
     Qwen35ImageRefRenderer,
     Qwen35ImageRefRendererConfig,
 )
-from torchtitan.rl.generator.types import SamplingConfig
+from torchtitan.rl.generator.types import RequestSampling
 from torchtitan.rl.rollout import RolloutStatus
 from torchtitan.rl.rollout.message_env import MessageEnvInitOutput, MessageEnvStepOutput
-from torchtitan.rl.rollout.rollouter import RolloutWorker
+from torchtitan.rl.rollout.rollouter import MessageEnvRolloutWorker
 from torchtitan.rl.rollout.token_env import TokenEnv
 from torchtitan.rl.rollout.types import Completion
 from torchtitan.rl.trainer.training_sample_builder import TrainingSampleBuilder
@@ -169,7 +169,7 @@ def test_rollout_keeps_each_image_on_its_placeholders(
     async def release_session_fn(**kwargs) -> None:
         pass
 
-    worker = RolloutWorker(
+    worker = MessageEnvRolloutWorker(
         SimpleNamespace(
             rubric=_Config(None),
             message_env=None,
@@ -177,7 +177,7 @@ def test_rollout_keeps_each_image_on_its_placeholders(
             advantage=_Config(None),
         )
     )
-    env = TokenEnv.Config().build(
+    env = TokenEnv.Config(max_rollout_tokens=1024).build(
         message_env=_TwoImageEnv(image_paths), renderer=renderer
     )
     rollout = asyncio.run(
@@ -185,7 +185,7 @@ def test_rollout_keeps_each_image_on_its_placeholders(
             generate_fn=generate_fn,
             release_session_fn=release_session_fn,
             env=env,
-            sampling=SamplingConfig(),
+            sampling=RequestSampling(stop_token_ids=[], num_topk_logprobs=0, seed=None),
             group_id=0,
             rollout_id=0,
         )

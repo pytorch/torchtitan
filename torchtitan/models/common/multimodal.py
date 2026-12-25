@@ -13,15 +13,13 @@ packed-bank row for every placeholder token.
 """
 
 from dataclasses import dataclass
-from typing import cast, Self
+from typing import cast
 
 import spmd_types as spmd
 import torch
 
 from torchtitan.config import PrecisionConfig, TORCH_DTYPE_MAP
 from torchtitan.config.parallelism import ParallelismConfig
-from torchtitan.distributed.activation_remat import ActivationRematConfig
-from torchtitan.distributed.local_compile import LocalCompileConfig
 from torchtitan.distributed.parallelism_context import MeshAxisName, ParallelismContext
 from torchtitan.distributed.spmd_types import spmd_dense_sp_enabled, spmd_mesh_group
 
@@ -32,12 +30,39 @@ from .decoder import Decoder
 
 
 class MultimodalModel(Decoder):
-    """Language model with modality-specific encoders."""
+    """Language model with modality-specific encoders.
+
+    A config always sets at least one of ``multimodal_encoder_fqns``; a model
+    family's text-only variant is its ``Decoder`` subclass. Pipeline stages
+    other than the first drop the encoders, so modules may still be None.
+    """
 
     multimodal_encoder_fqns: tuple[str, ...] = ()
+    # Whether the model's image tokens take 3D (temporal, height, width) M-RoPE positions:
+    # its ``preprocess_inputs`` reads ``mrope_positions``, which the data side builds.
+    uses_mrope_positions: bool = False
 
     @dataclass(kw_only=True, slots=True)
     class Config(Decoder.Config):
+        def __post_init__(self) -> None:
+            super(MultimodalModel.Config, self).__post_init__()
+            owner = cast(type[MultimodalModel], type(self)._owner)
+            if all(
+                getattr(self, encoder_fqn) is None
+                for encoder_fqn in owner.multimodal_encoder_fqns
+            ):
+                raise ValueError(
+                    f"{owner.__qualname__} needs at least one of "
+                    f"{owner.multimodal_encoder_fqns}; use the model family's "
+                    "text-only Decoder for a model without encoders."
+                )
+
+        @property
+        def uses_mrope_positions(self) -> bool:
+            """The model's `MultimodalModel.uses_mrope_positions`: whether the data side
+            builds 3D M-RoPE positions (``mrope_positions``) for image tokens."""
+            return cast(type[MultimodalModel], type(self)._owner).uses_mrope_positions
+
         def build_flops_estimator(
             self,
             model: Module,
@@ -70,36 +95,13 @@ class MultimodalModel(Decoder):
                 estimate(input_dict) for estimate in encoder_estimates
             )
 
-    def parallelize(
-        self,
-        *,
-        parallelism_context: ParallelismContext,
-        precision: PrecisionConfig,
-        parallelism: ParallelismConfig,
-        local_compile: LocalCompileConfig,
-        activation_remat: ActivationRematConfig | None,
-        dump_folder: str,
-    ) -> Self:
-        # Bind local implementations early; torch.compile traces on first use.
-        local_compile.apply()
-        with parallelism_context.activate_spmd():
-            self._parallelize(parallelism_context)
-            encoders = [
-                encoder
-                for encoder_fqn in self.multimodal_encoder_fqns
-                if (encoder := getattr(self, encoder_fqn)) is not None
-            ]
-            if activation_remat is not None:
-                activation_remat.apply(self)
-                for encoder in encoders:
-                    activation_remat.apply(encoder)
-
-            self._apply_fsdp(
-                parallelism_context=parallelism_context,
-                precision=precision,
-                parallelism=parallelism,
-            )
-        return self
+    def _remat_block_container_fqns(self) -> list[str]:
+        encoder_containers = [
+            f"{encoder_fqn}.layers"
+            for encoder_fqn in self.multimodal_encoder_fqns
+            if getattr(self, encoder_fqn) is not None
+        ]
+        return [*encoder_containers, *super()._remat_block_container_fqns()]
 
     def _apply_fsdp(
         self,
@@ -119,6 +121,10 @@ class MultimodalModel(Decoder):
         dp_mesh, dp_mesh_dims = resolve_fsdp_mesh(
             parallelism_context, shard_on_cp_axis=False
         )
+        # TODO: Shard the encoders with parallelism.storage_sharding, as
+        # Decoder._apply_fsdp shards the decoder. Until then they always use
+        # FSDP2 with its options from that config, and FlexShardConfig rejects
+        # multimodal models.
         for encoder_fqn in self.multimodal_encoder_fqns:
             encoder = getattr(self, encoder_fqn)
             if encoder is not None:
@@ -127,11 +133,11 @@ class MultimodalModel(Decoder):
                     dp_mesh,
                     param_dtype=TORCH_DTYPE_MAP[precision.param_dtype],
                     reduce_dtype=TORCH_DTYPE_MAP[precision.reduce_dtype],
-                    reshard_after_forward_policy=parallelism.fsdp_reshard_after_forward,
+                    reshard_after_forward_policy=parallelism.storage_sharding.reshard_after_forward,
                     pp_enabled=parallelism_context.pp_enabled,
-                    cpu_offload=parallelism.fsdp_enable_cpu_offloading,
+                    cpu_offload=parallelism.storage_sharding.enable_cpu_offloading,
                     dp_mesh_dims=dp_mesh_dims,
-                    unshard_in_current_stream=parallelism.fsdp_unshard_in_current_stream,
+                    unshard_in_current_stream=parallelism.storage_sharding.unshard_in_current_stream,
                 )
         super()._apply_fsdp(
             parallelism_context=parallelism_context,

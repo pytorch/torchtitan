@@ -17,16 +17,22 @@ import pytest
 import torch
 import torch.distributed as dist
 from torch.distributed.device_mesh import init_device_mesh
+from torch.testing._internal.distributed._tensor.common_dtensor import (
+    DTensorTestBase,
+    with_comms,
+)
 from torchtitan.components.data.types import (
     TokenizedTrainingMicrobatch,
     TrainingMicrobatch,
 )
 from torchtitan.components.optim import GradientClipper, Optim
 from torchtitan.distributed.accelerator_graph import wrap_with_accelerator_graph
+from torchtitan.distributed.storage_sharding import FullyShardConfig
 from torchtitan.experiments.graph_trainer.trainer import GraphTrainingEngine
 from torchtitan.models.common.aux_loss import AuxLoss
+from torchtitan.observability.kernel_spans import KernelSpanRecorder
 from torchtitan.observability.metrics import compute_training_performance_metrics
-from torchtitan.observability.profiler import CuspyProfilerConfig, Profiler
+from torchtitan.observability.profiler import CuspyTraceProfiler, Profiler
 from torchtitan.observability.sdc_replayer import SDCReplayMismatch
 from torchtitan.trainer import Trainer
 from torchtitan.training_engine import (
@@ -445,8 +451,10 @@ def test_forward_backward_runs_whole_accumulation(
     )
     engine.config = SimpleNamespace(
         parallelism=SimpleNamespace(
-            fsdp_defer_gradient_reduction=False,
-            fsdp_reshard_after_forward="default",
+            storage_sharding=SimpleNamespace(
+                defer_gradient_reduction=False,
+                reshard_after_forward="default",
+            ),
         ),
         training=SimpleNamespace(
             disable_accelerator_graphs=True,
@@ -625,22 +633,19 @@ def test_accelerator_graph_wrapper_preserves_structured_args_and_kwargs():
     [
         (Profiler.Config(), None),
         (
-            Profiler.Config(enable_profiling=True, cuspy=CuspyProfilerConfig()),
+            Profiler.Config(trace=CuspyTraceProfiler.Config()),
             {"backend": "cupti", "key_by": "auto"},
         ),
         (
-            Profiler.Config(
-                enable_profiling=True,
-                cuspy=CuspyProfilerConfig(enable_event_node_ids=True),
-            ),
-            {"backend": "cupti", "key_by": "exec"},
+            Profiler.Config(trace=CuspyTraceProfiler.Config(record_py_stacks=True)),
+            {"backend": "cupti", "key_by": "auto", "record_py_stacks": True},
         ),
         (
             Profiler.Config(
-                enable_profiling=True,
-                cuspy=CuspyProfilerConfig(record_py_stacks=True),
+                trace=CuspyTraceProfiler.Config(record_py_stacks=True),
+                kernel_spans=KernelSpanRecorder.Config(),
             ),
-            {"backend": "cupti", "key_by": "auto", "record_py_stacks": True},
+            {"backend": "cupti", "key_by": "exec", "record_py_stacks": True},
         ),
     ],
 )
@@ -664,8 +669,10 @@ def test_training_engine_configures_gradient_accumulation_accelerator_graph(
                 ),
                 parallelism=SimpleNamespace(
                     enable_sequence_parallel=False,
-                    fsdp_defer_gradient_reduction=True,
-                    fsdp_reshard_after_forward="never",
+                    storage_sharding=SimpleNamespace(
+                        defer_gradient_reduction=True,
+                        reshard_after_forward="never",
+                    ),
                 ),
             ),
             parallelism_context=SimpleNamespace(pp_enabled=False),
@@ -724,7 +731,7 @@ def test_training_engine_replays_one_accelerator_graph_per_microbatch_group() ->
                     disable_accelerator_graphs=False,
                 ),
                 parallelism=SimpleNamespace(
-                    fsdp_defer_gradient_reduction=False,
+                    storage_sharding=SimpleNamespace(defer_gradient_reduction=False),
                 ),
             ),
             parallelism_context=SimpleNamespace(pp_enabled=False),
@@ -783,7 +790,7 @@ def test_training_engine_skips_gradient_accumulation_graph_when_unsupported() ->
                 ),
                 parallelism=SimpleNamespace(
                     enable_sequence_parallel=False,
-                    fsdp_defer_gradient_reduction=False,
+                    storage_sharding=SimpleNamespace(defer_gradient_reduction=False),
                 ),
             ),
             parallelism_context=SimpleNamespace(pp_enabled=False),
@@ -855,6 +862,7 @@ def test_optim_update_clips_before_parameter_update() -> None:
         pp_enabled=False,
         ep_enabled=False,
         get_optional_mesh=lambda name: None,
+        storage_sharding=FullyShardConfig(),
     )
     optim.parameters = []
     optim.optimizers = optimizers
@@ -865,7 +873,7 @@ def test_optim_update_clips_before_parameter_update() -> None:
         return torch.tensor(2.0)
 
     with patch(
-        "torchtitan.components.optim.optim.dist_utils.clip_grad_norm_",
+        "torchtitan.distributed.storage_sharding.fsdp.FullyShardConfig.clip_grad_norm_",
         side_effect=clip_grad_norm,
     ):
         grad_norm = optim._update(torch.tensor(1.0))
@@ -954,7 +962,10 @@ def no_registered_aux_losses():
 
 @pytest.mark.parametrize("failure_kind", ["none", "oom", "wrapped_oom"])
 def test_train_passes_failure_to_profiler_close(failure_kind: str) -> None:
-    """An OOM ending train() writes the exit memory snapshot; a normal exit does not."""
+    """train() passes the failure that ended it, or None, to the memory snapshot.
+
+    ``MemorySnapshotProfiler.close`` writes the exit snapshot only on an OOM.
+    """
     oom = torch.OutOfMemoryError("test OOM")
     failure = None
     if failure_kind == "oom":
@@ -964,8 +975,8 @@ def test_train_passes_failure_to_profiler_close(failure_kind: str) -> None:
         failure = RuntimeError("pipeline failure")
         failure.__cause__ = oom
     profiler = Profiler(Profiler.Config())
-    memory_profiler = MagicMock()
-    profiler.memory_profiler = memory_profiler
+    memory_snapshot = MagicMock()
+    profiler.memory_snapshot = memory_snapshot
     engine = SimpleNamespace(
         num_completed_steps=0,
         load_checkpoint=MagicMock(),
@@ -979,6 +990,7 @@ def test_train_passes_failure_to_profiler_close(failure_kind: str) -> None:
             config=SimpleNamespace(),
             engine=engine,
             dataloader=object(),
+            metrics_processor=MagicMock(),
             microbatch_generator=MagicMock(return_value=iter(())),
             should_continue_training=MagicMock(return_value=failure is not None),
             train_step=MagicMock(side_effect=failure),
@@ -987,13 +999,13 @@ def test_train_passes_failure_to_profiler_close(failure_kind: str) -> None:
 
     if failure is None:
         with patch("torchtitan.trainer.torch.distributed.get_rank", return_value=1):
-            Trainer.train.__wrapped__(trainer)
-        memory_profiler.step.assert_not_called()
+            Trainer.train(trainer)
+        memory_snapshot.close.assert_called_once_with(None)
     else:
         with pytest.raises(type(failure)) as excinfo:
-            Trainer.train.__wrapped__(trainer)
+            Trainer.train(trainer)
         assert excinfo.value is failure
-        memory_profiler.step.assert_called_once_with(exit_ctx=True)
+        memory_snapshot.close.assert_called_once_with(failure)
 
 
 @pytest.fixture
@@ -1035,7 +1047,8 @@ def test_trainer_accumulates_reused_accelerator_graph_losses(
         should_log=MagicMock(return_value=True),
         step_last_log=0,
         reset=MagicMock(),
-        log=MagicMock(),
+        log_async=MagicMock(),
+        flush=MagicMock(),
     )
     trainer = cast(
         TrainingEngine,
@@ -1084,21 +1097,24 @@ def test_trainer_accumulates_reused_accelerator_graph_losses(
 
     Trainer.train_step(_training_loop(trainer), data_iterator)
 
-    metrics_processor.log.assert_called_once_with(
-        1,
-        6.0,
-        6.0,
-        4.0,
-        extra_metrics={"n_tokens_seen": 3},
-        # A fake process group sums nothing, so the DP mean is the local value.
-        num_flops=600.0,
-    )
+    metrics_processor.log_async.assert_called_once()
+    args, kwargs = metrics_processor.log_async.call_args
+    assert args[0] == 1
+    assert [float(value) for value in args[1:]] == [6.0, 6.0, 4.0]
+    assert {k: float(v) for k, v in kwargs["extra_metrics"].items()} == {
+        "n_tokens_seen": 3
+    }
+    # A fake process group sums nothing, so the DP mean is the local value.
+    assert float(kwargs["num_flops"]) == 600.0
+    assert kwargs["trace_scalars"] == {
+        "global_valid_tokens": loss_token_counts.reshape(-1)[0] * 3
+    }
     # The first step after loading starts a new metrics window.
     metrics_processor.reset.assert_called_once()
     assert trainer.num_completed_steps == 1
 
     metrics_processor.should_log.return_value = False
-    metrics_processor.log.reset_mock()
+    metrics_processor.log_async.reset_mock()
     metrics_processor.reset.reset_mock()
     Trainer.train_step(
         _training_loop(trainer),
@@ -1107,10 +1123,76 @@ def test_trainer_accumulates_reused_accelerator_graph_losses(
         ),
     )
 
-    metrics_processor.log.assert_not_called()
+    metrics_processor.log_async.assert_not_called()
+    # The step emits the previous logged step after queuing its own work.
+    metrics_processor.flush.assert_called()
     # A step in the middle of a window does not start a new one.
     metrics_processor.reset.assert_not_called()
     assert trainer.num_completed_steps == 2
+
+
+class TestTrainStepLossMetricsUnderCP(DTensorTestBase):
+    device_type = "cpu"
+
+    @property
+    def world_size(self):
+        return 4
+
+    @with_comms
+    def test_max_loss_is_max_of_dp_rank_means(self):
+        # DP2 x CP2. The collator counts the valid tokens of the whole CP group,
+        # 4 per DP rank. The CP ranks of DP rank 0 hold loss sums 3 and 1, and
+        # those of DP rank 1 hold 4 and 4, so the DP rank means are 1 and 2.
+        mesh = init_device_mesh("cpu", (2, 2), mesh_dim_names=("dp", "cp"))
+        meshes = {
+            "dp": mesh["dp"],
+            "cp": mesh["cp"],
+            "loss": mesh["dp", "cp"]._flatten("loss"),
+        }
+        local_loss_sum = (3.0, 1.0, 4.0, 4.0)[self.rank]
+        num_global_tokens = 8
+        metrics_processor = SimpleNamespace(
+            should_log=MagicMock(return_value=True),
+            step_last_log=1,
+            log_async=MagicMock(),
+            flush=MagicMock(),
+        )
+        engine = SimpleNamespace(
+            config=SimpleNamespace(),
+            optim=SimpleNamespace(
+                lr_schedulers=SimpleNamespace(get_metrics=MagicMock(return_value={}))
+            ),
+            parallelism_context=SimpleNamespace(
+                dp_enabled=True,
+                dp_cp_enabled=True,
+                get_mesh=meshes.__getitem__,
+                get_optional_mesh=meshes.get,
+            ),
+            gradient_accumulation_steps=1,
+            num_pp_microbatches=1,
+            device=torch.device("cpu"),
+            forward_backward=MagicMock(
+                return_value=ForwardBackwardResult(
+                    torch.tensor(local_loss_sum / num_global_tokens), [], 0
+                )
+            ),
+            optim_step=MagicMock(return_value=torch.tensor(1.0)),
+            metrics_processor=metrics_processor,
+            num_completed_steps=0,
+            ntokens_seen=0,
+        )
+
+        with patch("torchtitan.trainer.collect_aux_loss_metrics", return_value={}):
+            Trainer.train_step(
+                _training_loop(cast(TrainingEngine, engine)),
+                iter([_batch(loss_token_counts=torch.tensor(4))]),
+            )
+
+        _, global_avg_loss, global_max_loss, _ = metrics_processor.log_async.call_args[
+            0
+        ]
+        torch.testing.assert_close(global_avg_loss, torch.tensor(1.5))
+        torch.testing.assert_close(global_max_loss, torch.tensor(2.0))
 
 
 @pytest.mark.parametrize("disable_accelerator_graphs", [False, True])
@@ -1128,7 +1210,9 @@ def test_engine_prepares_pp_metadata_before_accelerator_graph(
             accelerator_graph_per_microbatch_group=per_group,
             preprocess_microbatch_groups_lazily=False,
         ),
-        parallelism=SimpleNamespace(fsdp_defer_gradient_reduction=False),
+        parallelism=SimpleNamespace(
+            storage_sharding=SimpleNamespace(defer_gradient_reduction=False)
+        ),
         debug=SimpleNamespace(spmd_typechecking=False),
     )
     engine.parallelism_context = SimpleNamespace(
@@ -1186,8 +1270,10 @@ def test_engine_replay_checks_whole_accumulation() -> None:
             num_tokens_per_microbatch_per_dp_rank=1,
         ),
         parallelism=SimpleNamespace(
-            fsdp_defer_gradient_reduction=False,
-            fsdp_reshard_after_forward="default",
+            storage_sharding=SimpleNamespace(
+                defer_gradient_reduction=False,
+                reshard_after_forward="default",
+            ),
         ),
     )
     engine.parallelism_context = SimpleNamespace(
@@ -1254,8 +1340,10 @@ def test_replay_failure_propagates_from_engine():
             disable_accelerator_graphs=True, preprocess_microbatch_groups_lazily=False
         ),
         parallelism=SimpleNamespace(
-            fsdp_defer_gradient_reduction=False,
-            fsdp_reshard_after_forward="default",
+            storage_sharding=SimpleNamespace(
+                defer_gradient_reduction=False,
+                reshard_after_forward="default",
+            ),
         ),
     )
     engine.parallelism_context = SimpleNamespace(dp_enabled=False, pp_enabled=False)
@@ -1427,8 +1515,10 @@ def test_accelerator_graph_accumulation_supports_eager_gradient_reduction() -> N
                 ),
                 sdc_replayer=None,
                 parallelism=SimpleNamespace(
-                    fsdp_defer_gradient_reduction=False,
-                    fsdp_reshard_after_forward="never",
+                    storage_sharding=SimpleNamespace(
+                        defer_gradient_reduction=False,
+                        reshard_after_forward="never",
+                    ),
                 ),
             ),
             model_parts=[],
@@ -1473,8 +1563,10 @@ def test_initialize_forward_backward_uses_eager_fsdp_reduction_config(
                     preprocess_microbatch_groups_lazily=lazily,
                 ),
                 parallelism=SimpleNamespace(
-                    fsdp_defer_gradient_reduction=configured_defer,
-                    fsdp_reshard_after_forward="default",
+                    storage_sharding=SimpleNamespace(
+                        defer_gradient_reduction=configured_defer,
+                        reshard_after_forward="default",
+                    ),
                 ),
                 sdc_replayer=None,
             ),

@@ -31,6 +31,7 @@ from torchtitan.models.common.attention.cp_attention import UlyssesInnerAttentio
 from torchtitan.models.common.decoder import Decoder, TransformerBlock
 from torchtitan.models.common.linear import Linear
 from torchtitan.models.common.moe import MoE
+from torchtitan.models.common.norm import residual_sum_and_norm
 from torchtitan.models.common.rope import RoPE
 
 from .state_dict_adapter import GptOssStateDictAdapter
@@ -68,23 +69,23 @@ class GptOssAttention(Attention):
         @property
         def softmax_scale(self) -> float:
             scale = 1.0 / math.sqrt(self.head_dim)
-            if self.rope.scaling == "yarn" and self.rope.rope_factor > 1.0:
-                mscale = 0.1 * math.log(self.rope.rope_factor) + 1.0
-                # RoPE is a pure rotation; apply YaRN's Q/K magnitude here.
-                scale *= mscale * mscale
+            # RoPE is a pure rotation; apply YaRN's Q/K magnitude here.
+            mscale = self.rope.attention_factor()
+            scale *= mscale * mscale
             return scale
 
-        def flops_per_token(self, seq_len: int) -> int:
-            from torchtitan.models.common.flops import (
-                quadratic_attention_flops_per_token,
-            )
+        def flops(self, positions: torch.Tensor) -> int:
+            from torchtitan.models.common.flops import quadratic_attention_flops
 
-            return quadratic_attention_flops_per_token(
+            # A causal query at document position p attends to p + 1 keys.
+            num_keys = positions + 1
+            if self.sliding_window_size is not None:
+                num_keys = num_keys.clamp(max=self.sliding_window_size)
+            return quadratic_attention_flops(
                 num_heads=self.n_heads,
                 qk_head_dim=self.head_dim,
                 v_head_dim=self.head_dim,
-                seq_len=seq_len,
-                sliding_window_size=self.sliding_window_size,
+                num_keys=num_keys,
             )
 
     def __init__(self, config: Config):
@@ -194,9 +195,9 @@ class GptOssTransformerBlock(TransformerBlock):
         attn_out = self.attention(self.attention_norm(x), attention_metadata, positions)
         # The residual add reads the attention output with bare ops.
         remat.recompute_needs_tensor(attn_out)
-        x = x + attn_out
+        x, ffn_input = residual_sum_and_norm(x, attn_out, self.ffn_norm)
         moe_out = self.feed_forward(
-            self.ffn_norm(x),
+            ffn_input,
             padding_mask_T=padding_mask,
             aux_loss_denominator=aux_loss_denominator,
         )
@@ -235,6 +236,8 @@ class GptOssModel(Decoder):
                     "fused_binary_activation",
                     "rope",
                     "fp32_to_bf16_split",
+                    "score_scale",
+                    "residual_sum_and_norm",
                 ]
             )
         )

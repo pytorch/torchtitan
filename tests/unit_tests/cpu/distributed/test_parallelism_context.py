@@ -16,22 +16,28 @@ from unittest.mock import patch
 import spmd_types as spmd
 import torch
 import torch.distributed as dist
+import torch.nn as nn
 from spmd_types import SpmdType
 from torch.distributed.device_mesh import init_device_mesh
-from torch.distributed.tensor import Replicate
+from torch.distributed.fsdp import fully_shard
+from torch.distributed.tensor import distribute_module, Replicate
 from torch.testing._internal.distributed._tensor.common_dtensor import (
     DTensorTestBase,
     with_comms,
 )
+from torch.testing._internal.distributed.fake_pg import FakeStore
+from torchtitan.config import PrecisionConfig
 from torchtitan.config.parallelism import ParallelismConfig
-from torchtitan.distributed.fsdp import apply_fsdp_to_decoder
+from torchtitan.distributed.fsdp import resolve_fsdp_mesh
 from torchtitan.distributed.parallelism_context import (
     DistributedTopology,
     MeshAxisName,
     ParallelismContext,
     unfold_dp_axes,
 )
+from torchtitan.distributed.process_group_options import ProcessGroupOptions
 from torchtitan.distributed.spmd_types import _per_axis_types, spmd_distribute_tensor
+from torchtitan.distributed.storage_sharding import FullyShardConfig
 from torchtitan.models.base.sharding import resolve_placements
 from torchtitan.models.common.attention import InnerAttention
 from torchtitan.models.common.decoder_sharding import (
@@ -40,6 +46,15 @@ from torchtitan.models.common.decoder_sharding import (
     token_id_placement,
 )
 from torchtitan.models.llama3 import build_model_config
+
+
+@dataclass(kw_only=True, slots=True)
+class _FakeBackendOptions(ProcessGroupOptions):
+    """Selects the fake backend, so the tests need no NCCL."""
+
+    @property
+    def backend(self) -> str:
+        return "fake"
 
 
 class TestParallelismContextValidation(unittest.TestCase):
@@ -80,7 +95,10 @@ class TestParallelismContextValidation(unittest.TestCase):
             enable_sequence_parallel=False,
         )
         parallelism_context = ParallelismContext.from_config(
-            config, DistributedTopology(world_size=8), dump_folder=""
+            config,
+            DistributedTopology(world_size=8),
+            dump_folder="",
+            process_group_options={},
         )
         self.assertEqual(parallelism_context.dp_replicate, 2)
         self.assertEqual(
@@ -107,6 +125,29 @@ class TestParallelismContextValidation(unittest.TestCase):
             enable_sequence_parallel=False,
         )
         self.assertEqual(parallelism_context.dp_shard, 2)
+
+    @patch("torchtitan.distributed.parallelism_context.device_type", "cpu")
+    def test_validation_process_group_options(self):
+        """Process-group options that would reach no process group raise: a name
+        that is not a mesh axis name (a typo), and dp_shard_cp without CP, where
+        FSDP shards over dp_shard alone."""
+        degrees = dict(dp_replicate=1, tp=1, pp=1, ep=1, enable_sequence_parallel=False)
+        with self.assertRaisesRegex(ValueError, r"unknown mesh axes \['dp-shard'\]"):
+            ParallelismContext(
+                dp_shard=1,
+                cp=1,
+                world_size=1,
+                process_group_options={"dp-shard": _FakeBackendOptions()},
+                **degrees,
+            )
+        with self.assertRaisesRegex(ValueError, r"'dp_shard_cp' need context"):
+            ParallelismContext(
+                dp_shard=2,
+                cp=1,
+                world_size=2,
+                process_group_options={"dp_shard_cp": _FakeBackendOptions()},
+                **degrees,
+            )
 
     @patch("torchtitan.distributed.parallelism_context.device_type", "cpu")
     def test_validation_invalid_world_size(self):
@@ -398,6 +439,7 @@ class TestParallelismContextMeshOperations(unittest.TestCase):
                 ParallelismConfig(save_parallelism_folder="sub/parallelism"),
                 DistributedTopology(world_size=1),
                 dump_folder=dump_folder,
+                process_group_options={},
             )
             with open(
                 os.path.join(dump_folder, "sub", "parallelism", "rank_0.json")
@@ -432,7 +474,10 @@ class TestParallelismContextMeshOperations(unittest.TestCase):
     @patch("torchtitan.distributed.parallelism_context.device_type", "cpu")
     def test_from_config_skips_mesh_build_without_parallelism_folder(self):
         parallelism_context = ParallelismContext.from_config(
-            ParallelismConfig(), DistributedTopology(world_size=1), dump_folder=""
+            ParallelismConfig(),
+            DistributedTopology(world_size=1),
+            dump_folder="",
+            process_group_options={},
         )
         self.assertEqual(parallelism_context._single_axis_meshes, {})
 
@@ -444,7 +489,7 @@ class TestParallelismContextMeshOperations(unittest.TestCase):
             real_pp_group_for_fake_spmd=group,
         )
         parallelism_context = ParallelismContext.from_config(
-            ParallelismConfig(), topology, dump_folder=""
+            ParallelismConfig(), topology, dump_folder="", process_group_options={}
         )
 
         parallelism_context.build_mesh()
@@ -636,6 +681,63 @@ class TestParallelismContextMeshOperations(unittest.TestCase):
                 world_size=4,
                 enable_sequence_parallel=False,
             )
+
+
+class TestBuildOptimizerMeshes(unittest.TestCase):
+    """build_optimizer_meshes creates every slice on every rank.
+
+    Fake PG, rank 5 of 8.
+    """
+
+    def setUp(self):
+        from torch.testing._internal.distributed.fake_pg import FakeStore
+
+        dist.init_process_group("fake", store=FakeStore(), rank=5, world_size=8)
+
+    def tearDown(self):
+        dist.destroy_process_group()
+
+    @patch("torchtitan.distributed.parallelism_context.device_type", "cpu")
+    def test_creates_every_slice_and_returns_one_mesh_per_rank_set(self):
+        # Dense (pp, dp_shard, tp) = (2, 2, 2): rank = 4 * pp + 2 * dp_shard + tp.
+        # Sparse (pp, edp_shard, ep) = (2, 2, 2) has the same edp_shard slices.
+        parallelism_context = ParallelismContext(
+            dp_replicate=1,
+            dp_shard=2,
+            cp=1,
+            tp=2,
+            pp=2,
+            ep=2,
+            world_size=8,
+            enable_sequence_parallel=False,
+        )
+        parallelism_context.build_mesh()
+        with patch.object(dist, "new_group", wraps=dist.new_group) as new_group:
+            meshes = parallelism_context.build_optimizer_meshes(
+                [("dp_shard", "tp"), ("dp_shard",), ("edp_shard",)]
+            )
+
+        # Rank 5 (stage 1) also creates stage 0's groups, so group creation
+        # stays in the same order on every rank whichever stage it owns.
+        self.assertEqual(
+            [call.args[0] for call in new_group.call_args_list],
+            [[0, 1, 2, 3], [4, 5, 6, 7], [0, 2], [1, 3], [4, 6], [5, 7]],
+        )
+        # edp_shard covers the same ranks as dp_shard, so it adds no mesh.
+        self.assertEqual(
+            [(mesh.mesh_dim_names, mesh.mesh.tolist()) for mesh in meshes],
+            [(("dp_shard_tp",), [4, 5, 6, 7]), (("dp_shard",), [5, 7])],
+        )
+        dp_shard_tp = meshes[0]
+        # Not registered on the root, so DTensor never picks it up.
+        self.assertNotIn(
+            "dp_shard_tp",
+            parallelism_context._global_meshes["dense"]
+            ._get_root_mesh()
+            ._flatten_mapping,
+        )
+        with self.assertRaisesRegex(ValueError, "Invalid mesh axis combination"):
+            parallelism_context.build_optimizer_meshes([("dp_shard", "ep")])
 
 
 class TestDenseStorageAxes(DTensorTestBase):
@@ -968,17 +1070,19 @@ class TestSingleGPUMixedPrecisionFSDP(DTensorTestBase):
             model.init_states(buffer_device=None)
 
         ref_model = copy.deepcopy(model)
-        ref_optim = torch.optim.Adam(ref_model.parameters(), lr=1e-4)
+        ref_optim = torch.optim.Adam(ref_model.parameters(), lr=1e-4, foreach=True)
 
         dp_mesh = init_device_mesh(self.device_type, (1,))
-        apply_fsdp_to_decoder(
+        FullyShardConfig().apply_to_decoder(
             model,
-            dp_mesh,
-            param_dtype=torch.bfloat16,
-            reduce_dtype=torch.float32,
+            dp_mesh=dp_mesh,
+            dp_mesh_dims=None,
+            edp_mesh=None,
+            edp_mesh_dims=None,
             pp_enabled=False,
+            precision=PrecisionConfig(),
         )
-        optim = torch.optim.Adam(model.parameters(), lr=1e-4)
+        optim = torch.optim.Adam(model.parameters(), lr=1e-4, foreach=True)
 
         # Cast only parameters to bf16, matching MixedPrecisionPolicy behavior
         # (buffers like freqs_cis stay fp32)
@@ -1013,6 +1117,48 @@ class TestSingleGPUMixedPrecisionFSDP(DTensorTestBase):
             # bf16 reference. Would fail if mp_policy used param_dtype=fp32 instead,
             # since the ref model runs forward/backward in bf16.
             self.assertEqual(loss, ref_loss)
+
+
+class TestFsdpContextParallelShardGroup(unittest.TestCase):
+    """Process-group options for dp_shard_cp reach the group FSDP shards over
+    under context parallelism."""
+
+    def setUp(self):
+        dist.init_process_group("fake", store=FakeStore(), rank=0, world_size=4)
+
+    def tearDown(self):
+        dist.destroy_process_group()
+
+    @patch("torchtitan.distributed.parallelism_context.device_type", "cpu")
+    def test_fully_shard_uses_the_dp_shard_cp_group_built_with_options(self):
+        """fully_shard shards over the dp_shard_cp group build_mesh() created
+        with the options. Fails if upstream fully_shard stops reusing that
+        group (e.g. renames its flattened mesh), which would otherwise drop
+        the options silently."""
+        parallelism_context = ParallelismContext(
+            dp_replicate=1,
+            dp_shard=2,
+            cp=2,
+            tp=1,
+            pp=1,
+            ep=1,
+            world_size=4,
+            enable_sequence_parallel=False,
+            process_group_options={"dp_shard_cp": _FakeBackendOptions()},
+        )
+        parallelism_context.build_mesh()
+        storage_mesh, dp_mesh_dims = resolve_fsdp_mesh(parallelism_context)
+        assert dp_mesh_dims is not None
+        prebuilt_group = (
+            storage_mesh._get_root_mesh()._flatten_mapping["dp_shard_cp"].get_group()
+        )
+
+        module = distribute_module(nn.Linear(8, 8), storage_mesh)
+        fully_shard(module, mesh=storage_mesh, dp_mesh_dims=dp_mesh_dims)
+
+        fsdp_param_group = module._get_fsdp_state()._fsdp_param_group
+        assert fsdp_param_group is not None
+        self.assertIs(fsdp_param_group.mesh_info.shard_process_group, prebuilt_group)
 
 
 if __name__ == "__main__":

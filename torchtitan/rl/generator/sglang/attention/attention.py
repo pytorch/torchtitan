@@ -57,6 +57,8 @@ class TorchTitanVarlenAttnBackend(FlashAttentionBackend):
             )
         # The FA version selects SGLang's metadata layout for that kernel.
         super().__init__(model_runner, fa_impl_ver=4 if fa_impl == "FA4" else 3)
+        # SGLang's FlashAttention backend no longer sets it.
+        self.max_context_len = model_runner.model_config.context_len
 
     def _init_flash_attention_functions(self, device_capability) -> None:
         # TODO(https://github.com/sgl-project/sglang/issues/48475): overrides a private
@@ -86,15 +88,17 @@ class TorchTitanVarlenAttnBackend(FlashAttentionBackend):
         cu_seqlens_k_new: torch.Tensor | None = None,
         num_splits: int = 0,
         max_seqlen_k: int | None = None,
+        ver: int | None = None,
         **kwargs,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         """SGLang's ``flash_attn_with_kvcache`` call, run as the trainer's varlen kernel.
 
         ``q`` is ``(T, H, K)``, ``k_cache`` / ``v_cache`` are ``(P, S, G, K)`` /
-        ``(P, S, G, V)``. ``cu_seqlens_k_new`` and ``num_splits`` are ignored: SGLang
-        stored the new KV already, and ``paged_varlen_attention_out`` picks the splits.
+        ``(P, S, G, V)``. ``cu_seqlens_k_new``, ``num_splits`` and ``ver`` (SGLang's
+        FA version) are ignored: SGLang stored the new KV already, and
+        ``paged_varlen_attention_out`` picks the kernel and splits.
         """
-        del cu_seqlens_k_new, num_splits
+        del cu_seqlens_k_new, num_splits, ver
         unsupported = {key for key, value in kwargs.items() if value is not None}
         if unsupported:
             raise NotImplementedError(
@@ -185,7 +189,9 @@ class SGLangInnerAttention(InnerAttention):
 
     def __init__(self, config: Config) -> None:
         super().__init__()
-        tp_size = get_parallel().tp_size
+        # SGLang's attention TP is torchtitan's TP; under attention DP, SGLang's
+        # tp_size is DP x TP.
+        tp_size = get_parallel().attn_tp_size
         for name in ("num_heads", "num_kv_heads"):
             if getattr(config, name) % tp_size != 0:
                 raise ValueError(
@@ -255,6 +261,9 @@ class SGLangInnerAttention(InnerAttention):
         forward_batch = get_forward_batch()
         # The rows SGLang scheduled, which own a KV cache slot each.
         num_tokens = forward_batch.out_cache_loc.shape[0]
+        if num_tokens == 0:
+            # An idle attention-DP rank: only padding rows, and no attention metadata.
+            return q_THK.new_zeros(*q_THK.shape[:2], self.value_head_dim)
         num_padding = q_THK.shape[0] - num_tokens
         # MLA's V is a strided view of its per-head KV projection, and SGLang's KV
         # cache stores V rows flat. A no-op for a contiguous V.
