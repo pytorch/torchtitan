@@ -27,6 +27,9 @@ def make_optimizer_capturable(optimizer: torch.optim.Optimizer) -> None:
             f"compile.trace_optimizer_step requires capturable optimizers; "
             f"{type(optimizer).__name__} does not support capturable=True."
         )
+    # TODO: Reject capturable single-tensor Adam here as OptimizersContainer
+    # does for optimizer graphs: at a zero tensor LR it writes NaN wherever the
+    # second moment is zero.
     for group in optimizer.param_groups:
         group["capturable"] = True
         group["lr"] = torch.tensor(
