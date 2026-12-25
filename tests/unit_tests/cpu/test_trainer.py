@@ -866,7 +866,7 @@ def test_optim_update_clips_before_parameter_update() -> None:
     )
     optim.parameters = []
     optim.optimizers = optimizers
-    optim.gradient_clipper = GradientClipper(GradientClipper.Config())
+    optim.gradient_clipper = GradientClipper(GradientClipper.Config(), model_parts=[])
 
     def clip_grad_norm(*args, **kwargs):
         events.append("clip")

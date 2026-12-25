@@ -57,10 +57,11 @@ class TestDeepSeekV3MTPRemat(unittest.TestCase):
         def forward_backward(model):
             model.zero_grad(set_to_none=True)
             outputs = model(
-                (tokens_T, *(tokens for tokens, _ in shifted)),
+                tokens_T,
                 positions_T,
                 attention_metadata,
                 mtp_input_valid_masks=tuple(valid for _, valid in shifted),
+                mtp_input_tokens=tuple(tokens for tokens, _ in shifted),
             )
             sum(output.float().logsumexp(-1).mean() for output in outputs).backward()
             grads = {

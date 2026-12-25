@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING
 from torchtitan.models.common.attention import Attention, LinearAttention
 
 if TYPE_CHECKING:
+    from torchtitan.components.optim import GradientClipper
     from torchtitan.config import DebugConfig, TrainingConfig
     from torchtitan.config.parallelism import ParallelismConfig
     from torchtitan.distributed.activation_remat import ActivationRematConfig
@@ -166,6 +167,7 @@ def validate_model_training_config(
     debug: DebugConfig,
     activation_remat: ActivationRematConfig | None,
     max_num_documents: int | None,
+    gradient_clipper: GradientClipper.Config,
 ) -> None:
     """Validate compatibility between a model and its training configuration."""
     from torchtitan.distributed.accelerator_graph import accelerator_graphs_supported
@@ -180,6 +182,7 @@ def validate_model_training_config(
         HybridEPTokenDispatcher,
         LocalTokenDispatcher,
     )
+    from torchtitan.models.common.mtp import MTPDecoder, MTPGradientClipper
 
     _validate_declared_parallel_axes(model, parallelism)
 
@@ -230,9 +233,35 @@ def validate_model_training_config(
                     "expert_parallel_degree greater than 1."
                 )
 
-        mtp_layers = getattr(model, "mtp_layers", None)
-        if mtp_layers and parallelism.pipeline_parallel_degree > 1:
-            raise NotImplementedError("MTP does not support pipeline parallelism yet.")
+        if (
+            isinstance(model, MTPDecoder.Config)
+            and model.mtp_layers
+            and parallelism.pipeline_parallel_degree > 1
+        ):
+            # TODO: Validate CP, CPU offloading and more than one MTP depth
+            # with PP. CPU offloading keeps gradients off the device, where
+            # the embedding replicas exchange them.
+            if len(model.mtp_layers) != 1:
+                raise NotImplementedError(
+                    "MTP with pipeline parallelism supports one MTP layer."
+                )
+            if parallelism.context_parallel_degree > 1:
+                raise NotImplementedError(
+                    "MTP with pipeline parallelism does not support context "
+                    "parallelism yet."
+                )
+            if parallelism.storage_sharding.enable_cpu_offloading:
+                raise NotImplementedError(
+                    "MTP with pipeline parallelism does not support CPU "
+                    "offloading yet."
+                )
+            if not isinstance(gradient_clipper, MTPGradientClipper.Config):
+                raise ValueError(
+                    "MTP with pipeline parallelism replicates tok_embeddings on "
+                    "the final stage; set optim.gradient_clipper to "
+                    "MTPGradientClipper.Config() so both copies get the same "
+                    "gradient and update."
+                )
 
     quantizations = (
         [activation_remat.quantization]

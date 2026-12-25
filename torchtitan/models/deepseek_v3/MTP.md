@@ -21,7 +21,7 @@ Each MTP layer follows the normal decoder layer structure, with the following MT
 
 ### 1.2 Model Integration
 
-`DeepSeekV3Model` inherits from `MTPDecoder` (`torchtitan/models/common/mtp.py`), which DeepSeek-V4 shares. `MTPDecoder` owns the MTP input preprocessing, FSDP wrapping, remat containers, and FLOPs; each model owns its MTP block and MTP forward. If `mtp_layers` is empty, `MTPDecoder` and `DeepSeekV3Model.forward()` fall back to the normal `Decoder` paths, preserving non-MTP behavior.
+`DeepSeekV3Model` inherits from `MTPDecoder` (`torchtitan/models/common/mtp.py`), which DeepSeek-V4 shares. `MTPDecoder` owns the MTP input preprocessing, FSDP wrapping, remat containers, FLOPs, and pipeline stage ownership; each model owns its MTP block and MTP forward. If `mtp_layers` is empty, `MTPDecoder` and `DeepSeekV3Model.forward()` fall back to the normal `Decoder` paths, preserving non-MTP behavior.
 
 When `mtp_layers` is non-empty, execution is split into two stages:
 
@@ -49,9 +49,8 @@ The model constructor configures sharding for both the normal decoder layers and
 `mtp_layers` from the active `ParallelismContext` before building either set of
 modules.
 
-MTP supports CP by constructing shifted inputs before CP sharding. PP remains
-unsupported because its stage ownership and communication paths are not yet
-integrated.
+MTP supports CP by constructing shifted inputs before CP sharding. MTP with
+eager pipeline parallelism is described in Section 3.5.
 
 ## 2. MTP Input Handling
 
@@ -210,12 +209,85 @@ the common CP sharding step. The same load balancer then shards the main and
 MTP tensors together, so corresponding local positions remain aligned without
 boundary exchange between CP ranks.
 
+### 3.5 Pipeline Parallelism
+
+`MTPDecoder.pipeline()` reuses the standard eager split and schedule
+(`pipeline_llm`). It pins every MTP layer and a replica of `tok_embeddings`
+to the final stage, which already holds the last decoder layers, `norm`, and
+`lm_head`:
+
+```text
+every PP rank: preprocess_inputs(local batch)
+  -> main tokens (stage input), labels (final-stage target),
+     model kwargs: positions, attention metadata, validity masks,
+                   mtp_input_tokens (shifted token IDs)
+
+stage 0                     stages 1..N-2           stage N-1
+main tokens                                         mtp_input_tokens
+  -> tok_embeddings                                   -> tok_embeddings (replica)
+  -> layers.*  ---- h ---->  layers.*  ---- h ---->   layers.* -> h --+-> norm -> main output
+                                                                      +-> mtp_layers.* -> MTP outputs
+                                                                            |
+                                                             loss on (main, MTP) outputs
+```
+
+Only the hidden state `h` crosses stage boundaries. Every stage receives the
+same model kwargs, so the final stage reads the shifted token IDs from the
+rank-local batch instead of receiving them over P2P. The model part that holds
+decoder layer 0 embeds `tokens`; the final stage receives the previous stage's
+hidden state instead. Without PP, one part does both. DeepSeek-V4 shares this
+path.
+
+Both embedding copies keep the FQN `tok_embeddings.weight`, so model and
+optimizer checkpoint keys stay canonical. They are two optimizer parameters,
+each with its own optimizer state; the states are replicated, not dropped, and
+stay identical because both copies see identical weights and gradients:
+
+```text
+init
+  MTPDecoder._synchronize_shared_parameters: canonical shard -> replica shard
+  (send/recv over the PP group, or a local copy when one rank owns both)
+
+checkpoint load
+  DCP fills both copies from the canonical tok_embeddings.weight key
+
+every step
+  pipeline schedule: all microbatches forward/backward, FSDP grads reduced
+    |
+  Optim update (inside its accelerator graph when enabled)
+    MTPGradientClipper.clip_grad_norm_:
+      1. g = g_canonical + g_replica on both owners
+         (P2P exchange of the local shards, or a local add)
+      2. total norm via storage_sharding.clip_grad_norm_ over every
+         parameter except the replica: the logical embedding counts once
+      3. clip_grads_with_norm_(replica, same total norm): same coefficient
+    |
+  optimizer.step(): identical weights, grads, and states -> identical updates
+```
+
+Configure `Optim.Config.gradient_clipper=MTPGradientClipper.Config()` (from
+`torchtitan.models.common.mtp`); config validation requires it with MTP and
+PP. Without PP it is the default clipper. The combination runs after the
+pipeline step rather than in tensor hooks: FSDP2 assigns the sharded gradient
+outside autograd, and a cross-stage collective in the middle of an interleaved
+schedule would have to match the other owner's schedule position.
+
+The auto-generated split does not count the MTP layers and the replica in the
+stage balance; use `pipeline_parallel_last_stage_less_layers` to rebalance. An
+explicit `pipeline_parallel_module_fqns_per_model_part` must place
+`tok_embeddings` on exactly the first and last stages and the MTP layers on
+the last stage.
+
+The four-GPU integration test `deepseek_v3_mtp_pp+fsdp+ep` runs
+Interleaved1F1B with PP2, FSDP2, and EP2.
+
 ## 4. MTP Loss Handling
 
 ### 4.1 Input Form
 
-`MTPDecoder.preprocess_inputs()` returns aligned tuples containing the main and
-per-depth token inputs and labels. `DeepSeekV3Model.forward()` returns a prediction tuple with
+`MTPDecoder.preprocess_inputs()` returns the main tokens as the input, the
+per-depth tokens as the `mtp_input_tokens` model kwarg (Section 3.5), and an
+aligned tuple of main and per-depth labels. `DeepSeekV3Model.forward()` returns a prediction tuple with
 the same ordering. Predictions are logits on the ordinary path and hidden
 states when `_skip_lm_head=True` for `ChunkedLossWrapper`.
 
@@ -270,13 +342,11 @@ auxiliary objectives.
 
 ## TODO
 
-### 1. PP Integration
+### 1. Remaining Pipeline Modes
 
-Under PP, the ownership of MTP layers across pipeline stages must be defined, and auxiliary logits/loss must be routed to the loss stage. The following pieces are still needed:
-
-- Which PP stage owns the MTP layers.
-- How main hidden states and MTP hidden states are transferred across stages.
-- How multi-depth MTP outputs are passed to the loss stage.
-- Wrapping and communication order when PP is combined with FSDP, TP, and EP.
-
-Until PP integration is complete, enabling MTP with PP should remain unsupported.
+- MTP with pipeline parallelism and context parallelism together.
+- MTP with pipeline parallelism and more than one MTP layer.
+- MTP with pipeline parallelism and CPU offloading: the embedding replicas
+  exchange their gradients on the device.
+- GraphPP stage ownership for the MTP layers and the embedding replica.
+- Fake process groups: static stage metadata describes one final-stage output.
