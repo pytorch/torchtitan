@@ -16,6 +16,8 @@ def download_hf_assets(
     download_all: bool = False,
     hf_token: str | None = None,
     additional_patterns: list | None = None,
+    *,
+    revision: str | None = None,
 ) -> None:
     """
     Download relevant files from HuggingFace Hub repository.
@@ -54,14 +56,15 @@ def download_hf_assets(
                                           with "/" is matched against the path from the
                                           repository root (e.g. "original/*.pth").
         download_all (bool): If True, download all files from the repository
+        revision (str, optional): Branch, tag, or commit hash to download.
     """
     import os
 
-    from huggingface_hub import hf_hub_download, list_repo_files
+    from huggingface_hub import hf_hub_download, list_repo_files, model_info
     from huggingface_hub.errors import (
         EntryNotFoundError,
-        HfHubHTTPError,
         LocalEntryNotFoundError,
+        RepositoryNotFoundError,
     )
 
     # Extract model name from repo_id (part after "/")
@@ -92,11 +95,8 @@ def download_hf_assets(
     # caller's list; a reused list would otherwise fail the next call.
     asset_types = [asset_types] if isinstance(asset_types, str) else list(asset_types)
 
-    if download_all:
-        print("Downloading all files from repository...")
-        files_found = list_repo_files(repo_id=repo_id, token=hf_token)
-    else:
-        total_patterns = []
+    total_patterns = []
+    if not download_all:
         for asset_type in asset_types:
             if asset_type in ASSET_PATTERNS:
                 total_patterns.extend(ASSET_PATTERNS[asset_type])
@@ -114,6 +114,27 @@ def download_hf_assets(
             total_patterns.extend(additional_patterns)
             asset_types.append("additional_patterns")
             ASSET_PATTERNS["additional_patterns"] = additional_patterns
+
+    try:
+        # A branch or tag can move between listing the files and downloading them.
+        commit = model_info(
+            repo_id=repo_id, revision=revision, token=hf_token, expand=["sha"]
+        ).sha
+        if not commit:
+            raise ValueError(f"Could not resolve a commit for {repo_id}")
+        print(f"Scanning repository {repo_id} at {commit} for files...")
+        available_files = list_repo_files(
+            repo_id=repo_id, revision=commit, token=hf_token
+        )
+    except RepositoryNotFoundError:
+        print(
+            "You need to pass a valid `--hf_token=...` to download private checkpoints."
+        )
+        raise
+
+    if download_all:
+        files_found = available_files
+    else:
 
         def should_download(patterns: list[str], filename: str) -> bool:
             """Check if a file matches a pattern to be downloaded.
@@ -137,41 +158,28 @@ def download_hf_assets(
                         return True
             return False
 
-        try:
-            # Get list of available files in the repo
-            print(f"Scanning repository {repo_id} for files...")
-            available_files = list_repo_files(repo_id=repo_id, token=hf_token)
+        # Filter for requested asset files
+        files_found = [f for f in available_files if should_download(total_patterns, f)]
 
-            # Filter for requested asset files
-            files_found = [
-                f for f in available_files if should_download(total_patterns, f)
-            ]
+        # Check each asset type individually to see if files were not found
+        for asset_type in asset_types:
+            if asset_type in ASSET_PATTERNS:
+                asset_patterns = ASSET_PATTERNS[asset_type]
+                matches_found = False
+                for f in available_files:
+                    if should_download(asset_patterns, f):
+                        matches_found = True
+                        break
 
-            # Check each asset type individually to see if files were not found
-            for asset_type in asset_types:
-                if asset_type in ASSET_PATTERNS:
-                    asset_patterns = ASSET_PATTERNS[asset_type]
-                    matches_found = False
-                    for f in available_files:
-                        if should_download(asset_patterns, f):
-                            matches_found = True
-                            break
+                if not matches_found:
+                    print(
+                        f"Warning: No matching files found for asset_type '{asset_type}' in {repo_id}"
+                    )
 
-                    if not matches_found:
-                        print(
-                            f"Warning: No matching files found for asset_type '{asset_type}' in {repo_id}"
-                        )
-
-            if not files_found:
-                print(f"Warning: No matching files found in {repo_id}")
-                print(f"Available files: {available_files[:10]}...")
-                return
-
-        except HfHubHTTPError as e:
-            print(
-                "You need to pass a valid `--hf_token=...` to download private checkpoints."
-            )
-            raise e
+        if not files_found:
+            print(f"Warning: No matching files found in {repo_id}")
+            print(f"Available files: {available_files[:10]}...")
+            return
 
     print(f"Found {len(files_found)} files:")
     for f in files_found:
@@ -190,6 +198,7 @@ def download_hf_assets(
                 hf_hub_download(
                     repo_id=repo_id,
                     filename=filename,
+                    revision=commit,
                     local_dir=model_dir,
                     token=hf_token,
                 )
@@ -227,6 +236,10 @@ if __name__ == "__main__":
         type=str,
         required=True,
         help="Repository ID to download from (e.g., 'meta-llama/Llama-3.1-8B', 'deepseek-ai/DeepSeek-V3')",
+    )
+    parser.add_argument(
+        "--revision",
+        help="Branch, tag, or commit hash to download (default: main)",
     )
     parser.add_argument(
         "--hf_token",
@@ -273,4 +286,5 @@ if __name__ == "__main__":
         args.all,
         args.hf_token,
         args.additional_patterns,
+        revision=args.revision,
     )
