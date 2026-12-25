@@ -32,7 +32,7 @@ if TYPE_CHECKING:
     from spmd_types import SpmdType
     from torch.distributed.fsdp import DataParallelMeshDims
 
-    from torchtitan.components.checkpointer import CheckpointManager
+    from torchtitan.components.checkpointer import BaseCheckpointManager
     from torchtitan.components.loss import Loss
     from torchtitan.components.optim import Optim
     from torchtitan.config import DebugConfig, PrecisionConfig, TrainingConfig
@@ -137,7 +137,7 @@ class StorageShardingConfig(ABC):
         self,
         *,
         loss: Loss.Config,
-        checkpointer: CheckpointManager.Config | None,
+        checkpointer: BaseCheckpointManager.Config | None,
         optim: Optim.Config,
         trainer: type | None,
     ) -> None:
