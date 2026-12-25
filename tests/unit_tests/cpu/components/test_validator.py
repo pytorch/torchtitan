@@ -85,6 +85,7 @@ def _generic_validator(loader):
     )
     validator.loss_fn = lambda predictions, labels: (predictions.sum(), {})
     validator.parallelism = SimpleNamespace()
+    validator._num_microbatches_per_step = 1
     return validator
 
 
@@ -457,7 +458,7 @@ def test_pipeline_validator_does_not_keep_outputs(monkeypatch):
 
     validator = _generic_validator(_ClosableLoader([microbatch(), microbatch()]))
     validator.parallelism_context.pp_enabled = True
-    validator.parallelism = SimpleNamespace(num_pp_microbatches=2)
+    validator._num_microbatches_per_step = 2
     validator.pp_has_first_stage = True
     validator.pp_has_last_stage = True
 
@@ -474,15 +475,19 @@ def test_pipeline_validator_does_not_keep_outputs(monkeypatch):
 
 
 def _validator_from_init(
-    *, steps: int, dp_world_size: int, accelerator_graph_enabled: bool = False
+    *,
+    steps: int,
+    dp_world_size: int,
+    accelerator_graph_enabled: bool = False,
+    num_tokens_per_step: int = -1,
 ) -> Validator:
     return Validator(
-        Validator.Config(steps=steps),
+        Validator.Config(steps=steps, num_tokens_per_step=num_tokens_per_step),
         parallelism=mock.Mock(),
         dp_world_size=dp_world_size,
         dp_rank=0,
         tokenizer=mock.Mock(),
-        parallelism_context=mock.Mock(),
+        parallelism_context=mock.Mock(pp_enabled=False),
         loss_fn=mock.Mock(),
         validation_context=nullcontext,
         metrics_processor=mock.Mock(),
@@ -514,3 +519,56 @@ def test_validator_rejects_steps_neg1_when_dp_gt_1():
 def test_validator_accepts_finite_pass_or_positive_steps():
     _validator_from_init(steps=-1, dp_world_size=1)
     _validator_from_init(steps=10, dp_world_size=8)
+
+
+def test_validation_step_size_sets_non_pipeline_microbatches(monkeypatch):
+    """Tokens per step become microbatches per step, consumed as one group."""
+    validator = _validator_from_init(
+        steps=1, dp_world_size=2, num_tokens_per_step=2 * 2 * 4
+    )
+    assert validator._num_microbatches_per_step == 2
+    with pytest.raises(ValueError, match="must be divisible"):
+        _validator_from_init(steps=1, dp_world_size=2, num_tokens_per_step=12)
+
+    row = TokenizedTrainingMicrobatch(
+        input=torch.ones(1, 1),
+        labels=torch.ones(1, 1, dtype=torch.long),
+        positions=torch.zeros(1, 1, dtype=torch.long),
+        padding_mask=torch.zeros(1, 1, dtype=torch.bool),
+        loss_token_counts=torch.tensor(1),
+        routing_token_counts=torch.tensor([1]),
+    )
+    loader = _ClosableLoader([row, row, row])
+    validator = _generic_validator(loader)
+    validator._num_microbatches_per_step = 2
+    monkeypatch.setattr(validator_module.utils, "device_type", "cpu")
+    validator.validate([_EchoModel()], step=1)
+    # One step of two microbatches; the third row is not read.
+    validator.metrics_processor.log_validation.assert_called_once_with(
+        loss=1.0, step=1, extra_metrics={}
+    )
+    assert validator.metrics_processor.ntokens_since_last_log == 2
+
+
+def test_finite_validation_warns_about_a_short_final_group(monkeypatch, caplog):
+    """steps=-1 scores whole steps; a short final group is reported, and its
+    tokens are not counted as validated."""
+    row = TokenizedTrainingMicrobatch(
+        input=torch.ones(1, 1),
+        labels=torch.ones(1, 1, dtype=torch.long),
+        positions=torch.zeros(1, 1, dtype=torch.long),
+        padding_mask=torch.zeros(1, 1, dtype=torch.bool),
+        loss_token_counts=torch.tensor(1),
+        routing_token_counts=torch.tensor([1]),
+    )
+    validator = _generic_validator(_ClosableLoader([row, row, row]))
+    validator.config.steps = -1
+    validator._num_microbatches_per_step = 2
+    monkeypatch.setattr(validator_module.utils, "device_type", "cpu")
+    with caplog.at_level("WARNING"):
+        validator.validate([_EchoModel()], step=1)
+    assert "skipped the final 1 of 2 microbatches" in caplog.text
+    validator.metrics_processor.log_validation.assert_called_once_with(
+        loss=1.0, step=1, extra_metrics={}
+    )
+    assert validator.metrics_processor.ntokens_since_last_log == 2

@@ -18,6 +18,7 @@ from torch.distributed._mesh_layout import _MeshLayout
 from torch.distributed.device_mesh import DeviceMesh
 from torch.distributed.fsdp import FSDPModule
 from torch.distributed.pipelining import PipelineStage
+from torch.distributed.pipelining._utils import GetMeshCallback
 from torch.distributed.pipelining.schedules import (
     _PipelineSchedule,
     _PipelineScheduleRuntime,
@@ -44,6 +45,7 @@ logger = logging.getLogger(__name__)
 
 __all__ = [
     "build_decoder_stage_io",
+    "build_pipeline_eval_schedule",
     "DecoderStageIO",
     "get_module_fqns_per_model_part",
     "prepare_pipeline_schedule_for_accelerator_graph",
@@ -55,7 +57,7 @@ __all__ = [
 
 def _build_get_mesh_callback(
     parallelism_context: ParallelismContext,
-) -> Callable[[tuple[str, ...], _MeshLayout | None], DeviceMesh | None]:
+) -> GetMeshCallback:
     """Build a callback that resolves a DeviceMesh from dimension names.
 
     Pipeline parallelism requires an SPMD mesh during module split so that
@@ -68,10 +70,14 @@ def _build_get_mesh_callback(
 
     def _get_mesh(
         mesh_dim_names: tuple[str, ...], mesh_layout: _MeshLayout | None
-    ) -> DeviceMesh | None:
+    ) -> DeviceMesh:
         mesh = parallelism_context.get_mesh(list(mesh_dim_names))
+        # PipelineStage rejects a None mesh too; name both layouts instead.
         if mesh_layout is not None and mesh._layout != mesh_layout:
-            return None
+            raise ValueError(
+                f"Pipeline mesh layout mismatch for axes {mesh_dim_names}: "
+                f"requested {mesh_layout}, got {mesh._layout}"
+            )
         return mesh
 
     return _get_mesh
@@ -550,6 +556,116 @@ def _build_pipeline_schedule(
             )
 
     return schedule
+
+
+def build_pipeline_eval_schedule(
+    schedule: _PipelineSchedule,
+    *,
+    num_microbatches: int,
+    parallelism: ParallelismConfig,
+    loss_fn: LossFunction,
+) -> _PipelineSchedule:
+    """Build an eval schedule with its own microbatch count over ``schedule``'s chunks.
+
+    A schedule fixes its microbatch count at construction, and its stages size
+    receive state for that count. A different eval count therefore needs new
+    stage wrappers. They share each stage's module, process group, static
+    metadata, mesh cache, forward context and post-metadata-inference
+    cleanups, but own their receive buffers, so eval never replaces buffers
+    that a captured training graph retains.
+
+    Args:
+        schedule: Training schedule whose stage modules evaluation reuses.
+        num_microbatches: Microbatches per evaluation step on each DP rank.
+        parallelism: Parallelism config used to build ``schedule``.
+        loss_fn: Loss computed on the last stage.
+
+    Returns:
+        A schedule for ``eval()`` calls with ``num_microbatches`` microbatches.
+
+    Raises:
+        ValueError: For CSV schedules, which encode the training microbatch
+            count, or when shared forward contexts would see microbatch
+            indices that ``schedule`` never planned.
+        NotImplementedError: For schedules or stages this helper cannot rebuild.
+    """
+    # TODO: Replace the private stage and schedule reads with a public
+    # PyTorch API for rebuilding a schedule with another microbatch count.
+    if parallelism.pipeline_parallel_schedule_csv:
+        raise ValueError(
+            "A validation microbatch count different from training does not "
+            "support CSV pipeline schedules"
+        )
+    if isinstance(schedule, PipelineScheduleMulti):
+        stages = schedule._stages
+    elif isinstance(schedule, PipelineScheduleSingle):
+        stages = [schedule._stage]
+    else:
+        raise NotImplementedError(
+            f"Cannot rebuild {type(schedule).__qualname__} for evaluation"
+        )
+    eval_stages = []
+    for stage in stages:
+        # Subclasses such as GraphPipelineStage add state a plain wrapper drops.
+        if type(stage) is not PipelineStage:
+            raise NotImplementedError(
+                f"Cannot rebuild {type(stage).__qualname__} for evaluation"
+            )
+        # Forward contexts hold per-(stage, microbatch) state planned for the
+        # training schedule's microbatch count.
+        if stage._forward_contexts and num_microbatches > schedule._n_microbatches:
+            raise ValueError(
+                f"Evaluation uses {num_microbatches} pipeline microbatches, but "
+                f"the forward context registered on stage {stage.stage_index} "
+                f"was planned for {schedule._n_microbatches}"
+            )
+        eval_stage = PipelineStage(
+            stage.submod,
+            stage.stage_index,
+            stage.num_stages,
+            stage.device,
+            group=stage.group,
+        )
+        # Per-microbatch shapes are unchanged, and a fake process group cannot
+        # infer them dynamically.
+        # TODO: Pass the metadata through PipelineStage's public arguments. The
+        # private copy skips the constructor's metadata validation, which the
+        # training stage already ran on the same metadata.
+        eval_stage._user_meta = stage._user_meta
+        # TODO: Share the mesh cache through a public argument. It holds the
+        # meshes PipelineStage resolved from the static DTensor examples (and
+        # the training stage's get_mesh callback), which the rebuilt stage
+        # cannot resolve again for meshes whose inactive axes get_mesh rejects.
+        eval_stage._mesh_cache = stage._mesh_cache
+        for context in stage._forward_contexts.values():
+            eval_stage.register_forward_context(context)
+        eval_stages.append(eval_stage)
+    if (
+        isinstance(schedule, PipelineScheduleSingle)
+        and num_microbatches < eval_stages[0].num_stages
+    ):
+        # 1F1B needs at least one microbatch per stage, a backward-only
+        # constraint. Forward-only, GPipe runs the same microbatch order
+        # without it, but keeps every send buffer until its forward sweep ends,
+        # so it replaces the training schedule only below that minimum.
+        parallelism = dataclasses.replace(
+            parallelism, pipeline_parallel_schedule="GPipe"
+        )
+    # TODO: Multi-stage schedules keep their microbatch-count checks (e.g.
+    # Interleaved1F1B needs a multiple of the rounds) until PyTorch offers an
+    # eval-only schedule constructor.
+    eval_schedule = _build_pipeline_schedule(
+        parallelism=parallelism,
+        num_microbatches=num_microbatches,
+        stages=eval_stages,
+        loss_fn=loss_fn,
+    )
+    registered = eval_schedule._post_metadata_inference_cleanups.values()
+    for cleanup in tuple(schedule._post_metadata_inference_cleanups.values()):
+        # _build_pipeline_schedule already registered the FSDP state resets.
+        if cleanup not in registered:
+            eval_schedule.register_post_metadata_inference_cleanup(cleanup)
+    return eval_schedule
 
 
 def _generate_llm_fqn_per_model_part(
