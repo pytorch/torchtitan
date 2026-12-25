@@ -8,7 +8,7 @@
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Literal
 
 import grain.python as grain
 import torch
@@ -114,3 +114,4 @@ class DatasetIterationPolicy:
     dp_rank: int
     dp_world_size: int
     streaming_shuffle_buffer_size: int
+    map_dataset_dp_sharding: Literal["contiguous", "strided"]
