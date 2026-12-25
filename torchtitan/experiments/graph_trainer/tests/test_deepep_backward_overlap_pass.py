@@ -189,11 +189,25 @@ def test_weight_gradient_moves_after_launch_with_exact_compute(effects):
 
 @pytest.mark.parametrize("barrier", ["mutation", "random", "collective", "opaque"])
 def test_weight_gradient_does_not_cross_barrier(barrier):
-    gm, nodes = _build_backward_graph(barrier=barrier)
-    before = list(gm.graph.nodes)
+    gm, _ = _build_backward_graph(barrier=barrier)
+    before = gm.code
     deepep_backward_overlap_pass(gm)
-    assert list(gm.graph.nodes) == before
-    assert _call_target(nodes["dispatch"]) is torch.ops.deepep.dispatch_bwd.default
+    assert gm.code == before
+    assert gm.meta["deepep_backward_overlap"] == []
+
+
+def test_view_only_suffix_stays_unsplit():
+    gm, nodes = _build_backward_graph(barrier="mutation")
+    with gm.graph.inserting_before(nodes["dispatch"]):
+        unused_view = gm.graph.call_function(
+            torch.ops.aten.t.default, (nodes["wgrad"],)
+        )
+    output = next(n for n in gm.graph.nodes if n.op == "output")
+    output.args = ((*output.args[0], unused_view),)
+    gm.recompile()
+    before = gm.code
+    deepep_backward_overlap_pass(gm)
+    assert gm.code == before
     assert gm.meta["deepep_backward_overlap"] == []
 
 

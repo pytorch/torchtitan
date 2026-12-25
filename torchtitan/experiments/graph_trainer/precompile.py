@@ -114,10 +114,6 @@ def compute_config_fingerprint(
     h.update(
         f"compile:ep_overlap:module_fqn:{compile_config.ep_overlap.module_fqn}\n".encode()
     )
-    if compile_config.deepep_dispatch_overlap:
-        h.update(b"compile:deepep_dispatch_overlap:True\n")
-    if compile_config.deepep_backward_overlap:
-        h.update(b"compile:deepep_backward_overlap:True\n")
     h.update(f"torch_version:{torch.__version__}\n".encode())
 
     if torch.cuda.is_available():

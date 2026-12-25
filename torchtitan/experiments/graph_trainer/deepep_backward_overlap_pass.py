@@ -76,6 +76,16 @@ def _set_new_metadata(node: fx.Node, source: fx.Node, value) -> None:
         node.meta["val"] = value
 
 
+def _has_compute(nodes: list[fx.Node]) -> bool:
+    """Return True if any movable node allocates or computes rather than only aliasing."""
+    return any(
+        isinstance(node.target, torch._ops.OpOverload)
+        and bool(node.target._schema.returns)
+        and not node.target._schema.returns[0].alias_info
+        for node in nodes
+    )
+
+
 def _split_dispatch_backward(gm: fx.GraphModule, wait: fx.Node) -> fx.Node:
     """Keep the original node's output convention while inserting a launch."""
     grad_recv_x, grad_recv_scores, handle_id, num_tokens, num_topk, dtype = _op_args(
@@ -84,32 +94,14 @@ def _split_dispatch_backward(gm: fx.GraphModule, wait: fx.Node) -> fx.Node:
     launch_op = _deepep_op("launch_dispatch_bwd")
     wait_op = _deepep_op("wait_dispatch_bwd")
     assert launch_op is not None and wait_op is not None
-    return _split_backward(
-        gm,
-        wait,
-        launch_op,
-        wait_op,
-        (grad_recv_x, grad_recv_scores, handle_id),
-        (num_tokens, num_topk, dtype),
-    )
-
-
-def _split_backward(
-    gm: fx.GraphModule,
-    wait: fx.Node,
-    launch_op: torch._ops.OpOverload,
-    wait_op: torch._ops.OpOverload,
-    launch_args: tuple,
-    sizes: tuple,
-) -> fx.Node:
-    """Keep the effect token chain and original wait output metadata intact."""
-    grad, handle_id = launch_args[0], launch_args[-1]
     handle_value = handle_id.meta.get("val")
     pending_value = (
         handle_value.new_empty((1,), dtype=torch.int64, device="cpu")
         if isinstance(handle_value, torch.Tensor)
         else None
     )
+    launch_args = (grad_recv_x, grad_recv_scores, handle_id)
+    sizes = (num_tokens, num_topk, dtype)
     with gm.graph.inserting_before(wait):
         if wait.target is torch.ops.higher_order.with_effects:
             token = wait.args[0]
@@ -122,12 +114,12 @@ def _split_backward(
             _set_new_metadata(next_token, wait, token.meta.get("val"))
             pending = gm.graph.call_function(operator.getitem, (launch, 1))
             _set_new_metadata(pending, wait, pending_value)
-            wait.args = (next_token, wait_op, grad, pending, *sizes)
+            wait.args = (next_token, wait_op, grad_recv_x, pending, *sizes)
         else:
             launch = gm.graph.call_function(launch_op, launch_args)
             _set_new_metadata(launch, wait, pending_value)
             wait.target = wait_op
-            wait.args = (grad, launch, *sizes)
+            wait.args = (grad_recv_x, launch, *sizes)
     return launch
 
 
@@ -167,7 +159,7 @@ def deepep_backward_overlap_pass(
             )
             continue
         filler = _independent_suffix_nodes(combine, wait) if schedule_compute else []
-        if schedule_compute and not filler:
+        if schedule_compute and not _has_compute(filler):
             continue
         launch = _split_dispatch_backward(gm, wait)
         # The dependency chain already precedes launch. Only move the filler.
@@ -182,8 +174,9 @@ def deepep_backward_overlap_pass(
                 filler_targets=tuple(sorted({str(node.target) for node in filler})),
             )
         )
-    gm.graph.lint()
-    gm.recompile()
+    if records:
+        gm.graph.lint()
+        gm.recompile()
     gm.meta["deepep_backward_overlap"] = records
     logger.info(
         "deepep_backward_overlap: split %d combine(s), moved %d compute node(s)",

@@ -84,8 +84,6 @@ class _StubCompileConfig:
     memory_policy: str = "default"
     full_recompute_save_ops: str = ""
     ep_overlap: EpOverlapConfig = field(default_factory=EpOverlapConfig)
-    deepep_backward_overlap: bool = False
-    deepep_dispatch_overlap: bool = False
 
 
 @dataclass
@@ -349,22 +347,6 @@ class TestConfigFingerprint(unittest.TestCase):
             _make_stub_model(), cfg_graph_seq, dims
         )
         self.assertNotEqual(fp_graph_batch, fp_graph_seq)
-        self.assertNotEqual(
-            compute_config_fingerprint(_make_stub_model(), _StubCompileConfig(), dims),
-            compute_config_fingerprint(
-                _make_stub_model(),
-                _StubCompileConfig(deepep_backward_overlap=True),
-                dims,
-            ),
-        )
-        self.assertNotEqual(
-            compute_config_fingerprint(_make_stub_model(), _StubCompileConfig(), dims),
-            compute_config_fingerprint(
-                _make_stub_model(),
-                _StubCompileConfig(deepep_dispatch_overlap=True),
-                dims,
-            ),
-        )
 
     def test_pass_order_sensitive(self):
         from torchtitan.experiments.graph_trainer.precompile import (

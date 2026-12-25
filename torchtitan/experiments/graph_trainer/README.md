@@ -213,8 +213,8 @@ Current limitations:
 
 With the DeepEP token dispatcher, the compact training dispatch waits on the
 host for the receive counts before the received tokens exist, and eager code
-queues nothing in between. With DeepEP v2.5 or newer and regional
-Inductor compilation, enable overlap with:
+queues nothing in between. With DeepEP v2.5 or newer and regional Inductor
+compilation, enable forward overlap with:
 
 ```python
 config.compile.deepep_dispatch_overlap = True
@@ -225,7 +225,7 @@ GraphTrainer automatically splits dispatch into `deepep.launch_dispatch` and
 (the shared experts in the common MoE layout) between the two nodes so it runs
 while dispatch is in flight. The feature defaults to off.
 `graph_trainer_deepseek_v3_debugmodel_deepep` in the test recipes shows the setup.
-For online compilation, compare the following configurations with the same model and inputs.
+For tuning, compare the following configurations with the same model and inputs:
 
 | Configuration | Dispatch | Shared-expert scheduling |
 | --- | --- | --- |
@@ -241,29 +241,24 @@ exchange that `ep_overlap` chunking needs is not available.
 
 ### DeepEP Backward Overlap
 
-To overlap the backward communication with independent work, enable
-
 ```python
 config.compile.deepep_backward_overlap = True
 ```
 
-The pass splits a traced `deepep.dispatch_bwd` into an asynchronous combine launch and
-a deferred epilogue wait when independent work is available.
-Within the matching backward interval, the pass queues
-the activation and routing-score gradient dependencies first, launches the
-combine, then runs independent compute such as expert weight gradients before
-waiting. Mutation, random operations, collectives, and opaque calls are scheduling
-barriers. The ordered effect chain prevents another exchange from reusing the
-single DeepEP buffer before the wait.
+splits each traced `deepep.dispatch_bwd` that has independent backward compute
+into an asynchronous combine launch and a deferred epilogue wait. Within the
+matching backward interval, the pass queues the activation and routing-score
+gradient dependencies first, launches the combine, then runs independent compute
+such as expert weight gradients before waiting. Mutation, random operations,
+collectives, and opaque calls are scheduling barriers; windows with no
+independent compute remain unsplit. The ordered effect chain prevents another
+exchange from reusing the single DeepEP buffer before the wait.
 
 This experimental option requires DeepEP v2.5 or newer and regional Inductor
-compilation. Full compilation may reorder the overlap window. Both overlap
-options default to off. When both are enabled, GraphTrainer schedules forward
-dispatch first and backward communication second. Validate exact
-loss/gradient equivalence and profile communication overlap on the target
-configuration before measuring speedup. For an API-only diagnostic, call
-`deepep_backward_overlap_pass(..., schedule_compute=False)` to split launch/wait
-without moving compute.
+compilation; full compilation may reorder the overlap window. It is disabled by
+default and can be enabled independently of forward dispatch overlap. For an
+API-only diagnostic, call `deepep_backward_overlap_pass(..., schedule_compute=False)`
+to split launch/wait without moving compute.
 
 ### Experimental AutoParallel Sharding
 
