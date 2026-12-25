@@ -195,6 +195,8 @@ def validate_comm_overlap_config(config: CommOverlapConfig) -> None:
         raise ValueError(f"Unknown compile.comm_overlap.strategy: {config.strategy!r}")
     if config.max_scan_nodes < 1:
         raise ValueError("compile.comm_overlap.max_scan_nodes must be positive")
+    if config.parallel_ffn and config.max_ffn_streams < 2:
+        raise ValueError("compile.comm_overlap.max_ffn_streams must be at least 2")
     unknown = set(config.ops) - _COLLECTIVES.keys() - {"deepep_combine_bwd"}
     if unknown:
         raise ValueError(f"Unknown compile.comm_overlap.ops: {sorted(unknown)}")
@@ -296,5 +298,5 @@ def comm_overlap_pass(
                 schedule_parallel_ffn,
             )
 
-            schedule_parallel_ffn(gm, config.max_scan_nodes)
+            schedule_parallel_ffn(gm, config.max_scan_nodes, config.max_ffn_streams)
     return gm

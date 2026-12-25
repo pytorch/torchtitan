@@ -202,11 +202,18 @@ Unrecognized calls, mutations, random operations and other collectives
 bound the search. A graph without matching windows is unchanged.
 
 Set `config.compile.comm_overlap.parallel_ffn = True` with the pass enabled
-to also schedule two independent GELU feed-forward branches on CUDA streams.
-This option defaults to off. In a pure region of at most `max_scan_nodes`
-operations, each branch must include a GELU or its backward and at least two
-matrix multiplications. Both branches must use the same device. The side stream
-waits for the caller before the fork and rejoins it before any result is used.
+to schedule independent feed-forward branches on CUDA streams. This option
+defaults to off. Within a pure region of at most `max_scan_nodes` operations,
+the pass looks for disconnected components with at least two matrix
+multiplications and a GELU, SiLU or corresponding backward op. All components
+must use the same device. Connected operations stay together.
+
+The pass uses one stream per eligible component up to `max_ffn_streams`
+(default 4, including the caller). Three independent branches can use three
+streams. Five branches with a limit of three share three streams in round-robin
+order. A single component stays unchanged even if it processes multiple
+modalities. All side streams rejoin the caller before any result is used.
+
 This option requires regional compilation of an unpartitioned joint graph
 without precompiled artifacts. Benchmark representative shapes before enabling
 it, since the branches can compete for GPU resources.

@@ -136,7 +136,13 @@ def test_target_filter_and_search_limit():
 
 
 @pytest.mark.parametrize(
-    "option", [{"strategy": "bad"}, {"max_scan_nodes": 0}, {"ops": ["unknown"]}]
+    "option",
+    [
+        {"strategy": "bad"},
+        {"max_scan_nodes": 0},
+        {"ops": ["unknown"]},
+        {"parallel_ffn": True, "max_ffn_streams": 1},
+    ],
 )
 def test_invalid_config(option):
     with pytest.raises(ValueError, match="comm_overlap"):

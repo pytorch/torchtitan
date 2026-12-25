@@ -5,7 +5,7 @@
 # LICENSE file in the root directory of this source tree.
 
 
-"""Run two independent feed-forward branches on the caller and a CUDA side stream."""
+"""Schedule independent feed-forward branches on a bounded number of CUDA streams."""
 
 import operator
 
@@ -15,7 +15,13 @@ from torch import fx, nn
 # Closed list of pointwise, linear, normalization and view operations. Never
 # partition through communication, device copies, random ops or opaque calls.
 _ATEN = torch.ops.aten
-_LEGAL = {
+_ACTIVATIONS = {
+    _ATEN.gelu.default,
+    _ATEN.gelu_backward.default,
+    _ATEN.silu.default,
+    _ATEN.silu_backward.default,
+}
+_LEGAL = _ACTIVATIONS | {
     _ATEN.add.Tensor,
     _ATEN.add.Scalar,
     _ATEN.mul.Tensor,
@@ -32,8 +38,6 @@ _LEGAL = {
     _ATEN.native_layer_norm_backward.default,
     _ATEN.mm.default,
     _ATEN.addmm.default,
-    _ATEN.gelu.default,
-    _ATEN.gelu_backward.default,
 }
 
 
@@ -69,64 +73,67 @@ def _branches(nodes: list[fx.Node]) -> list[list[fx.Node]]:
             component.add(node)
             work.extend(node.all_input_nodes)
             work.extend(node.users)
-        if (
-            not any(
-                n.target in (_ATEN.gelu.default, _ATEN.gelu_backward.default)
-                for n in component
-            )
-            or sum(
-                n.target in (_ATEN.mm.default, _ATEN.addmm.default) for n in component
-            )
-            < 2
-        ):
+        gemms = sum(
+            n.target in (_ATEN.mm.default, _ATEN.addmm.default) for n in component
+        )
+        if gemms < 2 or not any(n.target in _ACTIVATIONS for n in component):
             # E.g. a weight gradient can use the same upstream gradient
             # without reading either branch. Leave it on the caller stream.
             continue
-        if len(branches) == 2:
-            return []
         branches.append([n for n in nodes if n in component])
-    return branches if len(branches) == 2 else []
+    return branches if len(branches) >= 2 else []
 
 
 class _ParallelFFN(nn.Module):
     """One call keeps both the fork and join live under dead code elimination."""
 
-    def __init__(self, left: fx.GraphModule, right: fx.GraphModule):
+    def __init__(self, groups: list[fx.GraphModule]):
         super().__init__()
-        self.left = left
-        self.right = right
-        self.side: torch.cuda.Stream | None = None
+        self.groups = nn.ModuleList(groups)
+        self.side_streams: tuple[torch.cuda.Stream, ...] = ()
 
-    def forward(self, a, b):
-        device = a[0].device
+    def _serial(self, args):
+        return tuple(
+            output
+            for group, inputs in zip(self.groups, args, strict=True)
+            for output in group(*inputs)
+        )
+
+    def forward(self, *args):
+        device = args[0][0].device
         if (
             device.type != "cuda"
             or torch.is_grad_enabled()
-            or any(t.device != device for t in (*a, *b))
-            or (self.side is not None and self.side.device != device)
+            or any(t.device != device for inputs in args for t in inputs)
+            or any(stream.device != device for stream in self.side_streams)
         ):
-            return self.left(*a) + self.right(*b)
+            return self._serial(args)
         with torch.cuda.device(device):
             main = torch.cuda.current_stream()
-            if self.side is None:
-                # GraphTrainer warms up before capture. Never allocate a new
-                # stream inside a capture without that warmup.
+            if not self.side_streams:
+                # Allocate on warmup only. Capture without a warmup stays serial.
                 if torch.cuda.is_current_stream_capturing():
-                    return self.left(*a) + self.right(*b)
-                self.side = torch.cuda.Stream(device=device)
-            side = self.side
-            side.wait_stream(main)
+                    return self._serial(args)
+                self.side_streams = tuple(
+                    torch.cuda.Stream(device=device)
+                    for _ in range(len(self.groups) - 1)
+                )
+            outputs = []
+            for stream in self.side_streams:
+                stream.wait_stream(main)
             try:
-                with torch.cuda.stream(side):
-                    left = self.left(*a)
-                right = self.right(*b)
+                for i, stream in enumerate(self.side_streams):
+                    with torch.cuda.stream(stream):
+                        outputs.extend(self.groups[i](*args[i]))
+                main_outputs = self.groups[-1](*args[-1])
             finally:
-                # The arguments stay alive until all side reads are ordered
-                # before the next allocation on the caller stream.
-                main.wait_stream(side)
-            for tensor in left:
+                # Keep inputs alive until all side reads are ordered before
+                # their storage can be reused on the caller stream.
+                for stream in self.side_streams:
+                    main.wait_stream(stream)
+            for tensor in outputs:
                 tensor.record_stream(main)
-            return left + right
+            return (*outputs, *main_outputs)
 
 
 def _extract(nodes: list[fx.Node]):
@@ -147,20 +154,33 @@ def _extract(nodes: list[fx.Node]):
     return fx.GraphModule({}, graph), tuple(inputs), outputs
 
 
-def _replace(gm: fx.GraphModule, nodes: list[fx.Node]) -> bool:
+def _replace(gm: fx.GraphModule, nodes: list[fx.Node], max_streams: int) -> bool:
     branches = _branches(nodes)
     if not branches:
         return False
-    selected = set(branches[0]) | set(branches[1])
-    nodes = [node for node in nodes if node in selected]
-    (left, a, x), (right, b, y) = map(_extract, branches)
-    if not a or not b or not x or not y:
-        return False
+    # Assign whole connected components to streams. Any overflow runs
+    # serially on its assigned stream, preserving all dependencies.
+    groups: list[list[fx.Node]] = [[] for _ in range(min(max_streams, len(branches)))]
+    for i, branch in enumerate(branches):
+        groups[i % len(groups)].extend(branch)
+    selected = {n for group in groups for n in group}
+    nodes = [n for n in nodes if n in selected]
+    modules = []
+    inputs = []
+    outputs = []
+    for group in groups:
+        module, args, results = _extract(group)
+        if not args or not results:
+            return False
+        modules.append(module)
+        inputs.append(args)
+        outputs.extend(results)
+    boundary = [node for args in inputs for node in args] + outputs
     values = [
         getattr(gm, n.target, None)
         if n.op == "get_attr" and isinstance(n.target, str)
         else n.meta.get("val")
-        for n in (*a, *b, *x, *y)
+        for n in boundary
     ]
     if any(not isinstance(t, torch.Tensor) for t in values):
         return False
@@ -171,12 +191,12 @@ def _replace(gm: fx.GraphModule, nodes: list[fx.Node]) -> bool:
     name = f"_parallel_ffn_{nodes[0].name}"
     if hasattr(gm, name):
         return False
-    gm.add_module(name, _ParallelFFN(left, right))
+    gm.add_module(name, _ParallelFFN(modules))
     with graph.inserting_before(nodes[-1]):
-        pair = graph.call_module(name, (a, b))
-        pair.meta["val"] = tuple(n.meta["val"] for n in x + y)
-        for i, old in enumerate(x + y):
-            result = graph.call_function(operator.getitem, (pair, i))
+        call = graph.call_module(name, tuple(inputs))
+        call.meta["val"] = tuple(n.meta["val"] for n in outputs)
+        for i, old in enumerate(outputs):
+            result = graph.call_function(operator.getitem, (call, i))
             result.meta = old.meta.copy()
             old.replace_all_uses_with(result)
     for node in reversed(nodes):
@@ -184,7 +204,9 @@ def _replace(gm: fx.GraphModule, nodes: list[fx.Node]) -> bool:
     return True
 
 
-def schedule_parallel_ffn(gm: fx.GraphModule, max_scan_nodes: int) -> None:
+def schedule_parallel_ffn(
+    gm: fx.GraphModule, max_scan_nodes: int, max_streams: int
+) -> None:
     """Replace only complete, bounded regions. All other FX order is kept."""
     region = []
     count = 0
@@ -194,7 +216,7 @@ def schedule_parallel_ffn(gm: fx.GraphModule, max_scan_nodes: int) -> None:
         if _eligible(node):
             region.append(node)
             continue
-        if 6 <= len(region) <= max_scan_nodes and _replace(gm, region):
+        if 6 <= len(region) <= max_scan_nodes and _replace(gm, region, max_streams):
             count += 1
         region = []
     gm.meta["parallel_ffn"] = count
