@@ -162,7 +162,7 @@ fi
 if [[ "$install_sglang" == "1" ]]; then
   # The SGLang engine uses private SGLang APIs and is verified only at this
   # commit, which no SGLang release contains yet.
-  sglang_commit="b19467543e8de63bb64c298847757c965e0a8231"
+  sglang_commit="de1b14f361557916285f0a147c5b05032f0b6b0a"
   overrides="$(mktemp)"
   # Keep this environment's PyTorch, Monarch and openai (vLLM needs a newer one
   # than SGLang pins).
