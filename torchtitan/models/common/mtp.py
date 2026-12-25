@@ -120,6 +120,12 @@ class MTPDecoder(Decoder):
     returns the ``Decoder`` implementation, so the rest of each method only
     handles the MTP case. Subclasses own the MTP blocks and the MTP forward.
 
+    With MTP layers, forward returns the logits of the main prediction and of
+    every MTP depth from one lm_head call, stacked along rows as
+    ``[(1 + num_mtp_layers) * T, V]`` for ``MTPLossWrapper``; with
+    ``_skip_lm_head`` it returns the tuple of hidden states instead, which
+    ``ChunkedLossWrapper`` projects chunk by chunk into the same stacked layout.
+
     Under pipeline parallelism, ``pipeline`` places every MTP layer and a
     replica of ``tok_embeddings`` on the final stage::
 
@@ -540,8 +546,16 @@ class MTPDecoder(Decoder):
         return main_tokens, loss_labels, input_dict, loss_kwargs
 
 
-class MTPLossWrapper(Loss[tuple[torch.Tensor, ...]]):
+class MTPLossWrapper(Loss[torch.Tensor | tuple[torch.Tensor, ...]]):
     """Weighted ``loss_fn`` over the main prediction and each MTP depth.
+
+    ``pred[N * T, V]`` stacks the ``N = 1 + num_mtp_layers`` predictions along
+    rows (block 0 is the main prediction, block ``k`` MTP depth ``k``), as
+    ``MTPDecoder`` returns them; ``labels`` holds one ``[T]`` tensor per block.
+    ``loss_fn`` scores all blocks in one call and returns one loss per block
+    (see ``CrossEntropyLoss``), so one cross-entropy backward writes the
+    gradient of every prediction. Each block is normalized by its own entry of
+    ``global_loss_token_counts[N]``.
 
     The main term has weight 1; the MTP terms share ``mtp_scale`` equally.
     Each prediction's unweighted loss and its ``loss_fn`` metrics are returned
@@ -552,7 +566,8 @@ class MTPLossWrapper(Loss[tuple[torch.Tensor, ...]]):
     class Config(Loss.Config):
         mtp_scale: float = 0.3
         loss_fn: Loss.Config = field(default_factory=CrossEntropyLoss.Config)
-        """Loss applied to the main prediction and every MTP depth."""
+        """Loss applied to the stacked main and MTP predictions; it must accept
+        a labels tuple and return one value per prediction block."""
 
     def __init__(self, config: Config):
         self.loss_fn: LossFunction = config.loss_fn.build()
@@ -560,21 +575,18 @@ class MTPLossWrapper(Loss[tuple[torch.Tensor, ...]]):
 
     def __call__(
         self,
-        pred: tuple[torch.Tensor, ...],
-        labels: tuple[torch.Tensor, ...],
+        pred: torch.Tensor | tuple[torch.Tensor, ...],
+        labels: torch.Tensor | tuple[torch.Tensor, ...],
         global_loss_token_counts: torch.Tensor | None = None,
         **loss_inputs: Any,
     ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
-        """Compute the weighted objective from aligned prediction/label pairs."""
+        """Compute the weighted objective from stacked predictions and labels."""
         del loss_inputs
-        if not isinstance(pred, tuple) or not isinstance(labels, tuple):
-            raise ValueError("MTPLossWrapper expects prediction and labels tuples.")
-        if len(pred) != len(labels):
+        if not isinstance(pred, torch.Tensor) or not isinstance(labels, tuple):
             raise ValueError(
-                "MTPLossWrapper requires one labels tensor per prediction, "
-                f"got {len(pred)} predictions and {len(labels)} labels."
+                "MTPLossWrapper expects stacked predictions and a labels tuple."
             )
-        num_mtp_layers = len(pred) - 1
+        num_mtp_layers = len(labels) - 1
         if num_mtp_layers <= 0:
             raise ValueError(
                 "MTPLossWrapper expects a main prediction and at least one auxiliary "
@@ -588,48 +600,31 @@ class MTPLossWrapper(Loss[tuple[torch.Tensor, ...]]):
             )
         if (
             global_loss_token_counts is not None
-            and global_loss_token_counts.numel() != len(pred)
+            and global_loss_token_counts.numel() != len(labels)
         ):
             raise ValueError(
                 "MTPLossWrapper requires one denominator per prediction, "
-                f"got {global_loss_token_counts.numel()} for {len(pred)} predictions."
+                f"got {global_loss_token_counts.numel()} for {len(labels)} predictions."
             )
-        if global_loss_token_counts is None:
-            loss_token_counts: tuple[torch.Tensor | None, ...] = (None,) * len(pred)
-        else:
+        if global_loss_token_counts is not None:
             with spmd.no_typecheck():
-                loss_token_counts = tuple(
-                    count.clamp_min(1) for count in global_loss_token_counts.unbind()
-                )
-        main_loss, main_metrics = self.loss_fn(pred[0], labels[0], loss_token_counts[0])
-        metrics = {"mtp/main/loss/mean": main_loss.detach()}
-        metrics.update(
-            {f"mtp/main/{key}": value for key, value in main_metrics.items()}
-        )
-        mtp_loss = pred[0].new_zeros((), dtype=torch.float32)
-        if spmd.is_type_checking():
-            mtp_loss = spmd.mutate_type(
-                mtp_loss,
-                src=spmd.R,
-                dst={"dp": spmd.P, "cp": spmd.P, "tp": spmd.I},
-            )
-        for depth, (mtp_pred, mtp_labels) in enumerate(
-            zip(pred[1:], labels[1:], strict=True), 1
+                global_loss_token_counts = global_loss_token_counts.clamp_min(1)
+        losses, block_metrics = self.loss_fn(pred, labels, global_loss_token_counts)
+        # select/narrow, not indexing: block losses may be partial sums (e.g.
+        # over CP), and SPMD typing propagates Partial only through linear ops.
+        mtp_loss = losses.narrow(0, 1, num_mtp_layers).sum()
+        loss = losses.select(0, 0) + mtp_loss * mtp_weight
+        metrics: dict[str, torch.Tensor] = {}
+        for block, name in enumerate(
+            ["main", *(f"depth-{depth}" for depth in range(1, num_mtp_layers + 1))]
         ):
-            depth_loss, depth_metrics = self.loss_fn(
-                mtp_pred,
-                mtp_labels,
-                loss_token_counts[depth],
-            )
-            mtp_loss = mtp_loss + depth_loss * mtp_weight
-            metrics[f"mtp/depth-{depth}/loss/mean"] = depth_loss.detach()
+            metrics[f"mtp/{name}/loss/mean"] = losses.select(0, block).detach()
             metrics.update(
                 {
-                    f"mtp/depth-{depth}/{key}": value
-                    for key, value in depth_metrics.items()
+                    f"mtp/{name}/{key}": value.select(0, block)
+                    for key, value in block_metrics.items()
                 }
             )
-        loss = main_loss + mtp_loss
         return loss, metrics
 
 

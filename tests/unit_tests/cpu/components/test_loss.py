@@ -309,12 +309,15 @@ class TestLoss(unittest.TestCase):
         pred = torch.zeros(1, 4, 16)
         labels = torch.zeros(1, 4, dtype=torch.long)
 
-        with self.assertRaisesRegex(ValueError, "expects prediction and labels tuples"):
+        with self.assertRaisesRegex(
+            ValueError, "expects stacked predictions and a labels tuple"
+        ):
             loss_fn(pred, labels)
 
     def test_mtp_loss_wrapper_uses_each_depth_target_count(self):
         loss_fn = MTPLossWrapper.Config(mtp_scale=0.3).build()
-        logits = tuple(torch.zeros(4, 4, requires_grad=True) for _ in range(3))
+        # Main, depth-1 and depth-2 predictions stacked along rows.
+        logits = torch.zeros(12, 4, requires_grad=True)
         labels = (
             torch.zeros(4, dtype=torch.long),
             torch.tensor([0, 0, 0, IGNORE_INDEX]),
@@ -332,16 +335,21 @@ class TestLoss(unittest.TestCase):
         for value in metrics.values():
             torch.testing.assert_close(value, torch.log(torch.tensor(4.0)))
         loss.backward()
-        torch.testing.assert_close(logits[0].grad[0, 0], torch.tensor(-0.75 / 4))
-        torch.testing.assert_close(logits[1].grad[0, 0], torch.tensor(-0.15 * 0.75 / 3))
-        torch.testing.assert_close(logits[2].grad[0, 0], torch.tensor(-0.15 * 0.75 / 2))
+        torch.testing.assert_close(logits.grad[0, 0], torch.tensor(-0.75 / 4))
+        torch.testing.assert_close(logits.grad[4, 0], torch.tensor(-0.15 * 0.75 / 3))
+        torch.testing.assert_close(logits.grad[8, 0], torch.tensor(-0.15 * 0.75 / 2))
+        torch.testing.assert_close(logits.grad[11], torch.zeros(4))
+
+        # Unequal blocks with the same total rows would misassign rows.
+        with self.assertRaisesRegex(RuntimeError, "stack expects each tensor"):
+            loss_fn(logits, (labels[0], labels[1][:2], labels[2][:2], labels[0][:4]))
 
     def test_mtp_loss_wrapper_z_loss_metrics(self):
         loss_fn = MTPLossWrapper.Config(
             mtp_scale=0.3,
             loss_fn=CrossEntropyLoss.Config(z_loss_weight=0.1),
         ).build()
-        logits = tuple(torch.zeros(4, 4) for _ in range(2))
+        logits = torch.zeros(8, 4)
         labels = (
             torch.zeros(4, dtype=torch.long),
             torch.tensor([0, 0, 0, IGNORE_INDEX]),
@@ -359,7 +367,7 @@ class TestLoss(unittest.TestCase):
 
     def test_mtp_loss_wrapper_without_counts_returns_unnormalized_sum(self):
         loss_fn = MTPLossWrapper.Config(mtp_scale=0.3).build()
-        logits = tuple(torch.zeros(4, 4) for _ in range(2))
+        logits = torch.zeros(8, 4)
         labels = tuple(torch.zeros(4, dtype=torch.long) for _ in range(2))
 
         loss, _ = loss_fn(logits, labels)
@@ -683,6 +691,26 @@ class TestLossParallelCrossEntropy(DTensorTestBase):
                         local_grad_dtensor.full_tensor(),
                         logits_dtensor.grad.full_tensor(),
                     )
+
+    @with_comms
+    def test_mtp_loss_wrapper_keeps_partial_block_losses_typed(self):
+        """Block losses that are partial sums, as over CP, combine and report
+        per block under strict SPMD typechecking."""
+        mesh = init_device_mesh(self.device_type, (4,), mesh_dim_names=("cp",))
+        cp_group = mesh.get_group("cp")
+        loss_fn = MTPLossWrapper.Config(mtp_scale=0.3).build()
+        losses = torch.tensor([1.0, 2.0, 3.0], device=self.device_type)
+        spmd.assert_type(losses, {cp_group: spmd.P})
+        labels = tuple(torch.zeros(1, dtype=torch.long) for _ in range(3))
+        with (
+            patch.object(loss_fn, "loss_fn", return_value=(losses, {})),
+            set_current_spmd_mesh(mesh),
+            typecheck(strict_mode="strict"),
+        ):
+            loss, metrics = loss_fn(torch.zeros(3, 4), labels)
+        torch.testing.assert_close(loss, torch.tensor(1.0 + 0.15 * 5.0))
+        self.assertIs(spmd.get_axis_local_type(loss, cp_group), spmd.P)
+        self.assertEqual(metrics["mtp/depth-2/loss/mean"].item(), 3.0)
 
     @with_comms
     def test_cross_entropy_and_logsumexp_parity(self):
@@ -1405,11 +1433,12 @@ class _WeightedTwoOutputLoss(Loss[tuple[torch.Tensor, ...]]):
         **loss_inputs,
     ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
         del loss_inputs
-        if not isinstance(pred, tuple) or not isinstance(labels, tuple):
-            raise ValueError("Expected prediction and labels tuples.")
+        if not isinstance(pred, torch.Tensor) or not isinstance(labels, tuple):
+            raise ValueError("Expected stacked predictions and a labels tuple.")
+        main_pred, auxiliary_pred = pred.split(labels[0].shape[0])
         loss = self._loss_fn(
-            pred[0], labels[0]
-        ) + self.auxiliary_weight * self._loss_fn(pred[1], labels[1])
+            main_pred, labels[0]
+        ) + self.auxiliary_weight * self._loss_fn(auxiliary_pred, labels[1])
         if global_loss_token_counts is not None:
             loss = loss / global_loss_token_counts
         return loss, {}
@@ -1731,8 +1760,8 @@ class TestChunkedLossWrapper(unittest.TestCase):
             mtp_input_valid_masks=(valid_mask,),
             mtp_input_tokens=(mtp_tokens,),
         )
-        self.assertEqual(full_outputs[0].shape, (4, 16))
-        self.assertEqual(full_outputs[1].shape, (4, 16))
+        # Main and MTP logits stacked along rows.
+        self.assertEqual(full_outputs.shape, (8, 16))
 
     def test_chunked_mtp_matches_full_objective(self):
         torch.manual_seed(42)
@@ -1782,7 +1811,7 @@ class TestChunkedLossWrapper(unittest.TestCase):
         )
 
         reference_value, _ = full_loss(
-            tuple(model_ref.output(value) for value in reference_hidden),
+            model_ref.output(torch.cat(reference_hidden)),
             loss_labels,
             global_loss_token_counts,
         )
@@ -1863,6 +1892,24 @@ class TestChunkedLossWrapper(unittest.TestCase):
             rtol=1e-5,
             msg="Chunked and standard lm_head gradients should match",
         )
+
+    def test_chunked_mtp_rejects_predictions_misaligned_with_labels(self):
+        """Matching totals must not hide a prediction whose rows differ from its
+        labels: concatenation would score main rows as the auxiliary objective."""
+        model, _ = self._make_model_and_loss(dim=5, vocab_size=17, num_chunks=2)
+        chunked_loss = ChunkedLossWrapper(
+            ChunkedLossWrapper.Config(
+                num_chunks=2,
+                loss_fn=MTPLossWrapper.Config(
+                    loss_fn=CrossEntropyLoss.Config(global_vocab_size=17)
+                ),
+            )
+        )
+        chunked_loss.lm_head = model.output
+        pred = (torch.randn(6, 5), torch.randn(2, 5))
+        labels = (torch.zeros(4, dtype=torch.long), torch.zeros(4, dtype=torch.long))
+        with self.assertRaisesRegex(RuntimeError, "one row per label"):
+            chunked_loss(pred, labels)
 
     def test_different_chunk_counts(self):
         """Loss should be the same regardless of num_chunks."""
@@ -2076,6 +2123,80 @@ class TestChunkedLossWrapperSPMD(DTensorTestBase):
         h_grad_spmd = h_spmd.grad.clone()
         dist.all_reduce(h_grad_spmd, group=tp_group)
         torch.testing.assert_close(h_grad_spmd, h_grad_ref)
+
+    @with_comms
+    def test_spmd_stacked_mtp_matches_eager_and_types(self):
+        """Stacked MTP logits through loss-parallel CE, with and without chunking.
+
+        Main and depth-1 hidden states go through a TP-vocab-sharded lm_head as
+        one stacked call. Strict typechecking must accept the per-block CE, and
+        the loss and hidden-state gradients must match per-objective full-vocab
+        references with independent token denominators and the MTP weight.
+        """
+        torch.manual_seed(0)
+        T, D, V, mtp_scale = 16, 32, 64, 0.1
+        mesh = init_device_mesh(
+            self.device_type, (1, 1, 2), mesh_dim_names=("dp", "cp", "tp")
+        )
+        tp_group = mesh.get_group("tp")
+        _, _, tp_rank = mesh.get_coordinate()
+        hidden = torch.randn(2, T, D, device=self.device_type)
+        labels = tuple(
+            torch.randint(0, V, (T,), device=self.device_type) for _ in range(2)
+        )
+        labels[1][-3:] = IGNORE_INDEX
+        counts = torch.stack([(depth != IGNORE_INDEX).sum() for depth in labels])
+
+        lm_head_ref = nn.Linear(D, V, bias=False).to(self.device_type)
+        lm_head_spmd = self._make_vocab_parallel_lm_head(D, V, tp_group).to(
+            self.device_type
+        )
+        vocab_start = tp_rank * lm_head_spmd.weight.shape[0]
+        lm_head_spmd.weight.data.copy_(
+            lm_head_ref.weight.data[vocab_start : vocab_start + V // 2]
+        )
+        h_ref = tuple(item.clone().requires_grad_(True) for item in hidden)
+        loss_ref = (
+            cross_entropy_loss(lm_head_ref(h_ref[0]), labels[0]) / counts[0]
+            + mtp_scale
+            * cross_entropy_loss(lm_head_ref(h_ref[1]), labels[1])
+            / counts[1]
+        )
+        loss_ref.backward()
+
+        mtp_config = MTPLossWrapper.Config(
+            mtp_scale=mtp_scale, loss_fn=CrossEntropyLoss.Config(global_vocab_size=V)
+        )
+        chunked = ChunkedLossWrapper(
+            ChunkedLossWrapper.Config(num_chunks=2, loss_fn=mtp_config)
+        )
+        chunked.set_lm_head(lm_head_spmd)
+        unchunked = mtp_config.build()
+        for name in ("unchunked", "chunked"):
+            with self.subTest(path=name):
+                h_spmd = tuple(item.clone().requires_grad_(True) for item in hidden)
+                with set_current_spmd_mesh(mesh):
+                    for item in h_spmd:
+                        spmd.assert_type(item, {tp_group: spmd.R})
+                    for depth_labels in labels:
+                        spmd.assert_type(depth_labels, {tp_group: spmd.I})
+                    spmd.assert_type(lm_head_spmd.weight, {tp_group: spmd.S(0)})
+                    spmd.assert_type(counts, {"dp": spmd.R, "cp": spmd.R, "tp": spmd.I})
+                    with typecheck(strict_mode="strict", local=False):
+                        if name == "chunked":
+                            loss, metrics = chunked(h_spmd, labels, counts)
+                        else:
+                            logits = lm_head_spmd(torch.cat(h_spmd))
+                            loss, metrics = unchunked(logits, labels, counts)
+                loss.backward()
+                torch.testing.assert_close(loss, loss_ref)
+                for actual, expected in zip(h_spmd, h_ref, strict=True):
+                    grad = actual.grad.clone()
+                    dist.all_reduce(grad, group=tp_group)
+                    torch.testing.assert_close(grad, expected.grad)
+                self.assertEqual(
+                    sorted(metrics), ["mtp/depth-1/loss/mean", "mtp/main/loss/mean"]
+                )
 
 
 if __name__ == "__main__":

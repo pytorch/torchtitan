@@ -50,7 +50,6 @@ class Loss(Function[LossResult], Generic[LossInputT], ABC):
         ...
 
 
-@local_compile("loss", is_batch_invariant=False, is_bitwise=False)
 def cross_entropy_loss(
     pred: torch.Tensor,
     labels: torch.Tensor,
@@ -73,19 +72,58 @@ def cross_entropy_loss(
             raise ValueError(
                 "global_vocab_size is required for vocab-parallel cross-entropy"
             )
-        return _LossParallelCrossEntropy.apply(
-            pred,
-            labels,
-            current_spmd_mesh().get_group("tp"),  # pyrefly: ignore[missing-attribute]
-            global_vocab_size,
-            reduction,
-        )
+        return _vocab_parallel_cross_entropy(pred, labels, global_vocab_size, reduction)
+    return _cross_entropy(pred, labels, reduction)
 
-    return torch.nn.functional.cross_entropy(
-        pred.float(),
+
+@local_compile("loss", is_batch_invariant=False, is_bitwise=False)
+def _vocab_parallel_cross_entropy(
+    pred: torch.Tensor,
+    labels: torch.Tensor,
+    global_vocab_size: int,
+    reduction: Literal["sum", "none"],
+) -> torch.Tensor:
+    """Vocab-parallel cross-entropy over the local ``pred[T, V / TP]`` shard.
+
+    Its own region so that the local-vocab region's Inductor options do not
+    apply to the vocab-parallel kernels.
+    """
+    return _LossParallelCrossEntropy.apply(
+        pred,
         labels,
-        reduction=reduction,
-        ignore_index=IGNORE_INDEX,
+        current_spmd_mesh().get_group("tp"),  # pyrefly: ignore[missing-attribute]
+        global_vocab_size,
+        reduction,
+    )
+
+
+# At large vocab both CE passes are bound by exp throughput, not by HBM.
+# use_fast_math: with PyTorch #211019, fp32 exp lowers to the flush-to-zero
+# exp2 instruction; without it, exp keeps a per-element subnormal fixup.
+# prefer_nd_tiling: the backward tiles [T, V] as rows x vocab, so each row's
+# label, logsumexp and upstream gradient load once per tile instead of a div/mod
+# per element.
+# coordinate_descent_tuning: the forward and backward kernels each take hundreds
+# of microseconds per microbatch, and Inductor's default configs for them are up
+# to 8% slower than the tuned ones; tuning adds a few seconds per compile.
+@local_compile(
+    "loss",
+    is_batch_invariant=False,
+    is_bitwise=False,
+    options={
+        "use_fast_math": True,
+        "triton.prefer_nd_tiling": True,
+        "coordinate_descent_tuning": True,
+    },
+)
+def _cross_entropy(
+    pred: torch.Tensor,
+    labels: torch.Tensor,
+    reduction: Literal["sum", "none"],
+) -> torch.Tensor:
+    """Cross-entropy over the full local vocab of ``pred[T, V]``."""
+    return F.cross_entropy(
+        pred.float(), labels, reduction=reduction, ignore_index=IGNORE_INDEX
     )
 
 
@@ -95,10 +133,12 @@ def cross_entropy_and_logsumexp(
     labels: torch.Tensor,
     *,
     global_vocab_size: int | None = None,
+    reduction: Literal["sum", "none"] = "sum",
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Summed cross-entropy and per-token logsumexp over ``pred[T, V]``.
+    """Cross-entropy and per-token logsumexp over ``pred[T, V]``.
 
-    Returns ``(ce, lse)``: ``ce`` is the CE summed over valid tokens, and
+    Returns ``(ce, lse)``: ``ce`` is the CE summed over valid tokens
+    (``reduction="sum"``) or per token, 0 where ignored (``"none"``), and
     ``lse[T]`` is ``logsumexp`` over the full vocabulary, 0 for
     ``IGNORE_INDEX`` labels. Both share one logsumexp; under TP the lse comes
     from the vocab-parallel CE's existing all-reduces.
@@ -113,7 +153,7 @@ def cross_entropy_and_logsumexp(
             labels,
             current_spmd_mesh().get_group("tp"),  # pyrefly: ignore[missing-attribute]
             global_vocab_size,
-            "sum",
+            reduction,
             True,  # return_lse; apply() is positional-only under spmd typechecking
         )
     logits = pred.float()
@@ -124,7 +164,8 @@ def cross_entropy_and_logsumexp(
     # rows (0 where ignored), but cheaper under torch.compile: gather's backward
     # allocates a [T, V] fp32 buffer, while nll_loss's backward fuses into logsumexp's.
     target = -F.nll_loss(logits, labels, ignore_index=IGNORE_INDEX, reduction="none")
-    return torch.where(valid, lse - target, 0).sum(), torch.where(valid, lse, 0)
+    ce = torch.where(valid, lse - target, 0)
+    return ce.sum() if reduction == "sum" else ce, torch.where(valid, lse, 0)
 
 
 # Target probability at and above which the target gradient is -p_non_target.
@@ -360,8 +401,18 @@ class _LossParallelCrossEntropy(torch.autograd.Function):
         return grad_logits.to(ctx.logits_dtype), None, None, None, None, None
 
 
-class CrossEntropyLoss(Loss[torch.Tensor]):
-    """Cross-entropy loss with sum reduction for token-based normalization."""
+class CrossEntropyLoss(Loss[torch.Tensor | tuple[torch.Tensor, ...]]):
+    """Cross-entropy loss with sum reduction for token-based normalization.
+
+    ``pred[T, V]`` is scored against ``labels[T]``. For stacked predictions,
+    ``labels`` is a tuple of ``N`` aligned ``[T]`` tensors and ``pred[N * T, V]``
+    holds one row block per labels tensor, in order; one CE call scores all
+    blocks, and the loss, metrics and ``global_loss_token_counts`` hold one value
+    per block (``[N]``). Multi-token prediction uses this so that the gradient
+    of all predictions is written by one cross-entropy backward. The per-block
+    sums live here rather than in the MTP wrapper because the z-loss needs
+    per-block sums of the logsumexp, which only the CE computes.
+    """
 
     @dataclass(kw_only=True, slots=True)
     class Config(Loss.Config):
@@ -381,22 +432,45 @@ class CrossEntropyLoss(Loss[torch.Tensor]):
     def __call__(
         self,
         pred: torch.Tensor,
-        labels: torch.Tensor,
+        labels: torch.Tensor | tuple[torch.Tensor, ...],
         global_loss_token_counts: torch.Tensor | None = None,
         **kwargs: Any,
     ) -> LossResult:
         del kwargs
+        # Stacked predictions: CE per token, then summed per row block. stack
+        # rejects labels of unequal lengths, whose rows would be misassigned.
+        # TODO: global SPMD typing rejects the flatten (and the per-block view)
+        # of CP-sharded labels as a strided shard; pack them rank-locally to
+        # support stacked MTP objectives with CP under global type checking.
+        num_blocks = len(labels) if isinstance(labels, tuple) else 0
+        labels_T = (
+            torch.stack(labels).flatten() if isinstance(labels, tuple) else labels
+        )
+        reduction = "none" if num_blocks else "sum"
         metrics: dict[str, torch.Tensor] = {}
         if self.z_loss_weight is None:
             ce = cross_entropy_loss(
-                pred, labels, global_vocab_size=self.global_vocab_size
+                pred,
+                labels_T,
+                global_vocab_size=self.global_vocab_size,
+                reduction=reduction,
             )
+            if num_blocks:
+                ce = ce.view(num_blocks, -1).sum(-1)
             loss = ce
         else:
             ce, lse = cross_entropy_and_logsumexp(
-                pred, labels, global_vocab_size=self.global_vocab_size
+                pred,
+                labels_T,
+                global_vocab_size=self.global_vocab_size,
+                reduction=reduction,
             )
-            z = lse.square().sum()
+            z = lse.square()
+            if num_blocks:
+                ce = ce.view(num_blocks, -1).sum(-1)
+                z = z.view(num_blocks, -1).sum(-1)
+            else:
+                z = z.sum()
             loss = ce + self.z_loss_weight * z
             metrics = {"ce_loss/mean": ce.detach(), "z_loss/mean": z.detach()}
 
@@ -980,16 +1054,18 @@ class ChunkedLossWrapper(Loss[LossInput]):
 
     The inner ``loss_fn`` defaults to ``CrossEntropyLoss`` and is called once per
     chunk on logits from that chunk. ``pred`` and ``labels`` may be aligned
-    tuples; their tensor or tuple structure is preserved when calling the inner
-    loss. Additional per-token ``loss_inputs`` are chunked along the same
-    sequence dimension and forwarded to the inner loss.
+    tuples (one hidden state per prediction, e.g. multi-token prediction): each
+    chunk then projects all predictions with one lm_head call and passes their
+    logits stacked along rows, ``[N * chunk_len, V]``, with the labels tuple, as
+    ``MTPLossWrapper`` expects. Additional per-token ``loss_inputs`` are chunked
+    along the same sequence dimension and forwarded to the inner loss.
 
     The flow:
     1. Model forward with _skip_lm_head=True to get one or more hidden states [T, D]
     2. Split each hidden state and its labels into N chunks along seq dim
     3. Detach each hidden-state chunk at the lm_head boundary
     4. Disable FSDP reshard on lm_head across all outputs and chunks
-    5. For each chunk: lm_head on each output -> loss_fn(logits, labels, gvt) -> backward()
+    5. For each chunk: lm_head on all outputs -> loss_fn(logits, labels, gvt) -> backward()
     6. Assemble one full gradient [T, D] per output via GradAccumulator
     7. Backward through the decoder once with all accumulated gradients
 
@@ -1079,6 +1155,13 @@ class ChunkedLossWrapper(Loss[LossInput]):
             raise ValueError(
                 "ChunkedLossWrapper requires either one prediction/labels "
                 "tensor pair or non-empty aligned tuples."
+            )
+        for prediction, label in zip(pred, labels, strict=True):
+            # Chunks of one output are concatenated before lm_head and split by
+            # label rows, so each prediction must have exactly its labels' rows.
+            torch._check(
+                prediction.shape[0] == label.shape[0],
+                lambda: "Each chunked-loss prediction needs one row per label.",
             )
         decoder_requires_grad = pred[0].requires_grad
         if any(
@@ -1170,10 +1253,11 @@ class ChunkedLossWrapper(Loss[LossInput]):
                     # Qwen3-8B chunk. Blocked: compiling HiMidLoLinear rounds grad_weight to bf16
                     # (https://github.com/pytorch/pytorch/pull/197381). With FSDP2, fullgraph also
                     # fails at lm_head's hooks, which can't be traced.
-                    logits: LossInput = tuple(lm_head(h_chunk) for h_chunk in h_chunks)
-                    logits = fsdp.after_forward(logits)
+                    # One lm_head call for all outputs, stacked along rows.
+                    logits = fsdp.after_forward(
+                        lm_head(torch.cat(h_chunks) if is_multi_output else h_chunks[0])
+                    )
                     if not is_multi_output:
-                        logits = logits[0]
                         label_chunks = label_chunks[0]
                     chunk_loss, chunk_metrics = self.loss_fn(
                         logits,

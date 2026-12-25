@@ -241,8 +241,10 @@ class DeepSeekV3Model(MTPDecoder):
         else:
             # One lm_head call for all outputs: FSDP reshards the norm/lm_head
             # unit after the backward of its first call, so one call per output
-            # would all-gather it again in backward.
-            predictions = self.lm_head(torch.cat(outputs)).split(outputs[0].shape[0])
+            # would all-gather it again in backward. The logits stay stacked,
+            # [(1 + num_mtp_layers) * T, V] (see MTPLossWrapper): splitting them
+            # would make autograd concatenate the per-output logits gradients.
+            predictions = self.lm_head(torch.cat(outputs))
         return predictions
 
     @classmethod
