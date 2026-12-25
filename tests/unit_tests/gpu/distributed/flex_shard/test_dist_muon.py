@@ -381,15 +381,11 @@ class TestDistMuon(DTensorTestBase):
 
 
 @instantiate_parametrized_tests
-@unittest.skipUnless(torch.cuda.device_count() >= 4, "requires four CUDA devices")
+@unittest.skipUnless(torch.accelerator.device_count() >= 4, "requires 4 accelerators")
 class TestDistMuonNativeMatrixBatch(DTensorTestBase):
     @property
     def world_size(self):
         return 4
-
-    @property
-    def device_type(self):
-        return "cuda"
 
     @parametrize(
         "storage_placement,compute_sharding",
@@ -500,15 +496,11 @@ class TestDistMuonNativeMatrixBatch(DTensorTestBase):
             self.assertEqual(parameter.placements, storage_placements)
 
 
-@unittest.skipUnless(torch.cuda.device_count() >= 4, "requires four CUDA devices")
+@unittest.skipUnless(torch.accelerator.device_count() >= 4, "requires 4 accelerators")
 class TestDistMuonInitialExpertStorageContract(DTensorTestBase):
     @property
     def world_size(self):
         return 4
-
-    @property
-    def device_type(self):
-        return "cuda"
 
     @with_comms
     def test_preserves_ep_shard_during_edp_shard_redistribution(self):
@@ -972,15 +964,11 @@ class TestDistMuonTensorParallelCudaGraph(DTensorTestBase):
             )
 
 
-@unittest.skipUnless(torch.cuda.device_count() >= 4, "requires four CUDA devices")
+@unittest.skipUnless(torch.accelerator.device_count() >= 4, "requires 4 accelerators")
 class TestDistMuonMatchesUnshardedMuon(DTensorTestBase):
     @property
     def world_size(self):
         return 4
-
-    @property
-    def device_type(self):
-        return "cuda"
 
     @parametrize(
         "mesh_shape",
@@ -1011,10 +999,14 @@ class TestDistMuonMatchesUnshardedMuon(DTensorTestBase):
             "d_experts": (4, 8, 4),
         }
         values = {
-            fqn: torch.randn(shape, device="cuda") for fqn, shape in shapes.items()
+            fqn: torch.randn(shape, device=self.device_type)
+            for fqn, shape in shapes.items()
         }
         gradients = [
-            {fqn: torch.randn(shape, device="cuda") for fqn, shape in shapes.items()}
+            {
+                fqn: torch.randn(shape, device=self.device_type)
+                for fqn, shape in shapes.items()
+            }
             for _ in range(2)
         ]
         hyperparameters = {
@@ -1044,7 +1036,9 @@ class TestDistMuonMatchesUnshardedMuon(DTensorTestBase):
             ),
         }
 
-        mesh = init_device_mesh("cuda", mesh_shape, mesh_dim_names=("dp_shard", "tp"))
+        mesh = init_device_mesh(
+            self.device_type, mesh_shape, mesh_dim_names=("dp_shard", "tp")
+        )
         tp_degree = mesh_shape[1]
         # TP shards head rows first and FSDP shards within each TP shard, as
         # when both shard the same dimension.

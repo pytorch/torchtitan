@@ -9,7 +9,6 @@ from collections import Counter
 from unittest.mock import patch
 
 import pytest
-import spmd_types as spmd
 import torch
 import torch_remat as remat
 from torch.testing._internal.common_utils import DeterministicGuard
@@ -35,7 +34,7 @@ from torchtitan.models.common.linear import Linear
 
 
 @pytest.mark.multi_gpu
-@unittest.skipUnless(torch.cuda.device_count() >= 4, "requires four CUDA devices")
+@unittest.skipUnless(torch.accelerator.device_count() >= 4, "requires 4 accelerators")
 class TestMLAAttentionSharding(DTensorTestBase):
     @property
     def world_size(self) -> int:
@@ -50,6 +49,9 @@ class TestMLAAttentionSharding(DTensorTestBase):
         self._check_forward_and_backward(checkpoint=True)
 
     def _check_forward_and_backward(self, *, checkpoint):
+        # Keep the spmd alias local so torch initializes device backends before spmd_types.
+        import spmd_types as spmd
+
         for backend, cp in (
             (MLAAttention, 1),
             (AllGatherKVMLAFlexAttention, 2),
@@ -88,7 +90,7 @@ class TestMLAAttentionSharding(DTensorTestBase):
                     inner_attention=FlexInnerAttention.Config(),
                     sharding_config=mla_attention_local_spmd_sharding_config(),
                 )
-                device = torch.device("cuda", self.rank)
+                device = torch.device(self.device_type, self.rank)
                 attention = config.build().to(device=device, dtype=torch.bfloat16)
                 attention._parallelize(parallelism_context)
                 block = Module()
