@@ -40,6 +40,21 @@ _QUANTIZABLE_LINEAR_CLASSES = (
 )
 
 
+def _missing_cutedsl_runtime_packages() -> list[str]:
+    """Return the CuTeDSL runtime packages that are not installed, on GPUs where
+    TorchAO uses its CuTeDSL kernels (SM10x); other GPUs need none.
+
+    TorchAO's CuTeDSL kernels need them, but TorchAO does not depend on them.
+    """
+    # TODO: Use a public TorchAO availability check once one exists.
+    from torchao.prototype.moe_training.kernels.mxfp8.cute_utils import (
+        _missing_cutedsl_runtime_packages as missing_packages,
+    )
+    from torchao.prototype.moe_training.kernels.mxfp8.quant import _is_sm_10x
+
+    return missing_packages() if _is_sm_10x() else []
+
+
 def _require_stock_config(
     config: Linear.Config | GroupedLinear.Config, fqn: str
 ) -> None:
@@ -156,14 +171,26 @@ class MXFP8LinearTransform(QuantizationTransform):
     def transform(self, model):
         if MXFP8Linear is None:
             raise ImportError(
-                "MXFP8 linear layers need torchao's 32x32 swizzled cast "
-                "kernels, which are not in any release up to v0.18.0, so a "
-                "nightly is required:\n\n"
+                "MXFP8 linear layers need torchao's 32x32 swizzled weight cast "
+                "and fused dual-axis activation cast, which are not in any "
+                "release up to v0.18.0, so a nightly is required:\n\n"
                 f"    {_torchao_nightly_install_command()}\n"
             ) from _mxfp8_linear_import_error
 
         if not has_cuda_capability(10, 0):
             raise ValueError("MXFP8 is only supported on SM100 or later architectures")
+
+        # 128-aligned activation casts run torchao's CuTeDSL kernels, whose
+        # runtime packages torchao does not install. Fail here rather than on
+        # the first forward, after model initialization and checkpoint load.
+        missing_packages = _missing_cutedsl_runtime_packages()
+        if missing_packages:
+            raise ImportError(
+                "MXFP8 linear layers quantize activations with torchao's CuTeDSL "
+                f"kernels, which need {', '.join(missing_packages)}. Install the "
+                "versions torchao's README lists, e.g.:\n\n"
+                f"    python -m pip install {' '.join(missing_packages)}\n"
+            )
 
         fqns = self.fqns
         targets = [

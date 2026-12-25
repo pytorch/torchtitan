@@ -38,7 +38,9 @@ from torchtitan.quantization.mxfp8.tensor import (  # noqa: E402
 
 # Every test here spawns a two-rank process group, so the whole module belongs
 # to the multi_gpu lane. Without the marker the tests land in the single-GPU
-# lane instead, where the device-count guard skips all of them.
+# lane instead, where the device-count guard skips all of them. The lifecycle
+# tests use 128-row inputs so their activation casts take the CuTeDSL path
+# under compile and graph capture; the 64-row WGRAD test keeps the CUDA path.
 pytestmark = [
     pytest.mark.multi_gpu,
     pytest.mark.skipif(torch.cuda.device_count() < 2, reason="requires two GPUs"),
@@ -102,7 +104,7 @@ def _run_reshard_after_forward(
         )
 
         input_MK = torch.randn(
-            64,
+            128,
             128,
             device="cuda",
             dtype=torch.bfloat16,
@@ -192,7 +194,7 @@ def _run_pp_cache_lifecycle(
 
         inputs = [
             torch.randn(
-                64,
+                128,
                 128,
                 device="cuda",
                 dtype=torch.bfloat16,
@@ -328,7 +330,7 @@ def _run_accelerator_graph_cache_lifecycle(
             return output_MN
 
         input_MK = torch.randn(
-            64,
+            128,
             128,
             device="cuda",
             dtype=torch.bfloat16,
@@ -446,7 +448,7 @@ def _run_simple_fsdp(
         )
 
         input_MK = torch.randn(
-            64,
+            128,
             128,
             device="cuda",
             dtype=torch.bfloat16,
@@ -455,7 +457,7 @@ def _run_simple_fsdp(
         output_MN = linear(input_MK)
         output_MN.sum().backward()
 
-        assert output_MN.shape == (64, 128)
+        assert output_MN.shape == (128, 128)
         # SimpleFSDP's parametrization all-gathers and quantizes on every
         # ``self.weight`` read; Linear.forward reads it once.
         assert num_quantize_calls == 1, num_quantize_calls
