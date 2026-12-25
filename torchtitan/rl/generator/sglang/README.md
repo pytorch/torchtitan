@@ -1,7 +1,7 @@
 # SGLang generator engine
 
 **Status:** an alternative to the vLLM engine. Verified only at SGLang
-`851642ade`, which `scripts/install_rl_env.sh --sglang` installs; CI runs
+`de1b14f`, which `scripts/install_rl_env.sh --sglang` installs; CI runs
 `test_sglang_bitwise_parity.py` on B200 (`integration_test_rl_b200.yaml`). It
 relies on private SGLang APIs (see the TODOs linking sgl-project/sglang issues),
 so other SGLang versions may break it.
