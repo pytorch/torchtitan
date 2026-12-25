@@ -8,6 +8,11 @@ import pytest
 import torch
 
 from torchtitan.ops.grid_sample import deterministic_grid_sample
+from torchtitan.tools.utils import device_type
+
+pytestmark = pytest.mark.skipif(
+    not torch.accelerator.is_available(), reason="accelerator required"
+)
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
@@ -15,11 +20,15 @@ def test_input_grad_is_bitwise_repeatable(dtype):
     # A NaViT-sized position table sampled at a 37x37 grid; the CUDA
     # grid_sample backward is not repeatable at this size.
     torch.manual_seed(0)
-    table = torch.randn(1, 1536, 32, 32, device="cuda", dtype=dtype, requires_grad=True)
-    coords = torch.linspace(-1 + 1 / 37, 1 - 1 / 37, 37, device="cuda", dtype=dtype)
+    table = torch.randn(
+        1, 1536, 32, 32, device=device_type, dtype=dtype, requires_grad=True
+    )
+    coords = torch.linspace(
+        -1 + 1 / 37, 1 - 1 / 37, 37, device=device_type, dtype=dtype
+    )
     grid = torch.stack(torch.meshgrid(coords, coords, indexing="ij"), -1)
     grid = grid.reshape(1, 1, 37 * 37, 2)
-    grad_output = torch.randn(1, 1536, 1, 37 * 37, device="cuda", dtype=dtype)
+    grad_output = torch.randn(1, 1536, 1, 37 * 37, device=device_type, dtype=dtype)
     compiled = torch.compile(deterministic_grid_sample, fullgraph=True)
 
     grads = []

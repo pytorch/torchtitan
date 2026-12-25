@@ -5,6 +5,8 @@
 # LICENSE file in the root directory of this source tree.
 
 
+import unittest
+
 import pytest
 import torch
 import torch.nn as nn
@@ -12,7 +14,9 @@ from torch.distributed.device_mesh import init_device_mesh
 from torch.distributed.fsdp import CPUOffloadPolicy, fully_shard
 from torch.distributed.fsdp._fully_shard._fsdp_state import _get_module_fsdp_state
 from torch.testing._internal.distributed._tensor.common_dtensor import (
+    DEVICE_TYPE,
     DTensorTestBase,
+    PG_BACKEND,
     with_comms,
 )
 from torchtitan.config import PrecisionConfig
@@ -182,13 +186,14 @@ class TestVisionEncoderCPUOffload(DTensorTestBase):
         assert not isinstance(_offload_policy(model.tok_embeddings), CPUOffloadPolicy)
 
 
+@unittest.skipUnless(torch.accelerator.device_count() >= 2, "requires 2 accelerators")
 class TestCPUOffloadRandomInit(DTensorTestBase):
     @property
     def world_size(self) -> int:
         return 2
 
     # trunc_normal_'s rejection loop reduces over the CPU shards.
-    @with_comms(backend="cpu:gloo,cuda:nccl")
+    @with_comms(backend=f"cpu:gloo,{DEVICE_TYPE}:{PG_BACKEND}")
     def test_random_init_of_cpu_shards_advances_the_generator(self) -> None:
         with torch.device("meta"):
             linear = nn.Linear(32, 64, bias=False)

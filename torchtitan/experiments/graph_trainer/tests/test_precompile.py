@@ -16,6 +16,7 @@ import torch
 
 from torchtitan.experiments.graph_trainer.configs import EpOverlapConfig
 from torchtitan.experiments.graph_trainer.storage import DiskStorageAdapter
+from torchtitan.tools.utils import device_type
 
 
 class TestDiskStorageAdapter(unittest.TestCase):
@@ -424,7 +425,7 @@ class TestPrecompiledFxTraceArtifact(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "trainer-owned gradient state"):
             PrecompiledFxTraceArtifact.from_traced_result(traced)
 
-    @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
+    @unittest.skipUnless(torch.accelerator.is_available(), "accelerator required")
     def test_standalone_inductor_precompile(self):
         from torchtitan.experiments.graph_trainer.inductor_passes import (
             standalone_inductor_compilation_pass,
@@ -442,14 +443,14 @@ class TestPrecompiledFxTraceArtifact(unittest.TestCase):
         model = torch.nn.Sequential(
             torch.nn.RMSNorm(8),
             torch.nn.Linear(8, 4),
-        ).cuda()
+        ).to(device_type)
 
         def train_step(x, unused):
             loss = model(x).square().sum()
             return loss, *torch.autograd.grad(loss, tuple(model.parameters()))
 
-        x = torch.randn(2, 8, device="cuda")
-        unused = torch.randn(1, device="cuda")
+        x = torch.randn(2, 8, device=device_type)
+        unused = torch.randn(1, device=device_type)
         expected = train_step(x, unused)
         traced = minimal_fx_tracer(train_step, module=model)(x, unused)
         traced.gm = standalone_inductor_compilation_pass(
