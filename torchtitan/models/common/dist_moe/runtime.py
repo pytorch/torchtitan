@@ -70,14 +70,19 @@ class _DistMoePipelineActivationPlan:
         max_live_activation_slots: Number of physical slots required by the
             schedule.
         max_moe_layers_per_activation_slot: Maximum local MoE-layer depth that
-            can append saved state to one slot.
+            can append saved state to one slot: one limit for every slot, or
+            one limit per slot when slots have different capacities.
         activation_slot_id_by_stage_and_microbatch: Physical slot ID for every
             global stage and microbatch pair.
+        num_moe_layers_in_slot_by_stage: Actual MoE-layer depth of the owner
+            that each stage's forward selects, at most its slot's limit.
+            Whole-microbatch owners span all local stages.
     """
 
     max_live_activation_slots: int
-    max_moe_layers_per_activation_slot: int
+    max_moe_layers_per_activation_slot: int | tuple[int, ...]
     activation_slot_id_by_stage_and_microbatch: dict[tuple[int, int], int]
+    num_moe_layers_in_slot_by_stage: dict[int, int]
 
 
 class _DistMoeForwardContext:
@@ -97,7 +102,7 @@ class _DistMoeForwardContext:
         active_stage_indices: frozenset[int],
         activation_slot_id_by_stage_and_microbatch: dict[tuple[int, int], int],
         activation_slot_ids_S: torch.Tensor,
-        max_moe_layers_per_activation_slot: int,
+        num_moe_layers_in_slot_by_stage: dict[int, int],
     ) -> None:
         self._context = context
         self._active_stage_indices = active_stage_indices
@@ -105,7 +110,7 @@ class _DistMoeForwardContext:
             activation_slot_id_by_stage_and_microbatch
         )
         self._activation_slot_ids_S = activation_slot_ids_S
-        self._max_moe_layers_per_activation_slot = max_moe_layers_per_activation_slot
+        self._num_moe_layers_in_slot_by_stage = num_moe_layers_in_slot_by_stage
 
     def _slot_id(self, info: PipelineStageInfo) -> int | None:
         if info.stage_index not in self._active_stage_indices:
@@ -138,7 +143,7 @@ class _DistMoeForwardContext:
         if slot_id is not None:
             self._context.select_activation_slot(
                 slot_id,
-                self._max_moe_layers_per_activation_slot,
+                self._num_moe_layers_in_slot_by_stage[info.stage_index],
             )
         yield
 
@@ -201,7 +206,8 @@ class DistMoeRuntime(Configurable):
                 above ``scratch_capacity_factor`` spill into host-backed pages.
             pp_activation_slot_policy: PP liveness granularity.
                 ``"stage_microbatch"`` lets different local stages reuse slots
-                as soon as each stage's backward releases its state.
+                as soon as each stage's backward releases its state, and gives
+                shallower stages smaller slots when that saves bytes.
                 ``"microbatch"`` retains one slot across all local stages for a
                 microbatch.
             inference: Specialize the context for a vLLM generator: scratch-only
@@ -320,6 +326,7 @@ class DistMoeRuntime(Configurable):
         max_live_activation_slots = 1
         max_moe_layers_per_activation_slot = len(self._modules)
         active_stage_indices = frozenset({0})
+        num_moe_layers_in_slot_by_stage = {0: len(self._modules)}
         activation_slot_id_by_stage_and_microbatch: dict[tuple[int, int], int] = {}
         if parallelism_context.pp_enabled:
             if pp_schedule is None:
@@ -335,6 +342,9 @@ class DistMoeRuntime(Configurable):
                 pp_schedule,
                 pp_rank=pp_mesh.get_local_rank(),
                 model_parts=model_parts,
+                max_num_local_input_tokens=max_num_local_input_tokens,
+                ep_size=ep_mesh.size(),
+                wgrad_dtype=wgrad_dtype,
             )
             max_live_activation_slots = plan.max_live_activation_slots
             max_moe_layers_per_activation_slot = plan.max_moe_layers_per_activation_slot
@@ -345,8 +355,9 @@ class DistMoeRuntime(Configurable):
             activation_slot_id_by_stage_and_microbatch = (
                 plan.activation_slot_id_by_stage_and_microbatch
             )
+            num_moe_layers_in_slot_by_stage = plan.num_moe_layers_in_slot_by_stage
             logger.info(
-                "Dist-MoE PP activation slots: policy=%s slots=%d depth=%d",
+                "Dist-MoE PP activation slots: policy=%s slots=%d depth=%s",
                 config.pp_activation_slot_policy,
                 max_live_activation_slots,
                 max_moe_layers_per_activation_slot,
@@ -389,7 +400,7 @@ class DistMoeRuntime(Configurable):
                 activation_slot_id_by_stage_and_microbatch
             ),
             activation_slot_ids_S=activation_slot_ids_S,
-            max_moe_layers_per_activation_slot=max_moe_layers_per_activation_slot,
+            num_moe_layers_in_slot_by_stage=num_moe_layers_in_slot_by_stage,
         )
         try:
             if pp_schedule is not None:
@@ -427,7 +438,7 @@ class DistMoeRuntime(Configurable):
         *,
         max_num_local_input_tokens: int,
         max_live_activation_slots: int,
-        max_moe_layers_per_activation_slot: int,
+        max_moe_layers_per_activation_slot: int | tuple[int, ...],
         wgrad_dtype: torch.dtype | None = None,
     ) -> dist_moe.Config:
         """Build the annex context configuration for one local expert module."""
@@ -492,56 +503,131 @@ class DistMoeRuntime(Configurable):
         *,
         pp_rank: int,
         model_parts: Sequence[torch.nn.Module],
+        max_num_local_input_tokens: int,
+        ep_size: int,
+        wgrad_dtype: torch.dtype | None,
     ) -> _DistMoePipelineActivationPlan:
-        """Derive immutable Dist-MoE slot assignments from the PP schedule."""
+        """Choose the cheaper uniform or depth-class activation-slot layout.
+
+        Both layouts reuse PyTorch's inclusive forward-to-release lifetimes.
+        The uniform layout colors all local Dist-MoE stages into one pool sized
+        for the deepest stage. The depth-class layout colors each group of
+        equal-depth stages into its own pool sized for that depth, which can
+        need more slots but fewer bytes. Dist-MoE's planner sizes both under
+        the configured activation-capacity policy; the lower
+        ``total_activation_bytes`` wins and uniform wins a tie.
+
+        Args:
+            schedule: Finalized multi-stage schedule.
+            pp_rank: Pipeline rank whose actions are analyzed.
+            model_parts: Local stage modules, in ``schedule._stages`` order.
+            max_num_local_input_tokens: Local routing rows per microbatch.
+            ep_size: Expert-parallel group size used by the planner.
+            wgrad_dtype: Functional WGrad dtype of the context being planned.
+
+        Returns:
+            Immutable slot capacities, assignments and owner depths.
+        """
         from .routed_experts import DistMoeRoutedExperts
 
         if len(schedule._stages) != len(model_parts):
             raise RuntimeError("pipeline schedule and model parts disagree")
-        modules_by_stage = {
-            stage.stage_index: modules
+        stage_depths = {
+            stage.stage_index: depth
             for stage, model_part in zip(schedule._stages, model_parts, strict=True)
             if (
-                modules := [
-                    module
+                depth := sum(
+                    isinstance(module, DistMoeRoutedExperts)
                     for module in model_part.modules()
-                    if isinstance(module, DistMoeRoutedExperts)
-                ]
+                )
             )
         }
-        if not modules_by_stage:
+        if not stage_depths:
             raise RuntimeError("no local pipeline stage contains Dist-MoE")
 
-        stage_indices = tuple(modules_by_stage)
+        stage_indices = tuple(stage_depths)
         liveness = analyze_pipeline_activation_liveness(
             schedule,
             pp_rank=pp_rank,
             stage_indices=stage_indices,
             granularity=self.config.pp_activation_slot_policy,
         )
+        # A whole-microbatch owner holds every local stage's layers; a
+        # stage-microbatch owner holds only its own stage's layers.
         if self.config.pp_activation_slot_policy == "microbatch":
-            max_moe_layers_per_activation_slot = sum(
-                len(modules) for modules in modules_by_stage.values()
+            max_moe_layers_per_activation_slot = sum(stage_depths.values())
+            owner_depths = dict.fromkeys(
+                stage_indices, max_moe_layers_per_activation_slot
             )
         else:
-            max_moe_layers_per_activation_slot = max(
-                len(modules) for modules in modules_by_stage.values()
-            )
-        activation_slot_id_by_stage_and_microbatch = {
-            (stage_index, microbatch_index): liveness.slot_for(
-                stage_index,
-                microbatch_index,
-            )
-            for stage_index in stage_indices
-            for microbatch_index in range(liveness.num_microbatches)
-        }
-        return _DistMoePipelineActivationPlan(
+            max_moe_layers_per_activation_slot = max(stage_depths.values())
+            owner_depths = stage_depths
+        uniform = _DistMoePipelineActivationPlan(
             max_live_activation_slots=liveness.num_slots,
             max_moe_layers_per_activation_slot=max_moe_layers_per_activation_slot,
-            activation_slot_id_by_stage_and_microbatch=(
-                activation_slot_id_by_stage_and_microbatch
+            activation_slot_id_by_stage_and_microbatch=dict(
+                liveness.slot_by_stage_and_microbatch
             ),
+            num_moe_layers_in_slot_by_stage=owner_depths,
         )
+        # GraphPP is the only caller that installs a forward-context hook.
+        graph_pp = self._set_forward_context is not None
+        # Microbatch owners and a single depth class have nothing to split.
+        # TODO: GraphPP traces one slot depth per stage graph; keep it uniform
+        # until its capture path supplies each stage's static owner depth.
+        if (
+            self.config.pp_activation_slot_policy == "microbatch"
+            or len(set(stage_depths.values())) == 1
+            or graph_pp
+        ):
+            return uniform
+
+        slot_id_by_stage_and_microbatch: dict[tuple[int, int], int] = {}
+        slot_depths: list[int] = []
+        for depth in sorted(set(stage_depths.values())):
+            depth_class = analyze_pipeline_activation_liveness(
+                schedule,
+                pp_rank=pp_rank,
+                stage_indices=tuple(
+                    stage for stage in stage_indices if stage_depths[stage] == depth
+                ),
+                granularity="stage_microbatch",
+            )
+            slot_offset = len(slot_depths)
+            slot_id_by_stage_and_microbatch.update(
+                (key, slot_offset + slot)
+                for key, slot in depth_class.slot_by_stage_and_microbatch.items()
+            )
+            slot_depths.extend([depth] * depth_class.num_slots)
+        depth_classes = _DistMoePipelineActivationPlan(
+            max_live_activation_slots=len(slot_depths),
+            max_moe_layers_per_activation_slot=tuple(slot_depths),
+            activation_slot_id_by_stage_and_microbatch=slot_id_by_stage_and_microbatch,
+            num_moe_layers_in_slot_by_stage=owner_depths,
+        )
+
+        def planned_activation_bytes(plan: _DistMoePipelineActivationPlan) -> int:
+            context_config = self._resolve_context_config(
+                self._modules[0],
+                max_num_local_input_tokens=max_num_local_input_tokens,
+                max_live_activation_slots=plan.max_live_activation_slots,
+                max_moe_layers_per_activation_slot=(
+                    plan.max_moe_layers_per_activation_slot
+                ),
+                wgrad_dtype=wgrad_dtype,
+            )
+            return dist_moe.plan_memory(
+                context_config, ep_size=ep_size
+            ).total_activation_bytes
+
+        uniform_bytes = planned_activation_bytes(uniform)
+        depth_class_bytes = planned_activation_bytes(depth_classes)
+        logger.info(
+            "Dist-MoE PP activation layouts: uniform=%d depth-class=%d saved bytes",
+            uniform_bytes,
+            depth_class_bytes,
+        )
+        return depth_classes if depth_class_bytes < uniform_bytes else uniform
 
     def set_num_local_input_tokens_per_call(self, num_tokens: int) -> None:
         """Set the row count every EP rank passes to the annex in this step.

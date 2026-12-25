@@ -213,9 +213,32 @@ The annex allocates four distinct regions:
 
 Without PP there is one activation slot containing all local MoE layers. With
 eager PP, PyTorch analyzes the final schedule before warmup and assigns every
-live `(stage, microbatch)` interval to a reusable slot. The default
-`"stage_microbatch"` policy sizes each slot for the largest local stage and
-reuses it after that stage's backward releases the saved state. The
+live `(stage, microbatch)` interval to a reusable slot. Stages without
+Dist-MoE layers acquire no slot, and a stage's depth counts its Dist-MoE
+modules (including an MTP layer's MoE), not its decoder layers. The default
+`"stage_microbatch"` policy compares two layouts and keeps the one with fewer
+planned saved bytes (`MemoryPlan.total_activation_bytes`), preferring uniform
+on a tie:
+
+1. Uniform: one pool shared by all local stages, every slot sized for the
+   deepest stage.
+2. Depth classes: one pool per group of equal-depth stages, each sized for its
+   depth. This can need more slots, but shallow stages no longer pay for the
+   deepest stage's capacity.
+
+For example, on PP rank 0 of the 16-stage DeepSeek-V3 671B Interleaved1F1B
+recipe with PP4/VPP4, stage 0 holds one MoE layer (layers 0-2 are dense) and
+stages 4, 8 and 12 hold four each. In units of one layer's slot budget:
+
+```text
+Uniform:        19 slots x 4               = 76
+Depth classes:   8 slots x 1 + 12 slots x 4 = 56
+```
+
+PP rank 3 of the same recipe (stage 15 holds layer 60 and the MTP layer) keeps
+uniform, 52 versus 54. These counts come from the schedule analysis alone; the
+planner applies the configured capacity policy to both layouts before the
+comparison. Scratch is one shared region in either layout. The
 `"microbatch"` policy keeps one slot across all local stages for a microbatch
 and therefore sizes each slot for their combined MoE depth.
 
@@ -230,12 +253,18 @@ recomputation up to the planner's logged maximum useful per-slot budget.
 
 PyTorch calls each eager pipeline stage's registered forward context with its
 stage and microbatch indices. `DistMoeRuntime` uses the precomputed assignment
-to select the annex activation slot before model execution. Every slot is
-planned for `max_moe_layers_per_activation_slot`, so only the slot ID varies.
-This does not add model kwargs or require a custom pipeline-stage subclass.
+to select the annex activation slot before model execution, together with the
+owner's actual depth: its stage's depth, or the combined local depth for a
+whole-microbatch owner. The slot's capacity bounds that depth; it is not the
+depth. Capacities and assignments stay fixed through warmup, capture and
+replay. EP groups never span PP ranks, so every EP peer derives the same layout
+from the same stages and schedule. This does not add model kwargs or require a
+custom pipeline-stage subclass.
 
-GraphPP reuses the same runtime-owned slot resolver without entering the eager
-stage context. During tracing, TorchTitan supplies one explicit
+GraphPP keeps the uniform layout because each traced stage graph uses one slot
+depth; supporting depth classes needs its capture path to supply each stage's
+static owner depth. GraphPP reuses the same runtime-owned slot resolver
+without entering the eager stage context. During tracing, TorchTitan supplies one explicit
 `activation_slot_id_1` input and rewrites the exact Dist-MoE forward operations
 to consume it. At execution, the forward-bearing schedule action resolves its
 precomputed physical slot and passes the corresponding immutable device-scalar
