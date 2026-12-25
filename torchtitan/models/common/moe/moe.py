@@ -515,6 +515,7 @@ class QuantileBalancer(Module):
     ) -> torch.Tensor:
         """Estimate the next mean-centered expert bias from the histogram."""
         counts_E = histogram_EB.sum(dim=-1, dtype=torch.int64)
+        has_counts = (counts_E > 0).all()
         target_count_E = counts_E.float() * (self.top_k / self.num_experts)
         cumulative_counts_EB = histogram_EB.cumsum(dim=-1, dtype=torch.int64)
         target_rank_E = target_count_E.ceil().to(torch.int64)
@@ -527,11 +528,18 @@ class QuantileBalancer(Module):
         )
         fraction_E = (
             target_count_E - counts_before_E.float()
-        ) / counts_in_bin_E.float()
+        ) / counts_in_bin_E.clamp(min=1).float()
 
         bin_width = (expert_bias_E.max() - expert_bias_E.min() + 2.0) / self.num_bins
         quantile_position_E = target_bin_E.float() + fraction_E
-        return (quantile_position_E - quantile_position_E.mean()) * bin_width
+        next_expert_bias_E = (
+            quantile_position_E - quantile_position_E.mean()
+        ) * bin_width
+        return torch.where(
+            has_counts,
+            next_expert_bias_E,
+            expert_bias_E.to(next_expert_bias_E.dtype),
+        )
 
     def _init_self_buffers(self, *, buffer_device: torch.device | None = None) -> None:
         if buffer_device is None:
