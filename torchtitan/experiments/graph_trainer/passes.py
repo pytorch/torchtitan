@@ -399,6 +399,12 @@ def compile_time_passes(
     compile_config = config.compile
     if compile_config.comm_overlap.enabled:
         validate_comm_overlap_config(compile_config.comm_overlap)
+        if compile_config.comm_overlap.parallel_ffn and (
+            not include_inductor or compile_config.precompile_artifact_dir
+        ):
+            raise ValueError(
+                "parallel_ffn requires a joint graph without partitioning or precompilation"
+            )
     if (
         compile_config.comm_overlap.enabled or compile_config.deepep_backward_overlap
     ) and compile_config.inductor_compilation != "regional":

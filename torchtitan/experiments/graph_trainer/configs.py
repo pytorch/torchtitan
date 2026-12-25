@@ -184,6 +184,8 @@ class CommOverlapConfig:
 
     enabled: bool = False
     strategy: Literal["sink_wait", "hoist_launch", "both"] = "sink_wait"
+    parallel_ffn: bool = False
+    """Allow independent GELU feed-forward branches to use a second CUDA stream."""
     max_scan_nodes: int = 256
     """Maximum number of nodes to inspect on each side of a window."""
     ops: list[str] = field(

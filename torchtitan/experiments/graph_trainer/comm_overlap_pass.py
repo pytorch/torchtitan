@@ -289,5 +289,12 @@ def comm_overlap_pass(
     ):
         gm = deepep_backward_overlap_pass(gm, example_inputs)
     if compile_config.comm_overlap.enabled:
-        _schedule_windows(gm, compile_config.comm_overlap)
+        config = compile_config.comm_overlap
+        _schedule_windows(gm, config)
+        if config.parallel_ffn:
+            from torchtitan.experiments.graph_trainer.parallel_ffn import (
+                schedule_parallel_ffn,
+            )
+
+            schedule_parallel_ffn(gm, config.max_scan_nodes)
     return gm

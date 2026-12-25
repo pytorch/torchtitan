@@ -3952,6 +3952,13 @@ class TestChunkPasses(TestCase):
             self.assertEqual(_get_pass_name(passes[-1]), "comm_overlap_pass")
             filtered = _filter_disabled_passes(passes, ["comm_overlap_pass"])
             self.assertNotIn("comm_overlap_pass", [_get_pass_name(p) for p in filtered])
+        cfg.compile.comm_overlap.parallel_ffn = True
+        self.assertEqual(
+            self._compile_pass_names(traced, cfg).count("comm_overlap_pass"), 1
+        )
+        with self.assertRaisesRegex(ValueError, "parallel_ffn"):
+            compile_time_passes(traced, cfg, include_inductor=False)
+        cfg.compile.comm_overlap.parallel_ffn = False
         cfg.compile.comm_overlap.enabled = False
         self.assertEqual(
             self._compile_pass_names(traced, cfg).count("comm_overlap_pass"), 1

@@ -201,6 +201,16 @@ dispatch, which is split only if independent work can be scheduled.
 Unrecognized calls, mutations, random operations and other collectives
 bound the search. A graph without matching windows is unchanged.
 
+Set `config.compile.comm_overlap.parallel_ffn = True` with the pass enabled
+to also schedule two independent GELU feed-forward branches on CUDA streams.
+This option defaults to off. In a pure region of at most `max_scan_nodes`
+operations, each branch must include a GELU or its backward and at least two
+matrix multiplications. Both branches must use the same device. The side stream
+waits for the caller before the fork and rejoins it before any result is used.
+This option requires regional compilation of an unpartitioned joint graph
+without precompiled artifacts. Benchmark representative shapes before enabling
+it, since the branches can compete for GPU resources.
+
 The independent `deepep_dispatch_overlap` and `deepep_backward_overlap`
 options still select the original forward dispatch and backward combine
 schedules. They share the same pipeline entry and do not require enabling
