@@ -305,6 +305,29 @@ class GraphTrainerCompileConfig:
     ep_overlap: EpOverlapConfig = field(default_factory=EpOverlapConfig)
     """Configuration for EP-overlap chunking and scheduling."""
 
+    deepep_dispatch_overlap: bool = False
+    """Schedule independent MoE work (the shared experts) between a DeepEP
+    dispatch launch and its wait, see ``deepep_overlap_pass``.
+
+    Requires the DeepEP token dispatcher, DeepEP v2.5 or newer, and regional
+    Inductor compilation. GraphTrainer automatically splits dispatch into
+    ``deepep.launch_dispatch`` and ``deepep.wait_dispatch`` before tracing.
+    For a split-only ablation, keep this enabled and add
+    ``deepep_dispatch_overlap_pass`` to ``disable_passes``. Forward only.
+    Independent of ``ep_overlap``, which chunks the input and needs a second
+    in-flight exchange that DeepEP's single buffer cannot hold.
+    """
+
+    deepep_backward_overlap: bool = False
+    """Split DeepEP dispatch backward into a combine launch and wait, and
+    schedule independent expert weight-gradient compute between them.
+
+    Requires DeepEP v2.5 deferred epilogues and regional Inductor compilation.
+    The pass preserves the ordered communication effects and only reorders pure
+    compute within one handle's backward interval. Independent of the forward
+    dispatch overlap flag.
+    """
+
     precompile_artifact_dir: str = ""
     """
     Directory for precompiled artifacts. Setting this enables precompile:

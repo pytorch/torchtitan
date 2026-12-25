@@ -810,7 +810,7 @@ class EPDispatchMetadata:
 
 
 class DeepEPTokenDispatcher(BaseEPTokenDispatcher):
-    """Token dispatcher using DeepEP v2's unified ``ElasticBuffer`` dispatch/combine.
+    """Token dispatcher using DeepEP v2's unified ``EPBuffer`` dispatch/combine.
 
     DeepEP v2 (>= 2.0.0) collapses the v1 high-throughput (HT) and low-latency (LL)
     paths into a single ``buffer.dispatch``/``combine``. Compact dispatch is gathered
@@ -851,6 +851,7 @@ class DeepEPTokenDispatcher(BaseEPTokenDispatcher):
         self.num_max_tokens_per_rank = config.num_max_tokens_per_rank
         self.hidden_dim = config.hidden_dim
         self.cuda_graph_compatible = config.cuda_graph_compatible
+        self._split_dispatch_launch_wait = False
 
         # Import to register custom ops so SAC saves communication outputs
         # instead of recomputing them. This must happen before apply_ac.
@@ -920,6 +921,7 @@ class DeepEPTokenDispatcher(BaseEPTokenDispatcher):
             remat_region_name=self.remat_region_name("ep_communication.dispatch"),
             recompute=self._replays_communication(),
             cuda_graph_compatible=self.cuda_graph_compatible,
+            split_launch_wait=self._split_dispatch_launch_wait,
         )
 
         metadata = EPDispatchMetadata(state=state, scores_R=scores_R)
@@ -934,7 +936,7 @@ class DeepEPTokenDispatcher(BaseEPTokenDispatcher):
     ) -> torch.Tensor:
         """Combine scored tokens via DeepEP and wait for completion."""
         del x_TD
-        from torchtitan.distributed.deepep.deepep import combine_tokens, sync_combine
+        from torchtitan.distributed.deepep.deepep import combine_tokens
 
         # Replaying unpermute requires retaining or rebuilding W2's output. Wrap
         # all of combine_tokens in one SAVE region to avoid that replay, saving
@@ -945,7 +947,6 @@ class DeepEPTokenDispatcher(BaseEPTokenDispatcher):
             self.remat_region_name("ep_communication.combine"),
             recompute=False,
         )(routed_output_RD, metadata.state)
-        sync_combine()
         return combined_TD
 
 
