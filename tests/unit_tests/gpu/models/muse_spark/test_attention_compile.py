@@ -9,9 +9,12 @@ import torch
 
 from torchtitan.distributed.local_compile import LocalCompileConfig
 from torchtitan.models.muse_spark import build_model_config
+from torchtitan.tools.utils import device_type
 
 
-pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+pytestmark = pytest.mark.skipif(
+    not torch.accelerator.is_available(), reason="needs an accelerator"
+)
 
 
 def _run(fn, inputs_):
@@ -30,11 +33,11 @@ def _run(fn, inputs_):
 def test_attention_region_matches_eager(region, layer_id):
     torch.manual_seed(0)
     layer = build_model_config("debugmodel").layers[layer_id]
-    attention = layer.attention.build().cuda()
+    attention = layer.attention.build().to(device_type)
     num_tokens, num_heads, num_kv_heads = 64, attention.n_heads, attention.n_kv_heads
     head_dim = attention.head_dim
     if region == "muse_spark_attention_qk":
-        positions_T = torch.arange(num_tokens, device="cuda")
+        positions_T = torch.arange(num_tokens, device=device_type)
 
         def fn(qkv):
             return attention._prepare_query_key_value(qkv, positions_T)
@@ -42,17 +45,17 @@ def test_attention_region_matches_eager(region, layer_id):
         qkv = torch.randn(
             num_tokens,
             (num_heads + 2 * num_kv_heads) * head_dim,
-            device="cuda",
+            device=device_type,
             dtype=torch.bfloat16,
         )
         inputs_ = (qkv,)
     else:
         fn = attention._flatten_attention_output
         query_TNH = torch.randn(
-            num_tokens, num_heads, head_dim, device="cuda", dtype=torch.bfloat16
+            num_tokens, num_heads, head_dim, device=device_type, dtype=torch.bfloat16
         )
         gate_TO = torch.randn(
-            num_tokens, num_heads * head_dim, device="cuda", dtype=torch.bfloat16
+            num_tokens, num_heads * head_dim, device=device_type, dtype=torch.bfloat16
         )
         inputs_ = (query_TNH, gate_TO)
 
@@ -78,9 +81,14 @@ def test_attention_region_matches_eager(region, layer_id):
 
 def test_rmsnorm_region_matches_eager():
     # The residual stream is fp32 and the norm weight bf16, as under FSDP mixed precision.
-    norm = build_model_config("debugmodel").layers[0].attention_norm.build().cuda()
+    norm = (
+        build_model_config("debugmodel")
+        .layers[0]
+        .attention_norm.build()
+        .to(device_type)
+    )
     norm = norm.to(torch.bfloat16)
-    stream_TD = torch.randn(64, norm.normalized_shape[0], device="cuda")
+    stream_TD = torch.randn(64, norm.normalized_shape[0], device=device_type)
 
     def norm_and_weight_grad(regions):
         LocalCompileConfig(regions=regions).apply()
@@ -109,11 +117,11 @@ def test_norm_region_under_activation_checkpoint(region, norm_name, layer1_token
     # Two layers' post norms share one region and differ in gain_center.
     torch.manual_seed(0)
     layers = build_model_config("debugmodel").layers[:2]
-    norms = [getattr(layer, norm_name).build().cuda() for layer in layers]
+    norms = [getattr(layer, norm_name).build().to(device_type) for layer in layers]
     assert norms[0].gain_center != norms[1].gain_center
     for norm in norms:
         torch.nn.init.normal_(norm.weight, std=0.1)
-    input_TD = torch.randn(64, norms[0].normalized_shape[0], device="cuda")
+    input_TD = torch.randn(64, norms[0].normalized_shape[0], device=device_type)
 
     def two_norms(x):
         return norms[1](norms[0](x)[:layer1_tokens])

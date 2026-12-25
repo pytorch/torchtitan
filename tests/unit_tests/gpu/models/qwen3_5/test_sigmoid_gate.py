@@ -7,21 +7,22 @@
 import unittest
 
 import torch
-
 from torchtitan.distributed.local_compile import LocalCompileConfig
 from torchtitan.models.qwen3_5.moe import sigmoid_gate
 
+from torchtitan.tools.utils import device_type
 
-@unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
+
+@unittest.skipUnless(torch.accelerator.is_available(), "accelerator required")
 class TestSigmoidGateLocalCompile(unittest.TestCase):
     def setUp(self):
         LocalCompileConfig(regions=["shared_expert_gate"]).apply()
         # A local generator leaves the global RNG stream unchanged for later tests.
-        generator = torch.Generator(device="cuda").manual_seed(0)
+        generator = torch.Generator(device=device_type).manual_seed(0)
 
         def randn(*shape: int) -> torch.Tensor:
             return torch.randn(
-                *shape, device="cuda", dtype=torch.bfloat16, generator=generator
+                *shape, device=device_type, dtype=torch.bfloat16, generator=generator
             )
 
         self.gate = randn(64, 1).requires_grad_()

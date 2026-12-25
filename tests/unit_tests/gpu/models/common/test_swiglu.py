@@ -11,9 +11,10 @@ import torch.nn.functional as F
 
 from torchtitan.distributed.local_compile import LocalCompileConfig
 from torchtitan.models.common.activation import ClampedSwiGLU, SiTUGLU, SwiGLU
+from torchtitan.tools.utils import device_type
 
 
-@unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
+@unittest.skipUnless(torch.accelerator.is_available(), "accelerator required")
 class TestSwiGLULocalCompile(unittest.TestCase):
     def setUp(self):
         LocalCompileConfig(regions=["fused_binary_activation"]).apply()
@@ -22,6 +23,7 @@ class TestSwiGLULocalCompile(unittest.TestCase):
         LocalCompileConfig().apply()
         torch._dynamo.reset()
 
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
     def test_forward_and_backward_emit_triton(self):
         from torch._inductor.utils import run_fw_bw_and_get_code
 
@@ -29,7 +31,7 @@ class TestSwiGLULocalCompile(unittest.TestCase):
         gate = torch.randn(
             2048,
             1024,
-            device="cuda",
+            device=device_type,
             dtype=torch.bfloat16,
             requires_grad=True,
         )
@@ -50,7 +52,12 @@ class TestSwiGLULocalCompile(unittest.TestCase):
         ):
             with self.subTest(type(activation_fn).__name__):
                 gate_up = torch.randn(
-                    64, 2, 128, device="cuda", dtype=torch.bfloat16, requires_grad=True
+                    64,
+                    2,
+                    128,
+                    device=device_type,
+                    dtype=torch.bfloat16,
+                    requires_grad=True,
                 )
                 output = activation_fn(gate_up)
                 # One edge, straight to gate_up. An eager unbind would give two
@@ -64,7 +71,7 @@ class TestSwiGLULocalCompile(unittest.TestCase):
         from torch._dynamo.utils import counters
 
         swiglu = SwiGLU.Config().build()
-        offsets = torch.tensor([8, 16], device="cuda", dtype=torch.int32)
+        offsets = torch.tensor([8, 16], device=device_type, dtype=torch.int32)
         counters.clear()
         for num_tokens, hidden_dim, kwargs in (
             (64, 128, {}),
@@ -76,7 +83,7 @@ class TestSwiGLULocalCompile(unittest.TestCase):
                 num_tokens,
                 2,
                 hidden_dim,
-                device="cuda",
+                device=device_type,
                 dtype=torch.bfloat16,
                 requires_grad=True,
             )
@@ -90,7 +97,7 @@ class TestSwiGLULocalCompile(unittest.TestCase):
         gate = torch.randn(
             64,
             128,
-            device="cuda",
+            device=device_type,
             dtype=torch.bfloat16,
             requires_grad=True,
         )
@@ -122,7 +129,7 @@ class TestSwiGLULocalCompile(unittest.TestCase):
         gate = torch.randn(
             64,
             128,
-            device="cuda",
+            device=device_type,
             dtype=torch.bfloat16,
             requires_grad=True,
         )
@@ -167,7 +174,7 @@ class TestSwiGLULocalCompile(unittest.TestCase):
         gate = torch.randn(
             64,
             128,
-            device="cuda",
+            device=device_type,
             dtype=torch.bfloat16,
             requires_grad=True,
         )
@@ -202,12 +209,12 @@ class TestSwiGLULocalCompile(unittest.TestCase):
         gate = torch.randn(
             64,
             128,
-            device="cuda",
+            device=device_type,
             dtype=torch.bfloat16,
             requires_grad=True,
         )
         up = torch.randn_like(gate, requires_grad=True)
-        offsets = torch.tensor([8, 24, 40, 48], device="cuda", dtype=torch.int32)
+        offsets = torch.tensor([8, 24, 40, 48], device=device_type, dtype=torch.int32)
         grad_output = torch.randn_like(gate)
 
         output = swiglu(torch.stack([gate, up], dim=-2), offsets=offsets)
@@ -235,7 +242,7 @@ class TestSwiGLULocalCompile(unittest.TestCase):
         gate = torch.randn(
             64,
             128,
-            device="cuda",
+            device=device_type,
             dtype=torch.bfloat16,
             requires_grad=True,
         )

@@ -154,7 +154,6 @@ class TestMaybeCheckMaxPos(unittest.TestCase):
         positions = torch.tensor([0, 1, 2, 16])
         with self.assertRaises(RuntimeError):
             _maybe_check_max_pos(positions, max_valid_pos=15)
-            torch.cuda.synchronize() if torch.cuda.is_available() else None
 
 
 class TestRoPEPositionBoundsComplex(unittest.TestCase):
