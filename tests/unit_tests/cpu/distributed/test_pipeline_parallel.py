@@ -34,6 +34,9 @@ from torchtitan.distributed.pipeline_parallel import (
     build_decoder_stage_io,
     build_pipeline_eval_schedule,
 )
+from torchtitan.models.deepseek_v4 import (
+    build_model_config as build_deepseek_v4_model_config,
+)
 from torchtitan_recipes.tests.models.llama3 import build_model_config
 
 
@@ -361,13 +364,54 @@ def test_static_decoder_stage_metadata_describes_logits_output():
     assert last["output_args"][0].shape == torch.Size([128, model_config.vocab_size])
 
 
+@pytest.mark.parametrize("lm_head_in_loss", [False, True])
+def test_static_decoder_stage_metadata_describes_mtp_stages(lm_head_in_loss):
+    """DeepSeek V4 with MTP: the per-token hidden shape comes from the config
+    (one stream per HC branch), and the last stage returns every objective,
+    as stacked logits or as one hidden state each."""
+    num_tokens, num_mtp_layers = 128, 2
+    model_config = build_deepseek_v4_model_config(
+        "debugmodel", n_mtp_layers=num_mtp_layers, parallelism=ParallelismConfig()
+    )
+    stage_io = build_decoder_stage_io(
+        parallelism_context=SimpleNamespace(cp=1, tp=1, tp_enabled=False),
+        parallelism=ParallelismConfig(),
+        training=pipeline_parallel.TrainingConfig(
+            num_tokens_per_microbatch_per_dp_rank=num_tokens
+        ),
+        precision=pipeline_parallel.PrecisionConfig(),
+        model_config=model_config,
+        lm_head_in_loss=lm_head_in_loss,
+    )
+
+    middle = _static_stage_metadata(stage_io, 1, 3)
+    last = _static_stage_metadata(stage_io, 2, 3)
+    hidden_shape = torch.Size([num_tokens, model_config.hc_mult, model_config.dim])
+    assert middle["input_args"][0].shape == hidden_shape
+    assert middle["output_args"][0].shape == hidden_shape
+    num_predictions = 1 + num_mtp_layers
+    if lm_head_in_loss:
+        expected = [torch.Size([num_tokens, model_config.dim])] * num_predictions
+    else:
+        expected = [torch.Size([num_predictions * num_tokens, model_config.vocab_size])]
+    assert [t.shape for t in last["output_args"]] == expected
+    assert last["output_grads"] == (None,) * len(expected)
+
+
 def test_static_decoder_metadata_accepts_standard_decoder_boundaries():
     assert (
         _unsupported_static_split(
-            [["tok_embeddings"], ["layers.0", "norm"], ["lm_head"]]
+            [["tok_embeddings"], ["layers.0"], ["layers.1"], ["norm", "lm_head"]]
         )
         is None
     )
+
+
+def test_static_decoder_metadata_rejects_norm_boundary():
+    """The root norm's output can differ from the hidden state in dtype (FP32
+    residual streams) and, under sequence parallelism, in tokens."""
+    split = [["tok_embeddings"], ["layers.0", "norm"], ["lm_head"]]
+    assert "ends at norm" in _unsupported_static_split(split)
 
 
 def test_static_decoder_metadata_rejects_custom_boundary():

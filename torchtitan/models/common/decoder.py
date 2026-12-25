@@ -139,6 +139,25 @@ class Decoder(BaseModel):
                         )
 
         @property
+        def pipeline_hidden_shape(self) -> tuple[int, ...]:
+            """Per-token shape of the hidden state crossing pipeline stages."""
+            return (self.dim,)
+
+        def pipeline_hidden_dtype(self, param_dtype: torch.dtype) -> torch.dtype:
+            """Dtype of the hidden state crossing pipeline stages.
+
+            Args:
+                param_dtype: The compute dtype FSDP mixed precision casts
+                    parameters to; decoder blocks produce hidden states in it.
+            """
+            return param_dtype
+
+        @property
+        def num_predictions(self) -> int:
+            """Number of objectives the model predicts per token."""
+            return 1
+
+        @property
         def first_full_attention(self) -> Attention.Config | None:
             """First full-attention config, including causal attention, else None."""
             return next(
