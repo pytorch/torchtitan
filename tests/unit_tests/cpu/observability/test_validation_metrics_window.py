@@ -109,3 +109,14 @@ def test_async_log_uses_the_window_at_log_time(monkeypatch) -> None:
     assert logged["n_tokens_seen"] == 800
     assert processor.step_last_log == 1
     assert traced == [({"global_valid_tokens": 800}, {"step": 1, "relative_step": 1})]
+
+
+def test_should_log_does_not_mutate_step_last_log() -> None:
+    processor = object.__new__(MetricsProcessor)
+    processor.config = SimpleNamespace(log_freq=5)
+    processor.step_last_log = None
+
+    assert processor.should_log(10) is True
+    assert processor.should_log(2) is False
+    assert processor.should_log(1) is True
+    assert processor.step_last_log is None
