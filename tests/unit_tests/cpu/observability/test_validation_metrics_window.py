@@ -142,6 +142,7 @@ def _run_trainer_window(
         "log_trace_scalar",
         lambda scalars, **kwargs: None,
     )
+    monkeypatch.setattr("torchtitan.trainer.collect_aux_loss_metrics", lambda _: {})
 
     logged_end_to_end: dict[int, float] = {}
 
@@ -181,7 +182,8 @@ def _run_trainer_window(
     def forward_backward(
         *, microbatch_groups, global_loss_token_counts, global_routing_token_counts
     ) -> ForwardBackwardResult:
-        now[0] += 2.0
+        # Varying per-step durations ensure each window divisor yields a distinct mean.
+        now[0] += float(engine.num_completed_steps - loaded_step + 1)
         return ForwardBackwardResult(torch.tensor(2.0), [], 600.0)
 
     engine = SimpleNamespace(
@@ -257,10 +259,10 @@ def _run_trainer_window(
     "loaded_step, final_step, log_freq, validate_step, lookahead_step, "
     "expected_resets, expected_end_to_end",
     [
-        (0, 10, 10, None, 10, [1, 2], {1: 2.0, 10: 2.0}),
-        (8, 9, 1, None, 10, [9], {9: 2.0}),
-        (96, 100, 100, None, 100, [97], {100: 2.0}),
-        (0, 10, 10, 5, 10, [1, 2, 6], {1: 2.0, 10: 2.0}),
+        (0, 10, 10, None, 10, [1, 2], {1: 1.0, 10: 6.0}),
+        (8, 9, 1, None, 10, [9], {9: 1.0}),
+        (96, 100, 100, None, 100, [97], {100: 2.5}),
+        (0, 10, 10, 5, 10, [1, 2, 6], {1: 1.0, 10: 8.0}),
     ],
     ids=["fresh", "resume_8_to_9", "resume_96_to_100", "validate_off_log_step"],
 )
