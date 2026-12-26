@@ -23,14 +23,21 @@ else:
 
 @torch.inference_mode()
 def convert_from_hf(input_dir, output_dir, model_name, model_flavor):
-    # FP8 weights have the same names and shapes as dense weights. DCP silently
-    # copies them unscaled if the index omits either key in a weight/scale pair.
+    # DCP copies an unpaired FP8 weight as-is. Its scale may be in another shard.
     scale_keys: set[str] = set()
+    required_scale_keys: set[str] = set()
     for shard in Path(input_dir).glob("*.safetensors"):
         with safe_open(shard, framework="pt") as tensors:
-            scale_keys.update(
-                k for k in tensors.keys() if k.endswith(".weight_scale_inv")
-            )
+            for key in tensors.keys():
+                if key.endswith(".weight_scale_inv"):
+                    scale_keys.add(key)
+                elif key.endswith(".weight"):
+                    dtype = tensors.get_slice(key).get_dtype()
+                    if dtype.startswith("F8_"):
+                        required_scale_keys.add(f"{key}_scale_inv")
+    if missing := required_scale_keys - scale_keys:
+        raise ValueError(f"Missing FP8 block scale {min(missing)}")
+
     from_quantized = bool(scale_keys)
     if from_quantized:
         index_path = Path(input_dir) / "model.safetensors.index.json"

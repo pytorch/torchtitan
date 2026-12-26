@@ -37,10 +37,19 @@ def test_convert_from_hf_applies_fp8_block_scales(tmp_path):
     with patch("torchtitan.models.deepseek_v3.build_model_config", return_value=config):
         convert_from_hf(src, dst, "deepseek_v3", "debugmodel")
 
+        invalid_dst = tmp_path / "invalid"
         (src / "model.safetensors.index.json").unlink()
         with pytest.raises(ValueError, match="model.safetensors.index.json"):
-            convert_from_hf(src, tmp_path / "invalid", "deepseek_v3", "debugmodel")
-        assert not (tmp_path / "invalid").exists()
+            convert_from_hf(src, invalid_dst, "deepseek_v3", "debugmodel")
+        assert not invalid_dst.exists()
+
+        q_proj = "model.layers.0.self_attn.q_proj.weight"
+        hf[q_proj] = hf[q_proj].to(torch.float8_e4m3fn)
+        missing_scale = tmp_path / "missing_scale"
+        dcp.save(hf, storage_writer=dcp.HuggingFaceStorageWriter(str(missing_scale)))
+        with pytest.raises(ValueError, match=r"q_proj\.weight_scale_inv"):
+            convert_from_hf(missing_scale, invalid_dst, "deepseek_v3", "debugmodel")
+        assert not invalid_dst.exists()
 
     dcp.load(state, checkpoint_id=dst)
     weight = state["layers.0.attention.wo.weight"]
