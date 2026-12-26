@@ -11,8 +11,8 @@ independent requests in their own TP groups. Shared Titan request IDs match repo
 across ranks; each scheduler applies results using its own vLLM request IDs.
 
 TODO(acisseJZhong): vLLM's scheduler has no shared request IDs or TP KV completion
-aggregation (https://github.com/vllm-project/vllm/issues/69786), so this replaces the private `waiting`/`skipped_waiting` queues
-and overrides `_select_waiting_queue_for_scheduling`, `_free_blocks` and
+aggregation (https://github.com/vllm-project/vllm/issues/69786), so this replaces the private
+`waiting`/`kv_holding_waiting` queues and overrides `_free_blocks` and
 `_update_from_kv_xfer_finished`.
 """
 
@@ -28,7 +28,11 @@ from vllm.distributed import get_tp_group
 from vllm.distributed.kv_transfer.kv_connector.utils import KVOutputAggregator
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
 from vllm.v1.core.sched.output import SchedulerOutput
-from vllm.v1.core.sched.request_queue import RequestQueue, SchedulingPolicy
+from vllm.v1.core.sched.request_queue import (
+    RequestQueue,
+    SchedulingPolicy,
+    TalliedRequestQueue,
+)
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.engine import EngineCoreOutputs
 from vllm.v1.outputs import KVConnectorOutput, ModelRunnerOutput
@@ -72,7 +76,7 @@ class _SharedIDRequestQueue(RequestQueue):
     def prepend_request(self, request: Request) -> None:
         self.add_request(request)
 
-    def prepend_requests(self, requests: RequestQueue) -> None:
+    def prepend_requests(self, requests: Iterable[Request]) -> None:
         for request in requests:
             self.add_request(request)
 
@@ -121,38 +125,27 @@ class KVOffloadScheduler(Scheduler):
         self.shared_to_local_request_ids: dict[str, str] = {}
         if self.policy == SchedulingPolicy.PRIORITY:
             # Requests waiting to be scheduled.
-            self.waiting = _SharedIDRequestQueue()
-            # Requests deferred by async dependencies (e.g. KV loads) or constraints.
-            self.skipped_waiting = _SharedIDRequestQueue()
+            self.waiting = self._shared_id_request_queue()
+            # Waiting requests that hold KV blocks (e.g. async KV loads); vLLM
+            # always drains them before `waiting`.
+            self.kv_holding_waiting = self._shared_id_request_queue()
+
+    def _shared_id_request_queue(self) -> RequestQueue:
+        """A `_SharedIDRequestQueue`, wrapped to report to vLLM's waiting-request tally when
+        the scheduler keeps one."""
+        queue = _SharedIDRequestQueue()
+        tally = self.queued_workload_tally
+        return queue if tally is None else TalliedRequestQueue(queue, tally)
 
     def add_request(self, request: Request) -> None:
         """Override vLLM admission to track shared IDs before calling the base method.
 
-        The base scheduler still chooses waiting or skipped_waiting.
+        The base scheduler still chooses waiting or kv_holding_waiting.
         """
         shared_request_id = request.kv_transfer_params["shared_request_id"]
         assert shared_request_id not in self.shared_to_local_request_ids
         self.shared_to_local_request_ids[shared_request_id] = request.request_id
         super().add_request(request)
-
-    def _select_waiting_queue_for_scheduling(self) -> RequestQueue | None:
-        """Override vLLM priority queue selection with a shared-ID tie-break."""
-        if (
-            self.policy == SchedulingPolicy.PRIORITY
-            and self.waiting
-            and self.skipped_waiting
-        ):
-
-            def key(queue: RequestQueue) -> tuple[int, float, str]:
-                request = queue.peek_request()
-                return (
-                    request.priority,
-                    request.arrival_time,
-                    request.kv_transfer_params["shared_request_id"],
-                )
-
-            return min((self.waiting, self.skipped_waiting), key=key)
-        return super()._select_waiting_queue_for_scheduling()
 
     def _free_blocks(self, request: Request) -> None:
         """Override vLLM block cleanup to also remove the shared-to-local ID mapping."""

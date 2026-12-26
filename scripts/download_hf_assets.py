@@ -50,7 +50,9 @@ def download_hf_assets(
         hf_token (Optional[str]): HuggingFace API token for accessing private repositories.
                                  Required for gated models like Llama.
         additional_patterns (Optional[list]): Additional file patterns to search for and download
-                                          from the HuggingFace Hub repository.
+                                          from the HuggingFace Hub repository. A pattern
+                                          with "/" is matched against the path from the
+                                          repository root (e.g. "original/*.pth").
         download_all (bool): If True, download all files from the repository
     """
     import os
@@ -114,17 +116,24 @@ def download_hf_assets(
             ASSET_PATTERNS["additional_patterns"] = additional_patterns
 
         def should_download(patterns: list[str], filename: str) -> bool:
-            """Check if a file matches a pattern to be downloaded."""
-            basename = os.path.basename(filename).lower()
+            """Check if a file matches a pattern to be downloaded.
+
+            A pattern without "/" matches the file name in any folder. A pattern
+            with "/" matches the path from the repository root, e.g.
+            "original/params.json" or "original/*.pth".
+            """
+            path = filename.lower()
+            basename = os.path.basename(path)
             for pattern in patterns:
                 pattern_lower = pattern.lower()
+                name = path if "/" in pattern_lower else basename
 
                 # Exact name match
-                if basename == pattern_lower:
+                if name == pattern_lower:
                     return True
                 # Do wildcard match if wildcards are in pattern
                 if "*" in pattern_lower or "?" in pattern_lower:
-                    if fnmatch(basename, pattern_lower):
+                    if fnmatch(name, pattern_lower):
                         return True
             return False
 
@@ -243,7 +252,8 @@ if __name__ == "__main__":
         type=str,
         nargs="+",
         default=[],
-        help="Additional file patterns to search for and download from the HuggingFace Hub repository",
+        help="Additional file patterns to search for and download from the HuggingFace Hub repository. "
+        "A pattern with '/' is matched against the path from the repository root, e.g. 'original/*.pth'",
     )
 
     parser.add_argument(

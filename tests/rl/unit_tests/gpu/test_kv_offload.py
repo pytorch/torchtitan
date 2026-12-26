@@ -8,7 +8,6 @@
 
 import multiprocessing
 import os
-import socket
 import time
 import traceback
 import uuid
@@ -16,12 +15,6 @@ from unittest.mock import patch
 
 import pytest
 import torch
-
-
-def _free_port():
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        return sock.getsockname()[1]
 
 
 def _generator_worker(
@@ -41,14 +34,29 @@ def _generator_worker(
     os.environ.update(
         CUDA_VISIBLE_DEVICES=device_id,
         MASTER_ADDR="127.0.0.1",
-        MASTER_PORT=str(port),
         RANK=str(rank),
         LOCAL_RANK=str(rank),
         WORLD_SIZE=str(tp * dp),
         VLLM_DISABLE_REQUEST_ID_RANDOMIZATION="0",
     )
+    if port is not None:
+        os.environ["MASTER_PORT"] = str(port)
     try:
         import torch.distributed as dist
+
+        if rank == 0:
+            # Bind an OS-picked port and keep the store alive so no other
+            # socket can claim MASTER_PORT before init_process_group reuses
+            # this server through multi-tenant TCPStore (matches torch_elastic).
+            rendezvous_store = dist.TCPStore(
+                host_name="127.0.0.1",
+                port=0,
+                is_master=True,
+                multi_tenant=True,
+                wait_for_workers=False,
+            )
+            os.environ["MASTER_PORT"] = str(rendezvous_store.port)
+            results.put(("port", rendezvous_store.port))
 
         from torchtitan.config import DebugConfig, PrecisionConfig
 
@@ -57,17 +65,17 @@ def _generator_worker(
         else:
             from torchtitan.models.qwen3_5 import build_model_config
         from torchtitan.rl.generator.parallelism import InferenceParallelismConfig
-        from torchtitan.rl.generator.types import EngineRequest, SamplingConfig
+        from torchtitan.rl.generator.types import EngineRequest, RequestSampling
         from torchtitan.rl.generator.vllm.config import (
             SimpleCPUKVOffloadConfig,
             VLLMCudaGraphConfig,
         )
         from torchtitan.rl.generator.vllm.engine import VLLMEngine
         from torchtitan.rl.generator.vllm.session_kv_holder import VLLMSessionKVHolder
-        from torchtitan.rl.generator.vllm.worker import TorchTitanGPUModelRunner
         from torchtitan.rl.rollout.types import Prompt
         from torchtitan.tools.utils import has_cuda_capability
         from vllm.distributed import cleanup_dist_env_and_memory, get_tp_group
+        from vllm.v1.worker.gpu.kv_connector import ActiveKVConnector
 
         torch.cuda.set_device(rank)
         dist.init_process_group("nccl", device_id=torch.device(f"cuda:{rank}"))
@@ -94,10 +102,7 @@ def _generator_worker(
             extra_engine_args={
                 "async_scheduling": async_scheduling,
                 **(
-                    {
-                        "prefix_match_unit": prefix_match_unit,
-                        "mamba_cache_mode": "align",
-                    }
+                    {"prefix_match_unit": prefix_match_unit}
                     if prefix_match_unit is not None
                     else {}
                 ),
@@ -112,6 +117,7 @@ def _generator_worker(
             parallelism=parallelism,
             model_path="tests/assets/tokenizer",
             max_num_seqs=4,
+            max_num_topk_logprobs=0,
             precision=PrecisionConfig(dtype="bfloat16"),
             gpu_memory_limit=0.15,
             max_num_batched_tokens=1024,
@@ -139,7 +145,6 @@ def _generator_worker(
             with torch.no_grad():
                 for name, tensor in state_dict.items():
                     tensor.copy_(engine.prefetched_model_state_dict[name])
-            return state_dict.keys()
 
         engine.load_model_state_dict(fetch)
         loaded_version = 0
@@ -203,8 +208,12 @@ def _generator_worker(
                 prompt=Prompt(token_ids=prompt),
                 # Leave room for the uncomputed final token and async scheduling
                 # lag beyond a complete block, so reuse proves decode offloading.
-                sampling=SamplingConfig(
-                    temperature=0.0, max_tokens=max_tokens, seed=42
+                sampling=RequestSampling(
+                    temperature=0.0,
+                    max_tokens=max_tokens,
+                    stop_token_ids=[],
+                    num_topk_logprobs=0,
+                    seed=42,
                 ),
                 group_id=0,
                 routing_session_id="session-0",
@@ -217,7 +226,7 @@ def _generator_worker(
             scheduler = engine._engine.engine_core.engine_core.scheduler
             if force_cold:
                 for active in scheduler.requests.values():
-                    active.skip_reading_prefix_cache = True
+                    active.prefix_cache_hit_limit = 0
             if tp > 1 and prompt is not None:
                 local_id = scheduler.shared_to_local_request_ids[request_id]
                 ids = [None] * tp
@@ -225,21 +234,22 @@ def _generator_worker(
                 assert len(set(ids)) == tp and request_id not in ids
             finished = []
             num_tail_saves = 0
-            no_forward = TorchTitanGPUModelRunner.kv_connector_no_forward
+            no_forward = ActiveKVConnector.no_forward
 
-            def track_no_forward(scheduler_output, vllm_config):
+            def track_no_forward(connector, scheduler_output):
                 nonlocal num_tail_saves
                 assert scheduler_output.total_num_scheduled_tokens == 0
                 metadata = scheduler_output.kv_connector_metadata
                 num_tail_saves += int(metadata.store_event >= 0)
-                return no_forward(scheduler_output, vllm_config)
+                return no_forward(connector, scheduler_output)
 
             deadline = time.monotonic() + 60
             # Keep stepping background transfers through the same engine contract
             # used by EngineLoop, including after the last request output finishes.
             with patch.object(
-                TorchTitanGPUModelRunner,
-                "kv_connector_no_forward",
+                ActiveKVConnector,
+                "no_forward",
+                autospec=True,
                 side_effect=track_no_forward,
             ):
                 while engine.has_unfinished_requests():
@@ -367,7 +377,7 @@ def test_cpu_kv_and_weight_version_isolation(
         block_sizes = []
         for gpu in range(2):
             rank_queues = []
-            instance_port = _free_port()
+            instance_port = None
             for rank in range(world_size):
                 commands, results = context.Queue(), context.Queue()
                 process = context.Process(
@@ -390,6 +400,9 @@ def test_cpu_kv_and_weight_version_isolation(
                 process.start()
                 processes.append(process)
                 rank_queues.append((commands, results))
+                if rank == 0:
+                    kind, instance_port = results.get(timeout=300)
+                    assert kind == "port", instance_port
             queues.append(rank_queues)
             for rank, (_, results) in enumerate(rank_queues):
                 kind, payload = results.get(timeout=300)
@@ -404,6 +417,8 @@ def test_cpu_kv_and_weight_version_isolation(
 
         assert block_sizes[0] == block_sizes[1]
         cache_block_size = block_sizes[0]
+
+        tail_saves_without_forward = []
 
         def generate(
             gpu,
@@ -446,20 +461,19 @@ def test_cpu_kv_and_weight_version_isolation(
                     if dp_rank in outputs:
                         assert payload == outputs[dp_rank]
                     outputs[dp_rank] = payload
+            tail_saves_without_forward.append(outputs[target_dp][3])
             return outputs[target_dp]
 
         prompt = list(range(100, 100 + max(512, 2 * cache_block_size)))
         if prefix_match_unit is not None:
             # End prefill at a hash boundary inside a physical block, then
-            # finish after one sample: the tail can only save on an idle step.
+            # finish after one sample, so a tail can save on an idle step.
             prompt += [42] * prefix_match_unit
         # Recomputing the last prompt token limits a repeated prompt's hit
         # to the preceding full block.
         cached_prompt_tokens = (len(prompt) - 1) // cache_block_size * cache_block_size
         first = generate(0, 0, prompt)
         assert first[2] == 0
-        if prefix_match_unit is not None:
-            assert first[3] > 0, "must exercise a finish-time save without forward"
 
         # Local offload must reload on the same DP replica.
         consumer = 0
@@ -509,6 +523,10 @@ def test_cpu_kv_and_weight_version_isolation(
             consumer, 1, swap_prompt, clear_local=True, target_dp=consumer_dp
         )
         assert reused[2] >= cached_prompt_tokens
+        if prefix_match_unit is not None:
+            assert (
+                sum(tail_saves_without_forward) > 0
+            ), "must exercise a finish-time save without forward"
         print(
             f"SimpleCPU cached tokens: cold={first[2]}, shared={shared[2]}, "
             f"next_turn={continued[2]}, new_policy={updated[2]}, old_policy={old[2]}"

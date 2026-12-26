@@ -30,7 +30,10 @@ from torchtitan.models.common import (
     SiTUGLU,
     VocabParallelEmbedding,
 )
-from torchtitan.models.common.attention import FlexInnerAttention, InnerAttention
+from torchtitan.models.common.attention import (
+    DeterministicVarlenInnerAttention,
+    InnerAttention,
+)
 from torchtitan.models.common.attention.kda import InnerKDA, KDA, KDAKernel
 from torchtitan.models.common.attention.mla import MLAAttention
 from torchtitan.models.common.config_utils import (
@@ -549,7 +552,7 @@ def vision_encoder_config(
                 sharding_config=vision_colwise_sharding_config(input_tp=spmd.R),
             ),
             proj=_vision_row_parallel_linear(qkv_dim, dim),
-            inner_attention=FlexInnerAttention.Config(
+            inner_attention=DeterministicVarlenInnerAttention.Config(
                 sharding_config=vision_inner_attention_sharding_config()
             ),
             sharding_config=vision_attention_sharding_config(positions_dp=spmd.V),
@@ -841,8 +844,8 @@ def _kimi_k3(
 MODEL_FLAVORS = {
     "debugmodel": (partial(_debugmodel, has_vision_encoder=False), 16384),
     "debugmodel_mm": (_debugmodel, 16384),
-    "Kimi-K3": (partial(_kimi_k3, has_vision_encoder=False), 262144),
-    "Kimi-K3_mm": (_kimi_k3, 262144),
+    "Kimi-K3": (partial(_kimi_k3, has_vision_encoder=False), 1_048_576),
+    "Kimi-K3_mm": (_kimi_k3, 1_048_576),
 }
 
 

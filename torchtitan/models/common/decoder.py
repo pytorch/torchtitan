@@ -13,7 +13,7 @@ import spmd_types as spmd
 import torch
 from spmd_types import SpmdType
 
-from torchtitan.config import PrecisionConfig, TORCH_DTYPE_MAP
+from torchtitan.config import PrecisionConfig
 from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.distributed.parallelism_context import ParallelismContext
 from torchtitan.distributed.spmd_types import annotate_input_spmd_types
@@ -28,7 +28,10 @@ from torchtitan.models.common.attention import (
     SlidingWindowVarlenInnerAttention,
 )
 from torchtitan.models.common.aux_loss import AuxLoss
-from torchtitan.models.common.decoder_sharding import decoder_input_sharding
+from torchtitan.models.common.decoder_sharding import (
+    decoder_input_sharding,
+    loss_kwarg_sharding,
+)
 from torchtitan.models.common.embedding import VocabParallelEmbedding
 from torchtitan.models.common.feed_forward import DenseFeedForward, FeedForward
 from torchtitan.models.common.flops import (
@@ -231,27 +234,21 @@ class Decoder(BaseModel):
         parallelism: ParallelismConfig,
     ) -> None:
         from torchtitan.distributed.fsdp import (
-            apply_fsdp_to_decoder,
             resolve_fsdp_mesh,
             resolve_sparse_fsdp_mesh,
         )
 
         dp_mesh, dp_mesh_dims = resolve_fsdp_mesh(parallelism_context)
         edp_mesh, edp_mesh_dims = resolve_sparse_fsdp_mesh(parallelism_context)
-        apply_fsdp_to_decoder(
+        # The storage sharding config GradientClipper clips with, so the two agree.
+        parallelism_context.storage_sharding.apply_to_decoder(
             self,
-            dp_mesh,
-            param_dtype=TORCH_DTYPE_MAP[precision.param_dtype],
-            reduce_dtype=TORCH_DTYPE_MAP[precision.reduce_dtype],
-            pp_enabled=parallelism_context.pp_enabled,
-            cpu_offload=parallelism.fsdp_enable_cpu_offloading,
-            reshard_after_forward_policy=parallelism.fsdp_reshard_after_forward,
-            ep_degree=parallelism_context.ep,
-            edp_mesh=edp_mesh,
+            dp_mesh=dp_mesh,
             dp_mesh_dims=dp_mesh_dims,
+            edp_mesh=edp_mesh,
             edp_mesh_dims=edp_mesh_dims,
-            symm_mem_scope=parallelism.fsdp_symm_mem_scope,
-            unshard_in_current_stream=parallelism.fsdp_unshard_in_current_stream,
+            pp_enabled=parallelism_context.pp_enabled,
+            precision=precision,
         )
 
     def __init__(self, config: Config):
@@ -292,6 +289,18 @@ class Decoder(BaseModel):
 
         super().__init__()
         self.config = config
+        # TODO: metadata is built once per InnerAttention class, from its first
+        # config, so same-class layers with different configs get wrong metadata.
+        # Validate this at config time (only sliding_window_size is checked now).
+        self._attention_metadata_configs: dict[
+            type[InnerAttention], list[InnerAttention.Config]
+        ] = {}
+        for layer_config in config.layers:
+            for _, inner, _, _ in layer_config.traverse(InnerAttention.Config):
+                backend = inner._owner
+                assert backend is not None and issubclass(backend, InnerAttention)
+                self._attention_metadata_configs.setdefault(backend, []).append(inner)
+        self._uses_aux_loss = next(config.traverse(AuxLoss.Config), None) is not None
 
         self.tok_embeddings = config.tok_embeddings.build()
 
@@ -478,7 +487,9 @@ class Decoder(BaseModel):
             input_dict["attention_metadata"] = attention_metadata
 
         input_shardings = decoder_input_sharding()
-        input_shardings.update(dict.fromkeys(loss_kwargs, input_shardings["labels"]))
+        input_shardings.update(
+            loss_kwarg_sharding(loss_kwargs, input_shardings["labels"])
+        )
         input_dict.update(loss_kwargs)
         if parallelism_context.cp_enabled:
             input_dict = self._cp_shard(
@@ -494,7 +505,7 @@ class Decoder(BaseModel):
         loss_kwargs = {name: input_dict.pop(name) for name in loss_kwargs}
         inputs = input_dict.pop("input")
         labels = input_dict.pop("labels")
-        if next(self.config.traverse(AuxLoss.Config), None) is not None:
+        if self._uses_aux_loss:
             input_dict["aux_loss_denominators"] = global_routing_token_counts
         return inputs, labels, input_dict, loss_kwargs
 
@@ -566,13 +577,8 @@ class Decoder(BaseModel):
         max_num_documents: int | None = None,
     ) -> AttentionMetadataMap:
         attention_metadata: dict[type[InnerAttention], AttentionMetadata] = {}
-        for layer_config in self.config.layers:
-            for _, attention, _, _ in layer_config.traverse(Attention.Config):
-                config = attention.inner_attention
-                backend = config._owner
-                assert backend is not None and issubclass(backend, InnerAttention)
-                if backend in attention_metadata:
-                    continue
+        for backend, configs in self._attention_metadata_configs.items():
+            for config in configs:
                 metadata = config.build_attention_metadata(
                     positions,
                     padding_mask=padding_mask,
@@ -581,4 +587,5 @@ class Decoder(BaseModel):
                 )
                 if metadata is not None:
                     attention_metadata[backend] = metadata
+                    break
         return attention_metadata

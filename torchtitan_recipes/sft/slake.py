@@ -41,6 +41,12 @@ from torchtitan.models.muse_glimmer import (
     MUSE_GLIMMER_30B_SPECIAL_TOKENS,
     MUSE_GLIMMER_30B_VISION_PROCESSOR_KWARGS,
 )
+from torchtitan.models.muse_glimmer1_5 import (
+    build_model_config as build_muse_glimmer1_5_model_config,
+    MUSE_GLIMMER1_5_30B_SPECIAL_TOKENS,
+    MUSE_GLIMMER1_5_30B_VISION_PROCESSOR_KWARGS,
+)
+from torchtitan.models.muse_glimmer1_5.tokenizer import MuseGlimmerTokenizer
 from torchtitan.models.muse_spark import (
     build_model_config as build_muse_spark_model_config,
     MUSE_SPARK_VISION_PROCESSOR_KWARGS,
@@ -72,6 +78,10 @@ _MUSE_SPARK_VALIDATION_STEPS = 32
 # DP 4.
 _MUSE_GLIMMER_MIN_SAMPLE_TOKENS = 142
 _MUSE_GLIMMER_VALIDATION_STEPS = 53
+# Muse Glimmer 1.5: 227 tokens (64 image tokens); 53 to 60 microbatches per rank
+# at DP 4.
+_MUSE_GLIMMER1_5_MIN_SAMPLE_TOKENS = 227
+_MUSE_GLIMMER1_5_VALIDATION_STEPS = 60
 _MUSE_GLIMMER_LORA_DECODER_TARGETS = ["wqkv", "wo", "o_gate", "w13", "w2"]
 # Both models use the Muse Spark NaViT vision tower. conv1_linear (the patch
 # embedding) stays frozen.
@@ -336,43 +346,38 @@ def muse_spark_816b_a42b_slake_full_vision_lora_decoder_sft() -> Trainer.Config:
     return _muse_spark_816b_a42b_slake_sft("full_vision_lora_decoder")
 
 
-def _muse_glimmer_30b_slake_sft(variant: _SlakeVariant) -> Trainer.Config:
-    """Configure English SLAKE LoRA SFT from the released Muse Glimmer 30B weights.
-
-    Stage the HF checkpoint at ``./assets/hf/Muse-Glimmer-30B``, or set
-    ``MUSE_GLIMMER_HF_ASSETS_PATH``. ``MUSE_GLIMMER_SLAKE_PATH`` overrides the SLAKE
-    root. See ``_use_slake_sft_data`` for packing and validation. Learning rates
-    are untuned starting points.
-    """
-    seq_len = 4096  # The longest English SLAKE sample is 1476 tokens.
-    config = muse_glimmer_30b(seq_len)
+def _muse_glimmer_slake_parallelism() -> ParallelismConfig:
     # LoRA on the dense 30B model runs with FSDP on one node of 4 GB300 GPUs.
-    config.parallelism = ParallelismConfig(
+    return ParallelismConfig(
         data_parallel_shard_degree=4,
         tensor_parallel_degree=1,
         context_parallel_degree=1,
         pipeline_parallel_degree=1,
     )
-    config.model = build_muse_glimmer_model_config(
-        "30B_mm", seq_len=seq_len, parallelism=config.parallelism
-    )
-    config.hf_assets_path = os.environ.get(
-        "MUSE_GLIMMER_HF_ASSETS_PATH", config.hf_assets_path
-    )
-    config.tokenizer = MultiModalTokenizer.Config(**MUSE_GLIMMER_30B_SPECIAL_TOKENS)
-    config.vision_processor = VisionProcessor.Config(
-        **MUSE_GLIMMER_30B_VISION_PROCESSOR_KWARGS
-    )
-    # No remat: peak 116 GiB of 276.6 GiB per GPU on 4 GB300, about 28% faster
-    # than full remat.
+
+
+def _use_muse_glimmer_slake_lora_sft(
+    config: Trainer.Config,
+    variant: _SlakeVariant,
+    *,
+    renderer: CustomRendererConfig,
+    checkpoint_folder: str,
+    min_sample_tokens: int,
+    validation_steps: int,
+) -> Trainer.Config:
+    """Return ``config`` set up for English SLAKE LoRA SFT. ``config`` holds the
+    Muse Glimmer model, tokenizer, vision processor and checkpoint.
+
+    ``MUSE_GLIMMER_SLAKE_PATH`` overrides the SLAKE root. See ``_use_slake_sft_data``
+    for packing and validation. Learning rates are untuned starting points.
+    """
+    # No remat (Muse Glimmer 1.0): peak 116 GiB of 276.6 GiB per GPU on 4 GB300,
+    # about 28% faster than full remat.
     config.activation_remat = None
-    # A step is 32 x 4096 tokens, as in the Muse Spark SLAKE recipes. One pass over
-    # the English train split is 26.8 steps (859 microbatches at DP 4), so 90 steps
-    # is about 3.4 passes. In a 90-step run validation loss went from 2.73 at step
-    # 1 to 0.169 at step 90; a 150-step run plateaued after step 70 and did not
-    # improve.
-    config.training.num_tokens_per_train_step = 32 * seq_len
-    config.training.steps = 90
+    # A step is 32 microbatches of 4096 tokens, as in the Muse Spark SLAKE recipes.
+    config.training.num_tokens_per_train_step = (
+        32 * config.training.num_tokens_per_microbatch_per_dp_rank
+    )
     config.training.disable_accelerator_graphs = True
     config.metrics.log_freq = 1
     config.metrics.loggers = [TensorBoardLogger.Config()]
@@ -380,7 +385,7 @@ def _muse_glimmer_30b_slake_sft(variant: _SlakeVariant) -> Trainer.Config:
     config.checkpointer = cast(
         CheckpointManager.Config,
         TorchCheckpointingManager.Config(
-            folder=f"muse_glimmer_slake_{variant}",
+            folder=checkpoint_folder,
             interval=2000,
             initial_load_model_only=True,
             initial_load_in_hf=True,
@@ -389,30 +394,16 @@ def _muse_glimmer_30b_slake_sft(variant: _SlakeVariant) -> Trainer.Config:
         ),
     )
     root = os.environ.get("MUSE_GLIMMER_SLAKE_PATH", _SLAKE_DATASET_PATH)
-    dataset = _slake_dataset(
-        root,
-        renderer=from_renderers(
-            CustomRendererConfig(
-                import_path=(
-                    "torchtitan.models.muse_glimmer.renderer.MuseGlimmerRenderer"
-                ),
-                reasoning_strength="low",
-                # The chat template always renders a date line; pin it so the
-                # prompt does not change from day to day.
-                current_date="2026-01-04",
-            )
-        ),
-    )
     loader = GrainDataLoader.Config(
-        dataset=dataset,
-        collator=MultiModalCollator.Config(build_mrope_positions=False),
+        dataset=_slake_dataset(root, renderer=from_renderers(renderer)),
+        collator=MultiModalCollator.Config(),
     )
     _use_slake_sft_data(
         config,
         loader,
         root=root,
-        min_sample_tokens=_MUSE_GLIMMER_MIN_SAMPLE_TOKENS,
-        validation_steps=_MUSE_GLIMMER_VALIDATION_STEPS,
+        min_sample_tokens=min_sample_tokens,
+        validation_steps=validation_steps,
     )
     transform = _slake_lora_transform(
         variant, decoder_targets=_MUSE_GLIMMER_LORA_DECODER_TARGETS
@@ -425,9 +416,106 @@ def _muse_glimmer_30b_slake_sft(variant: _SlakeVariant) -> Trainer.Config:
     return config
 
 
+def _muse_glimmer_30b_slake_sft(variant: _SlakeVariant) -> Trainer.Config:
+    """Configure English SLAKE LoRA SFT from the released Muse Glimmer 30B weights.
+
+    Stage the HF checkpoint at ``./assets/hf/Muse-Glimmer-30B``, or set
+    ``MUSE_GLIMMER_HF_ASSETS_PATH``. See ``_use_muse_glimmer_slake_lora_sft``.
+    """
+    seq_len = 4096  # The longest English SLAKE sample is 1476 tokens.
+    config = muse_glimmer_30b(seq_len)
+    config.parallelism = _muse_glimmer_slake_parallelism()
+    config.model = build_muse_glimmer_model_config(
+        "30B_mm", seq_len=seq_len, parallelism=config.parallelism
+    )
+    config.hf_assets_path = os.environ.get(
+        "MUSE_GLIMMER_HF_ASSETS_PATH", config.hf_assets_path
+    )
+    config.tokenizer = MultiModalTokenizer.Config(**MUSE_GLIMMER_30B_SPECIAL_TOKENS)
+    config.vision_processor = VisionProcessor.Config(
+        **MUSE_GLIMMER_30B_VISION_PROCESSOR_KWARGS
+    )
+    # One pass over the English train split is 26.8 steps (859 microbatches at DP
+    # 4), so 90 steps is about 3.4 passes. In a 90-step run validation loss went
+    # from 2.73 at step 1 to 0.169 at step 90; a 150-step run plateaued after step
+    # 70 and did not improve.
+    config.training.steps = 90
+    return _use_muse_glimmer_slake_lora_sft(
+        config,
+        variant,
+        renderer=CustomRendererConfig(
+            import_path="torchtitan.models.muse_glimmer.renderer.MuseGlimmerRenderer",
+            reasoning_strength="low",
+            # The chat template always renders a date line; pin it so the
+            # prompt does not change from day to day.
+            current_date="2026-01-04",
+        ),
+        checkpoint_folder=f"muse_glimmer_slake_{variant}",
+        min_sample_tokens=_MUSE_GLIMMER_MIN_SAMPLE_TOKENS,
+        validation_steps=_MUSE_GLIMMER_VALIDATION_STEPS,
+    )
+
+
+def _muse_glimmer1_5_30b_slake_sft(variant: _SlakeVariant) -> Trainer.Config:
+    """Configure English SLAKE LoRA SFT from the released Muse Glimmer 1.5 30B
+    weights.
+
+    Stage ``meta-models/Muse-Glimmer-1.5-30B`` at
+    ``./assets/hf/Muse-Glimmer-1.5-30B``, or set
+    ``MUSE_GLIMMER1_5_HF_ASSETS_PATH``. See ``_use_muse_glimmer_slake_lora_sft``.
+    """
+    seq_len = 4096  # The longest English SLAKE sample is 1561 tokens.
+    # The text decoder is the same as Muse Glimmer's.
+    config = muse_glimmer_30b(seq_len)
+    config.parallelism = _muse_glimmer_slake_parallelism()
+    config.model = build_muse_glimmer1_5_model_config(
+        "30B_mm", seq_len=seq_len, parallelism=config.parallelism
+    )
+    config.hf_assets_path = os.environ.get(
+        "MUSE_GLIMMER1_5_HF_ASSETS_PATH", "./assets/hf/Muse-Glimmer-1.5-30B"
+    )
+    config.tokenizer = MuseGlimmerTokenizer.Config(**MUSE_GLIMMER1_5_30B_SPECIAL_TOKENS)
+    config.vision_processor = VisionProcessor.Config(
+        **MUSE_GLIMMER1_5_30B_VISION_PROCESSOR_KWARGS
+    )
+    # One pass over the English train split is 30.7 steps (982 microbatches at DP
+    # 4), so 90 steps is about 2.9 passes. In a 90-step LoRA decoder run validation
+    # loss went from 4.45 at step 1 to 0.077 at step 90 (lowest), still falling
+    # slowly. Losses are not comparable to Muse Glimmer's: 1.5 also trains the
+    # " to=user" header.
+    config.training.steps = 90
+    return _use_muse_glimmer_slake_lora_sft(
+        config,
+        variant,
+        # The 1.5 chat template is the Muse Spark Open format: low is its lowest
+        # reasoning strength, and "" omits the date line, as in the Muse Spark
+        # recipes. The model writes the " to=user" header itself, so training also
+        # teaches it to answer directly instead of reasoning first (most of the
+        # step 1 loss); see the Muse Spark note in _use_muse_spark_slake_sft_data.
+        renderer=CustomRendererConfig(
+            import_path=(
+                "torchtitan.models.muse_glimmer1_5.renderer.MuseGlimmerRenderer"
+            ),
+            reasoning_effort="low",
+            current_date="",
+        ),
+        checkpoint_folder=f"muse_glimmer1_5_slake_{variant}",
+        min_sample_tokens=_MUSE_GLIMMER1_5_MIN_SAMPLE_TOKENS,
+        validation_steps=_MUSE_GLIMMER1_5_VALIDATION_STEPS,
+    )
+
+
 def muse_glimmer_30b_slake_lora_decoder_sft() -> Trainer.Config:
     return _muse_glimmer_30b_slake_sft("lora_decoder")
 
 
 def muse_glimmer_30b_slake_lora_vision_decoder_sft() -> Trainer.Config:
     return _muse_glimmer_30b_slake_sft("lora_vision_decoder")
+
+
+def muse_glimmer1_5_30b_slake_lora_decoder_sft() -> Trainer.Config:
+    return _muse_glimmer1_5_30b_slake_sft("lora_decoder")
+
+
+def muse_glimmer1_5_30b_slake_lora_vision_decoder_sft() -> Trainer.Config:
+    return _muse_glimmer1_5_30b_slake_sft("lora_vision_decoder")

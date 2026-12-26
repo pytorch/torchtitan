@@ -12,14 +12,14 @@ from unittest.mock import ANY, AsyncMock, MagicMock, patch
 import pytest
 
 import torch
-from torchstore import RankRole
 from torchtitan.config import PrecisionConfig, TrainingConfig
 from torchtitan.config.transform import LoRATransform
 from torchtitan.models.base.module import Module
 from torchtitan.models.common.linear import Linear
 from torchtitan.models.common.nn_modules import RMSNorm
-from torchtitan.rl.trainer.batcher import TrainingMicrobatch
 from torchtitan.rl.trainer.trainer import MirroredState, Trainer
+from torchtitan.rl.trainer.training_batch_builder import TrainingMicrobatch
+from torchtitan.rl.transport.model_state_dict import ModelStateDictTransport
 from torchtitan.rl.transport.rdma_microbatch import (
     RDMAMicrobatch,
     RDMAMicrobatchPrefetcher,
@@ -39,75 +39,37 @@ def test_mirrored_state_uses_a_fixed_opaque_template() -> None:
     assert restored.state_dict().keys() == {"state"}
 
 
-def test_initialize_torchstore_client_uses_publisher_role() -> None:
-    async def run() -> None:
-        trainer = object.__new__(Trainer)
-        with patch(
-            "torchtitan.rl.trainer.trainer.ts.client", new_callable=AsyncMock
-        ) as client:
-            await trainer.initialize_torchstore_client()
+def test_register_model_state_dict_source_merges_model_parts_and_preserves_dtypes() -> None:
+    trainer = object.__new__(Trainer)
+    # Model parts are torchtitan Modules (BaseModel in the engine).
+    weight_part = Module()
+    weight_part.register_parameter("weight", torch.nn.Parameter(torch.ones(2, 2)))
+    buffer_part = Module()
+    buffer_part.norm = RMSNorm.Config(
+        normalized_shape=2, preserve_dtype_params=("weight",)
+    ).build()
+    buffer_part.norm.register_buffer("scale", torch.tensor(3.0))
+    buffer_part.register_buffer("cache", torch.ones(2), persistent=False)
+    # Under PP, a rank publishes the merged state dicts of its model parts.
+    trainer.engine = SimpleNamespace(model_parts=[weight_part, buffer_part])
+    trainer._transfer_dtype = torch.bfloat16
+    transport = MagicMock()
 
-        client.assert_awaited_once_with(role=RankRole.PUBLISHER)
+    trainer.register_model_state_dict_source(
+        SimpleNamespace(build=lambda: transport), generator_rank_layouts=[]
+    )
 
-    asyncio.run(run())
-
-
-def test_push_model_state_dict_puts_on_push_stream_in_worker() -> None:
-    async def run() -> None:
-        trainer = object.__new__(Trainer)
-        trainer._model_state_dict_transport = None
-        # Model parts are torchtitan Modules (BaseModel in the engine).
-        weight_part = Module()
-        weight_part.register_parameter("weight", torch.nn.Parameter(torch.ones(2, 2)))
-        buffer_part = Module()
-        buffer_part.norm = RMSNorm.Config(
-            normalized_shape=2, preserve_dtype_params=("weight",)
-        ).build()
-        buffer_part.norm.register_buffer("scale", torch.tensor(3.0))
-        buffer_part.register_buffer("cache", torch.ones(2), persistent=False)
-        # Under PP, a rank publishes the merged state dicts of its model parts.
-        trainer.engine = SimpleNamespace(model_parts=[weight_part, buffer_part])
-        trainer._transfer_dtype = torch.bfloat16
-        stream = MagicMock()
-        trainer._push_model_state_dict_stream = stream
-        main_thread_id = threading.get_ident()
-        worker_thread_ids = []
-
-        def enter_stream() -> None:
-            worker_thread_ids.append(threading.get_ident())
-
-        async def put_state_dict(*args, **kwargs) -> None:
-            # The put must run while the push stream is current and idle.
-            stream.__exit__.assert_not_called()
-            stream.synchronize.assert_called_once()
-            worker_thread_ids.append(threading.get_ident())
-
-        stream.__enter__.side_effect = enter_stream
-        with patch(
-            "torchtitan.rl.trainer.trainer.ts.put_state_dict",
-            new_callable=AsyncMock,
-            side_effect=put_state_dict,
-        ) as put:
-            await trainer.push_model_state_dict()
-
-        put.assert_awaited_once_with(
-            ANY,
-            "model_state_dict",
-            direct_rdma=False,
-            transfer_dtype=torch.bfloat16,
-            preserve_dtype_keys=frozenset({"norm.weight", "norm.scale"}),
-        )
-        # The live model tensors are put; TorchStore owns the CPU copy.
-        state_dict = put.await_args.args[0]
-        assert set(state_dict) == {"weight", "norm.weight", "norm.scale"}
-        assert state_dict["weight"].data_ptr() == weight_part.weight.data_ptr()
-        assert state_dict["norm.scale"].data_ptr() == buffer_part.norm.scale.data_ptr()
-        stream.__exit__.assert_called_once()
-        assert len(worker_thread_ids) == 2
-        assert worker_thread_ids[0] == worker_thread_ids[1]
-        assert worker_thread_ids[0] != main_thread_id
-
-    asyncio.run(run())
+    transport.register_trainer_source.assert_called_once_with(
+        ANY,
+        generator_rank_layouts=[],
+        transfer_dtype=torch.bfloat16,
+        preserve_dtype_keys=frozenset({"norm.weight", "norm.scale"}),
+    )
+    # The transport stages from the live model tensors.
+    state_dict = transport.register_trainer_source.call_args.args[0]
+    assert set(state_dict) == {"weight", "norm.weight", "norm.scale"}
+    assert state_dict["weight"].data_ptr() == weight_part.weight.data_ptr()
+    assert state_dict["norm.scale"].data_ptr() == buffer_part.norm.scale.data_ptr()
 
 
 def test_push_model_state_dict_carries_the_trainable_params_and_the_buffers() -> None:
@@ -118,14 +80,11 @@ def test_push_model_state_dict_carries_the_trainable_params_and_the_buffers() ->
         model_part.register_buffer("expert_bias", torch.zeros(2))
         trainer = object.__new__(Trainer)
         trainer.engine = SimpleNamespace(model_parts=[model_part])
-        trainer._transfer_dtype = None
         trainer._push_model_state_dict_stream = None
-        trainer._model_state_dict_transport = None
-        with patch(
-            "torchtitan.rl.trainer.trainer.ts.put_state_dict", new_callable=AsyncMock
-        ) as put:
-            await trainer.push_model_state_dict()
-        return set(put.await_args.args[0])
+        transport = SimpleNamespace(prepare_transfer=AsyncMock())
+        trainer._model_state_dict_transport = transport
+        await trainer.push_model_state_dict()
+        return set(transport.prepare_transfer.await_args.args[0])
 
     lora_part = (
         LoRATransform(rank=1, alpha=1.0)
@@ -165,9 +124,10 @@ def test_push_model_state_dict_stages_on_push_stream() -> None:
         stream.synchronize.side_effect = lambda: sync_thread_ids.append(
             threading.get_ident()
         )
-        trainer._model_state_dict_transport = SimpleNamespace(stage=stage)
-
-        await trainer.push_model_state_dict()
+        transport = object.__new__(ModelStateDictTransport)
+        trainer._model_state_dict_transport = transport
+        with patch.object(transport, "_stage", side_effect=stage):
+            await trainer.push_model_state_dict()
         assert len(staged) == 1
         assert staged[0]["weight"].data_ptr() == weight_part.weight.data_ptr()
         stream.__exit__.assert_called_once()
@@ -223,8 +183,10 @@ def test_forward_backward_uses_global_token_count() -> None:
                 preprocess_microbatch_groups_lazily=False,
             ),
             parallelism=SimpleNamespace(
-                fsdp_defer_gradient_reduction=False,
-                fsdp_reshard_after_forward="default",
+                storage_sharding=SimpleNamespace(
+                    defer_gradient_reduction=False,
+                    reshard_after_forward="default",
+                ),
             ),
         ),
         parallelism_context=SimpleNamespace(
@@ -265,9 +227,12 @@ def test_close_stops_training_engine() -> None:
         )
         trainer.engine = engine
         trainer._resume_state = MirroredState()
+        transport = SimpleNamespace(close=AsyncMock())
+        trainer._model_state_dict_transport = transport
 
         await Trainer.close(trainer)
 
+        transport.close.assert_awaited_once_with()
         engine.close.assert_called_once_with()
 
     asyncio.run(run())

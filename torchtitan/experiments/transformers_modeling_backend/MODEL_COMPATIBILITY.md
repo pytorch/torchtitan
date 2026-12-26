@@ -6,9 +6,18 @@ modeling backend with Titan's MoE replacement.
 
 ## Numerical Equivalence Summary
 
-All models are tested with production-scale hidden dimensions, reduced
-expert count (E=8), and single-layer configs. HF is the gold standard —
-Titan's MoE output is compared against unmodified HF forward.
+With FP32 combine, the [single-layer comparison](.claude/skills/add_moe_model/scripts/numerical_equivalence.py)
+matched HF outputs exactly for Qwen3 MoE, Mixtral and OLMoE on CPU. The run
+used BF16, two routes per token, seed 42, PyTorch 2.15.0 and Transformers 5.24.1.
+
+For Qwen2 MoE, DeepSeek-V2/V3, GLM-4.7 and GLM-5, the comparison failed
+because the adapter returns separate shared-expert weights for `w1` and
+`w3`. In a separate check, copying the HF gate and up projections into
+Titan's `shared_experts.w13.weight` made the outputs match exactly.
+Gemma 4 still differs in its router and activation.
+
+**The table below predates FP32 combine.** It compares single-layer models
+with production-scale hidden dimensions and eight experts.
 
 | Model | model_type | Status | KL div | max_diff | cos_sim | Round-trip |
 |-------|-----------|--------|--------|----------|---------|------------|
@@ -25,22 +34,14 @@ Titan's MoE output is compared against unmodified HF forward.
 
 ## Known Sources of Numerical Difference
 
-### Dispatcher precision (affects all WARN models)
+### Dispatcher precision
 
-Three independent differences between Titan's `LocalTokenDispatcher` and HF:
+`LocalTokenDispatcher.combine()` gathers each token's rows in router order,
+multiplies by the scores and sums in float32, then casts to the output dtype.
 
-1. **Accumulation dtype** -- Titan's `combine()` casts the score-weighted
-   expert output back to bf16 before `scatter_add`, so accumulation happens in
-   bf16; HF keeps it in f32. Fix: keep f32 through the scatter_add.
-2. **Accumulation order** -- `scatter_add` sums the top-k contributions in
-   expert-sorted order, while HF's `reshape(N, K, D).sum(dim=1)` sums in token
-   order; the different f32 summation order gives a different result. Fix:
-   unsort back to token order and use reshape+sum. (No effect for `top_k=1`.)
-3. **topk sort order** -- Titan uses `topk(sorted=False)`, HF defaults to
-   `sorted=True`, so the routing-score normalization sum is over
-   differently-ordered values. Fix: use `sorted=True`. (No effect for `top_k=1`.)
-
-With all three fixes applied, all PASS/WARN models produce max_diff=0.00.
+`TokenChoiceTopKRouter` uses `topk(sorted=False)`. When HF sorts the same
+experts by score, both score normalization and the weighted sum can round
+differently. Compare with `sorted=True` to isolate this effect for `top_k > 1`.
 
 ### Activation function (Gemma4)
 

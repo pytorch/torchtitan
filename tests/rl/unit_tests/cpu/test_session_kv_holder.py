@@ -4,8 +4,8 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-"""VLLMSessionKVHolder on vLLM's real KV cache manager: 1 attention group + 3 Mamba "align"
-groups, 16-token blocks standing in for Qwen3.5's 1,152."""
+"""VLLMSessionKVHolder on vLLM's real KV cache manager: 1 attention group + 3 Mamba groups
+with prefix caching, 16-token blocks standing in for Qwen3.5's 1,152."""
 
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -18,10 +18,11 @@ from vllm.sampling_params import SamplingParams
 from vllm.utils.hashing import sha256
 from vllm.v1.core.kv_cache_manager import KVCacheManager
 from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, MambaManager
 from vllm.v1.kv_cache_interface import (
-    FullAttentionSpec,
+    AttentionSpec,
     KVCacheConfig,
-    KVCacheGroupSpec,
+    KVCacheGroup,
     MambaSpec,
 )
 from vllm.v1.request import Request, RequestStatus
@@ -32,18 +33,22 @@ BLOCK = 16
 @pytest.fixture
 def manager() -> KVCacheManager:
     init_none_hash(sha256)
-    attention = FullAttentionSpec(
-        block_size=BLOCK, num_kv_heads=1, head_size=8, dtype=torch.float16
+    attention = FullAttentionManager.layer_config(
+        AttentionSpec(
+            block_size=BLOCK, num_kv_heads=1, head_size=8, dtype=torch.float16
+        )
     )
-    gdn = MambaSpec(
-        block_size=BLOCK,
-        shapes=((4, 8),),
-        dtypes=(torch.float16,),
-        page_size_padded=attention.page_size_bytes,
-        mamba_cache_mode="align",
+    gdn = MambaManager.layer_config(
+        MambaSpec(
+            block_size=BLOCK,
+            shapes=((4, 8),),
+            dtypes=(torch.float16,),
+            page_size_padded=attention.spec.page_size_bytes,
+        ),
+        enable_prefix_caching=True,
     )
-    groups = [KVCacheGroupSpec(["attn"], attention)] + [
-        KVCacheGroupSpec([f"gdn{i}"], gdn) for i in range(3)
+    groups = [KVCacheGroup.from_layers({"attn": attention})] + [
+        KVCacheGroup.from_layers({f"gdn{i}": gdn}) for i in range(3)
     ]
     config = KVCacheConfig(
         num_blocks=80,
@@ -121,7 +126,7 @@ def _holder(
     floor=0,
     running=(),
     waiting=(),
-    skipped_waiting=(),
+    kv_holding_waiting=(),
     offload_connector=None,
 ) -> VLLMSessionKVHolder:
     scheduler = _scheduler(
@@ -129,7 +134,7 @@ def _holder(
         requests=requests,
         running=running,
         waiting=waiting,
-        skipped_waiting=skipped_waiting,
+        kv_holding_waiting=kv_holding_waiting,
     )
     holder = VLLMSessionKVHolder.Config().build(
         scheduler=scheduler, offload_connector=offload_connector
@@ -396,7 +401,7 @@ def test_holder_rejects_partial_block_hits_and_speculative_decoding(manager):
         VLLMSessionKVHolder.Config().build(scheduler=scheduler)
 
 
-@pytest.mark.parametrize("queue", ["waiting", "skipped_waiting"])
+@pytest.mark.parametrize("queue", ["waiting", "kv_holding_waiting"])
 def test_waiting_for_kv_load_keeps_gpu_holds_unless_memory_is_low(manager, queue):
     requests, waiting = {}, []
     holder = _holder(manager, requests, **{queue: waiting})
@@ -417,10 +422,10 @@ def test_waiting_for_kv_load_keeps_gpu_holds_unless_memory_is_low(manager, queue
     assert holder.num_sessions == 0 and holder.num_evicted == 1
 
 
-@pytest.mark.parametrize("queue", ["waiting", "skipped_waiting"])
+@pytest.mark.parametrize("queue", ["waiting", "kv_holding_waiting"])
 def test_a_waiting_turn_gets_room_when_held_sessions_fill_the_pool(manager, queue):
     """Nothing runs, free >= floor, and the waiting turn needs more blocks than are free.
-    vLLM serves `skipped_waiting` first and leaves a refused request there."""
+    vLLM serves `kv_holding_waiting` first."""
     requests, waiting = {}, []
     holder = _holder(manager, requests, **{queue: waiting})
     for i in range(12):  # 6 held blocks each: 7 of 80 stay free

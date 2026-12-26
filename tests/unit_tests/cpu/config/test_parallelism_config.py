@@ -9,7 +9,7 @@ import sys
 
 import pytest
 
-from torchtitan.config.parallelism import FSDPSymmMemScope, ParallelismConfig
+from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.distributed.context_parallel import PTRRFlexAttentionCPLoadBalancer
 
 
@@ -80,25 +80,3 @@ def test_parallelism_config_rejects_non_positive_layers_per_stage(
         match=rf"pipeline_parallel_layers_per_stage must be positive.*{layers_per_stage}",
     ):
         ParallelismConfig(pipeline_parallel_layers_per_stage=layers_per_stage)
-
-
-@pytest.mark.parametrize("scope", ["all", "dense"])
-def test_parallelism_config_accepts_fsdp_symm_mem_scopes(
-    scope: FSDPSymmMemScope, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setattr("torch.cuda.is_available", lambda: True)
-    monkeypatch.setattr("torch.cuda.get_device_capability", lambda: (9, 0))
-
-    config = ParallelismConfig(fsdp_symm_mem_scope=scope)
-
-    assert config.fsdp_symm_mem_scope == scope
-
-
-def test_parallelism_config_rejects_unknown_fsdp_symm_mem_scope() -> None:
-    with pytest.raises(
-        ValueError,
-        match=r"fsdp_symm_mem_scope must be one of: .* \(got 'sparse'\)",
-    ):
-        ParallelismConfig(
-            fsdp_symm_mem_scope="sparse"  # pyrefly: ignore [bad-argument-type]
-        )

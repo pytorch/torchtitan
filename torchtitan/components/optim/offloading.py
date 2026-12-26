@@ -202,9 +202,10 @@ def init_cpu_offloaded_moments(
             continue
         if local.device.type != "cuda":
             raise ValueError(
-                "CPU-offloaded Adam moments require CUDA parameters, got "
+                "CPU-offloaded Adam moments require CUDA or ROCm parameters, got "
                 f"{local.device}. Set moment_cpu_offload_fraction=0 with "
-                "parallelism.fsdp_enable_cpu_offloading or create_seed_checkpoint."
+                "parallelism.storage_sharding.enable_cpu_offloading or "
+                "create_seed_checkpoint."
             )
         if not local.is_contiguous():
             raise ValueError(

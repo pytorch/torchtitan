@@ -103,20 +103,15 @@ install_release_candidate
 
 if [[ "${VALIDATION_SUITE}" == rl* ]]; then
   python -m pip install "pytest==7.3.2" "expecttest>=0.2.0" uv
-  vllm_requirement="vllm==${VLLM_VERSION}"
-  if [[ "${TORCH_VERSION}" == "2.15.0" && \
-        "${VLLM_VERSION}" == "1.0.0.dev20261005+cu132" && \
-        "${PYTORCH_INDEX_URL}" == "https://download.pytorch.org/whl/test/cu132" ]]; then
-    # Use the RC in place of this wheel's torch nightly dependency.
-    export UV_OVERRIDE="${RUNNER_TEMP}/release-vllm-torch-override.txt"
-    grep '^torch==' "${PIP_CONSTRAINT}" > "${UV_OVERRIDE}"
-    vllm_requirement="vllm @ https://download.pytorch.org/whl/nightly/cu132/vllm-1.0.0.dev20261005%2Bcu132-cp38-abi3-manylinux_2_28_x86_64.whl"
-  fi
-  uv pip install --constraint "${PIP_CONSTRAINT}" \
+  # Same override as scripts/install_rl_env.sh, with the release candidate's torch.
+  vllm_overrides="${RUNNER_TEMP}/release-vllm-overrides.txt"
+  grep -E '^(torch|torchvision)==' "${PIP_CONSTRAINT}" > "${vllm_overrides}"
+  printf '%s\n' 'torchaudio; sys_platform == "never"' \
+    'torchcodec; sys_platform == "never"' >> "${vllm_overrides}"
+  uv pip install --constraint "${PIP_CONSTRAINT}" --override "${vllm_overrides}" \
     --extra-index-url "${PYTORCH_INDEX_URL}" \
-    --index-strategy unsafe-best-match "${vllm_requirement}"
+    --index-strategy unsafe-best-match "vllm==${VLLM_VERSION}"
   python -m pip install --no-deps \
-    "git+https://github.com/meta-pytorch/torchstore.git@main" \
     "git+https://github.com/thinking-machines-lab/batch_invariant_ops.git@main"
   # Match RL CI's Attention Gym kernels instead of the optional tilelang path.
   python -m pip uninstall -y tilelang
@@ -207,7 +202,6 @@ if os.environ["VALIDATION_SUITE"].startswith("rl"):
 
     import batch_invariant_ops
     import monarch
-    import torchstore
     import vllm
     from packaging.version import Version
 
@@ -215,7 +209,7 @@ if os.environ["VALIDATION_SUITE"].startswith("rl"):
 
     assert Version(version("vllm")) == Version(os.environ["VLLM_VERSION"])
     assert "site-packages" in torchtitan_recipes.__file__
-    for name in ("vllm", "torchmonarch", "torchstore", "batch_invariant_ops"):
+    for name in ("vllm", "torchmonarch", "batch_invariant_ops"):
         print(f"{name}={version(name)}")
 else:
     import torchao
@@ -521,7 +515,7 @@ PY
   CUDA_VISIBLE_DEVICES='' python -m pytest \
     tests/rl/unit_tests/cpu/test_verifiers.py \
     tests/rl/unit_tests/cpu/test_verifiers_example.py \
-    "tests/rl/unit_tests/cpu/test_verifiers_terminal_bench.py::test_env_server_workers_skip_the_trainer_imports" \
+    "tests/rl/unit_tests/cpu/test_verifiers_terminal_bench.py::test_a_fresh_worker_process_loads_the_terminal_bench_env" \
     "tests/rl/unit_tests/cpu/test_model_defaults.py::test_rl_recipes_get_model_defaults" \
     --strict-markers --durations=20 -vv
 }

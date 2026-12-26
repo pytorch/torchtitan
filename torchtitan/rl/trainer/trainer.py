@@ -4,19 +4,15 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-import asyncio
 import logging
 import os
 import pickle
 import time
-from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import Any
 
 import torch
-import torchstore as ts
 from torch.distributed.checkpoint.stateful import Stateful
-from torchstore import RankRole
 
 from torchtitan.components.checkpointer.utils import canonical_fqn
 from torchtitan.config import Configurable, PrecisionConfig, TORCH_DTYPE_MAP
@@ -28,7 +24,7 @@ from torchtitan.observability import structured_logger as sl
 from torchtitan.observability.logging import init_logger
 from torchtitan.observability.metrics import compute_training_performance_metrics
 from torchtitan.rl.controller.metrics import combine_microbatch_metrics
-from torchtitan.rl.trainer.batcher import TrainingMicrobatch
+from torchtitan.rl.trainer.training_batch_builder import TrainingMicrobatch
 from torchtitan.rl.transport.model_state_dict import (
     ModelStateDictTransport,
     TensorShard,
@@ -82,7 +78,7 @@ class Trainer(Configurable):
         config: Trainer.Config with all model/optimizer/parallelism settings.
         precision: Parameter, compute, and gradient-reduction dtypes, from
             ``Controller.Config.precision``.
-        max_num_documents: Fixed varlen metadata capacity configured by the batcher.
+        max_num_documents: Fixed varlen metadata capacity configured by the training batch builder.
         hf_assets_path: Path to HF assets folder for checkpoint loading.
             Shared with the generator (both load from the same HF checkpoint).
     """
@@ -104,8 +100,6 @@ class Trainer(Configurable):
         output_dir: str,
     ):
         init_logger()
-        # Quiet torchstore's per-op transport-resolve INFO spam (very noisy in CI).
-        logging.getLogger("torchstore.transport").setLevel(logging.WARNING)
         sl.init_structured_logger(
             source="rl_trainer",
             output_dir=output_dir,
@@ -141,7 +135,7 @@ class Trainer(Configurable):
             if precision.param_dtype != precision.dtype
             else None
         )
-        # Set by `register_model_state_dict_source`; None pushes through TorchStore.
+        # Set by `register_model_state_dict_source`.
         self._model_state_dict_transport: ModelStateDictTransport | None = None
 
         self.gpu_peak_flops = utils.get_peak_flops(
@@ -217,7 +211,11 @@ class Trainer(Configurable):
         the final teardown. Destroying it from this endpoint can race with mesh
         shutdown and hang at process exit.
         """
-        self.engine.close()
+        try:
+            if self._model_state_dict_transport is not None:
+                await self._model_state_dict_transport.close()
+        finally:
+            self.engine.close()
         logger.debug("Trainer close requested; ProcMesh.stop owns PG teardown.")
 
     async def sync_log_step(self, step: int, relative_step: int | None = None) -> None:
@@ -270,7 +268,7 @@ class Trainer(Configurable):
         """Run one optimizer step's forward/backward microbatches.
 
         Args:
-            microbatch_groups: This rank's column of the batcher's
+            microbatch_groups: This rank's column of the training batch builder's
                 `[num_groups][num_microbatches_per_group][dp_degree]` grid. Under PP, each group runs
                 as one pipeline step. `RDMAMicrobatch`es unless `rdma_min_tensor_bytes` is None. With
                 `preprocess_microbatch_groups_lazily`, they are read a few ahead of training.
@@ -298,7 +296,7 @@ class Trainer(Configurable):
         microbatches = [
             microbatch for group in microbatch_groups for microbatch in group
         ]
-        # The batcher pads every microbatch to the same token count.
+        # The training batch builder pads every microbatch to the same token count.
         self._step_num_tokens_per_dp_rank = (
             len(microbatches)
             * self.config.training.num_tokens_per_microbatch_per_dp_rank
@@ -452,71 +450,30 @@ class Trainer(Configurable):
     async def push_model_state_dict(self) -> None:
         """Publish model weights for generators to pull.
 
-        With TorchStore, the live GPU tensors are put directly, so the trainer
-        keeps no CPU snapshot of its own. With the colocated SharedMemory transport,
-        TorchStore copies (and casts) each tensor straight into StorageVolume
-        memory; other transports make a GPU cast copy of each batch first.
+        The push stages the tensors in the ``ModelStateDictTransport``'s pinned
+        staging buffer, which generators read directly. With
+        ``ModelStateDictDeltaTransport``, later pushes also stage the words that
+        changed since the preceding push, which generators read instead and apply
+        when they load.
 
         Ordering (see `Controller._trainer_loop`):
-        - The worker synchronizes the push stream and runs the put with it
-          current, so TorchStore reads weights after the last optimizer step.
-        - The TorchStore put runs in an `asyncio.to_thread` worker, so it
-          doesn't block this actor's event loop.
+        - The transport stages on the push stream, so it reads weights after the
+          last optimizer step, and waits for the copies off the event loop.
         - The controller awaits this push before the next forward/backward,
           which blocks this actor's event loop and would delay the push's reply.
         - The controller awaits the generators' pull of this push before the
-          next push overwrites the TorchStore key.
+          next push overwrites the staging buffer.
 
         Every push carries the trainable parameters and the buffers. Generators load the
         frozen parameters from `generator.checkpointer`: for LoRA the base, so a push
         carries only the adapters (`lora_a`, `lora_b`) and the buffers.
-
-        With a ``ModelStateDictTransport``, the push instead stages the tensors in
-        its pinned staging buffer, which generators read directly; the same
-        ordering applies, and the next push overwrites the staging buffer.
-        Staging enqueues its copies on the push stream from this thread; only
-        the wait for them is off the event loop.
         """
         transport = self._model_state_dict_transport
-        if transport is not None:
-            stream = self._push_model_state_dict_stream
-            with stream if stream is not None else nullcontext():
-                transport.stage(self._trainable_model_state_dict())
-            # Generators read the staging buffer outside stream order.
-            if stream is not None:
-                await asyncio.to_thread(stream.synchronize)
-            return
-        model_state_dict = self._trainable_model_state_dict()
-        await asyncio.to_thread(
-            self._put_model_state_dict,
-            model_state_dict,
-            self._preserve_dtype_keys(model_state_dict),
+        assert transport is not None
+        await transport.prepare_transfer(
+            self._trainable_model_state_dict(),
+            stream=self._push_model_state_dict_stream,
         )
-
-    def _put_model_state_dict(
-        self,
-        model_state_dict: dict[str, torch.Tensor],
-        preserve_dtype_keys: frozenset[str],
-    ) -> None:
-        """Publish without blocking the actor event loop."""
-        # The current stream is thread-local; set it in this worker so TorchStore
-        # copies wait on the optimizer step rather than on later default-stream
-        # work. Synchronize because RDMA transports read outside stream order.
-        stream = self._push_model_state_dict_stream
-        with stream if stream is not None else nullcontext():
-            if stream is not None:
-                stream.synchronize()
-            asyncio.run(
-                ts.put_state_dict(
-                    model_state_dict,
-                    "model_state_dict",
-                    direct_rdma=False,
-                    transfer_dtype=self._transfer_dtype,
-                    # Buffers and `preserve_dtype_params` keep their dtype when
-                    # weights are cast.
-                    preserve_dtype_keys=preserve_dtype_keys,
-                )
-            )
 
     def register_model_state_dict_source(
         self,
@@ -576,7 +533,3 @@ class Trainer(Configurable):
                 *model_part.named_preserve_dtype_params(),
             )
         ).intersection(model_state_dict)
-
-    async def initialize_torchstore_client(self) -> None:
-        """Initialize this process as a TorchStore routing publisher."""
-        await ts.client(role=RankRole.PUBLISHER)

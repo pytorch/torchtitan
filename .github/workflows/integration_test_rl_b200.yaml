@@ -27,9 +27,7 @@ jobs:
     timeout-minutes: 90
     container:
       image: nvidia/cuda:13.0.3-cudnn-devel-ubuntu22.04
-      # TorchStore stages same-host model state dict transfers in /dev/shm; Docker's 64 MiB
-      # default cannot hold the Dist-MoE test model's weights (~600 MB in bf16).
-      options: --gpus all --shm-size=16g
+      options: --gpus all
     steps:
       - name: Check out repo
         uses: actions/checkout@v7

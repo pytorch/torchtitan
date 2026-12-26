@@ -6,7 +6,6 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any, cast, Literal
 
@@ -34,9 +33,11 @@ from torchtitan.models.common.attention import (
     QKVLinear,
     VarlenAttentionMetadata,
 )
-from torchtitan.models.common.aux_loss import AuxLoss
 from torchtitan.models.common.decoder import Decoder, TransformerBlock
-from torchtitan.models.common.decoder_sharding import decoder_input_sharding
+from torchtitan.models.common.decoder_sharding import (
+    decoder_input_sharding,
+    loss_kwarg_sharding,
+)
 from torchtitan.models.common.embedding import VocabParallelEmbedding
 from torchtitan.models.common.linear import Linear
 from torchtitan.models.common.linear.hi_mid_lo_linear import HiMidLoLinear
@@ -213,11 +214,13 @@ class MuseSparkAttention(GQAttention):
 
     # Limit 16: RoPE and no-RoPE layers share this region and use 8 graphs, exactly the default limit.
     # No pointwise autotuning, as in ComplexRoPE.forward: RoPE is inlined here, so this region's options apply.
+    # combo_kernels launches the independent q-norm, k-norm and v-copy kernels together.
     @local_compile(
         "muse_spark_attention_qk",
-        batch_invariant=False,
+        is_batch_invariant=False,
+        is_bitwise=False,
         recompile_limit=16,
-        options={"triton.autotune_pointwise": False},
+        options={"triton.autotune_pointwise": False, "combo_kernels": True},
     )
     def _prepare_query_key_value(
         self,
@@ -261,7 +264,9 @@ class MuseSparkAttention(GQAttention):
             query_TNH, key_TKH = self.rope(query_TNH, key_TKH, positions)
         return query_TNH, key_TKH, value_TKH
 
-    @local_compile("muse_spark_attention_output", batch_invariant=False)
+    @local_compile(
+        "muse_spark_attention_output", is_batch_invariant=False, is_bitwise=False
+    )
     def _flatten_attention_output(
         self,
         output_TNH: torch.Tensor,
@@ -305,7 +310,12 @@ class MuseSparkRMSNorm(RMSNorm):
     # graphs (weight or none, 8192- or 4096-wide weight, FSDP-wrapped or plain). An RL trainer adds a
     # no_grad log-prob pass and micro-batches of varying token counts: 22 graphs measured on Muse Spark
     # with the dapo_math recipe's LoRA setup, so 16 fails the first training step (fullgraph=True).
-    @local_compile("muse_spark_rmsnorm", batch_invariant=False, recompile_limit=32)
+    @local_compile(
+        "muse_spark_rmsnorm",
+        is_batch_invariant=False,
+        is_bitwise=False,
+        recompile_limit=32,
+    )
     def forward(self, input: torch.Tensor) -> torch.Tensor:
         input_dtype = input.dtype
         effective_weight_D = self._get_effective_weight()
@@ -327,7 +337,9 @@ class MuseSparkRMSNormWithInputScale(MuseSparkRMSNorm):
     class Config(MuseSparkRMSNorm.Config):
         pass
 
-    @local_compile("muse_spark_input_scaled_rmsnorm", batch_invariant=False)
+    @local_compile(
+        "muse_spark_input_scaled_rmsnorm", is_batch_invariant=False, is_bitwise=False
+    )
     def forward(self, input: torch.Tensor) -> torch.Tensor:
         input_dtype = input.dtype
         effective_weight_D = self._get_effective_weight()
@@ -335,12 +347,6 @@ class MuseSparkRMSNormWithInputScale(MuseSparkRMSNorm):
             input = effective_weight_D * input
         output_TD = F.rms_norm(input, self.normalized_shape, None, self.eps)
         return output_TD.to(input_dtype)
-
-    def to_dist_moe_postprocess(
-        self,
-    ) -> Callable[[torch.Tensor], torch.Tensor]:
-        """Return the learned RMSNorm as an eager Dist-MoE callback."""
-        return self
 
 
 class MuseSparkNormPreservingResidualConnection(Module):
@@ -365,7 +371,7 @@ class MuseSparkNormPreservingResidualConnection(Module):
         alpha_1D = torch.sqrt(torch.clamp(alpha_squared_1D, min=self.eps))
         return alpha_1D, beta_1D
 
-    @local_compile("muse_spark_residual", batch_invariant=True)
+    @local_compile("muse_spark_residual", is_batch_invariant=True, is_bitwise=False)
     def forward(
         self,
         stream_TD: torch.Tensor,
@@ -412,7 +418,9 @@ class MuseSparkLMHead(HiMidLoLinear):
     # dz * temp * (1 - tanh^2) * (1/temp) * mult (4 fp32 roundings). A custom
     # autograd.Function bwd (recompute tanh from the saved fp32 logits) can cancel
     # temp * (1/temp) into dz * mult * (1 - tanh^2) (2 roundings).
-    @local_compile("muse_spark_logit_postprocess", batch_invariant=True)
+    @local_compile(
+        "muse_spark_logit_postprocess", is_batch_invariant=True, is_bitwise=False
+    )
     def postprocess_logits(self, logits_TV: torch.Tensor) -> torch.Tensor:
         """Apply Muse Spark Open's output scaling and smooth logit cap."""
         scaled_logits_TV = logits_TV * self.output_multiplier
@@ -509,6 +517,7 @@ class MuseSparkModel(Decoder):
                     "fused_binary_activation",
                     "fp32_to_bf16_split",
                     "moe_masked_output_postprocess",
+                    "score_scale",
                     "rope",
                     "muse_spark_attention_output",
                     "muse_spark_attention_qk",
@@ -772,7 +781,9 @@ class MuseSparkMultimodalModel(MuseSparkModel, MultimodalModel):
             "audio_bank_indices_T",
         ):
             input_sharding[bank_indices_name] = bank_indices_placement
-        input_sharding.update(dict.fromkeys(loss_kwargs, input_sharding["labels"]))
+        input_sharding.update(
+            loss_kwarg_sharding(loss_kwargs, input_sharding["labels"])
+        )
         batch.update(loss_kwargs)
         if parallelism_context.cp_enabled:
             batch = self._cp_shard(
@@ -804,7 +815,7 @@ class MuseSparkMultimodalModel(MuseSparkModel, MultimodalModel):
         loss_kwargs = {name: batch.pop(name) for name in loss_kwargs}
         inputs = batch.pop("input")
         labels = batch.pop("labels")
-        if next(self.config.traverse(AuxLoss.Config), None) is not None:
+        if self._uses_aux_loss:
             batch["aux_loss_denominators"] = global_routing_token_counts
         return inputs, labels, batch, loss_kwargs
 

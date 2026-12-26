@@ -37,6 +37,7 @@ from torchtitan.models.common.attention.gdn import GDN
 from torchtitan.models.common.decoder import Decoder, TransformerBlock
 from torchtitan.models.common.decoder_sharding import (
     decoder_input_sharding,
+    loss_kwarg_sharding,
     token_id_placement,
 )
 from torchtitan.models.common.linear import maybe_gather_tp_input
@@ -51,6 +52,7 @@ from torchtitan.models.common.multimodal import (
     replicate_to_residual,
     scatter_vision_embeds,
 )
+from torchtitan.models.common.norm import residual_sum_and_norm
 from torchtitan.models.common.vision_encoder_sharding import multimodal_input_sharding
 
 from .rope import MRoPE
@@ -80,7 +82,9 @@ class OffsetRMSNorm(Module):
         self.eps = config.eps
         self.weight = nn.Parameter(torch.empty(config.dim))
 
-    @local_compile("offset_rmsnorm", batch_invariant=False, recompile_limit=16)
+    @local_compile(
+        "offset_rmsnorm", is_batch_invariant=False, is_bitwise=False, recompile_limit=16
+    )
     def forward(self, input: torch.Tensor) -> torch.Tensor:
         # Upcast to float32 for numerical stability in pow/rsqrt
         input_dtype = input.dtype
@@ -193,7 +197,7 @@ class Qwen35Attention(Attention):
         return self.wo(out_TD)
 
     @staticmethod
-    @local_compile("attn_output_gate", batch_invariant=True)
+    @local_compile("attn_output_gate", is_batch_invariant=True, is_bitwise=False)
     def _apply_output_gate(
         out_THV: torch.Tensor, gate_THV: torch.Tensor
     ) -> torch.Tensor:
@@ -205,7 +209,9 @@ class Qwen35Attention(Attention):
         return (out_THV * torch.sigmoid(gate_THV)).reshape(out_THV.shape[0], -1)
 
     # TODO: consider moving this to rope directly.
-    @local_compile("partial_rope", batch_invariant=True)
+    # TODO: enable combo_kernels once Inductor checks its 51.2M-element limit at
+    # runtime instead of the compile-time size hint (dynamic T regresses prefill).
+    @local_compile("partial_rope", is_batch_invariant=True, is_bitwise=False)
     def _partial_rope(
         self,
         xq_THK: torch.Tensor,
@@ -266,9 +272,7 @@ class Qwen35TransformerBlock(TransformerBlock):
             h_TD = self.attention(h_TD, attention_metadata)
         # The residual add reads the attention output with bare ops.
         remat.recompute_needs_tensor(h_TD)
-        x_TD = x_TD + h_TD
-
-        h_TD = self.ffn_norm(x_TD)
+        x_TD, h_TD = residual_sum_and_norm(x_TD, h_TD, self.ffn_norm)
         if isinstance(self.feed_forward, MoE):
             h_TD = self.feed_forward(
                 h_TD,
@@ -326,6 +330,8 @@ class Qwen35Model(Decoder):
                     "fp32_to_bf16_split",
                     "attn_output_gate",
                     "gdn_gate",
+                    "score_scale",
+                    "residual_sum_and_norm",
                 ]
             )
         )
@@ -390,6 +396,7 @@ class Qwen35MultimodalModel(Qwen35Model, MultimodalModel):
 
     multimodal_encoder_fqns = ("vision_encoder",)
     pipeline_first_stage_module_fqns = ("vision_encoder",)
+    uses_mrope_positions = True
 
     @dataclass(kw_only=True, slots=True)
     class Config(Qwen35Model.Config, MultimodalModel.Config):
@@ -428,8 +435,9 @@ class Qwen35MultimodalModel(Qwen35Model, MultimodalModel):
             pixel_values = input_dict.get("pixel_values")
             # Under CP, give each token its row in the image embeddings by counting the
             # placeholder tokens (a block of rows per placeholder run, in order), unless the
-            # batch provides the rows: the RL batcher encodes each distinct image once and
-            # points every run that shows it at the same rows, which counting would not.
+            # batch provides the rows: the RL training batch builder encodes each distinct
+            # image once and points every run that shows it at the same rows, which counting
+            # would not.
             if (
                 pixel_values is not None
                 and "image_vision_bank_indices_T" not in input_dict
@@ -489,7 +497,9 @@ class Qwen35MultimodalModel(Qwen35Model, MultimodalModel):
             "'positions' or 'mrope_positions'."
         )
         input_dict["positions"] = rope_positions
-        input_shardings.update(dict.fromkeys(loss_kwargs, input_shardings["labels"]))
+        input_shardings.update(
+            loss_kwarg_sharding(loss_kwargs, input_shardings["labels"])
+        )
         input_dict.update(loss_kwargs)
         if parallelism_context.cp_enabled:
             input_dict = self._cp_shard(

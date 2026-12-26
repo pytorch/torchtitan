@@ -8,13 +8,14 @@
 
 Each step's push finishes before the next step's forward/backward, and its pull
 overlaps that forward/backward. These tests run the loop with fake actors (no GPU /
-Monarch / TorchStore) and check that ordering.
+Monarch) and check that ordering.
 """
 
 import asyncio
 from types import SimpleNamespace
 
 import pytest
+import torch
 
 from torchtitan.rl.actors.system import TrainerHandle
 from torchtitan.rl.controller.controller import Controller, ValidationConfig
@@ -110,7 +111,7 @@ def _controller(
     controller.generator_router = SimpleNamespace(
         sync_log_step=_Endpoint(), pull_model_state_dict=_Endpoint(pull)
     )
-    controller.batcher = SimpleNamespace(
+    controller.training_batch_builder = SimpleNamespace(
         sync_log_step=SimpleNamespace(broadcast=lambda step: None),
         maybe_release_oldest_batch=SimpleNamespace(broadcast=lambda: None),
     )
@@ -142,7 +143,7 @@ def _batch_queue(num_batches: int) -> asyncio.Queue:
         queue.put_nowait(
             SimpleNamespace(
                 microbatch_groups=[],
-                global_loss_token_counts=[1],
+                global_loss_token_counts=torch.tensor(1),
                 global_routing_token_counts=None,
                 group_ids=[],
                 min_policy_versions=[0],
@@ -216,7 +217,7 @@ def test_next_push_waits_for_the_previous_pull() -> None:
     events: list[str] = []
     _run(_controller(events, on_pull=slow_pull), num_training_steps=2)
 
-    # Push 2 must not overwrite the TorchStore key while pull 1 reads it.
+    # Push 2 must not overwrite the staging buffer while pull 1 reads it.
     second_push = [i for i, event in enumerate(events) if event == "push start"][1]
     assert events.index("release 5 trained") < second_push
 

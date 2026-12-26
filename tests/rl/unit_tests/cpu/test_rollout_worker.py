@@ -12,6 +12,7 @@ import random
 from dataclasses import dataclass
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 from renderers import (
     ParsedResponse,
@@ -24,7 +25,7 @@ from torchtitan.components.renderer import from_renderers
 
 from torchtitan.components.tokenizer import HuggingFaceTokenizer
 
-from torchtitan.rl.generator.types import SamplingConfig
+from torchtitan.rl.generator.types import RequestSampling
 from torchtitan.rl.rollout import Prompt, PromptImage, RolloutGroup, RolloutStatus
 from torchtitan.rl.rollout.advantage import AdvantageEstimator
 from torchtitan.rl.rollout.message_env import MessageEnvInitOutput, MessageEnvStepOutput
@@ -123,6 +124,8 @@ class _GenerateFn:
             request_id=kwargs["request_id"],
             token_ids=[4],
             token_logprobs=[-0.5],
+            topk_token_ids=np.array([[4, 9]], dtype=np.int32),
+            topk_logprobs=np.array([[-0.5, -1.5]], dtype=np.float32),
             finish_reason="stop",
         )
 
@@ -157,7 +160,7 @@ def test_worker_executes_group_without_actor_mesh() -> None:
             sample="sample",
             group_id=7,
             group_size=2,
-            sampling=SamplingConfig(seed=11),
+            sampling=RequestSampling(stop_token_ids=[], num_topk_logprobs=0, seed=11),
         )
 
         assert group.group_id == 7
@@ -169,6 +172,8 @@ def test_worker_executes_group_without_actor_mesh() -> None:
         assert worker.score_group_called
         assert [rollout.reward for rollout in group.rollouts] == [1.0, 2.0]
         assert [rollout.advantage for rollout in group.rollouts] == [10.0, 20.0]
+        # The generator's top-k rides on the turn, for ScoreCentering.
+        assert group.rollouts[0].turns[0].completion_topk_token_ids.tolist() == [[4, 9]]
         assert all(env.closed for env in token_env_config.envs)
         assert [type(r).__name__ for r in token_env_config.renderers] == [
             "Qwen3Renderer",
@@ -310,7 +315,7 @@ def test_a_failed_rollout_is_kept_logged_once_and_left_out_of_the_advantage(
             sample="sample",
             group_id=7,
             group_size=3,
-            sampling=SamplingConfig(),
+            sampling=RequestSampling(stop_token_ids=[], num_topk_logprobs=0, seed=None),
         )
 
     with caplog.at_level(logging.WARNING):
@@ -364,7 +369,9 @@ def test_delta_prompts_rebuild_the_full_prompt_samples() -> None:
                 generate_fn=generate_fn,
                 release_session_fn=release_session_fn,
                 env=env,
-                sampling=SamplingConfig(),
+                sampling=RequestSampling(
+                    stop_token_ids=[], num_topk_logprobs=0, seed=None
+                ),
                 group_id=0,
                 rollout_id=rollout_id,
             )
@@ -425,7 +432,7 @@ def test_rollout_sends_and_records_prompt_images() -> None:
             generate_fn=generate_fn,
             release_session_fn=release_session_fn,
             env=_ImageTokenEnv(),
-            sampling=SamplingConfig(),
+            sampling=RequestSampling(stop_token_ids=[], num_topk_logprobs=0, seed=None),
             group_id=0,
             rollout_id=0,
         )

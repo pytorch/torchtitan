@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from typing import Literal
 
 from vllm.config import CompilationConfig, KVTransferConfig
-from vllm.config.compilation import CompilationMode, CUDAGraphMode, PassConfig
+from vllm.config.compilation import CompilationMode, CUDAGraphMode
 
 logger = logging.getLogger(__name__)
 
@@ -71,7 +71,6 @@ class VLLMCudaGraphConfig:
         max_num_seqs: int,
         max_model_len: int,
         expert_sequence_parallel_size: int,
-        enable_sequence_parallel: bool,
         max_num_batched_tokens: int | None = None,
     ) -> CompilationConfig:
         """Build a vLLM ``CompilationConfig`` for the generator.
@@ -84,21 +83,21 @@ class VLLMCudaGraphConfig:
         ``_DEFAULT_MAX_NUM_BATCHED_TOKENS``), so the cap extends to it -- otherwise
         prefill chunks larger than the cap fall back to eager. A step holds at most
         ``max_num_seqs`` requests of at most ``max_model_len`` tokens, so ``FULL`` also
-        stops at ``max_num_seqs * max_model_len``. ``TorchTitanGPUModelRunner._dummy_run``
-        keeps each capture request within ``max_model_len``.
+        stops at ``max_num_seqs * max_model_len``. vLLM's capture splits a graph's
+        tokens evenly over its requests, so each request stays within ``max_model_len``.
 
             FULL, max_num_seqs=8, max_model_len=1000, auto sizes          -> [1, 2, ..., 1536, 2048]
             FULL, max_num_seqs=1, max_model_len=1000, auto sizes          -> [1, 2, ..., 992, 1000]
             FULL, max_num_seqs=1, max_model_len=1000, capture_sizes=[2048] -> ValueError
             FULL_DECODE_ONLY                                              -> unchanged
 
+        ``FULL`` captures mixed graphs at these token counts, and decode graphs at the
+        sizes up to ``max_num_seqs`` as request counts (``TorchTitanCudaGraphManager``).
+
         ``expert_sequence_parallel_size`` is the TP-axis shard count used by the
         internally sequence-sharded MoE path. A value greater than one removes
-        capture sizes that are not multiples of this count, preventing CUDA graph
-        padding from producing a token count that cannot be evenly TP-sharded.
-
-        ``enable_sequence_parallel`` is forwarded to vLLM's sequence parallelism
-        pass. vLLM filters dense-SP CUDA graph sizes using its own TP size.
+        capture sizes that are not multiples of this count, so every graph's tokens
+        already split evenly over TP.
 
         All modes capture with ``mode=CompilationMode.NONE`` to avoid nesting
         vLLM's Inductor compile with TorchTitan local compile.
@@ -107,10 +106,6 @@ class VLLMCudaGraphConfig:
             return CompilationConfig(
                 cudagraph_mode=CUDAGraphMode.NONE,
                 mode=CompilationMode.NONE,
-                pass_config=PassConfig(
-                    enable_sp=enable_sequence_parallel,
-                    sp_min_token_num=1 if enable_sequence_parallel else None,
-                ),
             )
         if max_num_seqs <= 0:
             raise ValueError(f"max_num_seqs must be positive, got {max_num_seqs}")
@@ -165,11 +160,10 @@ class VLLMCudaGraphConfig:
         return CompilationConfig(
             cudagraph_mode=self.mode,
             mode=CompilationMode.NONE,
-            cudagraph_capture_sizes=sizes,
-            pass_config=PassConfig(
-                enable_sp=enable_sequence_parallel,
-                sp_min_token_num=1 if enable_sequence_parallel else None,
-            ),
+            prefill_cudagraph_capture_token_sizes=sizes,
+            decode_cudagraph_capture_request_sizes=[
+                size for size in sizes if size <= max_num_seqs
+            ],
         )
 
 
