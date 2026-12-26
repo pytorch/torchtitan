@@ -7,13 +7,18 @@
 import unittest
 from unittest.mock import patch
 
+import pytest
 import torch
 import torch.nn as nn
 from torchtitan.distributed.spmd_types import spmd_dense_sp_enabled
 
+from torchtitan.models.common.attention import (
+    DeterministicVarlenInnerAttention,
+    InnerAttention,
+    VarlenAttentionMetadata,
+)
 from torchtitan.models.common.linear import Linear
 from torchtitan.models.common.vision_encoder import (
-    create_block_diagonal_varlen_metadata,
     VisionAttention,
     VisionTransformerBlock,
 )
@@ -23,9 +28,11 @@ class _IdentityAttention(nn.Module):
     def __init__(self) -> None:
         super().__init__()
         self.input_shape: torch.Size | None = None
+        self.attention_metadata = None
 
     def forward(self, q_THK, k_THK, v_THV, *, attention_metadata):
         self.input_shape = q_THK.shape
+        self.attention_metadata = attention_metadata
         return q_THK
 
 
@@ -47,8 +54,10 @@ class TestVisionAttention(unittest.TestCase):
         attention.inner_attention = identity_attention
 
         x_TD = torch.randn(num_tokens, dim)
-        attention_mask = create_block_diagonal_varlen_metadata(
-            torch.tensor([num_tokens]), max_segment_length=num_tokens
+        attention_mask = (
+            DeterministicVarlenInnerAttention.Config().build_vision_attention_metadata(
+                torch.tensor([num_tokens]), max_segment_length=num_tokens
+            )
         )
 
         out_TD = attention(
@@ -58,7 +67,32 @@ class TestVisionAttention(unittest.TestCase):
         )
 
         self.assertEqual(identity_attention.input_shape, (num_tokens, num_heads, 4))
+        self.assertIs(identity_attention.attention_metadata, attention_mask)
         self.assertEqual(out_TD.shape, (num_tokens, dim))
+
+
+def test_vision_attention_metadata_default_raises() -> None:
+    """An inner attention that cannot express segment boundaries is rejected."""
+    with pytest.raises(ValueError, match="build_vision_attention_metadata"):
+        InnerAttention.Config().build_vision_attention_metadata(
+            torch.tensor([2, 1, 3]), max_segment_length=3
+        )
+
+
+def test_deterministic_varlen_vision_metadata() -> None:
+    """Vision metadata keeps each packed segment separate and bidirectional."""
+    metadata = (
+        DeterministicVarlenInnerAttention.Config().build_vision_attention_metadata(
+            torch.tensor([2, 1, 3]), max_segment_length=3
+        )
+    )
+    assert isinstance(metadata, VarlenAttentionMetadata)
+    torch.testing.assert_close(
+        metadata.cu_seq_q, torch.tensor([0, 2, 3, 6], dtype=torch.int32)
+    )
+    assert metadata.cu_seq_k is metadata.cu_seq_q
+    assert (metadata.max_q, metadata.max_k) == (3, 3)
+    assert metadata.window_size == (-1, -1)
 
 
 if __name__ == "__main__":

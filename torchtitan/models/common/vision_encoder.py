@@ -4,9 +4,8 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-"""Shared model-agnostic ViT building blocks for VLM vision encoders: the
-block-diagonal varlen attention metadata helper and the pre-norm transformer
-block (attention + MLP) over token-major visual patches.
+"""Shared model-agnostic ViT building blocks for VLM vision encoders: the pre-norm
+transformer block (attention + MLP) over token-major visual patches.
 
 RoPE differs per model, so each encoder passes packed ``(row, column)``
 ``positions`` through the block to the attention (a tensor, so config-based
@@ -25,33 +24,19 @@ from dataclasses import dataclass, field
 from typing import Any
 
 import torch
-import torch.nn.functional as F
 import torch_remat as remat
 
 from torchtitan.distributed.spmd_types import disable_dense_sp
 from torchtitan.models.base.module import Module
 from torchtitan.models.common.attention import (
+    AttentionMetadata,
     DeterministicVarlenInnerAttention,
+    InnerAttention,
     local_head_split,
-    VarlenAttentionMetadata,
 )
 from torchtitan.models.common.linear import Linear, maybe_gather_tp_input
 from torchtitan.models.common.nn_modules import GELU, LayerNorm, RMSNorm
 from torchtitan.models.common.rope import RoPE
-
-
-def create_block_diagonal_varlen_metadata(
-    segment_lengths: torch.Tensor, *, max_segment_length: int
-) -> VarlenAttentionMetadata:
-    """Varlen metadata for full attention within each contiguous packed segment."""
-    cu_seqlens = F.pad(torch.cumsum(segment_lengths, 0, dtype=torch.int32), (1, 0))
-    return VarlenAttentionMetadata(
-        cu_seq_q=cu_seqlens,
-        cu_seq_k=cu_seqlens,
-        max_q=max_segment_length,
-        max_k=max_segment_length,
-        window_size=(-1, -1),
-    )
 
 
 class VisionMLP(Module):
@@ -81,8 +66,8 @@ class VisionMLP(Module):
 class VisionAttention(Module):
     """Multi-head self-attention over visual patches.
 
-    The inner attention is varlen; the encoder builds the
-    ``VarlenAttentionMetadata`` (one sequence per segment).
+    The encoder asks the configured inner attention for the metadata it
+    consumes via ``build_vision_attention_metadata``.
 
     Separate q/k/v projections (clean per-head ColwiseParallel under TP). RoPE is
     applied via the configured ``rope`` module so this class is reused
@@ -98,7 +83,7 @@ class VisionAttention(Module):
         wv: Linear.Config
         proj: Linear.Config
         rope: RoPE.Config | None
-        inner_attention: Module.Config = field(
+        inner_attention: InnerAttention.Config = field(
             default_factory=DeterministicVarlenInnerAttention.Config
         )
 
@@ -134,7 +119,7 @@ class VisionAttention(Module):
         x: torch.Tensor,
         *,
         positions: torch.Tensor,
-        attention_mask: VarlenAttentionMetadata,
+        attention_mask: AttentionMetadata,
     ) -> torch.Tensor:
         num_tokens = x.shape[0]
         # The q/k/v projections share one TP-replicated input.
@@ -186,7 +171,7 @@ class VisionTransformerBlock(Module):
         x: torch.Tensor,
         *,
         positions: torch.Tensor,
-        attention_mask: VarlenAttentionMetadata,
+        attention_mask: AttentionMetadata,
     ) -> torch.Tensor:
         attn_out = self.attn(
             self.norm1(x),

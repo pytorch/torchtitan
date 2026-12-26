@@ -33,7 +33,6 @@ from torchtitan.models.common import Linear
 from torchtitan.models.common.flops import active_parameter_flops_per_token
 from torchtitan.models.common.nn_modules import GELU, LayerNorm, RMSNorm
 from torchtitan.models.common.vision_encoder import (
-    create_block_diagonal_varlen_metadata,
     get_packed_vision_grids,
     VisionTransformerBlock,
 )
@@ -405,11 +404,10 @@ class MoonViTEncoder(Module):
         learned_pos_TD, positions_TC = self.compute_position_embeddings(grids)
         x = self.patch_embed(pixel_values) + learned_pos_TD
 
-        # Attention metadata creation is blackboxed from typechecking.
-        with spmd.no_typecheck():
-            attention_mask = create_block_diagonal_varlen_metadata(
-                segment_lengths, max_segment_length=max(t * h * w for t, h, w in grids)
-            )
+        inner_attention = self.config.block.attn.inner_attention
+        attention_mask = inner_attention.build_vision_attention_metadata(
+            segment_lengths, max_segment_length=max(t * h * w for t, h, w in grids)
+        )
 
         for block in self.layers.values():
             x = block(

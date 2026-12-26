@@ -4,10 +4,13 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
+from dataclasses import dataclass
+
 import pytest
 import spmd_types as spmd
 import torch
 from spmd_types.checker import typecheck
+from torchtitan.models.common.attention import DeterministicVarlenInnerAttention
 from torchtitan.models.common.rope import ComplexVisionRoPE
 from torchtitan.models.muse_spark.flavors import muse_spark_navit_encoder_config
 
@@ -112,3 +115,52 @@ def test_sparse_perm_matches_padded_window_order():
             torch.testing.assert_close(
                 perm, torch.tensor(expected_perm, dtype=torch.long), rtol=0, atol=0
             )
+
+
+class _RecordingAttention(torch.nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.metadata: list[object] = []
+
+    def forward(self, q, k, v, *, attention_metadata):
+        self.metadata.append(attention_metadata)
+        return v
+
+
+def test_encoder_builds_vision_metadata_via_inner_attention_config():
+    """An inner-attention override supplies the full and window metadata."""
+
+    @dataclass(kw_only=True, slots=True)
+    class _MetadataConfig(DeterministicVarlenInnerAttention.Config):
+        def build_vision_attention_metadata(
+            self, segment_lengths, *, max_segment_length
+        ):
+            return (tuple(segment_lengths.tolist()), max_segment_length)
+
+    config = muse_spark_navit_encoder_config(
+        latent_dim=32,
+        num_heads=2,
+        num_layers=2,
+        num_channels=1,
+        mlp_hidden_dim=64,
+        patch_size=2,
+        patch_temporal=1,
+        downsample_factor=2,
+        sparse_attention_factor=2,
+        pos_emb_grid_h=3,
+        pos_emb_grid_w=3,
+    )
+    config.block.attn.inner_attention = _MetadataConfig()
+    encoder = config.build()
+    encoder.init_states()
+    recorders = []
+    for layer in encoder.layers.values():
+        recorder = _RecordingAttention()
+        layer.attn.inner_attention = recorder
+        recorders.append(recorder)
+
+    out = encoder(torch.zeros(24, 4), grid_thw=torch.tensor([[1, 4, 6]]))
+
+    assert out.shape == (6, 128)
+    assert recorders[0].metadata == [((9, 9, 3, 3), 9)]
+    assert recorders[1].metadata == [((24,), 24)]
