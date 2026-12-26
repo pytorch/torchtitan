@@ -5,10 +5,12 @@
 # LICENSE file in the root directory of this source tree.
 
 import argparse
+import json
 from pathlib import Path
 
 import torch
 import torch.distributed.checkpoint as dcp
+from safetensors import safe_open
 from torchtitan.components.checkpointer import ModelWrapper
 
 if __package__:
@@ -21,6 +23,35 @@ else:
 
 @torch.inference_mode()
 def convert_from_hf(input_dir, output_dir, model_name, model_flavor):
+    # DCP copies an unpaired FP8 weight as-is. Its scale may be in another shard.
+    scale_keys: set[str] = set()
+    required_scale_keys: set[str] = set()
+    for shard in Path(input_dir).glob("*.safetensors"):
+        with safe_open(shard, framework="pt") as tensors:
+            for key in tensors.keys():
+                if key.endswith(".weight_scale_inv"):
+                    scale_keys.add(key)
+                elif key.endswith(".weight"):
+                    dtype = tensors.get_slice(key).get_dtype()
+                    if dtype.startswith("F8_"):
+                        required_scale_keys.add(f"{key}_scale_inv")
+    if missing := required_scale_keys - scale_keys:
+        raise ValueError(f"Missing FP8 block scale {min(missing)}")
+
+    from_quantized = bool(scale_keys)
+    if from_quantized:
+        index_path = Path(input_dir) / "model.safetensors.index.json"
+        if not index_path.is_file():
+            raise ValueError(f"FP8 conversion requires {index_path}")
+        with index_path.open() as f:
+            weight_map = json.load(f)["weight_map"]
+        for scale_key in scale_keys:
+            weight_key = scale_key.removesuffix("_scale_inv")
+            if weight_key not in weight_map or scale_key not in weight_map:
+                raise ValueError(
+                    f"{index_path} must map both {weight_key} and {scale_key}"
+                )
+
     # initialize model to allocate memory for state dict
     model_config = build_model_config_for_conversion(model_name, model_flavor)
 
@@ -37,13 +68,13 @@ def convert_from_hf(input_dir, output_dir, model_name, model_flavor):
     # get state dict in tt format with allocated memory
     state_dict = model.snapshot_state_dict()
     # convert empty state dict to hf format so that hf weights can be loaded into it
-    hf_state_dict = sd_adapter.to_hf(state_dict)
+    hf_state_dict = sd_adapter.to_hf(state_dict, to_quantized_layout=from_quantized)
     dcp.load(
         hf_state_dict,
-        storage_reader=sd_adapter.get_hf_storage_reader(str(input_dir)),
+        storage_reader=sd_adapter.get_hf_storage_reader(str(input_dir), from_quantized),
     )
     # convert state dict format back hf->tt and save
-    state_dict = sd_adapter.from_hf(hf_state_dict)
+    state_dict = sd_adapter.from_hf(hf_state_dict, is_quantized_layout=from_quantized)
     dcp.save(
         state_dict,
         checkpoint_id=output_dir,
