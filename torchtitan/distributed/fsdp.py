@@ -131,6 +131,7 @@ def decoder_storage_sharding_units(
     pp_enabled: bool,
     ep_degree: int = 1,
     edp_mesh: DeviceMesh | None = None,
+    extra_blocks: tuple[nn.Module, ...] = (),
 ) -> tuple[
     StorageShardingUnit | None, StorageShardingUnit | None, list[StorageShardingUnit]
 ]:
@@ -150,6 +151,7 @@ def decoder_storage_sharding_units(
         ep_degree: The expert-parallel degree.
         edp_mesh: The FSDP mesh for params whose declared layout has the EP
             axis, when ``ep_degree > 1``.
+        extra_blocks: Decoder blocks registered outside ``model.layers``.
     """
     reshard_after_forward = get_fsdp_reshard_after_forward_policy(
         reshard_after_forward_policy, pp_enabled
@@ -182,7 +184,7 @@ def decoder_storage_sharding_units(
             )
 
     blocks = []
-    for transformer_block in model.layers.values():
+    for transformer_block in (*model.layers.values(), *extra_blocks):
         # A stacked Linear keeps W1/W3 separate from the matrix-row dimension.
         # Shard matrix rows so every rank retains both projections.
         placements = linear_param_shard_placements(transformer_block)

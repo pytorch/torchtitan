@@ -4,9 +4,12 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-"""``parallelism.storage_sharding=FlexShardConfig()`` against FSDP2, bit for bit."""
+"""Training with ``parallelism.storage_sharding=FlexShardConfig()``."""
 
+import os
 from itertools import product
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
 import pytest
 import spmd_types as spmd
@@ -308,3 +311,29 @@ class TestFlexShardDecoder(DTensorTestBase):
                 [(build_muse_spark_config, "debugmodel")], ["default"], (1, 2)
             ),
         )
+
+    @with_comms
+    def test_deepseek_v4_mtp_updates_sharded_weights(self):
+        from torchtitan_recipes.tests.models.deepseek_v4 import (
+            deepseek_v4_mtp_debugmodel_flex4_ep4,
+        )
+
+        config = deepseek_v4_mtp_debugmodel_flex4_ep4()
+        config.training.steps = 2
+        config.debug.seed = 0
+        with TemporaryDirectory() as dump_folder, patch.dict(
+            os.environ, {"LOCAL_RANK": str(self.rank)}
+        ):
+            config.dump_folder = dump_folder
+            trainer = config.build()
+            try:
+                model = trainer.engine.model_parts[0]
+                weight = dict(model.named_parameters())["mtp_layers.0.e_proj.weight"]
+                self.assertTrue(flex_shard.is_flex_shard_param(weight))
+                initial_weight = weight.detach().clone()
+                trainer.train()
+                self.assertEqual(trainer.engine.num_completed_steps, 2)
+                self.assertTrue(torch.isfinite(weight).all())
+                self.assertFalse(torch.equal(weight, initial_weight))
+            finally:
+                trainer.close()

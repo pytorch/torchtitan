@@ -31,6 +31,7 @@ from torchtitan.distributed.flex_shard import (
     Owned,
 )
 from torchtitan.distributed.parallelism_context import MeshAxisName
+from torchtitan.distributed.storage_sharding import FlexShardConfig
 from torchtitan.models.common.config_utils import (
     decoder_vocab_size,
     DEFAULT_DEBUG_MODEL_SEQ_LEN,
@@ -410,6 +411,45 @@ def deepseek_v4_mtp_debugmodel(
             steps=10,
         ),
         parallelism=parallelism,
+        activation_remat=None,
+        checkpointer=None,
+    )
+
+
+def deepseek_v4_mtp_debugmodel_flex4_ep4() -> Trainer.Config:
+    """Exercise FP32 parameters and MTP with the FlexShard storage backend."""
+    seq_len = 512
+    parallelism = ParallelismConfig(
+        data_parallel_shard_degree=4,
+        expert_parallel_degree=4,
+        storage_sharding=FlexShardConfig(),
+    )
+    model = build_model_config(
+        "debugmodel", seq_len=seq_len, n_mtp_layers=1, parallelism=parallelism
+    )
+    return Trainer.Config(
+        model=model,
+        loss=MTPLossWrapper.Config(
+            loss_fn=CrossEntropyLoss.Config(
+                global_vocab_size=decoder_vocab_size(model)
+            ),
+        ),
+        optim=Optim.Config(
+            optimizer=OptimizersContainer.Config(
+                optimizers=[AdamW.Config(pattern=r".*", lr=1e-5, fused=True)],
+            ),
+        ),
+        training=TrainingConfig(
+            num_tokens_per_microbatch_per_dp_rank=seq_len,
+            steps=10,
+            disable_accelerator_graphs=True,
+        ),
+        parallelism=parallelism,
+        dataloader=GrainDataLoader.Config(
+            dataset=ConcatThenSplitPackingConfig(dataset=DATASETS["c4_test"]),
+            max_num_documents=64,
+            num_mtp_layers=1,
+        ),
         activation_remat=None,
         checkpointer=None,
     )
