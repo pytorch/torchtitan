@@ -309,8 +309,4 @@ class SparseIndexerLoss(AuxLoss):
             slot_valid_TK=slot_valid_TK,
             mass_weighted=self.mass_weighted,
         )
-        # TP-replicated students sum their gradients. Keep the globally correct
-        # metric, but contribute only 1/TP of its gradient on each rank.
-        tp_size = spmd_mesh_size("tp")
-        raw_sum = raw_sum.detach() + (raw_sum - raw_sum.detach()) / tp_size
         return self.inject(raw_sum, carrier=carrier, denominator=denominator)

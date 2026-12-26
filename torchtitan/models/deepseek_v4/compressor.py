@@ -8,12 +8,14 @@ from dataclasses import dataclass
 from functools import cache
 from typing import TYPE_CHECKING
 
+import spmd_types as spmd
 import torch
 import torch.nn.functional as F
 import torch_remat as remat
 from torch import nn
 from torch.distributed.tensor import DTensor, Replicate
 
+from torchtitan.distributed.spmd_types import spmd_mesh_group
 from torchtitan.models.base.module import Module
 from torchtitan.models.common.attention.sparse_indexer import InnerIndexer
 from torchtitan.models.common.linear import Linear
@@ -210,6 +212,12 @@ class Indexer(Module):
         return_scores: bool,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Project features and return document-local selections and requested scores."""
+        tp_group = spmd_mesh_group("tp")
+        if tp_group is not None and spmd.is_type_checking():
+            # The indexer is TP-invariant: its params only receive the aux-loss
+            # gradient, which is identical on every rank.
+            x = spmd.reinterpret_no_grad(x, "tp", dst=spmd.I)
+            qr = spmd.reinterpret_no_grad(qr, "tp", dst=spmd.I)
         seqlen = x.size(0)
         rd = self.rope_head_dim
         q = self.wq_b(qr)
@@ -228,6 +236,15 @@ class Indexer(Module):
         # The scale reads the weights_proj output with bare ops.
         remat.recompute_needs_tensor(weights)
         weights = weights * (self.softmax_scale * self.num_index_heads**-0.5)
+        if (
+            tp_group is not None
+            and spmd.is_type_checking()
+            and not torch.is_grad_enabled()
+        ):
+            # Without grad, mixing I with R collapses to R. Restore the
+            # invariant type expected by the selection boundary.
+            q = spmd.reinterpret_no_grad(q, "tp", dst=spmd.I)
+            k = spmd.reinterpret_no_grad(k, "tp", dst=spmd.I)
         return self.inner_indexer(
             q,
             k,
