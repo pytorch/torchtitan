@@ -18,6 +18,7 @@ from typing import Any, ClassVar, Generic, Literal, TYPE_CHECKING, TypeAlias
 
 import spmd_types as spmd
 import torch
+import torch.nn.functional as F
 import torch_remat as remat
 from torch.export import register_dataclass
 from torch.nn.attention import current_flash_attention_impl, sdpa_kernel, SDPBackend
@@ -102,6 +103,24 @@ class InnerAttention(Module):
             """
             del positions, padding_mask, max_num_documents, max_context_length
             return None
+
+        def build_vision_attention_metadata(
+            self,
+            segment_lengths: torch.Tensor,
+            *,
+            max_segment_length: int,
+        ) -> "AttentionMetadata":
+            """Build metadata for bidirectional attention within each packed segment.
+
+            ``segment_lengths`` holds the token count of each segment in the packed
+            sequence and ``max_segment_length`` is the largest segment. Vision
+            encoders always need these boundaries, so inner attentions that
+            cannot express them raise.
+            """
+            raise ValueError(
+                f"{type(self).__qualname__} cannot be used as a vision inner "
+                "attention: it does not implement build_vision_attention_metadata."
+            )
 
 
 class Attention(Module):
@@ -628,13 +647,29 @@ class DeterministicVarlenInnerAttention(InnerAttention):
     """Flash varlen attention whose backward is deterministic in any mode.
 
     Runs ``torchtitan::deterministic_varlen_attn``, so it always uses Flash and
-    has no ``sdpa_backends``. It has no metadata builder: the caller builds the
-    ``VarlenAttentionMetadata``.
+    has no ``sdpa_backends``.
     """
 
     @dataclass(kw_only=True, slots=True)
     class Config(InnerAttention.Config):
-        pass
+        def build_vision_attention_metadata(
+            self,
+            segment_lengths: torch.Tensor,
+            *,
+            max_segment_length: int,
+        ) -> VarlenAttentionMetadata:
+            """Build varlen metadata for full attention within each vision segment."""
+            with spmd.no_typecheck():
+                cu_seqlens = F.pad(
+                    torch.cumsum(segment_lengths, 0, dtype=torch.int32), (1, 0)
+                )
+                return VarlenAttentionMetadata(
+                    cu_seq_q=cu_seqlens,
+                    cu_seq_k=cu_seqlens,
+                    max_q=max_segment_length,
+                    max_k=max_segment_length,
+                    window_size=(-1, -1),
+                )
 
     def __init__(self, config: Config) -> None:
         super().__init__()

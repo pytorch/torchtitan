@@ -37,7 +37,6 @@ from torchtitan.models.common import Linear
 from torchtitan.models.common.attention import DeterministicVarlenInnerAttention
 from torchtitan.models.common.nn_modules import GELU, LayerNorm
 from torchtitan.models.common.vision_encoder import (
-    create_block_diagonal_varlen_metadata,
     get_packed_vision_grids,
     VisionTransformerBlock,
 )
@@ -195,6 +194,7 @@ class NaViTEncoder(Module):
 
     def __init__(self, config: Config) -> None:
         super().__init__()
+        self.config = config
         if config.output_dim != config.latent_dim * config.downsample_factor**2:
             raise ValueError(
                 "NaViTEncoder output_dim must equal latent_dim * "
@@ -506,17 +506,17 @@ class NaViTEncoder(Module):
                 torch.tensor(all_global_slens, device=device, dtype=torch.int32)
             )
             sp_slens_cat = None
-        with spmd.no_typecheck():
-            full_attention_mask = create_block_diagonal_varlen_metadata(
-                global_slens, max_segment_length=max(all_global_slens)
+        inner_attention = self.config.block.attn.inner_attention
+        full_attention_mask = inner_attention.build_vision_attention_metadata(
+            global_slens, max_segment_length=max(all_global_slens)
+        )
+        sparse_attention_mask = (
+            inner_attention.build_vision_attention_metadata(
+                sp_slens_cat, max_segment_length=max_window_tokens
             )
-            sparse_attention_mask = (
-                create_block_diagonal_varlen_metadata(
-                    sp_slens_cat, max_segment_length=max_window_tokens
-                )
-                if sp_slens_cat is not None
-                else None
-            )
+            if sp_slens_cat is not None
+            else None
+        )
 
         num_layers = len(self.layers)
         for layer_id, layer in enumerate(self.layers.values()):
