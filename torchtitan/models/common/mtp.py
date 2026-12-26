@@ -163,7 +163,10 @@ class MTPDecoder(Decoder):
         precision: PrecisionConfig,
         parallelism: ParallelismConfig,
     ) -> None:
-        if not self.mtp_layers:
+        from torchtitan.distributed.storage_sharding import FullyShardConfig
+
+        storage_sharding = parallelism_context.storage_sharding
+        if not self.mtp_layers or not isinstance(storage_sharding, FullyShardConfig):
             return super()._apply_fsdp(
                 parallelism_context=parallelism_context,
                 precision=precision,
@@ -187,15 +190,9 @@ class MTPDecoder(Decoder):
             for key in mtp_layer_keys:
                 del self.layers[key]
 
-        # TODO: The rest is FSDP2's. Move it behind parallelism.storage_sharding
-        # when FlexShard supports MTP; until then FlexShardConfig rejects models
-        # that override Decoder._apply_fsdp.
         from torchtitan.distributed.fsdp import get_fsdp_reshard_after_forward_policy
         from torchtitan.distributed.fsdp_lifecycle import complete_fsdp_grouped_forward
 
-        # The config Decoder._apply_fsdp sharded with, whose prefetch chain this
-        # extends.
-        storage_sharding = parallelism_context.storage_sharding
         decoder_layers = cast(list[FSDPModule], list(self.layers.values()))
         # Same condition as FullyShardConfig.apply_to_decoder's explicit
         # prefetching.
