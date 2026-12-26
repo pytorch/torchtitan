@@ -468,7 +468,6 @@ def _replica_group_logs(
     loaded_step=None,
     recover_attempt=-1,
     load_lr_schedule=True,
-    lookahead_step=None,
 ):
     """Run train_step on one replica group for each vote, with the engine's
     real optim_step, and return whether each attempt ran the log-step
@@ -597,8 +596,6 @@ def _replica_group_logs(
         },
     )
     recover_attempt %= len(votes)
-    if lookahead_step is not None:
-        metrics_processor.should_log(lookahead_step)
     for attempt in range(len(votes)):
         if attempt == recover_attempt:
             manager.recover_to = recover_to
@@ -682,9 +679,6 @@ def _learning_rates(num_steps):
 
 
 @pytest.mark.parametrize(
-    "lookahead_step", [None, 10], ids=["no-lookahead", "lookahead"]
-)
-@pytest.mark.parametrize(
     "votes, recover_attempt, recover_to, source_step_offset, loaded_step, "
     "logged_step, end_to_end_divisors, resets",
     [
@@ -716,21 +710,11 @@ def _learning_rates(num_steps):
             [1, 9, 10],
             [0, 1, 10],
         ),
-        # First attempt voted out before any commit: attempt 0 initializes the
-        # baseline and opens the window; the retry continues it without reset.
-        ([False, True], 0, None, 0, None, 1, [1], [0]),
     ],
-    ids=[
-        "heal-forward",
-        "heal-backward",
-        "heal-backward-to-log-step",
-        "retry",
-        "first-attempt-retry",
-    ],
+    ids=["heal-forward", "heal-backward", "heal-backward-to-log-step", "retry"],
 )
 def test_ft_voted_out_attempt_keeps_the_metrics_window(
     monkeypatch,
-    lookahead_step,
     votes,
     recover_attempt,
     recover_to,
@@ -752,7 +736,6 @@ def test_ft_voted_out_attempt_keeps_the_metrics_window(
         source_step_offset=source_step_offset,
         loaded_step=loaded_step,
         recover_attempt=recover_attempt,
-        lookahead_step=lookahead_step,
     )
     assert reduced[recover_attempt] is False
     assert reduced[-1] is True

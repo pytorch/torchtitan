@@ -613,7 +613,9 @@ class MetricsProcessor(Configurable):
             "num_flops": num_flops,
             **(extra_metrics or {}),
         }
-        assert self.step_last_log is not None
+        assert (
+            self.step_last_log is not None
+        ), "step_last_log must be initialized before calling log_async"
         self._pending = _PendingLog(
             step=step,
             relative_step=sl.get_relative_step(),
