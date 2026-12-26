@@ -575,8 +575,6 @@ class MetricsProcessor(Configurable):
         self.model_parts = None
 
     def should_log(self, step: int) -> bool:
-        if self.step_last_log is None:
-            self.step_last_log = step - 1
         return step == 1 or step % self.config.log_freq == 0
 
     def log_async(
@@ -594,7 +592,9 @@ class MetricsProcessor(Configurable):
 
         Tensor values are copied to the host without waiting for the device, so
         the host can queue the next step while the device finishes this one.
-        The throughput window ends when the device reaches this call.
+        The throughput window ends when the device reaches this call. Callers
+        must initialize ``step_last_log`` to the window's baseline completed
+        step before calling ``log_async``.
 
         Args:
             step: Current training step.

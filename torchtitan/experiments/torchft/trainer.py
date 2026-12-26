@@ -430,9 +430,10 @@ class FaultTolerantTrainer(Configurable):
         should_log = self.metrics_processor.should_log(current_step)
         # Start a new metrics window on the first step after loading and right
         # after the last log or validation, so it leaves out a checkpoint saved
-        # or a validation run at that step. should_log() above initializes
-        # step_last_log on the first step, so keep this check after it. A retry
-        # of a voted-out step continues the window.
+        # or a validation run at that step. A retry of a voted-out step
+        # continues the window.
+        if self.metrics_processor.step_last_log is None:
+            self.metrics_processor.step_last_log = engine.num_completed_steps
         if (
             self.metrics_processor.step_last_log == engine.num_completed_steps
             and engine.step_committed

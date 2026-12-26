@@ -468,6 +468,7 @@ def _replica_group_logs(
     loaded_step=None,
     recover_attempt=-1,
     load_lr_schedule=True,
+    lookahead_step=None,
 ):
     """Run train_step on one replica group for each vote, with the engine's
     real optim_step, and return whether each attempt ran the log-step
@@ -596,6 +597,8 @@ def _replica_group_logs(
         },
     )
     recover_attempt %= len(votes)
+    if lookahead_step is not None:
+        metrics_processor.should_log(lookahead_step)
     for attempt in range(len(votes)):
         if attempt == recover_attempt:
             manager.recover_to = recover_to
@@ -745,6 +748,59 @@ def test_ft_voted_out_attempt_keeps_the_metrics_window(
     assert log.call_args.kwargs["extra_metrics"]["lr"] == pytest.approx(
         _learning_rates(logged_step)[-1]
     )
+    assert log.end_to_end_divisors == end_to_end_divisors
+    assert log.resets == resets
+
+
+@pytest.mark.parametrize(
+    "votes, recover_attempt, recover_to, source_step_offset, loaded_step, "
+    "logged_step, end_to_end_divisors, resets",
+    [
+        ([True] * 3 + [False] + [True] * 10, 3, 10, 0, None, 20, [1, 12], [0, 1]),
+        ([False, True], 0, 9, 10, 25, 20, [1], [0]),
+        ([False, True], 0, 19, 10, 30, 30, [1], [0]),
+        (
+            [True] * 10 + [False] + [True] * 10,
+            10,
+            None,
+            0,
+            None,
+            20,
+            [1, 9, 10],
+            [0, 1, 10],
+        ),
+        ([False, True], 0, None, 0, None, 1, [1], [0]),
+    ],
+    ids=[
+        "heal-forward",
+        "heal-backward",
+        "heal-backward-to-log-step",
+        "retry",
+        "first-attempt-retry",
+    ],
+)
+def test_ft_lookahead_should_log_preserves_metrics_window(
+    monkeypatch,
+    votes,
+    recover_attempt,
+    recover_to,
+    source_step_offset,
+    loaded_step,
+    logged_step,
+    end_to_end_divisors,
+    resets,
+) -> None:
+    """Querying should_log before the first step leaves TorchFT's metrics window unchanged."""
+    _, step, log, _ = _replica_group_logs(
+        monkeypatch,
+        votes,
+        recover_to=recover_to,
+        source_step_offset=source_step_offset,
+        loaded_step=loaded_step,
+        recover_attempt=recover_attempt,
+        lookahead_step=10,
+    )
+    assert step == logged_step
     assert log.end_to_end_divisors == end_to_end_divisors
     assert log.resets == resets
 
