@@ -207,7 +207,12 @@ class HuggingFaceTokenizer(BaseTokenizer):
         # Strategy 1: Load from tokenizer.json (preferred for modern tokenizers)
         if os.path.exists(tokenizer_json_path):
             logger.info("Loading tokenizer from tokenizer.json")
-            return Tokenizer.from_file(tokenizer_json_path)
+            tokenizer = Tokenizer.from_file(tokenizer_json_path)
+            # tokenizer.json can retain settings from a previous batch.
+            # Packing needs the full, unpadded document.
+            tokenizer.no_padding()
+            tokenizer.no_truncation()
+            return tokenizer
         # Strategy 2: Load from vocab files (with or without merges.txt)
         elif os.path.exists(vocab_json_path) or os.path.exists(vocab_txt_path):
             # Load vocabulary
