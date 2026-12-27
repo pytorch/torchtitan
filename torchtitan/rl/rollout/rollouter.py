@@ -455,7 +455,7 @@ class BaseRolloutWorker(Configurable, ABC):
         self,
         rollouts: list[Rollout],
         env_input: object,
-    ) -> list[RubricOutput | Exception]:
+    ) -> list[RubricOutput | BaseException]:
         """Score one group's rollouts. Default impl delegates to `self.rubric.score_group`.
 
         Args:
@@ -538,7 +538,7 @@ class BaseRolloutWorker(Configurable, ABC):
         for rollout, rubric_output in zip(
             rollouts_to_score, rubric_outputs, strict=True
         ):
-            if isinstance(rubric_output, Exception):
+            if isinstance(rubric_output, BaseException):
                 rollout.status = RolloutStatus.ERROR_INFRA
                 rollout.logs.setdefault("errors", []).append(error_entry(rubric_output))
                 log_failed_rollout(rollout)

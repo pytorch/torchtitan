@@ -395,6 +395,47 @@ def test_a_reward_fn_that_raises_fails_only_its_rollout(
         assert caplog.text.count(log_line) == 1
 
 
+class _JudgeCancelledForRollout1(RewardFn):
+    """Rewards rollout_id, but rollout 1 awaits a judge call that was cancelled."""
+
+    @dataclass(kw_only=True, slots=True)
+    class Config(RewardFn.Config):
+        pass
+
+    async def __call__(self, rollout, env_input) -> float:
+        if rollout.rollout_id == 1:
+            judge_call = asyncio.get_running_loop().create_future()
+            judge_call.cancel()
+            await judge_call
+        return float(rollout.rollout_id)
+
+
+def test_a_cancelled_judge_call_fails_only_its_rollout() -> None:
+    # CancelledError is a BaseException, not an Exception.
+    worker = MessageEnvRolloutWorker(
+        SimpleNamespace(
+            rubric=Rubric.Config(reward_fns=[_JudgeCancelledForRollout1.Config()]),
+            message_env=_MessageEnvConfig(),
+            token_env=_TokenEnvConfig(),
+            advantage=AdvantageEstimator.Config(),
+        )
+    )
+    rollouts = [
+        Rollout(group_id=7, rollout_id=rollout_id, status=RolloutStatus.COMPLETED)
+        for rollout_id in range(3)
+    ]
+
+    group = asyncio.run(
+        worker.make_scored_group(rollouts=rollouts, sample="sample", group_id=7)
+    )
+
+    assert [rollout.advantage for rollout in group.rollouts] == [-1.0, None, 1.0]
+    cancelled = group.rollouts[1]
+    assert cancelled.status is RolloutStatus.ERROR_INFRA
+    assert cancelled.reward is None
+    assert cancelled.logs["errors"][0]["type"] == "CancelledError"
+
+
 def test_delta_prompts_rebuild_the_full_prompt_samples() -> None:
     # TokenEnv returns each prompt as a delta. Delta prompts must pack into the same samples as full
     # prompts: a turn joins the last sample iff its prompt extends the previous turn's prompt + completion.

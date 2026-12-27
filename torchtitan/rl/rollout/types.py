@@ -479,7 +479,7 @@ class Rollout:
 
 # TODO: consider typed errors (`RolloutError`: type, message, traceback)
 # as Verifiers' `Trace.errors` and `Trace.info`
-def error_entry(error: Exception) -> dict[str, str]:
+def error_entry(error: BaseException) -> dict[str, str]:
     """One `Rollout.logs["errors"]` entry for an exception.
 
     Example:

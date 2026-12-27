@@ -166,7 +166,7 @@ class Rubric(Configurable):
         self,
         rollouts: list[Rollout],
         env_input: object,
-    ) -> list[RubricOutput | Exception]:
+    ) -> list[RubricOutput | BaseException]:
         """Score every rollout in one prompt group.
 
         Override for cross-rollout rewards (pairwise comparison, diversity,
