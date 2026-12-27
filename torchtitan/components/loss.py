@@ -292,20 +292,21 @@ class _LossParallelCrossEntropy(torch.autograd.Function):
         # and subtracting it afterwards loses the small terms to rounding
         # against its exp(0) = 1.
         is_target = _target_mask(target_lane, local_vocab_size)
-        shifted = logits.float() - local_max
-        exp_shifted = torch.exp(shifted)
-        local_non_target_sumexp = torch.where(is_target, 0, exp_shifted).sum(dim=-1)
 
         # Fuse all independent TP SUM reductions into one stacked all-reduce.
         if return_entropy:
+            shifted = logits.float() - local_max
+            exp_shifted = torch.exp(shifted)
+            local_non_target_sumexp = torch.where(is_target, 0, exp_shifted).sum(dim=-1)
             # Avoid 0 * -inf for finite distributions with masked logits while
             # preserving NaNs for invalid distributions such as all -inf logits.
             shifted_weighted = torch.where(
                 torch.isneginf(shifted),
-                torch.zeros_like(shifted),
+                0.0,
                 exp_shifted * shifted,
             )
             local_weighted_sum = shifted_weighted.sum(dim=-1)
+            del shifted, exp_shifted, shifted_weighted
             reduced_sums = funcol.all_reduce(
                 torch.stack(
                     (local_target_shifted, local_non_target_sumexp, local_weighted_sum)
@@ -317,6 +318,9 @@ class _LossParallelCrossEntropy(torch.autograd.Function):
                 reduced_sums.unbind()
             )
         else:
+            exp_shifted = torch.exp(logits.float() - local_max)
+            local_non_target_sumexp = torch.where(is_target, 0, exp_shifted).sum(dim=-1)
+            del exp_shifted
             reduced_sums = funcol.all_reduce(
                 torch.stack((local_target_shifted, local_non_target_sumexp)),
                 reduceOp=dist.ReduceOp.SUM.name,
