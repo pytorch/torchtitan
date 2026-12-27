@@ -166,7 +166,7 @@ class Rubric(Configurable):
         self,
         rollouts: list[Rollout],
         env_input: object,
-    ) -> list[RubricOutput]:
+    ) -> list[RubricOutput | Exception]:
         """Score every rollout in one prompt group.
 
         Override for cross-rollout rewards (pairwise comparison, diversity,
@@ -177,8 +177,9 @@ class Rubric(Configurable):
             env_input: Dataset payload originally used to construct the rollout env.
 
         Returns:
-            One `RubricOutput` per rollout, in input order.
+            One `RubricOutput` per rollout, in input order, or the exception its scoring raised.
         """
         return await asyncio.gather(
-            *(self._score_single_rollout(r, env_input) for r in rollouts)
+            *(self._score_single_rollout(r, env_input) for r in rollouts),
+            return_exceptions=True,
         )

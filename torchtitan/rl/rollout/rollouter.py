@@ -455,7 +455,7 @@ class BaseRolloutWorker(Configurable, ABC):
         self,
         rollouts: list[Rollout],
         env_input: object,
-    ) -> list[RubricOutput]:
+    ) -> list[RubricOutput | Exception]:
         """Score one group's rollouts. Default impl delegates to `self.rubric.score_group`.
 
         Args:
@@ -463,7 +463,7 @@ class BaseRolloutWorker(Configurable, ABC):
             env_input: the env initial input shared by the group.
 
         Returns:
-            One `RubricOutput` per rollout, in input order.
+            One `RubricOutput` per rollout, in input order, or the exception its scoring raised.
         """
         return await self.rubric.score_group(rollouts, env_input)
 
@@ -534,14 +534,22 @@ class BaseRolloutWorker(Configurable, ABC):
 
         # TODO: score each rollout as it ends, so fast rollouts don't wait for the slowest sibling.
         #   Keep group scoring for rewards that compare siblings, e.g. a ranking.
-        # TODO: a reward fn that raises (e.g. a judge that is down) fails the whole group. Catch it
-        #   per rollout instead, so its siblings still train.
         rubric_outputs = await self.score_group(rollouts_to_score, sample)
         for rollout, rubric_output in zip(
             rollouts_to_score, rubric_outputs, strict=True
         ):
+            if isinstance(rubric_output, Exception):
+                rollout.status = RolloutStatus.ERROR_INFRA
+                rollout.logs.setdefault("errors", []).append(error_entry(rubric_output))
+                log_failed_rollout(rollout)
+                continue
             rollout.reward = rubric_output.reward
             rollout.reward_breakdown = rubric_output.reward_breakdown
+
+        # Leave out the rollouts whose scoring failed.
+        rollouts_to_score = [r for r in rollouts_to_score if r.reward is not None]
+        if not rollouts_to_score:
+            return RolloutGroup(group_id=group_id, rollouts=rollouts)
 
         # ======== Compute advantages ========
         # TODO: run an ordered list of group postprocessors here, e.g. a length penalty, or drop a

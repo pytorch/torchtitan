@@ -32,7 +32,7 @@ from torchtitan.rl.rollout.message_env import MessageEnvInitOutput, MessageEnvSt
 from torchtitan.rl.rollout.rollouter import MessageEnvRolloutWorker
 from torchtitan.rl.rollout.rubric import RewardFn, Rubric, RubricOutput
 from torchtitan.rl.rollout.token_env import TokenEnv, TokenEnvOutput
-from torchtitan.rl.rollout.types import Completion
+from torchtitan.rl.rollout.types import Completion, Rollout
 from torchtitan.rl.trainer.training_sample_builder import TrainingSampleBuilder
 
 
@@ -328,6 +328,71 @@ def test_a_failed_rollout_is_kept_logged_once_and_left_out_of_the_advantage(
     assert (failed.reward, failed.advantage) == (None, None)
     # Rewards 2 and 3, centered on their mean 2.5.
     assert [rollout.advantage for rollout in scored] == [-0.5, 0.5]
+
+
+class _RewardFailsFor(RewardFn):
+    """Rewards rollout_id, but raises for the rollouts in `failing_ids`."""
+
+    @dataclass(kw_only=True, slots=True)
+    class Config(RewardFn.Config):
+        failing_ids: tuple[int, ...]
+
+    def __init__(self, config: Config) -> None:
+        super().__init__(config)
+        self._failing_ids = config.failing_ids
+
+    async def __call__(self, rollout, env_input) -> float:
+        if rollout.rollout_id in self._failing_ids:
+            raise ConnectionError("judge is down")
+        return float(rollout.rollout_id)
+
+
+@pytest.mark.parametrize(
+    "failing_ids, rewards, advantages",
+    [
+        # Rewards 0 and 2, centered on their mean 1. Rollout 0's reward of 0.0 still counts.
+        ((1,), [0.0, None, 2.0], [-1.0, None, 1.0]),
+        # Nothing left to center.
+        ((0, 1, 2), [None, None, None], [None, None, None]),
+    ],
+)
+def test_a_reward_fn_that_raises_fails_only_its_rollout(
+    failing_ids: tuple[int, ...],
+    rewards: list[float | None],
+    advantages: list[float | None],
+    caplog,
+) -> None:
+    worker = MessageEnvRolloutWorker(
+        SimpleNamespace(
+            rubric=Rubric.Config(
+                reward_fns=[_RewardFailsFor.Config(failing_ids=failing_ids)]
+            ),
+            message_env=_MessageEnvConfig(),
+            token_env=_TokenEnvConfig(),
+            advantage=AdvantageEstimator.Config(),
+        )
+    )
+    rollouts = [
+        Rollout(group_id=7, rollout_id=rollout_id, status=RolloutStatus.COMPLETED)
+        for rollout_id in range(3)
+    ]
+
+    with caplog.at_level(logging.WARNING):
+        group = asyncio.run(
+            worker.make_scored_group(rollouts=rollouts, sample="sample", group_id=7)
+        )
+
+    assert [rollout.reward for rollout in group.rollouts] == rewards
+    assert [rollout.advantage for rollout in group.rollouts] == advantages
+    for rollout in group.rollouts:
+        if rollout.rollout_id not in failing_ids:
+            assert rollout.status is RolloutStatus.COMPLETED
+            continue
+        assert rollout.status is RolloutStatus.ERROR_INFRA
+        (error,) = rollout.logs["errors"]
+        assert (error["type"], error["message"]) == ("ConnectionError", "judge is down")
+        log_line = f"rollout group=7/rollout={rollout.rollout_id} failed: ERROR_INFRA"
+        assert caplog.text.count(log_line) == 1
 
 
 def test_delta_prompts_rebuild_the_full_prompt_samples() -> None:
