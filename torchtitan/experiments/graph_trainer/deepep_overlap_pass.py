@@ -28,8 +28,9 @@ For each forward ``wait_dispatch`` node W with launch node L:
 * filler comes after W, does not depend on W, has no side
   effect (no mutating schema, no DeepEP op, no effect token), and whose inputs
   are either before L or filler themselves, so it is computable before W;
-* we stop at mutations, random ops, and opaque calls other than the matched
-  combine, and never move work across unrelated collectives;
+* we stop at mutations except for the private scatter that unpermutes routed
+  tokens for the matched combine. Random ops, opaque calls and unrelated
+  collectives remain barriers;
 * the new order keeps L, then the filler, then W; all other nodes keep their
   relative order.
 
@@ -146,6 +147,31 @@ def _is_movable(node: fx.Node) -> bool:
     )
 
 
+def _is_private_unpermute(
+    node: fx.Node, combine: fx.Node, wait_descendants: set[fx.Node]
+) -> bool:
+    """Recognize the private accumulator in DeepEP's _unpermute_tokens."""
+    if (
+        node.op != "call_function"
+        or node.target is not torch.ops.aten.scatter_add_.default
+        or len(node.args) != 4
+        or len(node.users) != 1
+        or _op_args(combine)[:1] != (node,)
+    ):
+        return False
+    dest, dim, index, src = node.args
+    return (
+        dim == 0
+        and isinstance(dest, fx.Node)
+        and dest.op == "call_function"
+        and dest.target is torch.ops.aten.zeros.default
+        and dest in wait_descendants
+        and len(dest.users) == 1
+        and dest is not index
+        and dest is not src
+    )
+
+
 def _collect_filler(
     window: list[fx.Node],
     *,
@@ -161,7 +187,13 @@ def _collect_filler(
     for node in window:
         if order[node] <= order[wait] or node is combine:
             continue
-        if not _is_movable(node) or _is_backward_node(node):
+        if _is_backward_node(node):
+            break
+        if not _is_movable(node):
+            # The fresh buffer cannot alias a shared-expert input. Leave its
+            # write after wait and keep looking for independent shared work.
+            if _is_private_unpermute(node, combine, wait_descendants):
+                continue
             break
         if node in wait_descendants:
             continue

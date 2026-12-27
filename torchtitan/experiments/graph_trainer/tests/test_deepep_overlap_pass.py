@@ -82,6 +82,61 @@ def test_shared_experts_move_between_launch_and_wait():
     assert len(list(gm.graph.nodes)) == len(before)
 
 
+def _insert_unpermute(gm, n):
+    graph = gm.graph
+    with graph.inserting_before(n["combine"]):
+        size = graph.call_function(torch.ops.aten.sym_size.int, (n["routed"], 0))
+        dest = graph.call_function(torch.ops.aten.zeros.default, ([size, 4],))
+        scatter = graph.call_function(
+            torch.ops.aten.scatter_add_.default,
+            (dest, 0, n["launch"].args[1], n["routed"]),
+        )
+    n["combine"].replace_input_with(n["routed"], scatter)
+    return dest, scatter
+
+
+def test_shared_branch_crosses_private_unpermute_without_moving_the_write():
+    gm, n = _build_moe_layer_graph()
+    dest, scatter = _insert_unpermute(gm, n)
+    with gm.graph.inserting_before(n["out"]):
+        act = gm.graph.call_function(torch.ops.aten.silu.default, (n["shared"],))
+        proj = gm.graph.call_function(
+            torch.ops.aten.mm.default, (act, n["shared"].args[1])
+        )
+    n["out"].replace_input_with(n["shared"], proj)
+    before = list(gm.graph.nodes)
+    deepep_dispatch_overlap_pass(gm)
+    gm.graph.lint()
+    after = list(gm.graph.nodes)
+    branch = [n["shared"], act, proj]
+    assert after[after.index(n["launch"]) + 1 : after.index(n["wait"])] == branch
+    assert [x for x in after if x not in branch] == [
+        x for x in before if x not in branch
+    ]
+    assert after.index(n["wait"]) < after.index(dest) < after.index(scatter)
+    assert gm.meta["deepep_dispatch_overlap"][0].num_filler == 3
+
+
+@pytest.mark.parametrize("case", ["external", "alias", "extra_user", "other_write"])
+def test_scatter_is_a_barrier_without_a_private_unpermute(case):
+    gm, n = _build_moe_layer_graph()
+    dest, scatter = _insert_unpermute(gm, n)
+    with gm.graph.inserting_before(scatter):
+        if case == "external":
+            scatter.replace_input_with(dest, n["launch"].args[0])
+        elif case == "alias":
+            view = gm.graph.call_function(torch.ops.aten.alias.default, (dest,))
+            scatter.replace_input_with(dest, view)
+        elif case == "extra_user":
+            gm.graph.call_function(torch.ops.aten.alias.default, (dest,))
+        else:
+            gm.graph.call_function(torch.ops.aten.zero_.default, (n["routed"],))
+    before = list(gm.graph.nodes)
+    deepep_dispatch_overlap_pass(gm)
+    assert list(gm.graph.nodes) == before
+    assert gm.meta["deepep_dispatch_overlap"][0].num_filler == 0
+
+
 def test_filler_does_not_cross_a_mutation_of_its_input():
     gm, n = _build_moe_layer_graph(mutate_input=True)
     before = ordered_nodes(gm)
