@@ -1549,3 +1549,75 @@ def test_drain_task_handles_peer_results_on_the_engine_thread(
         await asyncio.wait_for(engine_loop.close(), _TIMEOUT_S)
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("release_kind", ["group", "session"])
+def test_session_release_coalesced_with_load_still_steps_pending_work(
+    engine_thread, monkeypatch, release_kind: str
+) -> None:
+    first_load_started = threading.Event()
+    allow_first_load = threading.Event()
+    release_drained = threading.Event()
+
+    class _PendingReleaseEngine(_FakeEngine):
+        holds_session_kv = True
+
+        def __init__(self) -> None:
+            super().__init__()
+            self.pending_release_steps = 0
+
+        def release_sessions(
+            self, session_ids: list[str], group_ids: list[int]
+        ) -> None:
+            super().release_sessions(session_ids, group_ids)
+            if session_ids or group_ids:
+                self.pending_release_steps = 1
+
+        def has_unfinished_requests(self) -> bool:
+            return super().has_unfinished_requests() or self.pending_release_steps > 0
+
+        def step(self) -> list[FinishedRequest]:
+            if self.pending_release_steps > 0:
+                self.pending_release_steps -= 1
+                if self.pending_release_steps == 0:
+                    release_drained.set()
+            return super().step()
+
+    loads = 0
+
+    async def load_pre_hook() -> None:
+        nonlocal loads
+        loads += 1
+        if loads == 1:
+            first_load_started.set()
+            assert await asyncio.to_thread(allow_first_load.wait, _TIMEOUT_S)
+
+    _loading_engine(monkeypatch, load_pre_hook)
+
+    async def run() -> None:
+        engine = _PendingReleaseEngine()
+        engine_loop = engine_thread(engine)
+        engine_loop.start()
+
+        first = asyncio.create_task(engine_loop.load_model_state_dict(1, drain=False))
+        assert await asyncio.to_thread(first_load_started.wait, _TIMEOUT_S)
+
+        # Queue both a session/group release and the next weight load while the first
+        # load pauses, so the next decision is LOAD_MODEL_STATE_DICT carrying the release.
+        if release_kind == "group":
+            engine_loop.release_groups([7])
+        else:
+            engine_loop.release_sessions(["s7"])
+        second = asyncio.create_task(engine_loop.load_model_state_dict(2, drain=False))
+        await asyncio.sleep(0)
+        await _on_engine_loop(engine_loop, lambda: None)
+
+        allow_first_load.set()
+        await asyncio.wait_for(asyncio.gather(first, second), _TIMEOUT_S)
+
+        try:
+            assert await asyncio.to_thread(release_drained.wait, _TIMEOUT_S)
+        finally:
+            await asyncio.wait_for(engine_loop.close(), _TIMEOUT_S)
+
+    asyncio.run(run())
