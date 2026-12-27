@@ -166,7 +166,7 @@ class TestOptimizerConfig(unittest.TestCase):
         """Catches bf16 or CPU-offloaded moments silently using a non-fused
         kernel, which lacks mixed-precision support and passes over the moments
         several times, an out-of-range offload fraction, and CPU-offloaded moments
-        on an accelerator other than CUDA."""
+        on an accelerator other than CUDA or ROCm."""
         for moment_kwargs in (
             {"moment_dtype": "bfloat16"},
             {"moment_cpu_offload_fraction": 0.5},
@@ -178,26 +178,23 @@ class TestOptimizerConfig(unittest.TestCase):
             with self.subTest(fraction=fraction):
                 with self.assertRaisesRegex(ValueError, "must be in \\[0, 1\\]"):
                     AdamW.Config(pattern=r".*", moment_cpu_offload_fraction=fraction)
-        cuda = torch.device("cuda")
-        for name, accelerator, hip in (
-            ("rocm", cuda, "6.0"),
-            ("xpu", torch.device("xpu"), None),
+        with patch.object(
+            torch.accelerator, "current_accelerator", return_value=torch.device("xpu")
         ):
+            with self.assertRaisesRegex(ValueError, "require CUDA or ROCm"):
+                AdamW.Config(pattern=r".*", moment_cpu_offload_fraction=1.0)
+            AdamW.Config(pattern=r".*", moment_cpu_offload_fraction=0.0)
+        # ROCm reports the "cuda" accelerator type.
+        cuda = torch.device("cuda")
+        for name, hip in (("cuda", None), ("rocm", "6.0")):
             with (
                 self.subTest(name),
                 patch.object(
-                    torch.accelerator, "current_accelerator", return_value=accelerator
+                    torch.accelerator, "current_accelerator", return_value=cuda
                 ),
                 patch.object(torch.version, "hip", hip),
             ):
-                with self.assertRaisesRegex(ValueError, "require CUDA"):
-                    AdamW.Config(pattern=r".*", moment_cpu_offload_fraction=1.0)
-                AdamW.Config(pattern=r".*", moment_cpu_offload_fraction=0.0)
-        with (
-            patch.object(torch.accelerator, "current_accelerator", return_value=cuda),
-            patch.object(torch.version, "hip", None),
-        ):
-            AdamW.Config(pattern=r".*", moment_cpu_offload_fraction=1.0)
+                AdamW.Config(pattern=r".*", moment_cpu_offload_fraction=1.0)
 
     def test_catch_all_optimizer(self):
         """A catch-all optimizer selects every trainable parameter."""

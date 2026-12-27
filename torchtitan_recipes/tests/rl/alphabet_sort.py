@@ -1096,9 +1096,6 @@ def rl_grpo_checkpoint_resume() -> Controller.Config:
     config.trainer.parallelism.data_parallel_shard_degree = 1
     config.trainer.parallelism.tensor_parallel_degree = 2
     config.generator.parallelism.tensor_parallel_degree = 4
-    # Keep the TorchStore path covered.
-    # TODO: drop with the TorchStore path.
-    config.model_state_dict_transport = None
     return _configure_ci(
         config,
         steps=4,
