@@ -83,6 +83,7 @@ scripts/install_rl_env.sh --sglang
 | GDN linear attention (Qwen3.5) | Supported; see below |
 | KDA linear attention (Kimi K3) | Supported; see below |
 | MLA (DeepSeek V3) | Supported with per-head K/V in the KV cache, as the vLLM engine runs MLA in batch-invariant mode; SGLang's compressed-latent MLA cache is not used |
+| DSpine2 parallel speculative decoding (`SGLangEngine.Config.dspine2`) | Opt-in config, DeepSeek-V4 draft routing guard, and fixed-width ``W = K + 1`` static verifier (not supported for GDN/KDA linear-attention models) |
 | Flex attention, attention sinks (GPT-OSS) | Not supported |
 | MoE with expert parallelism over the DP and TP ranks, Dist-MoE | Supported; see below |
 | Sequence parallelism | Not supported |
@@ -369,3 +370,32 @@ logprobs bitwise at matched TP (see `torchtitan/rl/BITWISE_PARITY.md`):
 supported model family, trainer vs. SGLang decode parity (also for a session's
 next turn, which resumes its cached prefix, and after an in-place model state
 dict load), trainer vs. SGLang top-k logprobs, and SGLang decode batch invariance.
+
+## DSpine2 speculative decoding
+
+Pass `DSpine2Config` on `SGLangEngine.Config.dspine2` to enable fixed-width
+DSpine2 parallel speculative decoding (`W = num_proposals + 1`, default
+`num_proposals=8 -> W=9`):
+
+```python
+from torchtitan.rl.generator.sglang.dspine2 import DSpine2Config
+from torchtitan.rl.generator.sglang.engine import SGLangEngine
+
+engine_cfg = SGLangEngine.Config(
+    dspine2=DSpine2Config(draft_model_path="/path/to/deepseek-v4-dspine2-b8"),
+)
+```
+
+- `SGLangEngine` owns the SGLang speculative `ServerArgs` fields
+  (`speculative_algorithm`, `speculative_draft_model_path`,
+  `speculative_num_steps`, `speculative_eagle_topk`,
+  `speculative_num_draft_tokens`) and rejects them in `extra_server_args`.
+- Local draft directories are validated fail-closed against
+  `DeepseekV4DSpine2DraftModel` (`dspine2_config.arch == "deepseek_v4_dspine2"`),
+  proposal width, and target `vocab_size` before SGLang loads the checkpoint,
+  preventing unrelated draft families with `dspine2_config` blocks from being
+  misrouted.
+- `SGLangEngine.verify_dspine2_static` runs `DSpine2StaticVerifier` over
+  fixed-shape `[B, W]` / `[B, W, V]` tensors without host syncs or dynamic
+  control flow, keeping graph capture shapes stable across replays.
+- Not supported for linear-attention (GDN/KDA) models.
