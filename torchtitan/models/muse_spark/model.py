@@ -310,9 +310,10 @@ class MuseSparkRMSNorm(RMSNorm):
     # graphs (weight or none, 8192- or 4096-wide weight, FSDP-wrapped or plain). An RL trainer adds a
     # no_grad log-prob pass and micro-batches of varying token counts: 22 graphs measured on Muse Spark
     # with the dapo_math recipe's LoRA setup, so 16 fails the first training step (fullgraph=True).
+    # Not batch-invariant: at D=8192 dynamic-T backward differs across batch sizes.
     @local_compile(
         "muse_spark_rmsnorm",
-        is_batch_invariant=True,
+        is_batch_invariant=False,
         is_bitwise=False,
         recompile_limit=32,
     )
