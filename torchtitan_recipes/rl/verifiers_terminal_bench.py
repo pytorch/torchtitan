@@ -44,13 +44,11 @@ from torchtitan.rl.examples.verifiers.rollouter import (
     VerifiersRolloutWorker,
 )
 from torchtitan.rl.examples.verifiers.terminal_bench.harness import (
-    register_harness_alias,
     TerminalBenchTerminusHarnessConfig,
 )
 from torchtitan.rl.examples.verifiers.terminal_bench.taskset import (
     TerminalTasksetConfig,
 )
-from torchtitan.rl.examples.verifiers.worker_setup import register_local_taskset_alias
 from torchtitan.rl.generator.generator import Generator
 from torchtitan.rl.generator.parallelism import InferenceParallelismConfig
 from torchtitan.rl.generator.types import SamplingConfig
@@ -75,6 +73,9 @@ from verifiers.v1.configs.agent import TimeoutConfig as AgentTimeoutConfig
 
 from torchtitan_recipes.rl.model_configs import build_rl_model_configs
 
+# The installed package that exports the taskset and the harness. Verifiers imports it by this name.
+_TERMINAL_BENCH_ID = "torchtitan-verifiers-terminal-bench"
+
 
 def _terminal_bench_rollouter_config(
     train_dataset: str,
@@ -94,8 +95,9 @@ def _terminal_bench_rollouter_config(
             "Training and Terminal-Bench evaluation must use different datasets"
         )
 
-    taskset_id = register_local_taskset_alias(TerminalTasksetConfig.__module__)
-    training_taskset = TerminalTasksetConfig(id=taskset_id, dataset=train_dataset)
+    training_taskset = TerminalTasksetConfig(
+        id=_TERMINAL_BENCH_ID, dataset=train_dataset
+    )
     return Rollouter.Config(
         training_dataloader=IterableRolloutDataLoader.Config(
             dataset=VerifiersTaskDataset.Config(
@@ -106,7 +108,7 @@ def _terminal_bench_rollouter_config(
         ),
         validation_dataset=VerifiersTaskDataset.Config(
             verifiers_taskset=TerminalTasksetConfig(
-                id=taskset_id, dataset=validation_dataset
+                id=_TERMINAL_BENCH_ID, dataset=validation_dataset
             ),
             seed=99,
             shuffle=False,
@@ -121,7 +123,7 @@ def _terminal_bench_rollouter_config(
                 taskset=training_taskset,
                 agent=vf.AgentConfig(
                     harness=TerminalBenchTerminusHarnessConfig(
-                        id=register_harness_alias(), version="0.22.0"
+                        id=_TERMINAL_BENCH_ID, version="0.22.0"
                     ),
                     # TODO: set `Rollouter.Config.worker_close_timeout_s` from a measured Docker
                     #   teardown at worker close (each worker stops its containers on its threads).

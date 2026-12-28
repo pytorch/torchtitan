@@ -71,7 +71,7 @@ def test_verifiers_task_dataset_is_resumable(monkeypatch) -> None:
     monkeypatch.setattr(data, "_load_math_dataset", lambda name: (iter(samples), 3))
     config = VerifiersTaskDataset.Config(
         verifiers_taskset=data.VerifiersMathTasksetConfig(
-            id="torchtitan.rl.examples.verifiers.dapo_math.data",
+            id="torchtitan-verifiers-dapo-math",
             dataset="dapo_math",
         ),
         seed=7,
@@ -95,7 +95,7 @@ def test_verifiers_task_dataset_keeps_the_first_num_tasks(monkeypatch) -> None:
     monkeypatch.setattr(data, "_load_math_dataset", lambda name: (iter(samples), 3))
     dataset = VerifiersTaskDataset.Config(
         verifiers_taskset=data.VerifiersMathTasksetConfig(
-            id="torchtitan.rl.examples.verifiers.dapo_math.data",
+            id="torchtitan-verifiers-dapo-math",
             dataset="dapo_math",
         ),
         num_tasks=2,

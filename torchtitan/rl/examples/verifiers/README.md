@@ -87,30 +87,46 @@ env's runtime.
 
 ## Add an experiment
 
-For a task `my_task`:
+Example: a new task called `my_task`.
+
+1. Write the taskset, and a package that exports it:
+
+   ```text
+   torchtitan/rl/examples/verifiers/my_task/
+     data.py                                      class MyTaskset(vf.Taskset[...]) and its MyTasksetConfig
+     torchtitan_verifiers_my_task/__init__.py     from ...my_task.data import MyTaskset
+                                                  __all__ = ["MyTaskset"]
+     pyproject.toml                               name = "torchtitan-verifiers-my-task"
+                                                  dependencies = ["verifiers==0.5.0", ...]
+   ```
+
+2. Install it: `pip install -e torchtitan/rl/examples/verifiers/my_task`.
+
+3. Write the recipe, `torchtitan_recipes/rl/verifiers_my_task.py`. Start from a copy of
+   [`verifiers_dapo_math.py`](../../../../torchtitan_recipes/rl/verifiers_dapo_math.py) and change its
+   `Rollouter.Config`: your `MyTasksetConfig(id="torchtitan-verifiers-my-task")` in the training and
+   validation datasets, and your agent, harness and runtime in `worker.environment`. Pass the same
+   training taskset object to the training dataset and to `worker.environment`: the worker builds each
+   task with the env's taskset. So the validation taskset needs the same task class and task config.
+
+4. Run it:
+
+   ```bash
+   python -m torchtitan.rl.train \
+     --module torchtitan_recipes.rl.verifiers_my_task \
+     --config <recipe function name>
+   ```
+
+How the id finds your class, in the controller and in every rollout worker:
 
 ```text
-torchtitan/rl/examples/verifiers/my_task/
-  __init__.py
-  data.py                                  # your Taskset and its TasksetConfig
-  requirements.txt                         # its dependencies
-torchtitan_recipes/rl/verifiers_my_task.py # recipe functions that return a Controller.Config
+MyTasksetConfig(id="torchtitan-verifiers-my-task")
+  -> import torchtitan_verifiers_my_task       "-" becomes "_"; pip install made it importable
+  -> the one Taskset in its __all__            MyTaskset
 ```
 
-Install its dependencies with `pip install -r torchtitan/rl/examples/verifiers/my_task/requirements.txt`.
-Start the recipe from a copy of
-[`verifiers_dapo_math.py`](../../../../torchtitan_recipes/rl/verifiers_dapo_math.py), and change its
-`Rollouter.Config`: your `TasksetConfig` in its training and validation datasets, and your agent,
-harness and runtime in `worker.environment`. Pass the same training taskset object to the
-training dataset and to `worker.environment`: the worker builds each task with the env's taskset.
-So the validation dataset's taskset needs the same task class and task config.
-Then run:
-
-```bash
-python -m torchtitan.rl.train \
-  --module torchtitan_recipes.rl.verifiers_my_task \
-  --config <recipe function name>
-```
+A harness works the same way: export it from the same package and use the same id. Verifiers looks for
+its own plugins first, so don't use a built-in name such as `harbor` or `bash`.
 
 See [DAPO Math](./dapo_math) for a complete single-turn example and
 [Terminal-Bench](./terminal_bench) for a multi-turn agent example. This
