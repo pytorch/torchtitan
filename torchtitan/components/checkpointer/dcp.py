@@ -328,6 +328,7 @@ class CheckpointManager(BaseCheckpointManager):
                 state_dict,
                 storage_writer=storage_writer,
                 checkpoint_id=checkpoint_save_id,
+                process_group=self.pg,
             )
 
         # Post-Processing
@@ -337,6 +338,7 @@ class CheckpointManager(BaseCheckpointManager):
                 output_dir=checkpoint_id,
                 fqn_to_index_mapping=fqn_to_index_mapping,
                 num_threads=5,
+                process_group=self.pg,
             )
 
         if enable_garbage_collection:
@@ -385,14 +387,18 @@ class CheckpointManager(BaseCheckpointManager):
                 checkpoint_id, from_quantized
             )
 
-            dcp.load(hf_state_dict, storage_reader=hf_storage_reader)
+            dcp.load(
+                hf_state_dict,
+                storage_reader=hf_storage_reader,
+                process_group=self.pg,
+            )
 
             state_dict = self.sd_adapter.from_hf(
                 hf_state_dict, is_quantized_layout=from_quantized
             )
             states[MODEL].load_state_dict(state_dict)
         else:
-            dcp.load(state_dict, checkpoint_id=checkpoint_id)
+            dcp.load(state_dict, checkpoint_id=checkpoint_id, process_group=self.pg)
 
             # TODO: Since we flatten the model states in state_dict, we need to
             # manually call load_state_dict() for the model. Need to fix this.
