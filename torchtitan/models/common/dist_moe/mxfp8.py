@@ -9,9 +9,9 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from functools import partial
 from typing import Any
 
-import spmd_types as spmd
 import torch
 
 from torchtitan.distributed.parallelism_context import ParallelismContext
@@ -21,7 +21,7 @@ from torchtitan.quantization._fsdp_tensor import (
 )
 
 from . import _dist_moe as dist_moe
-from .routed_experts import DistMoeRoutedExperts
+from .routed_experts import DistMoeRoutedExperts, wrap_expert_weights
 
 
 __all__ = ["MXFP8DistMoeRoutedExperts"]
@@ -272,41 +272,25 @@ class MXFP8DistMoeRoutedExperts(DistMoeRoutedExperts):
         super().__init__(config)
         self.block_scaled_config = config.block_scaled_config
         self.mega_fused_inference = config.mega_fused_inference
-        self.w13.weight = torch.nn.Parameter(
-            _DistMoeW13ShardedTensor(
-                self.w13.weight.data,
-                mega_fused_inference=self.mega_fused_inference,
-            ),
-            requires_grad=self.w13.weight.requires_grad,
-        )
-        self.w2.weight = torch.nn.Parameter(
-            _DistMoeW2ShardedTensor(
-                self.w2.weight.data,
-                mega_fused_inference=self.mega_fused_inference,
-            ),
-            requires_grad=self.w2.weight.requires_grad,
-        )
+        self._wrap_weights()
 
     def _parallelize(self, parallelism_context: ParallelismContext) -> None:
-        # spmd_types returns a plain tensor when EP/TP shards a weight. Restore
-        # the FSDP extension wrappers before fully_shard() consumes them.
         super()._parallelize(parallelism_context)
-        for proj, wrapper_cls in (
-            (self.w13, _DistMoeW13ShardedTensor),
-            (self.w2, _DistMoeW2ShardedTensor),
-        ):
-            if isinstance(proj.weight, wrapper_cls):
-                continue
-            distributed_weight = proj.weight
-            wrapped_weight = torch.nn.Parameter(
-                wrapper_cls(
-                    distributed_weight.data,
-                    mega_fused_inference=self.mega_fused_inference,
-                ),
-                requires_grad=distributed_weight.requires_grad,
-            )
-            spmd.assert_type_like(wrapped_weight, distributed_weight)
-            proj.weight = wrapped_weight
+        self._wrap_weights()
+
+    def _wrap_weights(self) -> None:
+        """Wrap W13 and W2 in the FSDP tensors that prepare MXFP8 operands."""
+        wrap_expert_weights(
+            self,
+            partial(
+                _DistMoeW13ShardedTensor,
+                mega_fused_inference=self.mega_fused_inference,
+            ),
+            partial(
+                _DistMoeW2ShardedTensor,
+                mega_fused_inference=self.mega_fused_inference,
+            ),
+        )
 
     def _weight_operands(
         self,
