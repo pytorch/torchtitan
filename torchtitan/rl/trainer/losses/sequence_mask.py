@@ -83,8 +83,8 @@ class SequenceMaskedChunkedLossWrapper(ChunkedLossWrapper):
         loss_mask = loss_inputs["loss_mask"]
         temperature = loss_inputs["temperature"]
 
-        # Note: assumes pred arrives TP-replicated at [T, D] (coordinate with #6776 if TP
-        # gather moves inside ChunkedLossWrapper, and #5707 for loss-token-only lm_head).
+        # TODO: update this pre-pass if the TP gather moves into ChunkedLossWrapper (#6776) or
+        # lm_head runs on loss tokens only (#5707). Both change pred's [T, D] layout.
         num_chunks = self.num_chunks
         vocab_parallel_group = spmd_mesh_group("tp")
         assert isinstance(self.loss_fn, PolicyGradientLoss)

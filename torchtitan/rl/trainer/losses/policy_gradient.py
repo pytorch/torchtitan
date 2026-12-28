@@ -167,7 +167,7 @@ class PolicyGradientLoss(Loss[torch.Tensor]):
                 renormalized over each kept set; -inf on padding.
             sequence_keep_mask: [T] bool, from ``SequenceMaskedChunkedLossWrapper``; False
                 drops the token from the loss term only. Metrics and the denominator still
-                cover every valid token, and ``loss/seq_ratio_masked_token_frac`` reports
+                cover every valid token, and ``loss/sequence_ratio_masked_token_frac`` reports
                 the fraction of valid tokens it drops. None keeps every token.
 
         Returns:
@@ -307,8 +307,9 @@ class PolicyGradientLoss(Loss[torch.Tensor]):
                 ),
             }
             if sequence_keep_mask is not None:
-                metrics["loss/seq_ratio_masked_token_frac"] = _normalize(
+                metrics["loss/sequence_ratio_masked_token_frac"] = _normalize(
                     (effective_loss_mask & ~sequence_keep_mask).float().sum(),
                     global_loss_token_counts,
                 )
+
         return loss, metrics

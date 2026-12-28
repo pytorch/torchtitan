@@ -61,7 +61,7 @@ def test_sequence_masked_wrapper_zeroes_out_of_band_sequence_gradient() -> None:
     assert hidden.grad is not None
     assert hidden.grad[:4].abs().sum().item() > 0.0
     assert torch.equal(hidden.grad[4:], torch.zeros_like(hidden.grad[4:]))
-    assert metrics["loss/seq_ratio_masked_token_frac"].item() == pytest.approx(0.5)
+    assert metrics["loss/sequence_ratio_masked_token_frac"].item() == pytest.approx(0.5)
 
 
 def test_sequence_masked_wrapper_spans_chunks_and_skips_nonfinite_logprobs() -> None:
@@ -119,6 +119,6 @@ def test_sequence_masked_wrapper_spans_chunks_and_skips_nonfinite_logprobs() -> 
     assert torch.equal(hidden.grad[:2], torch.zeros_like(hidden.grad[:2]))
     assert (hidden.grad[2:5].abs().sum(dim=-1) > 0.0).all()
     assert torch.equal(hidden.grad[5:], torch.zeros_like(hidden.grad[5:]))
-    assert metrics["loss/seq_ratio_masked_token_frac"].item() == pytest.approx(
+    assert metrics["loss/sequence_ratio_masked_token_frac"].item() == pytest.approx(
         2.0 / 5.0
     )
