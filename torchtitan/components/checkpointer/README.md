@@ -78,7 +78,8 @@ checkpointer=CheckpointManager.Config(
     file_write_workers=8,
 ),
 ```
-`CheckpointManager` then writes 8 files per rank, split by size. `TorchCheckpointingManager` writes one file per item (model, optimizer, ...), so it uses at most one thread per item.
+`CheckpointManager` then writes 8 files per rank, split by size, so a load opens more files.
+`TorchCheckpointingManager` still writes one file per item (model, optimizer, ...), so it uses at most one thread per item and loads do not change.
 
 `TorchCheckpointingManager` also writes with O_DIRECT by default, which skips the page cache. On NFS, set `file_write_direct_io=False` for faster buffered writes. torch_checkpointing doesn't fsync, so a crash right after a save can lose data.
 

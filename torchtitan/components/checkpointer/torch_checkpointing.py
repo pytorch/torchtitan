@@ -184,9 +184,6 @@ def _init_subprocess_logging(
         backend_logger.setLevel(logging.INFO)
 
 
-# TODO(https://github.com/meta-pytorch/torch_checkpointing/pull/20): split large
-# items (MODEL, OPTIMIZER) into num_parts files once torch_checkpointing supports it;
-# today each item is one file, so write threads stop at the item count.
 def _item_specs() -> dict[str, ItemSpec]:
     resharder = DefaultResharder()
     return {
