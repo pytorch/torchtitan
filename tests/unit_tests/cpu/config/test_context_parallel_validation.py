@@ -7,7 +7,7 @@
 import importlib
 import inspect
 import unittest
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from unittest import mock
 
 from torchtitan.config.transform import ContextParallelTransform
@@ -16,6 +16,8 @@ from torchtitan.models.common.attention import (
     FlexInnerAttention,
     InnerAttention,
     LinearAttention,
+    MLAAttention,
+    VarlenInnerAttention,
 )
 
 
@@ -71,14 +73,69 @@ class TestDecoderConfigCpValidation(unittest.TestCase):
         config = self._config(cp=1)
         config.__post_init__()
 
+    def test_load_balancer_compatibility(self):
+        from torchtitan.distributed.context_parallel import (
+            HeadTailCPLoadBalancer,
+            PTRRFlexAttentionCPLoadBalancer,
+        )
+        from torchtitan.models.common.attention.cp_attention import (
+            AllGatherKVSlidingWindowFlexInnerAttention,
+            AllGatherKVSlidingWindowVarlenInnerAttention,
+            AllGatherKVVarlenInnerAttention,
+        )
+
+        sliding_flex = AllGatherKVSlidingWindowFlexInnerAttention.Config(
+            sliding_window_size=128
+        )
+        full_varlen = AllGatherKVVarlenInnerAttention.Config()
+        sliding_varlen = AllGatherKVSlidingWindowVarlenInnerAttention.Config(
+            sliding_window_size=128
+        )
+        head_tail = HeadTailCPLoadBalancer.Config()
+        ptrr = PTRRFlexAttentionCPLoadBalancer.Config()
+        for backend, load_balancer, should_raise in (
+            (sliding_flex, head_tail, False),
+            (sliding_flex, ptrr, False),
+            (full_varlen, head_tail, False),
+            (full_varlen, ptrr, True),
+            (sliding_varlen, head_tail, False),
+            (sliding_varlen, ptrr, True),
+        ):
+            with self.subTest(backend=backend, load_balancer=load_balancer):
+                config = self._config(
+                    cp=2, varlen=isinstance(backend, VarlenInnerAttention.Config)
+                )
+                for layer in config.model.layers:
+                    layer.attention.inner_attention = replace(
+                        backend,
+                        sharding_config=layer.attention.inner_attention.sharding_config,
+                    )
+                config.parallelism.context_parallel_load_balancer = load_balancer
+                self.assertEqual(
+                    config.model.first_full_attention is not None,
+                    backend.is_full_attention,
+                )
+                if should_raise:
+                    with self.assertRaisesRegex(ValueError, "does not support"):
+                        config.__post_init__()
+                else:
+                    config.__post_init__()
+
     def test_hybrid_linear_attention_requires_cp_transform(self):
-        from torchtitan.config import ParallelismConfig
+        from torchtitan.config.parallelism import ParallelismConfig
         from torchtitan.config.validation import validate_context_parallel
+        from torchtitan.distributed.context_parallel import (
+            HeadTailCPLoadBalancer,
+            PTRRFlexAttentionCPLoadBalancer,
+        )
         from torchtitan.models.common.attention.cp_attention import (
             AllGatherKVFlexInnerAttention,
         )
         from torchtitan.models.common.attention.cp_gdn import ContextParallelInnerGDN
         from torchtitan.models.common.attention.cp_kda import ContextParallelInnerKDA
+        from torchtitan.models.common.attention.cp_mla import (
+            AllGatherKVMLAFlexAttention,
+        )
         from torchtitan.models.common.attention.gdn import InnerGDN
         from torchtitan.models.common.attention.kda import InnerKDA
 
@@ -95,10 +152,28 @@ class TestDecoderConfigCpValidation(unittest.TestCase):
                 ContextParallelTransform(
                     inner_attention_map={
                         FlexInnerAttention: AllGatherKVFlexInnerAttention,
+                        MLAAttention: AllGatherKVMLAFlexAttention,
                         linear: cp_linear,
                     }
                 ).transform(model)
                 validate_context_parallel(model, parallelism)
+                validate_context_parallel(
+                    model,
+                    replace(
+                        parallelism,
+                        context_parallel_load_balancer=HeadTailCPLoadBalancer.Config(),
+                    ),
+                )
+                with self.assertRaisesRegex(ValueError, "does not support PTRR"):
+                    validate_context_parallel(
+                        model,
+                        replace(
+                            parallelism,
+                            context_parallel_load_balancer=(
+                                PTRRFlexAttentionCPLoadBalancer.Config()
+                            ),
+                        ),
+                    )
                 linear_attention = next(
                     layer.attention
                     for layer in model.layers
@@ -112,7 +187,7 @@ class TestDecoderConfigCpValidation(unittest.TestCase):
                     for layer in plain_model.layers
                     if isinstance(layer.attention, LinearAttention.Config)
                 )
-                with self.assertRaisesRegex(ValueError, "must use CPInnerAttention"):
+                with self.assertRaisesRegex(ValueError, "CPInnerAttention"):
                     validate_context_parallel(model, parallelism)
 
     def test_rejects_cp_kernel_without_cp(self):
@@ -197,7 +272,7 @@ class TestUlyssesConfigValidation(unittest.TestCase):
         assert isinstance(model, Decoder.Config)
         for layer in model.layers:
             layer.attention.inner_attention = (
-                UlyssesSlidingWindowFlexInnerAttention.Config(window_size=128)
+                UlyssesSlidingWindowFlexInnerAttention.Config(sliding_window_size=128)
             )
         self.assertIsNone(model.first_full_attention)
         config.__post_init__()
@@ -216,10 +291,77 @@ class TestUlyssesConfigValidation(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "must be None"):
             config.__post_init__()
 
-    def test_rejects_kv_heads_indivisible_by_cp(self):
-        config = self._config(cp=4, tp=1, n_heads=8, n_kv_heads=2)
-        with self.assertRaisesRegex(ValueError, r"n_kv_heads \(2\)"):
+    def test_allows_kv_heads_dividing_tp_times_cp(self):
+        config = self._config(cp=4, tp=2, n_heads=16, n_kv_heads=4)
+        config.__post_init__()
+
+    def test_rejects_kv_heads_neither_dividing_nor_divisible_by_cp(self):
+        config = self._config(cp=4, tp=1, n_heads=12, n_kv_heads=3)
+        with self.assertRaisesRegex(ValueError, r"n_kv_heads \(3\)"):
             config.__post_init__()
+
+    def test_rejects_kv_heads_indivisible_by_tp(self):
+        # Qwen3.5 attention has no fused qkv_linear, so the generic TP check
+        # does not reject n_kv_heads and only the Ulysses check can.
+        from torchtitan.config.parallelism import ParallelismConfig
+        from torchtitan.config.validation import validate_context_parallel
+        from torchtitan.models.common.attention.cp_attention import (
+            UlyssesFlexInnerAttention,
+        )
+        from torchtitan.models.common.attention.cp_gdn import ContextParallelInnerGDN
+        from torchtitan.models.common.attention.gdn import InnerGDN
+        from torchtitan.models.qwen3_5 import build_model_config
+
+        model = build_model_config(
+            "debugmodel", attn_backend="flex", parallelism=ParallelismConfig()
+        )
+        ContextParallelTransform(
+            inner_attention_map={
+                FlexInnerAttention: UlyssesFlexInnerAttention,
+                InnerGDN: ContextParallelInnerGDN,
+            }
+        ).transform(model)
+        for layer in model.layers:
+            if hasattr(layer.attention, "n_kv_heads"):
+                layer.attention.n_heads = 8
+        parallelism = ParallelismConfig(
+            context_parallel_degree=2,
+            tensor_parallel_degree=4,
+            context_parallel_load_balancer=None,
+        )
+        with self.assertRaisesRegex(
+            ValueError, r"is divisible by tensor_parallel_degree\."
+        ):
+            validate_context_parallel(model, parallelism)
+
+    def test_rejects_num_head_chunks_indivisible_into_local_key_heads(self):
+        from torchtitan.config.parallelism import ParallelismConfig
+        from torchtitan.config.validation import validate_context_parallel
+        from torchtitan.models.common.attention.cp_attention import (
+            UlyssesFlexInnerAttention,
+        )
+        from torchtitan.models.common.attention.cp_gdn import ContextParallelInnerGDN
+        from torchtitan.models.common.attention.gdn import InnerGDN
+        from torchtitan.models.qwen3_5 import build_model_config
+
+        model = build_model_config(
+            "debugmodel", attn_backend="flex", parallelism=ParallelismConfig()
+        )
+        ContextParallelTransform(
+            inner_attention_map={
+                FlexInnerAttention: UlyssesFlexInnerAttention,
+                InnerGDN: ContextParallelInnerGDN,
+            }
+        ).transform(model)
+        for layer in model.layers:
+            inner = layer.attention.inner_attention
+            if isinstance(inner, ContextParallelInnerGDN.Config):
+                inner.num_head_chunks = 4
+        parallelism = ParallelismConfig(
+            context_parallel_degree=2, context_parallel_load_balancer=None
+        )
+        with self.assertRaisesRegex(ValueError, r"num_head_chunks \(4\)"):
+            validate_context_parallel(model, parallelism)
 
     def test_rejects_heads_indivisible_by_tp_times_cp(self):
         config = self._config(cp=8, tp=2, n_heads=8, n_kv_heads=8)
@@ -252,6 +394,7 @@ class TestGptOssUlysses(unittest.TestCase):
     def _parallelize(self, inner_attention):
         from types import SimpleNamespace
 
+        from torchtitan.distributed.local_compile import LocalCompileConfig
         from torchtitan.models.gpt_oss.model import GptOssModel
 
         with self.assertRaisesRegex(NotImplementedError, "Ulysses CP"):
@@ -268,9 +411,9 @@ class TestGptOssUlysses(unittest.TestCase):
                     )
                 ),
                 parallelism_context=SimpleNamespace(cp_enabled=True),
-                training=None,
+                precision=None,
                 parallelism=None,
-                local_compile_regions=[],
+                local_compile=LocalCompileConfig(),
                 activation_remat=None,
                 dump_folder="",
             )
@@ -327,6 +470,72 @@ class TestHeadDivisibility(unittest.TestCase):
         config.__post_init__()
 
 
+class TestMlaConfigCpValidation(unittest.TestCase):
+    @staticmethod
+    def _config():
+        from torchtitan.models.common.attention.cp_mla import UlyssesMLAAttention
+        from torchtitan_recipes.tests.models.deepseek_v3 import deepseek_v3_debugmodel
+
+        config = deepseek_v3_debugmodel(attn_backend="flex")
+        ContextParallelTransform(
+            inner_attention_map={MLAAttention: UlyssesMLAAttention}
+        ).transform(config.model)
+        config.parallelism.context_parallel_degree = 2
+        config.parallelism.context_parallel_load_balancer = None
+        return config
+
+    def test_transforms_mla_without_transforming_its_kernel(self):
+        from torchtitan.models.common.attention.cp_mla import UlyssesMLAAttention
+
+        config = self._config()
+        for layer in config.model.layers:
+            mla = layer.attention.inner_attention
+            self.assertIsInstance(mla, UlyssesMLAAttention.Config)
+            self.assertIs(type(mla.inner_attention), FlexInnerAttention.Config)
+        config.__post_init__()
+
+    def test_rejects_ulysses_mla_without_cp(self):
+        config = self._config()
+        config.parallelism.context_parallel_degree = 1
+        with self.assertRaisesRegex(ValueError, "context parallel degree is 1"):
+            config.__post_init__()
+
+    def test_rejects_transform_to_plain_mla(self):
+        with self.assertRaisesRegex(ValueError, "CPInnerAttention"):
+            ContextParallelTransform(inner_attention_map={MLAAttention: MLAAttention})
+
+    def test_rejects_plain_mla_with_a_cp_kernel(self):
+        from torchtitan.models.common.attention.cp_attention import (
+            UlyssesFlexInnerAttention,
+        )
+        from torchtitan_recipes.tests.models.deepseek_v3 import deepseek_v3_debugmodel
+
+        config = deepseek_v3_debugmodel(attn_backend="flex")
+        for layer in config.model.layers:
+            layer.attention.inner_attention.inner_attention = (
+                UlyssesFlexInnerAttention.Config()
+            )
+        config.parallelism.context_parallel_degree = 2
+        with self.assertRaisesRegex(ValueError, "CPInnerAttention"):
+            config.__post_init__()
+
+    def test_rejects_ulysses_mla_head_count_indivisible_by_cp(self):
+        config = self._config()
+        config.model.layers[0].attention.n_heads = 3
+        with self.assertRaisesRegex(ValueError, r"n_heads \(3\)"):
+            config.__post_init__()
+
+    def test_rejects_ulysses_mla_reordering(self):
+        from torchtitan.distributed.context_parallel import HeadTailCPLoadBalancer
+
+        config = self._config()
+        config.parallelism.context_parallel_load_balancer = (
+            HeadTailCPLoadBalancer.Config()
+        )
+        with self.assertRaisesRegex(ValueError, "must be None"):
+            config.__post_init__()
+
+
 class TestShippedCpRecipes(unittest.TestCase):
     """Validate every shipped CP recipe after construction."""
 
@@ -368,8 +577,8 @@ class TestShippedCpRecipes(unittest.TestCase):
 
     def test_allows_mtp_cp(self):
         from torchtitan.config.transform import apply_transforms
-        from torchtitan.models.common.attention.cp_attention import (
-            AllGatherKVFlexInnerAttention,
+        from torchtitan.models.common.attention.cp_mla import (
+            AllGatherKVMLAFlexAttention,
         )
         from torchtitan_recipes.tests.models.deepseek_v3 import (
             deepseek_v3_debugmodel_mtp,
@@ -381,9 +590,7 @@ class TestShippedCpRecipes(unittest.TestCase):
             config,
             [
                 ContextParallelTransform(
-                    inner_attention_map={
-                        FlexInnerAttention: AllGatherKVFlexInnerAttention
-                    }
+                    inner_attention_map={MLAAttention: AllGatherKVMLAFlexAttention}
                 )
             ],
         )

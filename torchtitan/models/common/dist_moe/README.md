@@ -7,9 +7,10 @@ dispatch, grouped expert computation, activation storage, scratch storage, and
 combine as one ordered operation.
 
 TorchTitan supports BF16 and asynchronous MXFP8 Dist-MoE training on NVIDIA
-SM100 or newer. The annex also provides NVFP4 inference, which TorchTitan does
-not expose yet. Dist-MoE requires
-`training.mixed_precision_param="bfloat16"` because FSDP unshards its persistent
+SM100 or newer, with SwiGLU or bounded SiTU-GLU expert activations. The annex
+also provides NVFP4 inference, which TorchTitan does not expose yet. Dist-MoE
+requires
+`precision.param_dtype="bfloat16"` because FSDP unshards its persistent
 parameters in BF16.
 
 ## Installation
@@ -79,12 +80,45 @@ config = apply_transforms(
 )
 ```
 
-Verified 671B recipes live in `torchtitan_recipes.models.deepseek_v3`, while
-debug and 16B CI recipes live in `torchtitan_recipes.tests.models.deepseek_v3`.
+For an MXFP8 RL generator, the fused-SwiGLU Mega kernel needs the inference
+weight format and an inference runtime:
+
+```python
+import dist_moe
+
+from torchtitan.config.transform import apply_transforms
+from torchtitan.config.transform.dist_moe import DistMoeTransform
+from torchtitan.models.common.dist_moe.runtime import DistMoeRuntime
+from torchtitan_recipes.rl.alphabet_sort import rl_grpo_qwen3_30b_a3b_varlen
+
+config = rl_grpo_qwen3_30b_a3b_varlen()
+config.generator.dist_moe_runtime = DistMoeRuntime.Config(
+    inference=True,
+    scratch_capacity_factor=4.0,
+)
+config.generator = apply_transforms(
+    config.generator,
+    [
+        DistMoeTransform(
+            expert_precision="mxfp8",
+            block_scaled_config=dist_moe.BlockScaledConfig(pipeline="mega"),
+            mxfp8_mega_fused_inference=True,
+        )
+    ],
+)
+```
+
+Set `mxfp8_mega_fused_inference` only on the RL generator, since it does not
+support backward. During validation, the trainer runs under `torch.no_grad()`
+instead.
+
+Verified 671B recipes live in `torchtitan_recipes.models.deepseek_v3`. Debug and
+16B DeepSeek recipes live in `torchtitan_recipes.tests.models.deepseek_v3`, and
+Kimi K3 debug recipes live in `torchtitan_recipes.tests.models.kimi_k3`.
 GraphTrainer follows the corresponding `graph_trainer` and
 `tests.graph_trainer` ownership. Recipes use `_dist_moe_bf16` and
 `_dist_moe_mxfp8` suffixes and select CUDA-graph-compatible varlen attention.
-MXFP8 recipes also convert dense projections and the language-model head.
+DeepSeek MXFP8 recipes also convert dense projections and the language-model head.
 
 ## Configuration Ownership
 
@@ -98,7 +132,9 @@ structured `GroupedLinear` parameter layout:
 
 This preserves parameter, optimizer, FSDP, and checkpoint ownership. The
 transformed module does not construct the stock activation or token dispatcher,
-because the annex performs those operations internally.
+because the annex performs those operations internally. The transform derives
+either SwiGLU or bounded SiTU-GLU directly from the source activation config and
+rejects other activation contracts.
 
 Per-layer settings belong to the transform:
 
@@ -108,6 +144,7 @@ Per-layer settings belong to the transform:
 | `inplace_wgrad_accum` | Let annex WGRAD kernels accumulate directly into standard `parameter.grad` storage. This is enabled by default for BF16 and MXFP8 experts. GraphTrainer recipes temporarily disable it because tracing functionalizes parameters into graph inputs; a graph pass must bind those inputs to their leaf `parameter.grad` destinations before enabling accumulation. |
 | `bf16_grouped_gemm_preset` | Optional BF16 FPROP/DGRAD schedule override for expert users. `None` uses the annex's shape-aware production defaults. BF16 WGRAD has its own production schedule. |
 | `block_scaled_config` | MXFP8-only annex policy. `pipeline="staged"` uses separate expert kernels; `pipeline="mega"` uses the fused chunk-pipelined implementation. `fast_math` selects approximate fused-SwiGLU sigmoid math, and `kernel_config` is an expert-only CuTe tuning override. |
+| `mxfp8_mega_fused_inference` | MXFP8 RL generator only; requires `pipeline="mega"`. Prepare weights in the interleaved format so the Mega kernel can fuse SwiGLU into the W13 GEMM, for inference only. Quantized weights and scales match training numerics exactly. |
 
 One `DistMoeRuntime.Config` owns rank-wide resources shared by every local
 Dist-MoE layer:
@@ -132,7 +169,7 @@ parameter's declared gradient dtype, existing gradient storage, or parameter
 dtype. GraphTrainer uses the BF16 mixed-precision parameter dtype for its
 functional WGrad output because prepared MXFP8 graph operands do not expose a
 live parameter destination. Current FSDP casts the resulting local BF16 WGrad
-to `training.mixed_precision_reduce` for reduction. If FSDP later declares an
+to `precision.reduce_dtype` for reduction. If FSDP later declares an
 FP32 parameter gradient dtype, eager Dist-MoE will use it without a separate
 TorchTitan override.
 
@@ -263,11 +300,24 @@ duplicate dispatch, communication, or arena mutation.
 
 The common routed-expert API can own an `output_postprocess` module that runs
 after W2 and before score-weighted top-k combine. TorchTitan keeps that module's
-parameter, optimizer, checkpoint, and FSDP ownership. At each forward the
-Dist-MoE adapter converts its current parameter to the annex's typed
-`RMSNormPostprocess` execution descriptor. Unsupported postprocessors fail
-during configuration instead of running after combine or falling back to an
-unfused callback.
+parameter, optimizer, checkpoint, and FSDP ownership. The Dist-MoE adapter
+passes the module itself to the annex as its eager callback, so it runs through
+`Module.__call__` with its hooks and ordinary autograd:
+
+```text
+stock MoE:  w2 -> output_postprocess(routes) -> score weighting -> top-k sum
+Dist-MoE:   annex(w2 -> output_postprocess(routes) -> score weighting -> top-k sum)
+```
+
+The module must preserve shape, device, and contiguity. The annex replays it in
+backward, so it must be deterministic and return the same dtype both times.
+Padded routes (expert `-1`) reach it as zero rows, so its output and gradients
+must be finite at zero input; an RMSNorm needs `eps > 0`.
+
+The postprocess runs on the token owner, so its gradient is partial over the
+dense token axes. `DistMoeTransform` declares its parameter replicated over DP,
+CP and TP, and FSDP shards it on the dense mesh with the other dense parameters,
+not on the expert mesh.
 
 ## Runtime Lifecycle
 
@@ -289,9 +339,11 @@ TorchTitan owns one optional Dist-MoE runtime through forward/backward setup:
 The RL vLLM generator owns an inference runtime
 (`DistMoeRuntime.Config(inference=True)`, passed as
 `Generator.Config.dist_moe_runtime`): scratch-only planning, sized for
-vLLM's per-step token budget. vLLM pads every step at the end (TP rounding,
-CUDA-graph size, DP maximum); the runner publishes the unpadded count and the
-model passes a `padding_mask` down to the routed experts.
+vLLM's per-step token budget. vLLM pads a CUDA-graph step at the end to the
+graph's size, the same on every DP replica, and marks those rows in
+`ForwardContext.is_padding`; eager steps run unpadded. The model
+wrapper rounds the step up to a multiple of TP, marks those rows too, and passes
+the mask down to the routed experts as `padding_mask`.
 
 ## Padding Rows
 

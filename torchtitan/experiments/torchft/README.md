@@ -12,6 +12,8 @@ Before using TorchFT with TorchTitan, you need to install TorchFT by following t
 
 Alternatively, you can install TorchFT with `pip install torchft-nightly`.
 
+Training with a per-step quorum (without `fault_tolerance.semi_sync_method`) needs a TorchFT that recovers a replica group whose ranks are at different steps, which [meta-pytorch/torchft#416](https://github.com/meta-pytorch/torchft/pull/416) added: `torchft-nightly` 2026.12.10 or later, or a source build that includes it (TorchFT release 0.3.1 and earlier don't). With a per-step quorum, TorchTitan advances its step and learning rate only when TorchFT commits a step, and a replica group that heals takes them from the train state it recovers, so without that change a recovery that works on some ranks of a replica group only can leave its ranks at different steps.
+
 ## Configuring TorchTitan for Using TorchFT
 
 When using TorchFT with TorchTitan, you need to launch multiple replica groups, each of which is a separate TorchTitan instance. Each replica group is responsible for maintaining a copy of the model weights. In case of a failure, the other replica groups can continue training without losing weight information.
@@ -51,6 +53,9 @@ NGPU=4 CUDA_VISIBLE_DEVICES=4,5,6,7 MODULE=torchtitan_recipes.torchft.llama3 CON
 * `fault_tolerance.group_size=2` tells TorchTitan that there are two replica groups.
 * `fault_tolerance.replica_id` identifies each instance.
 * Note that the alive replica group with the smallest replica ID will perform checkpointing saving.
+* With a per-step quorum (without `semi_sync_method`), the full checkpoint also holds TorchFT's Manager state (its step), so a resumed replica group reports its checkpoint's step to the lighthouse, and a group resumed from an older checkpoint (or started without one) heals from the groups ahead instead of TorchFT's step-0 sync. A checkpoint saved without TorchFT (including by earlier versions) doesn't have this state, so loading it with a per-step quorum fails with `Missing key in checkpoint state_dict: torchft.step`, also through `checkpointer.initial_load_path` with `initial_load_model_only=False`. To resume from one, add `"torchft"` to `checkpointer.exclude_from_loading` for that resume, and start every replica group from the same checkpoint.
+* `fault_tolerance.max_retries` (default 10; `None` retries without a bound) bounds the failed commit votes in a row with a per-step quorum (not with `semi_sync_method`): once a replica group has failed `max_retries` votes in a row, its next failed vote raises instead of retrying the step forever, for example when it retries the final step alone after the other groups finished. The default can also end a run while a replica group is down: with `fault_tolerance.min_replica_size` above 1 and the lighthouse's `--min_replicas` below it, the survivors form a quorum that is too small and fail every vote, so with the default they raise on the 11th. Set `--min_replicas` to `min_replica_size` (the quorum then waits for the missing group) or raise `max_retries`. With the defaults (`min_replica_size` 1), a lone surviving group commits its steps.
+* `fault_tolerance.init_sync` (default: `true`) is passed to TorchFT's Manager: at TorchFT's step 0 the replica groups load the train state of one source group. `false` skips that transfer, so every replica group must start from identical weights: the same checkpoint, or the same `debug.seed` (the default `None` draws a different seed in each group). Every replica group must use the same value.
 
 In a real-world scenario, `torchft_lighthouse` would likely be on a different machine. The `TORCHFT_LIGHTHOUSE` environment variable is used to tell TorchFT how to communicate with `torchft_lighthouse`. The default value is `http://localhost:29510`.
 
@@ -84,10 +89,11 @@ Configure fault tolerance in the selected Python recipe.
 
 For all training modes:
 
-- `--fault_tolerance.no-use_async_quorum`: Run the quorum synchronously, so the
-  step waits for the quorum, including any state export or load it performs for
-  healing, before the forward and backward passes. By default the quorum runs in
-  the background of the step.
+- `config.fault_tolerance.use_async_quorum = False` runs a synchronous quorum:
+  the step waits for quorum, including state export/load for healing, before
+  forward/backward. The field is ignored when `semi_sync_method` is set, because
+  semi-sync training always uses a synchronous quorum. The default (`True`) runs
+  the quorum in the background of the step.
 
 [Optional] Only for semi-synchronous training:
 
@@ -104,7 +110,7 @@ trigger recovery before higher-level timeouts kill the process.
 
 | Parameter | Recommended value | Purpose |
 | --- | --- | --- |
-| `fault_tolerance.process_group_timeout_ms` | 60s | Shortest timeout — detects a stalled inter-replica collective (e.g. an allreduce hanging because a peer died). TorchFT catches it and marks the step as errored. Must be shorter than `comm.train_timeout_seconds`: TorchFT's FSDP all-reduce hook runs inline within FSDP ops, blocking the default process-group collectives. |
+| `fault_tolerance.process_group_timeout_ms` | 60000 (60s) | Shortest timeout -- detects a stalled inter-replica collective (e.g. an allreduce hanging because a peer died). TorchFT catches it and marks the step as errored. Must be shorter than `comm.train_timeout_seconds`: TorchFT's FSDP all-reduce hook runs inline within FSDP ops, blocking the default process-group collectives. |
 | `comm.train_timeout_seconds` | 120s | Default process-group timeout for intra-replica FSDP collectives during steady-state training. Must exceed `process_group_timeout_ms` so the TorchFT process group can time out and recover before the watchdog kills the process. |
 | `comm.init_timeout_seconds` | 180s | Same as above, for initialization, with extra buffer for lazy init, data loading, and JIT compilation. |
 | `TORCH_NCCL_NONBLOCKING_TIMEOUT` | 200s | NCCL's internal C++ timeout for non-blocking process-group ops. Must exceed the Python-level timeouts so PyTorch's timeout fires first, allowing graceful handling before NCCL aborts at the C++ level. |

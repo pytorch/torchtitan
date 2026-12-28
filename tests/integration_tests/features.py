@@ -20,6 +20,7 @@ import torch
 import torch.distributed as dist
 from renderers import Message, Qwen3RendererConfig
 from torch.distributed.tensor import DTensor
+
 from torchtitan.components.checkpointer import CheckpointManager
 from torchtitan.components.data import (
     FirstFitPackingConfig,
@@ -31,19 +32,30 @@ from torchtitan.components.data.types import TrainingMicrobatch
 from torchtitan.components.optim import AdamW, OptimizersContainer
 from torchtitan.components.renderer import from_renderers
 from torchtitan.components.validator import Validator
+from torchtitan.config import PrecisionConfig
 from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.config.transform import apply_transforms, ContextParallelTransform
 from torchtitan.distributed.activation_remat import (
     DefaultActivationRematConfig,
     FullActivationRematConfig,
 )
+from torchtitan.distributed.context_parallel import HeadTailCPLoadBalancer
 from torchtitan.models.base import BaseModel
-from torchtitan.models.common.attention import FlexInnerAttention, VarlenInnerAttention
+from torchtitan.models.common.attention import (
+    FlexInnerAttention,
+    SlidingWindowVarlenInnerAttention,
+    VarlenInnerAttention,
+)
 from torchtitan.models.common.attention.cp_attention import (
     AllGatherKVFlexInnerAttention,
+    AllGatherKVSlidingWindowVarlenInnerAttention,
+    AllGatherKVVarlenInnerAttention,
     UlyssesFlexInnerAttention,
     UlyssesVarlenInnerAttention,
 )
+from torchtitan.models.muse_glimmer import build_model_config
+from torchtitan.observability.metrics import TensorBoardLogger
+from torchtitan.observability.profiler import KinetoTraceProfiler
 from torchtitan.observability.sdc_replayer import SDCReplayer, SDCReplayMismatch
 from torchtitan.trainer import Trainer
 from torchtitan.training_engine import TrainingEngine
@@ -57,6 +69,7 @@ from torchtitan_recipes.tests.models.llama3 import (
     sft_debugmodel,
 )
 from torchtitan_recipes.tests.models.muse_glimmer import muse_glimmer_debugmodel
+from torchtitan_recipes.tests.models.qwen3 import qwen3_debugmodel
 
 from tests.integration_tests import IntegrationTestDefinition
 
@@ -72,12 +85,14 @@ class SDCReplayMismatchTrainingEngine(TrainingEngine):
         config: TrainingEngine.Config,
         *,
         model_config: BaseModel.Config,
+        precision: PrecisionConfig,
         max_num_documents: int | None,
         output_dir: str,
     ) -> None:
         super().__init__(
             config,
             model_config=model_config,
+            precision=precision,
             max_num_documents=max_num_documents,
             output_dir=output_dir,
         )
@@ -163,13 +178,13 @@ def deepseek_v3_debugmodel_sdc_replay_mismatch() -> Trainer.Config:
     )
     config.debug.deterministic = True
     config.debug.seed = 42
-    config.training.disable_cuda_graphs = True
+    config.training.disable_accelerator_graphs = True
     config.training.steps = 1
     config.sdc_replayer = SDCReplayer.Config()
     return config
 
 
-def llama3_debugmodel_sdc_replay_cuda_graph() -> Trainer.Config:
+def llama3_debugmodel_sdc_replay_accelerator_graph() -> Trainer.Config:
     config = llama3_debugmodel(seq_len=2048)
     config.debug.deterministic = True
     config.debug.seed = 42
@@ -181,8 +196,8 @@ def llama3_debugmodel_sdc_replay_cuda_graph() -> Trainer.Config:
 def llama3_debugmodel_default() -> Trainer.Config:
     config = llama3_debugmodel(seq_len=2048)
     _set_spmd_typechecking(config, typechecking=True)
-    config.profiler.enable_profiling = True
-    config.metrics.enable_tensorboard = True
+    config.profiler.trace = KinetoTraceProfiler.Config()
+    config.metrics.loggers = [TensorBoardLogger.Config()]
     return config
 
 
@@ -253,7 +268,7 @@ def llama3_debugmodel_hf_checkpoint_load() -> Trainer.Config:
     )
     config.checkpointer.initial_load_path = os.path.join(
         test_output_dir,
-        "hf_checkpoint/step-10/",
+        "hf_checkpoint/exports/step-10/",
     )
     config.checkpointer.initial_load_model_only = True
     config.checkpointer.initial_load_in_hf = True
@@ -301,8 +316,8 @@ def muse_glimmer_debugmodel_fsdp2_pp2_deferred_gradient_reduction() -> Trainer.C
     config.parallelism.num_pp_microbatches = 8
     config.parallelism.pipeline_parallel_schedule = "Interleaved1F1B"
     config.parallelism.data_parallel_shard_degree = 2
-    config.parallelism.fsdp_defer_gradient_reduction = True
-    config.parallelism.fsdp_reshard_after_forward = "never"
+    config.parallelism.storage_sharding.defer_gradient_reduction = True
+    config.parallelism.storage_sharding.reshard_after_forward = "never"
     config.training.num_tokens_per_microbatch_per_dp_rank = 2048
     config.training.num_tokens_per_train_step = 65536
     return config
@@ -322,7 +337,7 @@ def _muse_glimmer_debugmodel_pp2_max_outstanding_sends(
     config.parallelism.pipeline_parallel_max_outstanding_sends = 2
     config.activation_remat = None
     config.training.num_tokens_per_microbatch_per_dp_rank = 2048
-    config.training.disable_cuda_graphs = True
+    config.training.disable_accelerator_graphs = True
     return config
 
 
@@ -334,15 +349,15 @@ def muse_glimmer_debugmodel_pp2_interleaved_1f1b_send_budget() -> Trainer.Config
     return _muse_glimmer_debugmodel_pp2_max_outstanding_sends("Interleaved1F1B")
 
 
-def muse_glimmer_debugmodel_fsdp2_pp2_optimizer_cuda_graph() -> Trainer.Config:
+def muse_glimmer_debugmodel_fsdp2_pp2_optimizer_accelerator_graph() -> Trainer.Config:
     config = muse_glimmer_debugmodel_fsdp2_pp2_deferred_gradient_reduction()
-    config.optim.enable_cuda_graph = True
+    config.optim.enable_accelerator_graph = True
     return config
 
 
-def muse_glimmer_debugmodel_fsdp2_optimizer_cuda_graph() -> Trainer.Config:
+def muse_glimmer_debugmodel_fsdp2_optimizer_accelerator_graph() -> Trainer.Config:
     config = muse_glimmer_debugmodel_fsdp2_deferred_gradient_reduction()
-    config.optim.enable_cuda_graph = True
+    config.optim.enable_accelerator_graph = True
     return config
 
 
@@ -381,17 +396,9 @@ def llama3_debugmodel_fsdp2_tp2_pp2_save() -> Trainer.Config:
 def llama3_debugmodel_fsdp2_tp2_pp2_load() -> Trainer.Config:
     config = llama3_debugmodel_fsdp2_tp2_pp2_save()
     config.training.steps = 20
-    return config
-
-
-def llama3_debugmodel_fsdp2_tp2_pp2() -> Trainer.Config:
-    config = llama3_debugmodel(seq_len=2048)
-    _set_spmd_typechecking(config, typechecking=False)
-    config.parallelism.pipeline_parallel_degree = 2
-    config.parallelism.num_pp_microbatches = 8
-    config.parallelism.data_parallel_shard_degree = 2
-    config.parallelism.tensor_parallel_degree = 2
-    config.training.num_tokens_per_microbatch_per_dp_rank = 2048
+    # Resume device moments into half pinned host, half device moments.
+    optimizers = config.optim.optimizer.optimizers
+    optimizers[0] = replace(optimizers[0], moment_cpu_offload_fraction=0.5)
     return config
 
 
@@ -454,7 +461,7 @@ def llama3_debugmodel_pp2_custom_csv() -> Trainer.Config:
 def muse_glimmer_debugmodel_optimizer_bf16_states() -> Trainer.Config:
     config = muse_glimmer_debugmodel(seq_len=2048)
     _set_spmd_typechecking(config, typechecking=True)
-    config.training.mixed_precision_reduce = "float32"
+    config.precision.reduce_dtype = "float32"
     config.optim.optimizer = OptimizersContainer.Config(
         optimizers=[AdamW.Config(pattern=r".*", moment_dtype="bfloat16")]
     )
@@ -601,7 +608,7 @@ def llama3_debugmodel_fsdp2_tp2_cp2() -> Trainer.Config:
 def llama3_debugmodel_fsdp_reshard_always() -> Trainer.Config:
     config = llama3_debugmodel(seq_len=2048)
     _set_spmd_typechecking(config, typechecking=True)
-    config.parallelism.fsdp_reshard_after_forward = "always"
+    config.parallelism.storage_sharding.reshard_after_forward = "always"
     return config
 
 
@@ -636,13 +643,13 @@ def llama3_debugmodel_gradient_accumulation() -> Trainer.Config:
     """Two gradient accumulation steps on 2 GPUs."""
     config = llama3_debugmodel(seq_len=2048)
     _set_spmd_typechecking(config, typechecking=True)
-    config.training.disable_cuda_graphs = True
+    config.training.disable_accelerator_graphs = True
     config.training.num_tokens_per_microbatch_per_dp_rank = 16384
     config.training.num_tokens_per_train_step = 65536
     return config
 
 
-def muse_glimmer_debugmodel_fsdp2_per_group_cuda_graph() -> Trainer.Config:
+def muse_glimmer_debugmodel_fsdp2_per_group_accelerator_graph() -> Trainer.Config:
     """Three fixed accumulation groups with FSDP degree 2.
 
     GPU unit tests cover changing group counts.
@@ -650,7 +657,7 @@ def muse_glimmer_debugmodel_fsdp2_per_group_cuda_graph() -> Trainer.Config:
     config = muse_glimmer_debugmodel(seq_len=2048)
     config.debug.deterministic = True
     config.debug.seed = 42
-    config.training.cuda_graph_per_microbatch_group = True
+    config.training.accelerator_graph_per_microbatch_group = True
     config.training.num_tokens_per_microbatch_per_dp_rank = 16384
     config.training.num_tokens_per_train_step = 98304
     config.parallelism.data_parallel_shard_degree = 2
@@ -660,19 +667,19 @@ def muse_glimmer_debugmodel_fsdp2_per_group_cuda_graph() -> Trainer.Config:
 def muse_glimmer_debugmodel_fsdp2_deferred_gradient_reduction() -> Trainer.Config:
     config = muse_glimmer_debugmodel(seq_len=2048)
     _set_spmd_typechecking(config, typechecking=True)
-    config.parallelism.fsdp_defer_gradient_reduction = True
+    config.parallelism.storage_sharding.defer_gradient_reduction = True
     config.training.num_tokens_per_microbatch_per_dp_rank = 16384
     config.training.num_tokens_per_train_step = 65536
     return config
 
 
-def muse_glimmer_debugmodel_shared_eval_cuda_graph() -> Trainer.Config:
+def muse_glimmer_debugmodel_shared_eval_accelerator_graph() -> Trainer.Config:
     """Train and validate with shared graph workspace on two FSDP ranks."""
     config = muse_glimmer_debugmodel(seq_len=128)
     config.debug.deterministic = True
     config.debug.seed = 42
     config.parallelism.data_parallel_shard_degree = 2
-    config.optim.enable_cuda_graph = True
+    config.optim.enable_accelerator_graph = True
     config.validator = Validator.Config(
         freq=2,
         steps=1,
@@ -695,7 +702,7 @@ def llama3_debugmodel_validation_tp2_cp2_pp2() -> Trainer.Config:
     config.parallelism.pipeline_parallel_degree = 2
     config.parallelism.num_pp_microbatches = 8
     config.training.num_tokens_per_microbatch_per_dp_rank = 2048
-    config.training.disable_cuda_graphs = True
+    config.training.disable_accelerator_graphs = True
     return apply_transforms(
         config,
         [
@@ -714,6 +721,27 @@ def llama3_debugmodel_fused_swiglu_tp2() -> Trainer.Config:
     return config
 
 
+def llama3_debugmodel_higher_precision_rms_norm_tp2() -> Trainer.Config:
+    config = llama3_debugmodel(seq_len=2048)
+    _set_spmd_typechecking(config, typechecking=True)
+    config.override.imports = [
+        "torchtitan_recipes.overrides.higher_precision_rms_norm.higher_precision_rms_norm"
+    ]
+    config.parallelism.tensor_parallel_degree = 2
+    return config
+
+
+def qwen3_debugmodel_higher_precision_rms_norm_tp2() -> Trainer.Config:
+    # Qwen3 adds QK norms (RMSNorm over head_dim on head-sharded activations).
+    config = qwen3_debugmodel(seq_len=2048)
+    _set_spmd_typechecking(config, typechecking=True)
+    config.override.imports = [
+        "torchtitan_recipes.overrides.higher_precision_rms_norm.higher_precision_rms_norm"
+    ]
+    config.parallelism.tensor_parallel_degree = 2
+    return config
+
+
 def deepseek_v3_debugmodel_fused_swiglu_tp2_ep4() -> Trainer.Config:
     config = deepseek_v3_debugmodel(
         seq_len=2048,
@@ -724,7 +752,7 @@ def deepseek_v3_debugmodel_fused_swiglu_tp2_ep4() -> Trainer.Config:
     )
     _set_spmd_typechecking(config, typechecking=True)
     config.override.imports = ["torchtitan_recipes.overrides.fused_swiglu.fused_swiglu"]
-    config.training.disable_cuda_graphs = True
+    config.training.disable_accelerator_graphs = True
     return config
 
 
@@ -734,6 +762,37 @@ def llama3_debugmodel_varlen_attn_fsdp4_sac() -> Trainer.Config:
     config.parallelism.data_parallel_shard_degree = 4
     config.activation_remat = DefaultActivationRematConfig()
     return config
+
+
+def muse_glimmer_debugmodel_fsdp2_cp2_varlen() -> Trainer.Config:
+    """Muse Glimmer varlen attention under FSDP and context parallelism."""
+    seq_len = 2048
+    config = muse_glimmer_debugmodel(seq_len=seq_len)
+    config.parallelism.data_parallel_shard_degree = 2
+    config.parallelism.context_parallel_degree = 2
+    config.parallelism.context_parallel_load_balancer = HeadTailCPLoadBalancer.Config()
+    config.model = build_model_config(
+        "debugmodel",
+        seq_len=seq_len,
+        parallelism=config.parallelism,
+        attn_backend="varlen",
+    )
+    assert isinstance(config.dataloader, GrainDataLoader.Config)
+    config.dataloader.max_num_documents = 64
+    _set_spmd_typechecking(config, typechecking=True)
+    return apply_transforms(
+        config,
+        [
+            ContextParallelTransform(
+                inner_attention_map={
+                    VarlenInnerAttention: AllGatherKVVarlenInnerAttention,
+                    SlidingWindowVarlenInnerAttention: (
+                        AllGatherKVSlidingWindowVarlenInnerAttention
+                    ),
+                }
+            )
+        ],
+    )
 
 
 def llama3_debugmodel_lora_tp2_pp2() -> Trainer.Config:
@@ -777,7 +836,7 @@ def llama3_debugmodel_seed_checkpoint() -> Trainer.Config:
     _set_spmd_typechecking(config, typechecking=True)
     config.checkpointer = CheckpointManager.Config()
     config.create_seed_checkpoint = True
-    config.training.disable_cuda_graphs = True
+    config.training.disable_accelerator_graphs = True
     return config
 
 
@@ -789,11 +848,10 @@ def build_features_test_list() -> list[IntegrationTestDefinition]:
     """
     return [
         IntegrationTestDefinition(
-            configs=[llama3_debugmodel_sdc_replay_cuda_graph],
-            test_descr="SDC replay with CUDA graphs",
-            test_name="sdc_replay_cuda_graph",
+            configs=[llama3_debugmodel_sdc_replay_accelerator_graph],
+            test_descr="SDC replay with accelerator graphs",
+            test_name="sdc_replay_accelerator_graph",
             ngpu=1,
-            skip_rocm_test=True,
         ),
         IntegrationTestDefinition(
             configs=[deepseek_v3_debugmodel_sdc_replay_mismatch],
@@ -803,7 +861,6 @@ def build_features_test_list() -> list[IntegrationTestDefinition]:
             # Cross-rank mismatch propagation (all_reduce + all_gather_object)
             # requires real collectives.
             use_real_pg=True,
-            skip_rocm_test=True,
         ),
         IntegrationTestDefinition(
             configs=[llama3_debugmodel_default],
@@ -874,7 +931,6 @@ def build_features_test_list() -> list[IntegrationTestDefinition]:
             test_name="fsdp_pp_deferred_gradient_reduction",
             ngpu=4,
             use_real_pg=True,
-            skip_rocm_test=True,
         ),
         IntegrationTestDefinition(
             configs=[
@@ -885,23 +941,20 @@ def build_features_test_list() -> list[IntegrationTestDefinition]:
             test_name="pp_max_outstanding_sends",
             ngpu=2,
             use_real_pg=True,
-            skip_rocm_test=True,
         ),
         IntegrationTestDefinition(
-            configs=[muse_glimmer_debugmodel_fsdp2_pp2_optimizer_cuda_graph],
-            test_descr="FSDP+PP forward-backward and optimizer CUDA graphs",
-            test_name="fsdp_pp_optimizer_cuda_graph",
+            configs=[muse_glimmer_debugmodel_fsdp2_pp2_optimizer_accelerator_graph],
+            test_descr="FSDP+PP forward-backward and optimizer accelerator graphs",
+            test_name="fsdp_pp_optimizer_accelerator_graph",
             ngpu=4,
             use_real_pg=True,
-            skip_rocm_test=True,
         ),
         IntegrationTestDefinition(
-            configs=[muse_glimmer_debugmodel_fsdp2_optimizer_cuda_graph],
-            test_descr="FSDP forward-backward and optimizer CUDA graphs",
-            test_name="fsdp_optimizer_cuda_graph",
+            configs=[muse_glimmer_debugmodel_fsdp2_optimizer_accelerator_graph],
+            test_descr="FSDP forward-backward and optimizer accelerator graphs",
+            test_name="fsdp_optimizer_accelerator_graph",
             ngpu=2,
             use_real_pg=True,
-            skip_rocm_test=True,
         ),
         IntegrationTestDefinition(
             configs=[llama3_debugmodel_tp2_pp2_gpipe],
@@ -916,13 +969,6 @@ def build_features_test_list() -> list[IntegrationTestDefinition]:
             ],
             test_descr="PP+DP+TP 3D test with save/load resume ckpt",
             test_name="pp_dp_tp",
-            ngpu=8,
-            use_real_pg=True,
-        ),
-        IntegrationTestDefinition(
-            configs=[llama3_debugmodel_fsdp2_tp2_pp2],
-            test_descr="PP+DP+TP 3D test",
-            test_name="3d",
             ngpu=8,
             use_real_pg=True,
         ),
@@ -1004,7 +1050,6 @@ def build_features_test_list() -> list[IntegrationTestDefinition]:
             test_descr="Ulysses CP with varlen attention",
             test_name="cp_ulysses_varlen",
             ngpu=2,
-            skip_rocm_test=True,
         ),
         IntegrationTestDefinition(
             configs=[llama3_debugmodel_fsdp2_ulysses_cp2_varlen],
@@ -1012,7 +1057,6 @@ def build_features_test_list() -> list[IntegrationTestDefinition]:
             test_name="fsdp+cp_ulysses_varlen",
             ngpu=4,
             use_real_pg=True,
-            skip_rocm_test=True,
         ),
         IntegrationTestDefinition(
             configs=[llama3_debugmodel_fsdp2_tp2_ulysses_cp2_varlen],
@@ -1020,7 +1064,12 @@ def build_features_test_list() -> list[IntegrationTestDefinition]:
             test_name="fsdp+tp+cp_ulysses_varlen",
             ngpu=8,
             use_real_pg=True,
-            skip_rocm_test=True,
+        ),
+        IntegrationTestDefinition(
+            configs=[muse_glimmer_debugmodel_fsdp2_cp2_varlen],
+            test_descr="Muse Glimmer FSDP+CP with varlen attention",
+            test_name="fsdp+cp+varlen_attn",
+            ngpu=4,
         ),
         IntegrationTestDefinition(
             configs=[llama3_debugmodel_ddp2_cp2],
@@ -1062,18 +1111,16 @@ def build_features_test_list() -> list[IntegrationTestDefinition]:
             ngpu=2,
         ),
         IntegrationTestDefinition(
-            configs=[muse_glimmer_debugmodel_fsdp2_per_group_cuda_graph],
-            test_descr="Per-group CUDA graph replay with FSDP accumulation",
-            test_name="fsdp_per_group_cuda_graph",
+            configs=[muse_glimmer_debugmodel_fsdp2_per_group_accelerator_graph],
+            test_descr="Per-group accelerator graph replay with FSDP accumulation",
+            test_name="fsdp_per_group_accelerator_graph",
             ngpu=2,
-            skip_rocm_test=True,
         ),
         IntegrationTestDefinition(
-            configs=[muse_glimmer_debugmodel_shared_eval_cuda_graph],
-            test_descr="Shared train and eval CUDA graphs with FSDP",
-            test_name="shared_eval_cuda_graph",
+            configs=[muse_glimmer_debugmodel_shared_eval_accelerator_graph],
+            test_descr="Shared train and eval accelerator graphs with FSDP",
+            test_name="shared_eval_accelerator_graph",
             ngpu=2,
-            skip_rocm_test=True,
         ),
         IntegrationTestDefinition(
             configs=[muse_glimmer_debugmodel_fsdp2_deferred_gradient_reduction],
@@ -1081,7 +1128,6 @@ def build_features_test_list() -> list[IntegrationTestDefinition]:
             test_name="fsdp_deferred_gradient_reduction",
             ngpu=2,
             use_real_pg=True,
-            skip_rocm_test=True,
         ),
         IntegrationTestDefinition(
             configs=[llama3_debugmodel_validation_tp2_cp2_pp2],
@@ -1094,6 +1140,18 @@ def build_features_test_list() -> list[IntegrationTestDefinition]:
             configs=[llama3_debugmodel_fused_swiglu_tp2],
             test_descr="Override: use Triton SwiGLU activation (FSDP2 + TP2)",
             test_name="override_fused_swiglu",
+            ngpu=4,
+        ),
+        IntegrationTestDefinition(
+            configs=[llama3_debugmodel_higher_precision_rms_norm_tp2],
+            test_descr="Override: use higher-precision RMSNorm (FSDP2 + TP2)",
+            test_name="override_higher_precision_rms_norm",
+            ngpu=4,
+        ),
+        IntegrationTestDefinition(
+            configs=[qwen3_debugmodel_higher_precision_rms_norm_tp2],
+            test_descr="Override: use higher-precision RMSNorm incl. QK norm on qwen3 (FSDP2 + TP2)",
+            test_name="override_higher_precision_rms_norm_qk_norm",
             ngpu=4,
         ),
         IntegrationTestDefinition(
@@ -1111,7 +1169,6 @@ def build_features_test_list() -> list[IntegrationTestDefinition]:
             test_descr="FSDP+VARLEN_ATTN + selective AC",
             test_name="fsdp+varlen_attn+per_op_sac",
             ngpu=4,
-            skip_rocm_test=True,
             use_real_pg=True,
         ),
         IntegrationTestDefinition(
@@ -1129,6 +1186,7 @@ def build_features_test_list() -> list[IntegrationTestDefinition]:
             golden_numerics_path=(
                 "tests/assets/losses/{execution_mode}/{gpu_arch}/sft.txt"
             ),
+            loss_compare_seed_config=llama3_debugmodel_sft,
         ),
         IntegrationTestDefinition(
             configs=[llama3_debugmodel_sft_multiturn],

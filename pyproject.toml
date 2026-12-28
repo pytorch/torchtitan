@@ -35,6 +35,10 @@ ignore-words-list = ["assertin", "datas" ,"indx", "inpt", "nd", "socio-economic"
 requires = ["setuptools>=61.0"]
 build-backend = "setuptools.build_meta"
 
+[tool.setuptools.package-data]
+torchtitan = ["py.typed"]
+torchtitan_recipes = ["py.typed"]
+
 [tool.setuptools.packages.find]
 where = [""]
 # torchtitan_recipes is a second top-level package, listed so that
@@ -52,9 +56,15 @@ markers = [
 python-version = "3.11"
 project-excludes = ["torchtitan/experiments", "torchtitan/rl", "**/tests/**"]
 replace-imports-with-any = [
-    "torchao.*", "torchft", "torchvision.*", "deep_ep.*", "jinja2.*", "helion", "helion.*", "batch_invariant_ops", "verifiers.*", # optional dependencies
+    "torchao.*", "torchft", "torchvision.*", "deep_ep.*", "jinja2.*", "batch_invariant_ops", "verifiers.*", # optional dependencies
     "dist_moe", "dist_moe.*", # optional dependency without Pyrefly stubs
+    "mlflow", "mlflow.*", # optional dependency
     # torch_remat is required, but does not publish Pyrefly stubs.
     "torch_remat",
 ]
 search-path = ["../pytorch"]  # local built pytorch
+
+[[tool.pyrefly.sub-config]]
+matches = "torchtitan/distributed/flex_shard/kernels/cuda/triton/**"
+# Pyrefly cannot model Triton DSL types or JIT launch signatures.
+replace-imports-with-any = ["triton", "triton.*"]

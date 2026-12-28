@@ -29,7 +29,7 @@ from torch.utils._ordered_set import OrderedSet
 from torch.utils.checkpoint import checkpoint, CheckpointPolicy
 
 from torchtitan.components.data.types import TokenizedTrainingMicrobatch
-from torchtitan.config import TrainingConfig
+from torchtitan.config import PrecisionConfig, TrainingConfig
 
 from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.distributed import ParallelismContext
@@ -171,7 +171,7 @@ class TestDefaultTransformerBlockBuckets(TestCase):
                     mtp_layers=[object()],
                 ),
                 parallelism=SimpleNamespace(),
-                training=SimpleNamespace(disable_cuda_graphs=False),
+                training=SimpleNamespace(disable_accelerator_graphs=False),
             )
 
         traced_result = SimpleNamespace(
@@ -209,10 +209,10 @@ class TestDefaultTransformerBlockBuckets(TestCase):
             parallelism=SimpleNamespace(
                 data_parallel_replicate_degree=2,
                 data_parallel_shard_degree=2,
-                fsdp_reshard_after_forward="always",
+                storage_sharding=SimpleNamespace(reshard_after_forward="always"),
                 pipeline_parallel_degree=1,
             ),
-            training=TrainingConfig(disable_cuda_graphs=True),
+            training=TrainingConfig(disable_accelerator_graphs=True),
         )
         traced_result = SimpleNamespace(state_fqns=[])
 
@@ -226,10 +226,8 @@ class TestDefaultTransformerBlockBuckets(TestCase):
             return make_mesh(axis, 2)
 
         def get_optional_mesh(axis, *, include_singleton_axes=False):
-            if axis == ["dp_shard", "cp"]:
-                return SimpleNamespace(
-                    _flatten=lambda name: make_mesh(name, 2),
-                )
+            if axis == "dp_shard":
+                return make_mesh(axis, 2)
             if axis == ["dp_replicate", "edp_shard"]:
                 return {
                     "dp_replicate": make_mesh("expert_dp_replicate", 2),
@@ -240,6 +238,7 @@ class TestDefaultTransformerBlockBuckets(TestCase):
         parallelism_context = SimpleNamespace(
             dp_replicate=2,
             dp_shard=2,
+            cp_enabled=False,
             get_mesh=get_mesh,
             get_optional_mesh=get_optional_mesh,
         )
@@ -262,7 +261,7 @@ class TestDefaultTransformerBlockBuckets(TestCase):
         self.assertEqual(
             hsdp_pass.keywords["hsdp_process_group_pairs"],
             (
-                ("dp_replicate", 2, "fsdp"),
+                ("dp_replicate", 2, "dp_shard"),
                 ("expert_dp_replicate", 2, "edp_shard"),
             ),
         )
@@ -274,7 +273,7 @@ class TestDefaultTransformerBlockBuckets(TestCase):
             insert_kernel_annotations_pass,
         )
 
-        def make_config(*, disable_cuda_graphs):
+        def make_config(*, disable_accelerator_graphs):
             return SimpleNamespace(
                 compile=GraphTrainerCompileConfig(inductor_compilation="regional"),
                 loss=CrossEntropyLoss.Config(),
@@ -282,7 +281,9 @@ class TestDefaultTransformerBlockBuckets(TestCase):
                     layers=[SimpleNamespace(feed_forward=None) for _ in range(2)]
                 ),
                 parallelism=SimpleNamespace(),
-                training=SimpleNamespace(disable_cuda_graphs=disable_cuda_graphs),
+                training=SimpleNamespace(
+                    disable_accelerator_graphs=disable_accelerator_graphs
+                ),
             )
 
         traced_result = SimpleNamespace(
@@ -296,11 +297,11 @@ class TestDefaultTransformerBlockBuckets(TestCase):
         ):
             with_cuda_graph = compile_time_passes(
                 traced_result,
-                make_config(disable_cuda_graphs=False),
+                make_config(disable_accelerator_graphs=False),
             )
             without_cuda_graph = compile_time_passes(
                 traced_result,
-                make_config(disable_cuda_graphs=True),
+                make_config(disable_accelerator_graphs=True),
             )
 
         self.assertEqual(with_cuda_graph.count(insert_kernel_annotations_pass), 1)
@@ -832,7 +833,7 @@ class TestHSDPGradCollectiveReorderingPass(FSDPTest):
         model = apply_simple_fsdp(
             model,
             parallelism_context=parallelism_context,
-            training=TrainingConfig(mixed_precision_param="float32"),
+            precision=PrecisionConfig(param_dtype="float32"),
         )
         torch.manual_seed(42 + self.rank)
         inputs = torch.randn(4, 16, device="cuda")
@@ -2779,7 +2780,9 @@ class TestApplySACPass(TestCase):
                 ) = self._fsdp_unshard_test_graph()
                 config = SimpleNamespace(
                     parallelism=SimpleNamespace(
-                        fsdp_reshard_after_forward=reshard_after_forward,
+                        storage_sharding=SimpleNamespace(
+                            reshard_after_forward=reshard_after_forward
+                        ),
                         pipeline_parallel_degree=pp_degree,
                     )
                 )
@@ -3887,10 +3890,10 @@ class TestChunkPasses(TestCase):
             model=SimpleNamespace(layers=[SimpleNamespace(feed_forward=None)]),
             parallelism=SimpleNamespace(
                 expert_parallel_degree=1,
-                fsdp_reshard_after_forward="default",
+                storage_sharding=SimpleNamespace(reshard_after_forward="default"),
                 pipeline_parallel_degree=1,
             ),
-            training=SimpleNamespace(disable_cuda_graphs=False),
+            training=SimpleNamespace(disable_accelerator_graphs=False),
             compile=GraphTrainerCompileConfig(
                 ep_overlap=EpOverlapConfig(
                     enabled=True,
@@ -6180,6 +6183,52 @@ class TestSelectiveActivationRematPass(TestCase):
         for inp in bwd_loss.all_input_nodes:
             self.assertEqual(inp.name, a_name)
 
+    def test_tied_weight_remat_boundaries(self):
+        # A tied head gradient can follow the layer backward. Remat must still
+        # find the layer region and preserve the earlier loss's forward values.
+        graph = torch.fx.Graph()
+        inp1 = graph.placeholder("inp1")
+        a = graph.call_function(torch.ops.aten.clone.default, args=(inp1,))
+        # Share the forward dependency, as tied embedding/head weights do.
+        b = graph.call_function(torch.ops.aten.clone.default, args=(a,))
+        bwd_loss = graph.call_function(torch.ops.aten.add.Tensor, args=(a, a))
+        sep = graph.call_function(torch.ops.aten.neg.default, args=(inp1,))
+        bwd_layer = graph.call_function(torch.ops.aten.mul.Tensor, args=(b, b))
+        grad_add = graph.call_function(
+            torch.ops.aten.add.Tensor, args=(bwd_loss, bwd_layer)
+        )
+        graph.output((bwd_loss, sep, bwd_layer, grad_add))
+        for node in (a, b):
+            node.meta["recompute"] = CheckpointPolicy.MUST_RECOMPUTE
+        bwd_loss.meta["autograd_backward"] = True
+        bwd_loss.meta["custom"] = {"module_fqn": "loss"}
+        bwd_layer.meta["autograd_backward"] = True
+        bwd_layer.meta["custom"] = {"module_fqn": "layers.0.attention"}
+        grad_add.meta["autograd_backward"] = True
+        grad_add.meta["custom"] = {"module_fqn": "loss"}
+        a_name, b_name = a.name, b.name
+
+        gm = torch.fx.GraphModule(torch.nn.Module(), graph)
+        inputs = (torch.randn(4),)
+        expected = gm(*inputs)
+        result = selective_activation_remat_pass(gm)
+        result.graph.lint()
+        self.assertEqual(result(*inputs), expected, atol=0, rtol=0)
+
+        nodes = list(result.graph.nodes)
+        node_names = [n.name for n in nodes]
+        dups = {n.name for n in nodes if n.name.endswith("_recomputed")}
+        # Only the model-layer region's input and its dependencies are rematerialized.
+        self.assertEqual(dups, {a_name + "_recomputed", b_name + "_recomputed"})
+        for inp in bwd_layer.all_input_nodes:
+            self.assertEqual(inp.name, b_name + "_recomputed")
+        self.assertNotIn(b_name, node_names)
+        # Loss backward keeps the original a, while the layer uses its
+        # recomputed copy through b.
+        self.assertIn(a_name, node_names)
+        for inp in bwd_loss.all_input_nodes:
+            self.assertEqual(inp.name, a_name)
+
     def test_multiple_model_layer_regions_recompute_errors(self):
         # Two disjoint *model-layer* backward regions that both need remat is
         # still unsupported and must error (remat handles a single such region).
@@ -6554,6 +6603,26 @@ class TestEliminateDeadCodePass(TestCase):
 class TestIsFullCudaGraphCompatible(TestCase):
     """Pure-CPU tests for the per-node CUDA-graph-safety predicate and the
     whole-graph gate built on it."""
+
+    def test_hybridep_autograd_setup_keeps_cuda_graph_compatible(self):
+        from torchtitan.distributed.deepep import hybridep  # noqa: F401
+
+        def forward(x, expert_ids, scores):
+            hidden, routed_scores, _, handle_id = torch.ops.hybridep.dispatch(
+                x, expert_ids, scores, 8, 2, "ep", True, 1.0, None
+            )
+            return torch.ops.hybridep.combine(
+                hidden * routed_scores[:, None], handle_id, 64, None
+            )
+
+        # Trace autograd setup too: a CPU-only handle lookup here would disable
+        # whole-graph capture even though the communication kernels are safe.
+        with torch._subclasses.FakeTensorMode():
+            x = torch.empty(64, 256, device="cuda", requires_grad=True)
+            expert_ids = torch.empty(64, 2, device="cuda", dtype=torch.int64)
+            scores = torch.empty(64, 2, device="cuda", requires_grad=True)
+            gm = make_fx(forward)(x, expert_ids, scores)
+        self.assertTrue(is_cuda_graph_fully_compatible(gm))
 
     def test_clean_graph_is_cuda_graph_fully_compatible(self):
         g = torch.fx.Graph()

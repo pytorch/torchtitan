@@ -4,6 +4,7 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
+import json
 import os
 import queue as queue_lib
 import shutil
@@ -11,12 +12,10 @@ import subprocess
 import sys
 import tempfile
 import time
-import typing
 import unittest
 import uuid
 from concurrent.futures import Future
 from contextlib import contextmanager
-from dataclasses import fields
 from types import SimpleNamespace
 from unittest import mock
 
@@ -25,6 +24,7 @@ import torch
 import torch.distributed as dist
 import torch.distributed.checkpoint as dist_checkpoint
 import torch.nn as nn
+from safetensors import safe_open
 from torch.distributed.checkpoint.api import CheckpointException
 from torch.distributed.checkpoint.state_dict_saver import AsyncSaveResponse
 from torch.utils.data import DataLoader
@@ -33,17 +33,19 @@ from torchtitan.components.checkpointer.base import (
     BaseCheckpointManager,
     CheckpointStorage,
     DATALOADER,
+    FilesystemCheckpointStorage,
     MODEL,
     ModelWrapper,
+    ParamCheckpointType,
     purge_thread,
 )
-from torchtitan.components.checkpointer.dcp import (
-    _FilesystemCheckpointStorage,
-    AsyncMode,
-    CheckpointManager,
-)
+from torchtitan.components.checkpointer.dcp import AsyncMode, CheckpointManager
 from torchtitan.components.optim import EMA
-from torchtitan.config import Function
+from torchtitan.config import CallableFunction
+from torchtitan.config.parallelism import ParallelismConfig
+from torchtitan.config.transform import LoRATransform
+from torchtitan.models.llama3 import MODEL_FLAVORS as LLAMA3_MODEL_FLAVORS
+from torchtitan.models.llama3.state_dict_adapter import Llama3StateDictAdapter
 from torchtitan.observability import structured_logger as sl
 from torchtitan.quantization._fsdp_tensor import _ShardedFSDPTensor
 
@@ -188,19 +190,6 @@ class TestCheckpointManager(unittest.TestCase):
 
         self.assertEqual(calls, ["staging", "saving", "close"])
 
-    def test_checkpointer_package_import_path(self):
-        from torchtitan.components.checkpointer import (
-            AsyncMode as PackageAsyncMode,
-            BaseCheckpointManager as PackageBaseCheckpointManager,
-            CheckpointManager as PackageCheckpointManager,
-            ModelWrapper as PackageModelWrapper,
-        )
-
-        self.assertIs(PackageAsyncMode, AsyncMode)
-        self.assertIs(PackageBaseCheckpointManager, BaseCheckpointManager)
-        self.assertIs(PackageCheckpointManager, CheckpointManager)
-        self.assertIs(PackageModelWrapper, ModelWrapper)
-
     def test_optimizer_and_checkpointer_import_order(self):
         for statement in (
             "from torchtitan.components.optim import LRSchedulersContainer; "
@@ -211,22 +200,8 @@ class TestCheckpointManager(unittest.TestCase):
             with self.subTest(statement=statement):
                 subprocess.run([sys.executable, "-c", statement], check=True)
 
-    def test_trainer_uses_optional_checkpointer_interface(self):
-        from torchtitan.training_engine import TrainingEngine
-
-        annotation = typing.get_type_hints(TrainingEngine.Config, include_extras=True)[
-            "checkpointer"
-        ]
-        self.assertEqual(annotation, CheckpointManager.Config | None)
-        checkpointer_field = next(
-            field
-            for field in fields(TrainingEngine.Config)
-            if field.name == "checkpointer"
-        )
-        self.assertIsNone(checkpointer_field.default)
-
     def test_purge_exempt_is_built_from_config(self):
-        self.trainer_config.checkpointer.purge_exempt = Function.Config(
+        self.trainer_config.checkpointer.purge_exempt = CallableFunction.Config(
             fn=lambda step: step % 2 == 0
         )
         manager = CheckpointManager(
@@ -277,14 +252,33 @@ class TestCheckpointManager(unittest.TestCase):
         )
         manager.close()
 
-    def test_legacy_import_path(self):
-        from torchtitan.components.checkpointer import (
-            CheckpointManager as LegacyCheckpointManager,
-            ModelWrapper as LegacyModelWrapper,
+    def test_hf_save_skips_index_entries_the_model_does_not_write(self):
+        build_config, max_context_length = LLAMA3_MODEL_FLAVORS["debugmodel"]
+        config = build_config(
+            attn_backend="flex",
+            seq_len=max_context_length,
+            parallelism=ParallelismConfig(),
+        )
+        shard = "model-00001-of-00001.safetensors"
+        weight_map = {"model.norm.weight": shard, "mtp.fc.weight": shard}
+        index_path = os.path.join(self.test_folder, "model.safetensors.index.json")
+        with open(index_path, "w") as f:
+            json.dump({"weight_map": weight_map}, f)
+        manager = CheckpointManager.__new__(CheckpointManager)
+        manager.sd_adapter = Llama3StateDictAdapter(
+            config, hf_assets_path=self.test_folder
+        )
+        checkpoint_id = os.path.join(self.test_folder, "step-1")
+
+        manager.dcp_save(
+            {"norm.weight": torch.ones(4)},
+            checkpoint_id,
+            AsyncMode.DISABLED,
+            to_hf=True,
         )
 
-        self.assertIs(LegacyCheckpointManager, CheckpointManager)
-        self.assertIs(LegacyModelWrapper, ModelWrapper)
+        with safe_open(os.path.join(checkpoint_id, shard), "pt") as f:
+            self.assertEqual(list(f.keys()), ["model.norm.weight"])
 
     def setUp(self):
         self.base_temp_dir = tempfile.mkdtemp()
@@ -526,6 +520,7 @@ class TestCheckpointManager(unittest.TestCase):
     ):
         initial_load_path = os.path.join(self.base_temp_dir, "initial", "step-100")
         os.makedirs(initial_load_path, exist_ok=True)
+        open(os.path.join(initial_load_path, ".metadata"), "w").close()
 
         cfg = self.trainer_config.checkpointer
         cfg.initial_load_path = initial_load_path
@@ -663,6 +658,78 @@ class TestCheckpointManager(unittest.TestCase):
         manager.close()
 
     @mock.patch("torch.distributed.get_rank", return_value=0)
+    @mock.patch.object(dist_checkpoint, "load")
+    def test_explicit_load_step_rejects_non_resumable_checkpoint(
+        self, mock_load, mock_rank
+    ):
+        # An interrupted save leaves step-N with no .metadata, and a final HF
+        # export has only the safetensors index. Neither can be read by
+        # dcp.load, so reject them before opening the checkpoint.
+        cfg = self.trainer_config.checkpointer
+        cfg.folder = "checkpoints"
+        step_dir = os.path.join(self.test_folder, "checkpoints", "step-5")
+        for marker in (None, "model.safetensors.index.json"):
+            with self.subTest(marker=marker):
+                shutil.rmtree(step_dir, ignore_errors=True)
+                os.makedirs(step_dir)
+                if marker is not None:
+                    open(os.path.join(step_dir, marker), "w").close()
+                manager = CheckpointManager(
+                    model_parts=self.model_parts,
+                    optimizers=self.optimizers,
+                    lr_schedulers=self.lr_schedulers,
+                    ema=self.ema,
+                    extra_states=self.states,
+                    config=cfg,
+                    sd_adapter=None,
+                    base_folder=self.trainer_config.dump_folder,
+                )
+
+                with self.assertRaisesRegex(
+                    ValueError, "step-5 is not a complete checkpoint"
+                ):
+                    manager.load(step=5)
+
+                mock_load.assert_not_called()
+                manager.close()
+
+    @mock.patch("torch.distributed.get_rank", return_value=0)
+    @mock.patch.object(dist_checkpoint, "load")
+    def test_initial_load_path_rejects_non_resumable_checkpoint(
+        self, mock_load, mock_rank
+    ):
+        # Same rule for a native initial load: an unfinished save, or an HF
+        # checkpoint without initial_load_in_hf, must not reach dcp.load.
+        initial_load_path = os.path.join(self.base_temp_dir, "initial", "step-100")
+        cfg = self.trainer_config.checkpointer
+        cfg.initial_load_path = initial_load_path
+        cfg.initial_load_model_only = True
+        for marker in (None, "model.safetensors.index.json"):
+            with self.subTest(marker=marker):
+                shutil.rmtree(initial_load_path, ignore_errors=True)
+                os.makedirs(initial_load_path)
+                if marker is not None:
+                    open(os.path.join(initial_load_path, marker), "w").close()
+                manager = CheckpointManager(
+                    model_parts=self.model_parts,
+                    optimizers=self.optimizers,
+                    lr_schedulers=self.lr_schedulers,
+                    ema=self.ema,
+                    extra_states=self.states,
+                    config=cfg,
+                    sd_adapter=None,
+                    base_folder=self.trainer_config.dump_folder,
+                )
+
+                with self.assertRaisesRegex(
+                    ValueError, "step-100 is not a complete checkpoint"
+                ):
+                    manager.load(step=-1)
+
+                mock_load.assert_not_called()
+                manager.close()
+
+    @mock.patch("torch.distributed.get_rank", return_value=0)
     @mock.patch.object(dist_checkpoint, "save")
     @mock.patch.object(dist_checkpoint, "load")
     def test_interval_respects_interval(self, mock_load, mock_save, mock_rank):
@@ -701,6 +768,67 @@ class TestCheckpointManager(unittest.TestCase):
     @mock.patch("torch.distributed.get_rank", return_value=0)
     @mock.patch.object(dist_checkpoint, "save")
     @mock.patch.object(dist_checkpoint, "load")
+    def test_auto_resume_skips_final_model_only_export(
+        self, mock_load, mock_save, mock_rank
+    ):
+        # Regression for #5054: the final model-only save cannot restore the
+        # training state, so rerunning with more steps must resume from the
+        # newest full checkpoint instead of failing on the export.
+        mock_save.side_effect = self.fake_save
+        mock_load.side_effect = self.fake_load
+        cfg = self.trainer_config.checkpointer
+        cfg.interval = 2
+        cfg.keep_latest_k = 0
+        cfg.last_save_model_only = True
+        manager = CheckpointManager(
+            model_parts=self.model_parts,
+            optimizers=self.optimizers,
+            lr_schedulers=self.lr_schedulers,
+            ema=self.ema,
+            extra_states=self.states,
+            config=self.trainer_config.checkpointer,
+            sd_adapter=None,
+            base_folder=self.trainer_config.dump_folder,
+        )
+        manager.save(curr_step=2)
+        manager.save(curr_step=3, last_step=True)
+        self.assertEqual(["exports", "step-2"], sorted(os.listdir(self.test_folder)))
+        self.assertEqual(
+            ["step-3"], os.listdir(os.path.join(self.test_folder, "exports"))
+        )
+
+        self.assertTrue(manager.load())
+        _, kwargs = mock_load.call_args
+        self.assertEqual(
+            os.path.join(self.test_folder, "step-2"), kwargs.get("checkpoint_id")
+        )
+        manager.close()
+
+    @mock.patch("torch.distributed.get_rank", return_value=0)
+    @mock.patch.object(dist_checkpoint, "save")
+    def test_seed_checkpoint_stays_at_step_zero(self, mock_save, mock_rank):
+        # create_seed_checkpoint saves through the last-step path at step 0, and
+        # load() restores step-0 as the model-only seed. Moving it under
+        # exports/ would make every seeded run silently start from scratch.
+        mock_save.side_effect = self.fake_save
+        self.trainer_config.checkpointer.last_save_model_only = True
+        manager = CheckpointManager(
+            model_parts=self.model_parts,
+            optimizers=self.optimizers,
+            lr_schedulers=self.lr_schedulers,
+            ema=self.ema,
+            extra_states=self.states,
+            config=self.trainer_config.checkpointer,
+            sd_adapter=None,
+            base_folder=self.trainer_config.dump_folder,
+        )
+        manager.save(curr_step=0, last_step=True)
+        self.assertEqual(["step-0"], os.listdir(self.test_folder))
+        manager.close()
+
+    @mock.patch("torch.distributed.get_rank", return_value=0)
+    @mock.patch.object(dist_checkpoint, "save")
+    @mock.patch.object(dist_checkpoint, "load")
     def test_last_save_model_only_and_initial_load_model_only(
         self, mock_load, mock_save, mock_rank
     ):
@@ -719,9 +847,9 @@ class TestCheckpointManager(unittest.TestCase):
             base_folder=self.trainer_config.dump_folder,
         )
         manager1.save(curr_step=1, last_step=True)
-        path1 = os.path.join(self.test_folder, "step-1")
+        path1 = os.path.join(self.test_folder, "exports", "step-1")
         self.assertTrue(os.path.isdir(path1))
-        # Phase 2: initial load from step-1
+        # Phase 2: initial load from the export
         cfg = self.trainer_config.checkpointer
         cfg.last_save_model_only = False
         cfg.initial_load_model_only = True
@@ -760,6 +888,7 @@ class TestCheckpointManager(unittest.TestCase):
     @mock.patch("torchtitan.components.checkpointer.dcp.logger")
     @mock.patch("torch.distributed.get_rank", return_value=0)
     @mock.patch("torch.cuda.Stream")
+    @mock.patch("torch.accelerator.current_stream")
     @mock.patch("torchtitan.components.checkpointer.dcp.DefaultStager")
     @mock.patch("torchtitan.components.checkpointer.dcp.dist.new_group")
     @mock.patch.object(
@@ -772,6 +901,7 @@ class TestCheckpointManager(unittest.TestCase):
         mock_async_save,
         mock_new_group,
         mock_default_stager,
+        mock_current_stream,
         mock_cuda_stream,
         mock_rank,
         mock_logger,
@@ -804,6 +934,11 @@ class TestCheckpointManager(unittest.TestCase):
         self.assertIsNone(manager.staging_future)
 
         manager.save(curr_step=1, last_step=False)
+        # Staging must wait for the optimizer step on the current stream.
+        staging_stream = mock_default_stager.return_value._staging_stream
+        staging_stream.wait_stream.assert_called_once_with(
+            mock_current_stream.return_value
+        )
         # After save, staging_future shouldn't be None ...
         self.assertIsNotNone(manager.staging_future)
         # ... and staging should be running
@@ -1149,12 +1284,6 @@ class TestCheckpointManager(unittest.TestCase):
 
 
 class TestConfigPostInit(unittest.TestCase):
-    def test_legacy_config_only_adds_dcp_specific_fields(self):
-        self.assertEqual(
-            {"async_mode"},
-            set(CheckpointManager.Config.__annotations__),
-        )
-
     def test_valid_default_config(self):
         """Verify that default values pass initialization."""
         try:
@@ -1256,12 +1385,6 @@ class TestConfigPostInit(unittest.TestCase):
             "checkpointer.load_only is True; enable_first_step_checkpoint will be ignored."
         )
 
-        # model_only=True without a path
-        CheckpointManager.Config(initial_load_model_only=True, initial_load_path=None)
-        mock_logger.warning.assert_any_call(
-            "initial_load_model_only=True has no effect without an initial_load_path."
-        )
-
 
 class TestFindLoadStepRemote(unittest.TestCase):
     """_find_load_step must discover checkpoints on a remote (fsspec) folder,
@@ -1283,9 +1406,9 @@ class TestFindLoadStepRemote(unittest.TestCase):
 
     def _manager(self):
         # The real storage adapter, so this keeps covering the fsspec path that
-        # torchtitan.tools.filesystem provides and the backend Storage does not.
+        # torchtitan.tools.filesystem provides.
         manager = CheckpointManager.__new__(CheckpointManager)
-        manager._storage = _FilesystemCheckpointStorage()
+        manager._storage = FilesystemCheckpointStorage()
         return manager
 
     def test_returns_latest_resumable_step(self):
@@ -1319,11 +1442,11 @@ class TestFindLoadStepRemote(unittest.TestCase):
 
 
 class TestFilesystemCheckpointStorage(unittest.TestCase):
-    """The DCP adapter must answer the CheckpointStorage protocol using
+    """The adapter must answer the CheckpointStorage protocol using
     torchtitan.tools.filesystem, including for remote fsspec URIs."""
 
     def setUp(self):
-        self.storage = _FilesystemCheckpointStorage()
+        self.storage = FilesystemCheckpointStorage()
         self.root = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, self.root, ignore_errors=True)
 
@@ -1385,6 +1508,8 @@ class TestBaseCheckpointManagerTracing(unittest.TestCase):
         manager.initial_load_path = None
         manager.initial_load_in_hf = False
         manager.initial_load_in_hf_quantized = False
+        # spec= turns this class attribute into a Mock, which load() treats as set.
+        manager._resume_base_model_view = None
         manager.states = {}
         manager._storage = mock.Mock()
         manager._storage.isdir.return_value = True
@@ -1458,10 +1583,6 @@ class TestShouldPurge(unittest.TestCase):
         manager._storage.isdir.return_value = folder_exists
         return manager
 
-    def test_defined_on_the_base_not_the_dcp_manager(self):
-        self.assertNotIn("_should_purge", vars(CheckpointManager))
-        self.assertIn("_should_purge", vars(BaseCheckpointManager))
-
     @mock.patch("torch.distributed.get_rank", return_value=0)
     def test_rank_zero_with_retention_and_an_existing_folder_purges(self, _rank):
         self.assertTrue(self._manager(keep_latest_k=2)._should_purge())
@@ -1493,7 +1614,7 @@ class TestPurgeStaleCheckpoints(unittest.TestCase):
         self.manager = CheckpointManager.__new__(CheckpointManager)
         self.manager.keep_latest_k = 2
         self.manager.folder = self.root
-        self.manager._storage = _FilesystemCheckpointStorage()
+        self.manager._storage = FilesystemCheckpointStorage()
         self.manager.purge_thread = mock.sentinel.purge_thread
         self.manager.purge_queue = mock.Mock()
 
@@ -1547,12 +1668,6 @@ class TestSharedDiscoveryAndRetention(unittest.TestCase):
             purged.add(manager.purge_queue.get_nowait())
         return purged
 
-    def test_bodies_are_defined_on_the_base(self):
-        for name in ("_find_load_step", "_parse_step", "_purge_stale_checkpoints"):
-            with self.subTest(name=name):
-                self.assertNotIn(name, vars(CheckpointManager))
-                self.assertIn(name, vars(BaseCheckpointManager))
-
     @mock.patch("torch.distributed.get_rank", return_value=0)
     def test_purge_reserves_a_slot_for_the_upcoming_save(self, _rank):
         manager = self._manager(keep_latest_k=2, entries=["step-1", "step-2", "step-3"])
@@ -1601,7 +1716,9 @@ class TestSharedDiscoveryAndRetention(unittest.TestCase):
             keep_latest_k=2,
             entries=["step-1", "step-2", "step-3", "step-4", "step-5"],
         )
-        manager.purge_exempt = Function.Config(fn=lambda step: step % 2 == 0).build()
+        manager.purge_exempt = CallableFunction.Config(
+            fn=lambda step: step % 2 == 0
+        ).build()
 
         manager._purge_stale_checkpoints(saving_step=6)
 
@@ -1620,11 +1737,21 @@ class TestSharedDiscoveryAndRetention(unittest.TestCase):
                 self.assertIsNone(manager._parse_step(name))
 
     @mock.patch("torch.distributed.get_rank", return_value=0)
-    def test_purge_preserves_the_checkpoint_currently_being_saved(self, _rank):
-        manager = self._manager(keep_latest_k=2, entries=["step-1", "step-2"])
-        manager._storage.isfile.return_value = False
+    def test_purge_preserves_checkpoints_at_or_past_saving_step(self, _rank):
+        # Directories at or past saving_step -- incomplete step-3 and step-5,
+        # and valid step-4 -- may be rewritten by this save or a later one. A
+        # background delete queued now could still be running then and remove
+        # the new checkpoint, and step-4 must not take a keep_latest_k slot
+        # from step-2.
+        manager = self._manager(
+            keep_latest_k=2,
+            entries=["step-1", "step-2", "step-3", "step-4", "step-5"],
+        )
+        manager._storage.isfile.side_effect = (
+            lambda path: "step-3" not in path and "step-5" not in path
+        )
 
-        manager._purge_stale_checkpoints(saving_step=2)
+        manager._purge_stale_checkpoints(saving_step=3)
 
         self.assertEqual({"/checkpoint/step-1"}, self._purged(manager))
         manager._storage.remove.assert_not_called()
@@ -2013,6 +2140,164 @@ class TestCheckpointManagerEMAResumeFlexibility(unittest.TestCase):
         ]
         self.assertTrue(torch.equal(ema_weight, model2.weight.detach()))
         manager2.close()
+
+
+class _TinyLoRA(nn.Module):
+    """A frozen projection, a trained pretrained projection, an optional
+    adapter, and a buffer."""
+
+    def __init__(self, *, lora: bool = True) -> None:
+        super().__init__()
+        self.proj = nn.Linear(2, 2)
+        self.proj.requires_grad_(False)
+        self.vision = nn.Linear(2, 2)
+        if lora:
+            self.lora_a = nn.Linear(2, 2, bias=False)
+        self.register_buffer("count", torch.rand(1))
+
+
+class TestCheckpointManagerParamCheckpointTypeMap(unittest.TestCase):
+    """Real CheckpointManager save/load with model_param_checkpoint_type_map
+    (no dcp mocking)."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls._owns_pg = not dist.is_initialized()
+        if cls._owns_pg:
+            os.environ.setdefault("MASTER_ADDR", "localhost")
+            os.environ.setdefault("MASTER_PORT", "29511")
+            os.environ.setdefault("RANK", "0")
+            os.environ.setdefault("WORLD_SIZE", "1")
+            dist.init_process_group(backend="gloo")
+
+    @classmethod
+    def tearDownClass(cls):
+        if cls._owns_pg:
+            dist.destroy_process_group()
+
+    def setUp(self):
+        self.base_temp_dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.base_temp_dir, ignore_errors=True)
+
+    def _build_manager(
+        self,
+        folder,
+        model,
+        *,
+        param_checkpoint_type=None,
+        initial_load_path=None,
+        initial_load_model_only=True,
+    ):
+        config = CheckpointManager.Config(
+            folder=folder,
+            interval=1,
+            keep_latest_k=0,
+            last_save_model_only=False,
+            initial_load_path=initial_load_path,
+            initial_load_model_only=initial_load_model_only,
+        )
+        # Set after construction, as recipes do.
+        if param_checkpoint_type is not None:
+            config.model_param_checkpoint_type_map = CallableFunction.Config(
+                fn=param_checkpoint_type
+            )
+        return CheckpointManager(
+            config=config,
+            model_parts=[model],
+            optimizers=FakeOptimizersContainer(),
+            lr_schedulers=FakeLRSchedulersContainer(),
+            ema=None,
+            extra_states={DATALOADER: FakeDataLoader()},
+            sd_adapter=None,
+            base_folder=self.base_temp_dir,
+        )
+
+    def test_resume_reads_base_then_checkpoint(self):
+        # A native base without LoRA keys.
+        base_model = _TinyLoRA(lora=False)
+        manager = self._build_manager("base", base_model)
+        manager.save(curr_step=0, last_step=True)
+        manager.close()
+        base = os.path.join(self.base_temp_dir, "base", "step-0")
+
+        location = LoRATransform(trainable_modules=["vision"]).param_checkpoint_type
+        model = _TinyLoRA()
+        lora_init = model.lora_a.weight.clone()
+        manager = self._build_manager(
+            "run", model, param_checkpoint_type=location, initial_load_path=base
+        )
+        # A fresh start reads the "base" and "checkpoint" params and buffers
+        # from the base; the "new" adapter keeps its initial value.
+        self.assertTrue(manager.load())
+        self.assertTrue(torch.equal(model.proj.weight, base_model.proj.weight))
+        self.assertTrue(torch.equal(model.vision.weight, base_model.vision.weight))
+        self.assertTrue(torch.equal(model.count, base_model.count))
+        self.assertTrue(torch.equal(model.lora_a.weight, lora_init))
+        with torch.no_grad():
+            model.vision.weight.add_(1.0)
+            model.lora_a.weight.add_(1.0)
+            model.count.add_(1.0)
+        manager.save(curr_step=1)
+        manager.close()
+        step_1 = os.path.join(self.base_temp_dir, "run", "step-1")
+        reader = dist_checkpoint.FileSystemReader(step_1)
+        keys = set(reader.read_metadata().state_dict_metadata)
+        self.assertLessEqual(
+            {"vision.weight", "vision.bias", "lora_a.weight", "count"}, keys
+        )
+        self.assertFalse({"proj.weight", "proj.bias"} & keys)
+
+        resumed = _TinyLoRA()
+        manager = self._build_manager(
+            "run", resumed, param_checkpoint_type=location, initial_load_path=base
+        )
+        self.assertTrue(manager.load())
+        self.assertTrue(torch.equal(resumed.proj.weight, base_model.proj.weight))
+        self.assertTrue(torch.equal(resumed.proj.bias, base_model.proj.bias))
+        self.assertTrue(torch.equal(resumed.vision.weight, model.vision.weight))
+        self.assertTrue(torch.equal(resumed.lora_a.weight, model.lora_a.weight))
+        self.assertTrue(torch.equal(resumed.count, model.count))
+        manager.close()
+
+    def test_invalid_param_checkpoint_type_map_raises(self):
+        with self.assertRaisesRegex(ValueError, "requires initial_load_path"):
+            self._build_manager(
+                "run",
+                _TinyLoRA(),
+                param_checkpoint_type=lambda key: ParamCheckpointType.NEW,
+            )
+        with self.assertRaisesRegex(ValueError, "requires initial_load_model_only"):
+            self._build_manager(
+                "run",
+                _TinyLoRA(),
+                param_checkpoint_type=lambda key: ParamCheckpointType.NEW,
+                initial_load_path="/base",
+                initial_load_model_only=False,
+            )
+        with self.assertRaisesRegex(
+            ValueError, r"trainable parameters in BASE.*lora_a\.weight"
+        ):
+            self._build_manager(
+                "run",
+                _TinyLoRA(),
+                param_checkpoint_type=lambda key: ParamCheckpointType.BASE,
+                initial_load_path="/base",
+            )
+        # A step-0 seed in the folder holds the init, not the base, so it must
+        # not override the base.
+        for folder in ("base", "seeded"):
+            manager = self._build_manager(folder, _TinyLoRA())
+            manager.save(curr_step=0, last_step=True)
+            manager.close()
+        manager = self._build_manager(
+            "seeded",
+            _TinyLoRA(),
+            param_checkpoint_type=lambda key: ParamCheckpointType.NEW,
+            initial_load_path=os.path.join(self.base_temp_dir, "base", "step-0"),
+        )
+        with self.assertRaisesRegex(ValueError, "cannot load a step-0 seed"):
+            manager.load()
+        manager.close()
 
 
 if __name__ == "__main__":

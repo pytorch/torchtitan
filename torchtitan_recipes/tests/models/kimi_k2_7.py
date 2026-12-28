@@ -18,11 +18,8 @@ from torchtitan.components.data import (
     SingleDatasetConfig,
 )
 from torchtitan.components.data.multimodal.mm_collator import MultiModalCollator
-from torchtitan.components.data.multimodal.mm_datasets import (
-    MM_DATASETS,
-    VisionProcessor,
-)
-from torchtitan.components.data.multimodal.utils.image import resize_to_navit_patch_grid
+from torchtitan.components.data.multimodal.mm_datasets import MM_DATASETS
+from torchtitan.components.data.multimodal.vision_processor import VisionProcessor
 from torchtitan.components.data.text_datasets import DATASETS
 from torchtitan.components.loss import ChunkedLossWrapper, CrossEntropyLoss
 from torchtitan.components.optim import (
@@ -55,7 +52,8 @@ from torchtitan.models.deepseek_v3.attention import DeepSeekMLAAttention
 from torchtitan.models.kimi_k2_7 import (
     build_model_config,
     KIMI_K2_5_SPECIAL_TOKENS,
-    KimiK25Model,
+    KIMI_K2_5_VISION_PROCESSOR_KWARGS,
+    KimiK2Model,
 )
 from torchtitan.observability.metrics import MetricsProcessor
 from torchtitan.trainer import Trainer
@@ -64,33 +62,10 @@ from torchtitan.trainer import Trainer
 def _kimi_multimodal_dataloader(
     dataset: SingleDatasetConfig,
 ) -> GrainDataLoader.Config:
-    processor = dataset.processor
-    if not isinstance(processor, VisionProcessor.Config):
-        raise ValueError("Kimi multimodal data requires VisionProcessor.Config")
-
-    processor = VisionProcessor.Config(
-        sample_processor=processor.sample_processor,
-        patch_size=14,
-        temporal_patch_size=1,
-        spatial_merge_size=2,
-        min_pixels=65_536,
-        max_pixels=16_777_216,
-        image_mean=(0.5, 0.5, 0.5),
-        image_std=(0.5, 0.5, 0.5),
-        resize_fn=resize_to_navit_patch_grid,
-        max_patches=16_384,
-        max_patches_per_side=512,
-    )
-
     return GrainDataLoader.Config(
-        dataset=replace(dataset, processor=processor),
+        dataset=dataset,
         collator=MultiModalCollator.Config(
             max_images_per_microbatch=128,
-            patch_size=processor.patch_size,
-            temporal_patch_size=processor.temporal_patch_size,
-            spatial_merge_size=processor.spatial_merge_size,
-            patch_order="raster",
-            build_mrope_positions=False,
         ),
     )
 
@@ -115,6 +90,7 @@ def kimi_k2_5_debugmodel(
         tokenizer=MultiModalTokenizer.Config(**KIMI_K2_5_SPECIAL_TOKENS),
         metrics=MetricsProcessor.Config(log_freq=1),
         model=model_config,
+        vision_processor=VisionProcessor.Config(**KIMI_K2_5_VISION_PROCESSOR_KWARGS),
         dataloader=_kimi_multimodal_dataloader(MM_DATASETS["cc12m-test"]),
         optim=Optim.Config(
             optimizer=_dist_muon_optimizer(
@@ -132,9 +108,8 @@ def kimi_k2_5_debugmodel(
         ),
         training=TrainingConfig(
             num_tokens_per_microbatch_per_dp_rank=1 * model_config.max_context_length,
-            max_context_length=model_config.max_context_length,
             steps=10,
-            disable_cuda_graphs=True,
+            disable_accelerator_graphs=True,
         ),
         parallelism=parallelism,
         checkpointer=None,
@@ -143,7 +118,7 @@ def kimi_k2_5_debugmodel(
 
 
 def moonlight_16b_a3b(seq_len: int | None = None) -> Trainer.Config:
-    """Moonlight 16B-A3B: the text-only DeepSeekV3 sibling (no vision tower)."""
+    """Moonlight 16B-A3B: the text-only Kimi K2 sibling (no vision tower)."""
     parallelism = ParallelismConfig(
         expert_parallel_degree=8,
     )
@@ -180,9 +155,8 @@ def moonlight_16b_a3b(seq_len: int | None = None) -> Trainer.Config:
         ),
         training=TrainingConfig(
             num_tokens_per_microbatch_per_dp_rank=4 * model_config.max_context_length,
-            max_context_length=model_config.max_context_length,
             steps=10000,
-            disable_cuda_graphs=True,
+            disable_accelerator_graphs=True,
         ),
         parallelism=parallelism,
         checkpointer=None,
@@ -213,6 +187,7 @@ def kimi_vl_a3b(seq_len: int | None = None) -> Trainer.Config:
         model=model_config,
         # Kimi-VL is a compatibility flavor; resizing intentionally follows
         # Kimi-K2.5 per-side scaling instead of legacy Kimi-VL's side rejection.
+        vision_processor=VisionProcessor.Config(**KIMI_K2_5_VISION_PROCESSOR_KWARGS),
         dataloader=_kimi_multimodal_dataloader(MM_DATASETS["cc12m"]),
         optim=Optim.Config(
             optimizer=_dist_muon_optimizer(
@@ -230,9 +205,8 @@ def kimi_vl_a3b(seq_len: int | None = None) -> Trainer.Config:
         ),
         training=TrainingConfig(
             num_tokens_per_microbatch_per_dp_rank=1 * model_config.max_context_length,
-            max_context_length=model_config.max_context_length,
             steps=10000,
-            disable_cuda_graphs=True,
+            disable_accelerator_graphs=True,
         ),
         parallelism=parallelism,
         checkpointer=None,
@@ -277,9 +251,8 @@ def kimi_k2_5(seq_len: int | None = None) -> Trainer.Config:
         ),
         training=TrainingConfig(
             num_tokens_per_microbatch_per_dp_rank=4 * model_config.max_context_length,
-            max_context_length=model_config.max_context_length,
             steps=10000,
-            disable_cuda_graphs=True,
+            disable_accelerator_graphs=True,
         ),
         parallelism=parallelism,
         checkpointer=None,
@@ -292,7 +265,8 @@ def _per_expert_compute_layout(parallelism: ParallelismConfig) -> ComputeLayout:
     if ep_size <= 0:
         raise ValueError("expert_parallel_degree must be positive")
     if ep_size == 1:
-        # FSDP flattens dp_shard and cp into one storage axis under CP.
+        # FSDP flattens dp_shard and cp into one storage axis under CP. MoE
+        # validation requires EP >= TP, so ep == 1 implies tp == 1: no tp axis.
         return ComputeLayout(
             shardings_by_mesh_axis={
                 MeshAxisName.DP_SHARD.value: Shard(0),
@@ -319,50 +293,38 @@ def _per_expert_compute_layout(parallelism: ParallelismConfig) -> ComputeLayout:
 
 
 def _dist_muon_optimizer(
-    model_config: KimiK25Model.Config,
+    model_config: KimiK2Model.Config,
     *,
     muon_lr: float,
     adamw_lr: float,
     parallelism: ParallelismConfig,
 ) -> OptimizersContainer.Config:
     attention = cast(DeepSeekMLAAttention.Config, model_config.first_full_attention)
+    # Dense storage axes; tp is declared only when TP is enabled.
+    dense_axes = (MeshAxisName.DP_SHARD.value,) + (
+        (MeshAxisName.TP.value,) if parallelism.tensor_parallel_degree > 1 else ()
+    )
     owned = ComputeLayout(
-        shardings_by_mesh_axis={
-            MeshAxisName.DP_SHARD.value: Owned(),
-        },
+        shardings_by_mesh_axis={axis: Owned() for axis in dense_axes},
         compute_dtype=torch.bfloat16,
     )
+
+    def blocks_of(*num_rows: int) -> ComputeLayout:
+        """A repeating BlockShard pattern with one Muon matrix per entry."""
+        return ComputeLayout(
+            shardings_by_mesh_axis={
+                axis: BlockShard(dim=0, block_sizes=num_rows) for axis in dense_axes
+            },
+            compute_dtype=torch.bfloat16,
+        )
+
     # Kimi runs Newton-Schulz per logical projection within each MLA head.
-    per_query_head = ComputeLayout(
-        shardings_by_mesh_axis={
-            MeshAxisName.DP_SHARD.value: BlockShard(
-                dim=0,
-                # per head: [q_nope_h; q_rope_h]
-                block_sizes=(attention.qk_nope_head_dim, attention.qk_rope_head_dim),
-            )
-        },
-        compute_dtype=torch.bfloat16,
-    )
-    kv_latent_and_rope = ComputeLayout(
-        shardings_by_mesh_axis={
-            MeshAxisName.DP_SHARD.value: BlockShard(
-                dim=0,
-                # Shared projections: [kv_latent; k_rope]
-                block_sizes=(attention.kv_lora_rank, attention.qk_rope_head_dim),
-            )
-        },
-        compute_dtype=torch.bfloat16,
-    )
-    per_key_value_head = ComputeLayout(
-        shardings_by_mesh_axis={
-            MeshAxisName.DP_SHARD.value: BlockShard(
-                dim=0,
-                # per head: [k_nope_h; v_h]
-                block_sizes=(attention.qk_nope_head_dim, attention.v_head_dim),
-            )
-        },
-        compute_dtype=torch.bfloat16,
-    )
+    # per head: [q_nope_h; q_rope_h]
+    per_query_head = blocks_of(attention.qk_nope_head_dim, attention.qk_rope_head_dim)
+    # Shared projections: [kv_latent; k_rope]
+    kv_latent_and_rope = blocks_of(attention.kv_lora_rank, attention.qk_rope_head_dim)
+    # per head: [k_nope_h; v_h]
+    per_key_value_head = blocks_of(attention.qk_nope_head_dim, attention.v_head_dim)
     per_expert = _per_expert_compute_layout(parallelism)
     query_shardings: dict[str, ComputeLayout] = (
         {
@@ -375,12 +337,12 @@ def _dist_muon_optimizer(
     attention_shardings = {
         **query_shardings,
         "wkv_a": kv_latent_and_rope,
-        "wkv_b": per_key_value_head,
+        "inner_attention.wkv_b": per_key_value_head,
         "wo": owned,
     }
     feed_forward_shardings = {
         "w13": ComputeLayout(
-            shardings_by_mesh_axis={MeshAxisName.DP_SHARD.value: Shard(0)},
+            shardings_by_mesh_axis={axis: Shard(0) for axis in dense_axes},
             compute_dtype=torch.bfloat16,
         ),
         "w2": owned,
@@ -479,6 +441,7 @@ def _dist_muon_optimizer(
                 # shape-consistent AdamW-scale updates instead of Muon's
                 # original aspect-ratio scaling.
                 adjust_lr_fn="match_rms_adamw",
+                ns_device="accelerator",
             ),
             # The remaining parameters are embeddings, norms, biases, LM head,
             # and the vision tower.
@@ -492,17 +455,18 @@ def _dist_muon_optimizer(
     )
 
 
-def _align_dist_muon_expert_compute_layouts(
+def _align_dist_muon_compute_layouts(
     optimizer_config: OptimizersContainer.Config,
     *,
     parallelism: ParallelismConfig,
 ) -> OptimizersContainer.Config:
-    """Align routed-expert layouts with the final parallelism config.
+    """Align DistMuon compute layouts with the final parallelism config.
 
-    Config variants can replace the base recipe's parallelism before invoking
+    Config variants can change the recipe's parallelism before invoking
     ``__post_init__``. That parallelism decides whether routed experts use the
-    1D ``dp_shard`` layout or the 2D ep/edp_shard layout, so their layouts have
-    to be rebuilt here.
+    1D ``dp_shard`` layout or the 2D ep/edp_shard layout, and whether dense
+    layouts declare the ``tp`` axis, so both are rebuilt here. Dense layouts
+    use one sharding on every dense axis, so ``tp`` copies ``dp_shard``'s.
     """
     dist_muon_index = next(
         (
@@ -523,15 +487,21 @@ def _align_dist_muon_expert_compute_layouts(
         dist_muon_config.compute_sharding_by_fqn,
     )
     per_expert = _per_expert_compute_layout(parallelism)
+    tp_axis = MeshAxisName.TP.value
     aligned_shardings = {}
-    changed = False
     for fqn, compute_layout in compute_sharding_by_fqn.items():
-        if ".routed_experts." in fqn and compute_layout != per_expert:
+        if ".routed_experts." in fqn:
             aligned_shardings[fqn] = per_expert
-            changed = True
+            continue
+        shardings = dict(compute_layout.shardings_by_mesh_axis)
+        if parallelism.tensor_parallel_degree > 1:
+            shardings.setdefault(tp_axis, shardings[MeshAxisName.DP_SHARD.value])
         else:
-            aligned_shardings[fqn] = compute_layout
-    if not changed:
+            shardings.pop(tp_axis, None)
+        aligned_shardings[fqn] = replace(
+            compute_layout, shardings_by_mesh_axis=shardings
+        )
+    if aligned_shardings == compute_sharding_by_fqn:
         return optimizer_config
 
     optimizers = list(optimizer_config.optimizers)
@@ -549,19 +519,10 @@ def _align_dist_muon_expert_compute_layouts(
 class _KimiTrainerConfig(Trainer.Config):
     def __post_init__(self) -> None:
         Trainer.Config.__post_init__(self)
-        self.optim.optimizer = _align_dist_muon_expert_compute_layouts(
+        self.optim.optimizer = _align_dist_muon_compute_layouts(
             self.optim.optimizer,
             parallelism=self.parallelism,
         )
-        # TODO(#3353): Support TP-produced _StridedShard layouts in DistMuon.
-        if self.parallelism.tensor_parallel_degree > 1:
-            # Fail during config parsing, before TP/FSDP creates _StridedShard
-            # storage.
-            raise ValueError(
-                "Kimi DistMuon currently requires "
-                "tensor_parallel_degree=1: tensor parallelism can produce "
-                "unsupported _StridedShard parameter layouts."
-            )
         # No PP gate: DistMuon is PP-safe. The one precondition -- every stage
         # must own at least one transformer layer, or its Muon pattern claims
         # nothing and OptimizersContainer rejects the empty param group -- needs

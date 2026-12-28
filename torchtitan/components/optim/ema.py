@@ -17,7 +17,7 @@ from torch.distributed.tensor import DTensor
 from torch.optim import Optimizer
 from torchtitan.components.checkpointer.utils import canonical_fqn
 from torchtitan.config import Configurable
-from torchtitan.distributed.utils import get_local_tensor
+from torchtitan.distributed.utils import as_dtensor_like, get_local_tensor
 
 from .optimizer import OptimizersContainer
 
@@ -295,18 +295,18 @@ class EMA(OptimizersContainer):
                 "EMA is tracking %s tensors. Once the average and the live "
                 "value are close, the per-firing increment rounds away at that "
                 "precision and the EMA stops tracking altogether. Keep the "
-                "tracked tensors in float32 (FSDP2's mixed_precision_param "
-                "already does).",
+                "tracked tensors in float32 with precision.dtype='float32' "
+                "(FSDP2 still computes in precision.param_dtype).",
                 ", ".join(low_precision),
             )
 
         self._post_init(all_params)
 
-        self._offload_stream: torch.cuda.Stream | None = None
+        self._offload_stream: torch.Stream | None = None
         self._offload_pool: torch.Tensor | None = None
-        self._pending_event: torch.cuda.Event | None = None
+        self._pending_event: torch.Event | None = None
         if self.offload_to_cpu:
-            self._offload_stream = torch.cuda.Stream()
+            self._offload_stream = torch.Stream()
 
     def zero_grad(self, *args, **kwargs) -> None:
         pass  # never called by the training loop; no-op for safety
@@ -432,15 +432,7 @@ class EMA(OptimizersContainer):
         """
         if not isinstance(p, DTensor):
             return local
-        local_gpu = local.to(p.device)
-        return DTensor.from_local(
-            local_gpu,
-            device_mesh=p.device_mesh,
-            placements=p.placements,
-            run_check=False,
-            shape=p.shape,
-            stride=p.stride(),
-        )
+        return as_dtensor_like(p, local.to(p.device))
 
     def _scratch_chunks(
         self, params: list[torch.Tensor], ema_params: list[torch.Tensor]
@@ -494,9 +486,9 @@ class EMA(OptimizersContainer):
     ) -> None:
         stream = self._offload_stream
         assert stream is not None
-        stream.wait_stream(torch.cuda.current_stream())
-        params_read = torch.cuda.Event()
-        with torch.cuda.stream(stream):
+        stream.wait_stream(torch.accelerator.current_stream())
+        params_read = torch.Event()
+        with stream:
             chunks = list(self._scratch_chunks(params, ema_params))
             for index, (chunk_p, chunk_e, scratch) in enumerate(chunks):
                 torch._foreach_copy_(scratch, chunk_e, non_blocking=True)  # H2D
@@ -505,12 +497,12 @@ class EMA(OptimizersContainer):
                     # Every read of the live params is now enqueued.
                     params_read.record(stream)
                 torch._foreach_copy_(chunk_e, scratch, non_blocking=True)  # D2H
-            self._pending_event = torch.cuda.Event()
+            self._pending_event = torch.Event()
             self._pending_event.record(stream)
         # Hold the compute stream until those reads complete, so the next
         # iteration's optimizer.step() cannot overwrite the params mid-read.
         # The trailing D2H still overlaps with compute.
-        torch.cuda.current_stream().wait_event(params_read)
+        torch.accelerator.current_stream().wait_event(params_read)
 
     # --- checkpointing ---
 

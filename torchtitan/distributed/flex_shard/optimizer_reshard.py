@@ -286,12 +286,7 @@ class ComputeLayout:
 
 @dataclass(frozen=True, slots=True)
 class BucketConfig:
-    """Ordered optimizer-work bucket selected by canonical FQN patterns.
-
-    Compute layouts determine communication topology. A bucket controls only
-    scheduling order and overlap; all redistributed parameters it selects must
-    currently resolve to one homogeneous transport group.
-    """
+    """Ordered optimizer-work bucket selected by canonical FQN patterns."""
 
     patterns: tuple[str, ...]
     name: str = ""

@@ -8,20 +8,24 @@ import pytest
 import spmd_types as spmd
 import torch
 from spmd_types.checker import typecheck
+from torchtitan.models.common.rope import ComplexVisionRoPE
 from torchtitan.models.muse_spark.flavors import muse_spark_navit_encoder_config
-from torchtitan.models.muse_spark.vision_encoder import VisionRopeFreq
 
 
 def test_rope_frequency_meta_initialization_matches_hf():
     with torch.device("meta"):
-        freq = VisionRopeFreq.Config(head_dim=96, rope_theta=10000.0).build()
-    assert freq.inv_freq.device.type == "meta"
-    freq.to_empty(device="cpu")
-    freq.init_states(buffer_device=torch.device("cpu"))
+        rope = ComplexVisionRoPE.Config(
+            dim=96, max_context_length=9, theta=10000.0, pair_layout="concatenated"
+        ).build()
+    assert rope.cache.device.type == "meta"
+    rope.to_empty(device="cpu")
+    rope.init_states(buffer_device=torch.device("cpu"))
     exponent = torch.arange(0, 48, 2, dtype=torch.float32) / 48
-    expected = 1.0 / (10000.0**exponent)
-    torch.testing.assert_close(freq.inv_freq, expected, rtol=0, atol=0)
-    assert not freq.state_dict()
+    inv_freq = 1.0 / (10000.0**exponent)
+    angles = torch.outer(torch.arange(9, dtype=torch.float32), inv_freq)
+    expected = torch.polar(torch.ones_like(angles), angles)
+    torch.testing.assert_close(rope.cache, expected, rtol=0, atol=0)
+    assert not rope.state_dict()
 
 
 @pytest.mark.parametrize("grid_order", ["raster", "legacy_spark"])
@@ -29,7 +33,7 @@ def test_position_sampling_and_permutation_spmd_types(grid_order):
     config = muse_spark_navit_encoder_config(
         latent_dim=32,
         num_heads=2,
-        num_layers=0,
+        num_layers=1,
         patch_size=2,
         downsample_factor=2,
         sparse_attention_factor=2,
@@ -39,6 +43,7 @@ def test_position_sampling_and_permutation_spmd_types(grid_order):
     config.pos_emb_grid_order = grid_order
     encoder = config.build()
     encoder.init_states()
+    rope = encoder.layers["0"].attn.rope
     device = torch.device("cpu")
     expected = encoder._get_pos_emb(4, 6, device)
     expected.square().sum().backward()
@@ -56,14 +61,13 @@ def test_position_sampling_and_permutation_spmd_types(grid_order):
             encoder.positional_embedding_vlm,
             {"dp": spmd.R, "cp": spmd.I, "tp": spmd.I},
         )
-        spmd.assert_type(
-            encoder.rope_freq.inv_freq, {"dp": spmd.R, "cp": spmd.I, "tp": spmd.I}
-        )
+        spmd.assert_type(rope.cache, {"dp": spmd.R, "cp": spmd.I, "tp": spmd.R})
         positions = encoder._get_pos_emb(4, 6, device)
-        freqs = encoder._make_2d_rope(4, 6, device)
+        rope_positions = encoder._make_rope_positions(4, 6, device)
         permutation, _ = encoder._get_sparse_perm_and_slens(4, 6, device)
         spmd.assert_type(positions, activation)
-        spmd.assert_type(freqs[permutation], activation)
+        spmd.assert_type(rope_positions[permutation], activation)
+        rope._reshape_cache(positions, rope_positions[permutation])
         restored = positions[permutation][torch.argsort(permutation)]
         spmd.assert_type(restored, activation)
         # Explicit local gradients avoid implying a distributed scalar reduction.
@@ -72,3 +76,39 @@ def test_position_sampling_and_permutation_spmd_types(grid_order):
     torch.testing.assert_close(
         encoder.positional_embedding_vlm.grad, expected_grad, rtol=0, atol=0
     )
+
+
+def test_sparse_perm_matches_padded_window_order():
+    """Window permutation matches raster order inside each window, window by window."""
+    config = muse_spark_navit_encoder_config(
+        latent_dim=32,
+        num_heads=2,
+        num_layers=1,
+        patch_size=2,
+        downsample_factor=2,
+        sparse_attention_factor=2,
+        pos_emb_grid_h=3,
+        pos_emb_grid_w=4,
+    )
+    encoder = config.build()
+    device = torch.device("cpu")
+
+    for grid_h, grid_w in ((2, 4), (3, 4), (4, 6), (7, 5)):
+        perm, slens = encoder._get_sparse_perm_and_slens(grid_h, grid_w, device)
+        expected_perm = []
+        expected_slens = []
+        for row in range(0, grid_h, 3):
+            row_end = min(row + 3, grid_h)
+            for col in range(0, grid_w, 4):
+                col_end = min(col + 4, grid_w)
+                expected_slens.append((row_end - row) * (col_end - col))
+                for r in range(row, row_end):
+                    expected_perm.extend(range(r * grid_w + col, r * grid_w + col_end))
+        assert slens == expected_slens
+        if len(expected_slens) == 1:
+            assert perm is None
+        else:
+            assert perm is not None
+            torch.testing.assert_close(
+                perm, torch.tensor(expected_perm, dtype=torch.long), rtol=0, atol=0
+            )

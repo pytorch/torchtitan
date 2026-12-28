@@ -1,7 +1,8 @@
 # Llama 3
 
-Llama 3 is the reference decoder model in torchtitan. Training recipes cover
-Llama 3.1 8B, 70B, and 405B, plus a small debug model used by CI.
+Llama 3 is the reference decoder model in torchtitan. Shipped training recipes
+are Llama 3.1 8B and 70B, plus a small debug model used by CI. 405B is a model
+flavor in `flavors.py` and has no shipped recipe.
 
 ## Download the tokenizer
 
@@ -12,8 +13,8 @@ Follow the access instructions on the official
 python scripts/download_hf_assets.py --repo_id meta-llama/Llama-3.1-8B --assets tokenizer
 ```
 
-The 8B, 70B, and 405B recipes expect tokenizer assets under
-`./assets/hf/Llama-3.1-8B` (and the matching 70B / 405B paths).
+The shipped 8B and 70B recipes expect tokenizer assets at
+`./assets/hf/Llama-3.1-8B` and `./assets/hf/Llama-3.1-70B`.
 
 ## Training
 
@@ -39,7 +40,7 @@ Coverage below matches the sharding set in [`flavors.py`](./flavors.py),
 | FSDP / HSDP | Default data-parallel path |
 | Tensor Parallel (TP) | Including sequence parallel; async TP is exercised on H100 |
 | Context Parallel (CP) | Composes with FSDP, HSDP, DDP, and TP |
-| Pipeline Parallel (PP) | 1F1B, Interleaved1F1B, and GPipe. Zero-bubble / split-backward PP tests are disabled in `tests/integration_tests/features.py` because FlexInnerAttention `BlockMask` is not a Tensor |
+| Pipeline Parallel (PP) | 1F1B, Interleaved1F1B, GPipe, InterleavedZeroBubble, and ZBV (`ZBVZeroBubble`). `pp_looped_zero_bubble` and `pp_zbv` run on the varlen debug model |
 | DDP | Including DDP+CP |
 | Activation checkpointing | Selective and full |
 | `torch.compile` | 1D and multi-dimensional jobs |

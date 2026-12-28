@@ -2,10 +2,10 @@
 
 ## Where regions live
 
-- Declare: `@local_compile("name", batch_invariant=..., options={...})` on a function (`torchtitan/distributed/local_compile.py`). `grep -rn "@local_compile(" torchtitan/` lists existing names.
-- Enable: the model config's `local_compile_regions` list (e.g. `["loss", "swiglu"]`), set in the model's config builder or appended in a recipe (`config.local_compile_regions.append("router")`).
-- Bind: `apply_local_compile(regions)` (the trainer calls it); in a harness call it yourself after building the model.
-- The API differs by torchtitan version. Newer main keeps regions in the model config (`local_compile_regions`). Older trees set them at recipe level, `Trainer.Config.compile = LocalCompileConfig(regions=...)` with a shared default list, bound with `.apply_local_compile()`. Check which applies: `grep -rn "LocalCompileConfig\|local_compile_regions" torchtitan/`.
+- Declare: `@local_compile("name", is_batch_invariant=..., is_bitwise=..., options={...})` on a function (`torchtitan/distributed/local_compile.py`). `grep -rn "@local_compile(" torchtitan/` lists existing names.
+- `is_bitwise=True` promises compiled outputs and input grads equal eager bit for bit; `LocalCompileConfig.bitwise_only` compiles only those. Declare it only after checking a range of shapes (e.g. token counts from 1 to 16k, powers of two and odd), forward and backward, and adding a case to `tests/unit_tests/gpu/distributed/test_local_compile_bitwise.py` (the test fails on a declaration without a case).
+- Enable: the model config's `local_compile.regions` list (e.g. `["loss", "fused_binary_activation"]`), set in the model's config builder or appended in a recipe (`config.model.local_compile.regions.append("router")`).
+- Bind: `LocalCompileConfig(regions=regions).apply()` (the trainer calls the configured object's `apply()` method); in a harness call it yourself after building the model.
 
 ## Bandwidth (once per GPU)
 
@@ -21,11 +21,11 @@ tb_s = 2 * x.numel() * 20 / (s.elapsed_time(e) / 1e3) / 1e12   # read + write
 
 ```python
 torch.manual_seed(0)
-torch.backends.cuda.matmul.fp32_precision = ...       # whatever this tree's trainer sets (grep fp32_precision torchtitan/)
+torch.backends.cuda.matmul.fp32_precision = ...       # whatever the trainer sets (grep fp32_precision torchtitan/)
 cfg = ModelConfig(...)                                 # the model's real flavor config
 blocks = nn.ModuleList([Block(cfg, layer_id=i) for i in (a, b)]).cuda().to(torch.bfloat16)
 # pick layer ids that cover each block type (e.g. one dense + one MoE layer)
-apply_local_compile(regions)                           # [] for eager, the upstream list, or your variant
+LocalCompileConfig(regions=regions).apply()            # [] for eager, the upstream list, or your variant
 x = torch.randn(tokens, cfg.dim, device="cuda", dtype=torch.bfloat16, requires_grad=True)
 # read Model.forward for what each block takes (positions, rope cache, masks); build those once here,
 # with requires_grad where training has it (e.g. a residual stream passed between blocks)
@@ -112,7 +112,7 @@ with torch.cuda.graph(g): step()
 g.replay(); torch.cuda.synchronize()        # compare outputs/grads to an uncaptured step
 ```
 
-Steps that zero grads inside the capture run extra kernels; compare captured vs captured. For SAC, apply the model's AC the way the trainer does and time again. On main (`torch_remat`), checkpointing blocks without configuring their region names fails ("Duplicate torch_remat region name"); call `config.activation_remat.apply` on a holder module like the trainer. On older trees eager SAC replays region forwards in the backward.
+Steps that zero grads inside the capture run extra kernels; compare captured vs captured. For SAC, apply the model's AC the way the trainer does and time again. On main (`torch_remat`), checkpointing blocks without configuring their region names fails ("Duplicate torch_remat region name"); call `config.activation_remat.apply` on a holder module like the trainer.
 
 ## Environment gotchas
 

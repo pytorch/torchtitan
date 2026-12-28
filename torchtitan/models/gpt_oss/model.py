@@ -14,9 +14,10 @@ import torch
 import torch_remat as remat
 from torch import nn
 
-from torchtitan.config import TrainingConfig
+from torchtitan.config import PrecisionConfig
 from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.distributed.activation_remat import ActivationRematConfig
+from torchtitan.distributed.local_compile import LocalCompileConfig
 from torchtitan.distributed.parallelism_context import ParallelismContext
 from torchtitan.models.common.attention import (
     Attention,
@@ -28,12 +29,9 @@ from torchtitan.models.common.attention import (
 )
 from torchtitan.models.common.attention.cp_attention import UlyssesInnerAttention
 from torchtitan.models.common.decoder import Decoder, TransformerBlock
-from torchtitan.models.common.flops import (
-    get_nparams_and_active_nparams,
-    quadratic_attention_flops_per_token,
-)
 from torchtitan.models.common.linear import Linear
 from torchtitan.models.common.moe import MoE
+from torchtitan.models.common.norm import residual_sum_and_norm
 from torchtitan.models.common.rope import RoPE
 
 from .state_dict_adapter import GptOssStateDictAdapter
@@ -71,11 +69,24 @@ class GptOssAttention(Attention):
         @property
         def softmax_scale(self) -> float:
             scale = 1.0 / math.sqrt(self.head_dim)
-            if self.rope.scaling == "yarn" and self.rope.rope_factor > 1.0:
-                mscale = 0.1 * math.log(self.rope.rope_factor) + 1.0
-                # RoPE is a pure rotation; apply YaRN's Q/K magnitude here.
-                scale *= mscale * mscale
+            # RoPE is a pure rotation; apply YaRN's Q/K magnitude here.
+            mscale = self.rope.attention_factor()
+            scale *= mscale * mscale
             return scale
+
+        def flops(self, positions: torch.Tensor) -> int:
+            from torchtitan.models.common.flops import quadratic_attention_flops
+
+            # A causal query at document position p attends to p + 1 keys.
+            num_keys = positions + 1
+            if self.sliding_window_size is not None:
+                num_keys = num_keys.clamp(max=self.sliding_window_size)
+            return quadratic_attention_flops(
+                num_heads=self.n_heads,
+                qk_head_dim=self.head_dim,
+                v_head_dim=self.head_dim,
+                num_keys=num_keys,
+            )
 
     def __init__(self, config: Config):
         super().__init__()
@@ -174,8 +185,7 @@ class GptOssTransformerBlock(TransformerBlock):
 
         Args:
             x (torch.Tensor): Input tensor of shape (num_tokens, dim).
-            attention_metadata: Flex metadata selected for this layer's inner
-                attention, or the shared ``VarlenAttentionMetadata``.
+            attention_metadata: Metadata selected for this layer's inner attention.
             positions: Optional position indices.
 
         Returns:
@@ -185,9 +195,9 @@ class GptOssTransformerBlock(TransformerBlock):
         attn_out = self.attention(self.attention_norm(x), attention_metadata, positions)
         # The residual add reads the attention output with bare ops.
         remat.recompute_needs_tensor(attn_out)
-        x = x + attn_out
+        x, ffn_input = residual_sum_and_norm(x, attn_out, self.ffn_norm)
         moe_out = self.feed_forward(
-            self.ffn_norm(x),
+            ffn_input,
             padding_mask_T=padding_mask,
             aux_loss_denominator=aux_loss_denominator,
         )
@@ -219,30 +229,18 @@ class GptOssModel(Decoder):
     class Config(Decoder.Config):
         dim: int = 2880
         vocab_size: int = 201088
-        local_compile_regions: list[str] = field(
-            default_factory=lambda: [
-                "loss",
-                "fused_binary_activation",
-                "cos_sin_rope",
-                "fp32_to_bf16_split",
-            ]
+        local_compile: LocalCompileConfig = field(
+            default_factory=lambda: LocalCompileConfig(
+                regions=[
+                    "loss",
+                    "fused_binary_activation",
+                    "rope",
+                    "fp32_to_bf16_split",
+                    "score_scale",
+                    "residual_sum_and_norm",
+                ]
+            )
         )
-
-        def get_nparams_and_flops(
-            self, model: nn.Module, seq_len: int
-        ) -> tuple[int, int]:
-            nparams, active_nparams = get_nparams_and_active_nparams(model)
-            attention_op_flops = 0
-            for layer in self.layers:
-                attention = layer.attention
-                attention_op_flops += quadratic_attention_flops_per_token(
-                    num_heads=attention.n_heads,
-                    qk_head_dim=attention.head_dim,
-                    v_head_dim=attention.head_dim,
-                    seq_len=seq_len,
-                    sliding_window_size=attention.sliding_window_size,
-                )
-            return nparams, 6 * active_nparams + attention_op_flops
 
     def __init__(self, config: Config):
         super().__init__(config)
@@ -251,9 +249,9 @@ class GptOssModel(Decoder):
         self,
         *,
         parallelism_context: ParallelismContext,
-        training: TrainingConfig,
+        precision: PrecisionConfig,
         parallelism: ParallelismConfig,
-        local_compile_regions: list[str],
+        local_compile: LocalCompileConfig,
         activation_remat: ActivationRematConfig | None,
         dump_folder: str,
     ) -> GptOssModel:
@@ -268,9 +266,9 @@ class GptOssModel(Decoder):
 
         return super().parallelize(
             parallelism_context=parallelism_context,
-            training=training,
+            precision=precision,
             parallelism=parallelism,
-            local_compile_regions=local_compile_regions,
+            local_compile=local_compile,
             activation_remat=activation_remat,
             dump_folder=dump_folder,
         )

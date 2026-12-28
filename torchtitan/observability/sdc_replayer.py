@@ -30,8 +30,8 @@ checksummed matmuls). It trades extra forward/backward time on checked
 steps for an in-training, hardware-agnostic check, and requires fully
 deterministic execution (``debug.deterministic``).
 
-Unregistered execution scratch state is intentionally outside the replay
-contract when each invocation overwrites it before reading it.
+Register state that accumulates across microbatches as a module buffer so
+replay restores it. Unregistered scratch state must be overwritten before use.
 """
 
 from __future__ import annotations
@@ -114,11 +114,20 @@ def _hash_tensor(tensor: torch.Tensor) -> torch.Tensor:
     """
     local = _local_tensor(tensor).detach()
     if local.numel() == 0:
-        return torch.zeros((), dtype=torch.uint64, device=local.device)
+        return torch.zeros((), dtype=torch.int64, device=local.device)
+    if local.layout == torch.sparse_coo:
+        # TODO: Use torch.hash_tensor directly when it supports torch.sparse_coo.
+        # See https://github.com/pytorch/pytorch/issues/207685
+        coalesced = local.coalesce()
+        index_digest = _hash_tensor(coalesced.indices())
+        value_digest = _hash_tensor(coalesced.values())
+        # The 64-bit FNV prime gives the index and value digests different weights.
+        return index_digest * 0x100000001B3 + value_digest
     if local.is_complex():
         # for RoPE caches
         local = torch.view_as_real(local)
-    return torch.hash_tensor(local)
+    # Some backends lack uint64 comparisons; int64 keeps all bits for equality.
+    return torch.hash_tensor(local).view(torch.int64)
 
 
 def _clone_tensor(tensor: torch.Tensor) -> torch.Tensor:
@@ -385,11 +394,13 @@ class SDCReplayer(Configurable):
         return result
 
     def _signature(self, loss: torch.Tensor) -> _ReplaySignature:
-        """Capture hashes and Python RNG state after one forward/backward execution.
+        """Capture tensor hashes and exact RNG states after one execution.
 
-        Tensor digests remain on the loss device for batched comparison. Schema
-        names identify the first differing loss, RNG state, buffer, or gradient
-        only when a mismatch is detected.
+        Tensor digests remain on the loss device for batched comparison. Signature
+        names identify the first differing loss, buffer, gradient, or RNG state
+        only when a mismatch is detected. RNG states are compared exactly
+        because the XOR-reduced tensor hash cancels the paired counter updates
+        of a CPU draw (one torch.rand(1) collides about half the time).
         """
         schema: list[tuple[str, tuple[int, ...], str, str]] = []
         digests: list[torch.Tensor] = []
@@ -403,11 +414,13 @@ class SDCReplayer(Configurable):
             digests.append(_hash_tensor(local).to(digest_device))
 
         add_tensor("loss", loss)
-        add_tensor("rng:cpu", torch.get_rng_state())
+        state: list[tuple[str, Any]] = [
+            ("rng:cpu", torch.get_rng_state().numpy().tobytes())
+        ]
         accelerator_rng_states = _accelerator_rng_states(self._device)
         if accelerator_rng_states is not None:
             for index, rng_state in enumerate(accelerator_rng_states):
-                add_tensor(f"rng:accelerator:{index}", rng_state)
+                state.append((f"rng:accelerator:{index}", rng_state.numpy().tobytes()))
 
         seen_buffers: set[tuple[int, str]] = set()
         for module_index, root in enumerate(self._modules):
@@ -424,7 +437,7 @@ class SDCReplayer(Configurable):
                     if buffer is None:
                         schema.append((f"{name}:none", (), "none", "none"))
                         digests.append(
-                            torch.zeros((), dtype=torch.uint64, device=digest_device)
+                            torch.zeros((), dtype=torch.int64, device=digest_device)
                         )
                     else:
                         add_tensor(name, buffer)
@@ -441,13 +454,13 @@ class SDCReplayer(Configurable):
                         (f"gradient:{module_index}:{name}:none", (), "none", "none")
                     )
                     digests.append(
-                        torch.zeros((), dtype=torch.uint64, device=digest_device)
+                        torch.zeros((), dtype=torch.int64, device=digest_device)
                     )
                     continue
                 add_tensor(f"gradient:{module_index}:{name}", grad)
 
-        state = (("state:python_rng", random.getstate()),)
-        return _ReplaySignature(tuple(schema), tuple(digests), state)
+        state.append(("state:python_rng", random.getstate()))
+        return _ReplaySignature(tuple(schema), tuple(digests), tuple(state))
 
     def _execute(
         self,

@@ -507,6 +507,28 @@ class GraphPipelineStage(PipelineStage):
         stage_base._forward_chunk_states.pop(microbatch_index)
         return self._saved_values_for_backward.pop(microbatch_index)
 
+    def _compute_input_grads(
+        self,
+        outputs: list[torch.Tensor],
+        all_fwd_inputs: list[torch.Tensor],
+        grad_outputs: list[torch.Tensor | None] | None = None,
+    ) -> tuple[torch.Tensor | None, ...]:
+        """Metadata-inference input grads, made contiguous for P2P.
+
+        Upstream metadata inference sizes the previous stage's gradient receive
+        buffer from these grads' strides, but P2P needs contiguous buffers. A
+        grad sliced from a concatenation's backward, such as Kimi K3's
+        block-residual stack, is not contiguous.
+        """
+        # TODO: drop once upstream PP allocates contiguous P2P buffers and sends
+        # contiguous tensors; this overrides a private PipelineStage method.
+        return tuple(
+            grad.contiguous() if isinstance(grad, torch.Tensor) else grad
+            for grad in super()._compute_input_grads(
+                outputs, all_fwd_inputs, grad_outputs
+            )
+        )
+
     def clear_runtime_states(self) -> None:
         """Clear upstream pipeline state and explicit graph backward values."""
         cast(Any, super()).clear_runtime_states()

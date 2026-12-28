@@ -11,17 +11,12 @@ import dataclasses
 from collections.abc import Callable
 from functools import partial
 
+import spmd_types as spmd
 import torch.nn as nn
 
 from torchtitan.config.parallelism import ParallelismConfig
-from torchtitan.config.transform import (
-    ModelConfigConverter,
-    validate_converter_compatibility,
-)
-from torchtitan.models.base.sharding import ShardingConfig
 from torchtitan.models.common import (
     ComplexRoPE,
-    Embedding,
     FeedForward,
     HiMidLoLinear,
     Linear,
@@ -30,10 +25,10 @@ from torchtitan.models.common import (
     RowParallelLinear,
     Sigmoid,
     Softmax,
-    TransformerBlock,
     UnaryActivationFn,
+    VocabParallelEmbedding,
 )
-from torchtitan.models.common.attention import InnerAttention
+from torchtitan.models.common.attention import InnerAttention, MLAAttention
 from torchtitan.models.common.config_utils import (
     get_attention_config,
     make_ffn_config,
@@ -43,10 +38,10 @@ from torchtitan.models.common.config_utils import (
     make_shared_expert_ffn_config,
 )
 from torchtitan.models.common.decoder_sharding import (
-    inner_attention_local_spmd_sharding_config,
     lm_head_sharding_config,
+    mla_attention_local_spmd_sharding_config,
+    mla_kv_projection_sharding_config,
     norm_sharding_config,
-    pre_lm_head_norm_sharding_config,
     replicated_input_colwise_sharding_config,
     replicated_state_sharding_config,
     residual_activation_placement,
@@ -60,11 +55,12 @@ from torchtitan.models.common.moe.sharding import (
     router_sharding_config,
 )
 from torchtitan.models.common.param_init import depth_scaled_std
+from torchtitan.models.common.rope import YaRNScalingConfig
 
 from .attention import DeepSeekMLAAttention
 from .model import DeepSeekV3Model, DeepSeekV3TransformerBlock
 from .moe import DeepSeekV3Router
-from .mtp import MTPDecoder, MTPLoss, MTPTransformerBlock
+from .mtp import DeepSeekV3MTPBlock
 from .sharding import (
     mla_attention_sharding_config,
     mtp_block_sharding_config,
@@ -74,9 +70,7 @@ from .sharding import (
 __all__ = [
     "DeepSeekV3Model",
     "DeepSeekV3Router",
-    "MTPLoss",
-    "MTPDecoder",
-    "MTPTransformerBlock",
+    "DeepSeekV3MTPBlock",
     "MODEL_FLAVORS",
     "build_model_config",
 ]
@@ -167,7 +161,7 @@ def make_mla_attention_config(
     ] = get_attention_config,
     enable_sp: bool,
 ) -> DeepSeekMLAAttention.Config:
-    """Build a fully-specified, sharded DeepSeek V3 MLA ``DeepSeekMLAAttention.Config``.
+    """Build a fully-specified, sharded ``DeepSeekMLAAttention.Config``.
 
     All Linear and RMSNorm sub-configs have their dimensional fields set. When
     ``q_lora_rank == 0``, sets ``wq`` (not ``wq_a``/``wq_b``); when
@@ -177,11 +171,19 @@ def make_mla_attention_config(
     weights on TP; up-projections are column-parallel and ``wo`` is
     row-parallel back to the residual layout selected by ``enable_sp``.
     """
-    inner_attention = dataclasses.replace(
-        attention_config_factory(attn_backend),
-        sharding_config=inner_attention_local_spmd_sharding_config(),
-    )
     qk_head_dim = qk_nope_head_dim + qk_rope_head_dim
+    wkv_b = Linear.Config(
+        in_features=kv_lora_rank,
+        out_features=n_heads * (qk_nope_head_dim + v_head_dim),
+        param_init=linear_init,
+        sharding_config=mla_kv_projection_sharding_config(cp=spmd.S(0)),
+    )
+    inner_attention = MLAAttention.Config(
+        wkv_b=wkv_b,
+        packed_kv_head_dim=qk_nope_head_dim + v_head_dim,
+        inner_attention=attention_config_factory(attn_backend),
+        sharding_config=mla_attention_local_spmd_sharding_config(),
+    )
 
     if q_lora_rank == 0:
         wq = Linear.Config(
@@ -241,12 +243,6 @@ def make_mla_attention_config(
             param_init=norm_init,
             sharding_config=replicated_state_sharding_config("weight"),
         ),
-        wkv_b=Linear.Config(
-            in_features=kv_lora_rank,
-            out_features=n_heads * (qk_nope_head_dim + v_head_dim),
-            param_init=linear_init,
-            sharding_config=replicated_input_colwise_sharding_config(),
-        ),
         wo=RowParallelLinear.Config(
             in_features=n_heads * v_head_dim,
             out_features=dim,
@@ -294,10 +290,10 @@ def build_mla_moe_layers(
     router_config_factory: Callable[
         ..., TokenChoiceTopKRouter.Config
     ] = make_router_config,
-    first_layer_sharding_config: ShardingConfig | None = None,
+    norm_eps: float = 1e-6,
     enable_sp: bool,
     enable_ep: bool,
-) -> list[TransformerBlock.Config]:
+) -> list[DeepSeekV3TransformerBlock.Config]:
     """Build the sharded per-layer ``DeepSeekV3TransformerBlock`` configs.
 
     Layers with layer_id < n_dense_layers get a DenseFeedForward.
@@ -306,9 +302,9 @@ def build_mla_moe_layers(
     Router and expert inits are constructed per-layer so depth-scaled
     initializers are correct for each layer's position. The router factory lets
     architecture variants select their routing policy without changing this
-    shared layer builder; it must return a sharded router config.
-    ``first_layer_sharding_config`` sets layer 0's own boundary, for decoders
-    whose embedding output is not in the residual layout.
+    shared layer builder; it must return a sharded router config. ``norm_eps`` is the
+    epsilon of each block's ``attention_norm`` and ``ffn_norm`` (HF
+    ``rms_norm_eps``); the MLA q/kv norms keep 1e-6.
     """
     norm_sharding = norm_sharding_config(enable_sp=enable_sp)
     layers = []
@@ -378,18 +374,17 @@ def build_mla_moe_layers(
                 attention=attn_cfg,
                 attention_norm=RMSNorm.Config(
                     normalized_shape=dim,
-                    eps=1e-6,
+                    eps=norm_eps,
                     param_init=norm_init,
                     sharding_config=norm_sharding,
                 ),
                 ffn_norm=RMSNorm.Config(
                     normalized_shape=dim,
-                    eps=1e-6,
+                    eps=norm_eps,
                     param_init=norm_init,
                     sharding_config=norm_sharding,
                 ),
                 feed_forward=ffn_cfg,
-                sharding_config=first_layer_sharding_config if layer_id == 0 else None,
             )
         )
     return layers
@@ -400,7 +395,7 @@ def _build_dsv3_layers(
     router_num_expert_groups: int | None = None,
     router_num_limited_groups: int | None = None,
     **kwargs,
-) -> list[TransformerBlock.Config]:
+) -> list[DeepSeekV3TransformerBlock.Config]:
     """Thin wrapper: ``build_mla_moe_layers`` with DeepSeek V3's own inits."""
     return build_mla_moe_layers(
         **kwargs,
@@ -422,13 +417,13 @@ def _build_mtp_layers(
     dim: int,
     num_mtp_layers: int,
     enable_sp: bool,
-) -> list[MTPTransformerBlock.Config]:
+) -> list[DeepSeekV3MTPBlock.Config]:
     """Build MTP blocks from copies of the (already sharded) ``inner_cfg``."""
     norm_sharding = norm_sharding_config(enable_sp=enable_sp)
     mtp_layers = []
     for _ in range(num_mtp_layers):
         mtp_layers.append(
-            MTPTransformerBlock.Config(
+            DeepSeekV3MTPBlock.Config(
                 attention=copy.deepcopy(inner_cfg.attention),
                 feed_forward=copy.deepcopy(inner_cfg.feed_forward),
                 attention_norm=copy.deepcopy(inner_cfg.attention_norm),
@@ -448,9 +443,7 @@ def _build_mtp_layers(
                 mtp_norm=RMSNorm.Config(
                     normalized_shape=dim,
                     eps=1e-6,
-                    sharding_config=pre_lm_head_norm_sharding_config(
-                        enable_sp=enable_sp
-                    ),
+                    sharding_config=norm_sharding_config(enable_sp=enable_sp),
                 ),
                 sharding_config=mtp_block_sharding_config(enable_sp=enable_sp),
             )
@@ -501,11 +494,7 @@ def _debugmodel(
             dim=rope_dim,
             max_context_length=seq_len,
             theta=10000.0,
-            scaling="yarn",
-            rope_factor=40.0,
-            beta_fast=32.0,
-            beta_slow=1.0,
-            original_seq_len=4096,
+            scaling=YaRNScalingConfig(factor=40.0),
         ),
         enable_sp=enable_sp,
         enable_ep=parallelism.expert_parallel_degree > 1,
@@ -514,7 +503,7 @@ def _debugmodel(
         max_context_length=seq_len,
         vocab_size=vocab_size,
         dim=dim,
-        tok_embeddings=Embedding.Config(
+        tok_embeddings=VocabParallelEmbedding.Config(
             num_embeddings=vocab_size,
             embedding_dim=dim,
             param_init=_EMBEDDING_INIT,
@@ -524,7 +513,7 @@ def _debugmodel(
             normalized_shape=dim,
             eps=1e-6,
             param_init=_NORM_INIT,
-            sharding_config=pre_lm_head_norm_sharding_config(enable_sp=enable_sp),
+            sharding_config=norm_sharding_config(enable_sp=enable_sp),
         ),
         lm_head=Linear.Config(
             in_features=dim,
@@ -534,7 +523,6 @@ def _debugmodel(
         ),
         layers=layers,
         mtp_layers=_build_mtp_layers(
-            # pyrefly: ignore [bad-argument-type]
             layers[-1],
             dim=dim,
             num_mtp_layers=num_mtp_layers,
@@ -586,11 +574,7 @@ def _16b(
             dim=rope_dim,
             max_context_length=seq_len,
             theta=10000.0,
-            scaling="yarn",
-            rope_factor=40.0,
-            beta_fast=32.0,
-            beta_slow=1.0,
-            original_seq_len=4096,
+            scaling=YaRNScalingConfig(factor=40.0),
         ),
         enable_sp=enable_sp,
         enable_ep=parallelism.expert_parallel_degree > 1,
@@ -599,7 +583,7 @@ def _16b(
         max_context_length=seq_len,
         vocab_size=vocab_size,
         dim=dim,
-        tok_embeddings=Embedding.Config(
+        tok_embeddings=VocabParallelEmbedding.Config(
             num_embeddings=vocab_size,
             embedding_dim=dim,
             param_init=_EMBEDDING_INIT,
@@ -609,7 +593,7 @@ def _16b(
             normalized_shape=dim,
             eps=1e-6,
             param_init=_NORM_INIT,
-            sharding_config=pre_lm_head_norm_sharding_config(enable_sp=enable_sp),
+            sharding_config=norm_sharding_config(enable_sp=enable_sp),
         ),
         lm_head=Linear.Config(
             in_features=dim,
@@ -619,7 +603,6 @@ def _16b(
         ),
         layers=layers,
         mtp_layers=_build_mtp_layers(
-            # pyrefly: ignore [bad-argument-type]
             layers[-1],
             dim=dim,
             num_mtp_layers=num_mtp_layers,
@@ -674,11 +657,7 @@ def _236b(
             dim=rope_dim,
             max_context_length=seq_len,
             theta=10000.0,
-            scaling="yarn",
-            rope_factor=40.0,
-            beta_fast=32.0,
-            beta_slow=1.0,
-            original_seq_len=4096,
+            scaling=YaRNScalingConfig(factor=40.0),
         ),
         enable_sp=enable_sp,
         enable_ep=parallelism.expert_parallel_degree > 1,
@@ -687,7 +666,7 @@ def _236b(
         max_context_length=seq_len,
         vocab_size=vocab_size,
         dim=dim,
-        tok_embeddings=Embedding.Config(
+        tok_embeddings=VocabParallelEmbedding.Config(
             num_embeddings=vocab_size,
             embedding_dim=dim,
             param_init=_EMBEDDING_INIT,
@@ -697,7 +676,7 @@ def _236b(
             normalized_shape=dim,
             eps=1e-6,
             param_init=_NORM_INIT,
-            sharding_config=pre_lm_head_norm_sharding_config(enable_sp=enable_sp),
+            sharding_config=norm_sharding_config(enable_sp=enable_sp),
         ),
         lm_head=Linear.Config(
             in_features=dim,
@@ -707,7 +686,6 @@ def _236b(
         ),
         layers=layers,
         mtp_layers=_build_mtp_layers(
-            # pyrefly: ignore [bad-argument-type]
             layers[-1],
             dim=dim,
             num_mtp_layers=num_mtp_layers,
@@ -763,11 +741,7 @@ def _671b(
             dim=rope_dim,
             max_context_length=seq_len,
             theta=10000.0,
-            scaling="yarn",
-            rope_factor=40.0,
-            beta_fast=32.0,
-            beta_slow=1.0,
-            original_seq_len=4096,
+            scaling=YaRNScalingConfig(factor=40.0),
         ),
         enable_sp=enable_sp,
         enable_ep=parallelism.expert_parallel_degree > 1,
@@ -776,7 +750,7 @@ def _671b(
         max_context_length=seq_len,
         vocab_size=vocab_size,
         dim=dim,
-        tok_embeddings=Embedding.Config(
+        tok_embeddings=VocabParallelEmbedding.Config(
             num_embeddings=vocab_size,
             embedding_dim=dim,
             param_init=_EMBEDDING_INIT,
@@ -786,7 +760,7 @@ def _671b(
             normalized_shape=dim,
             eps=1e-6,
             param_init=_NORM_INIT,
-            sharding_config=pre_lm_head_norm_sharding_config(enable_sp=enable_sp),
+            sharding_config=norm_sharding_config(enable_sp=enable_sp),
         ),
         lm_head=Linear.Config(
             in_features=dim,
@@ -796,7 +770,6 @@ def _671b(
         ),
         layers=layers,
         mtp_layers=_build_mtp_layers(
-            # pyrefly: ignore [bad-argument-type]
             layers[-1],
             dim=dim,
             num_mtp_layers=num_mtp_layers,
@@ -819,7 +792,6 @@ def build_model_config(
     parallelism: ParallelismConfig,
     seq_len: int | None = None,
     attn_backend: str = "varlen",
-    converters: list[ModelConfigConverter.Config] | None = None,
     num_mtp_layers: int = 0,
 ) -> DeepSeekV3Model.Config:
     get_config, max_context_len = MODEL_FLAVORS[flavor]
@@ -835,8 +807,4 @@ def build_model_config(
         seq_len=context_len,
         parallelism=parallelism,
     )
-    if converters is not None:
-        validate_converter_compatibility(converters)
-        for c in converters:
-            config = c.build().convert(config)
     return config

@@ -10,6 +10,7 @@ from typing import Any, cast, Literal
 from unittest.mock import Mock, patch
 
 import pytest
+import spmd_types as spmd
 import torch
 
 dist_moe = pytest.importorskip(
@@ -24,7 +25,8 @@ import torchtitan_recipes.tests.models.deepseek_v3 as eager_test_recipes
 from torch.distributed.pipelining import PipelineStageInfo
 from torchtitan.components.loss import CrossEntropyLoss
 from torchtitan.components.optim import AdamW
-from torchtitan.config.configs import TrainingConfig
+from torchtitan.config.configs import PrecisionConfig
+from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.config.transform import (
     apply_transforms,
     LoRATransform,
@@ -32,9 +34,11 @@ from torchtitan.config.transform import (
 )
 from torchtitan.config.transform.dist_moe import DistMoeTransform
 from torchtitan.models.base.module import Module
+from torchtitan.models.base.sharding import ShardingConfig
 from torchtitan.models.common.activation import ClampedSwiGLU, SiTUGLU
 from torchtitan.models.common.attention import VarlenInnerAttention
 from torchtitan.models.common.config_utils import make_routed_experts_config
+from torchtitan.models.common.decoder_sharding import dense_param_placement
 from torchtitan.models.common.dist_moe import (
     DistMoeRoutedExperts,
     DistMoeRuntime,
@@ -43,8 +47,8 @@ from torchtitan.models.common.dist_moe import (
 from torchtitan.models.common.dist_moe.runtime import _DistMoeForwardContext
 from torchtitan.models.common.linear import Linear
 from torchtitan.models.common.moe import RoutedExperts
+from torchtitan.models.common.moe.sharding import replicated_param_placement_sparse
 from torchtitan.models.common.moe.token_dispatcher import HybridEPTokenDispatcher
-from torchtitan.models.common.nn_modules import RMSNorm
 from torchtitan.quantization._fsdp_tensor import _ShardedFSDPTensor
 from torchtitan.training_engine import TrainingEngine
 from torchtitan_recipes.tests.models.deepseek_v3 import deepseek_v3_debugmodel
@@ -69,7 +73,9 @@ def _stock_config(*, dim: int = 32) -> RoutedExperts.Config:
     )
 
 
-def _lora_dist_moe_config() -> DistMoeRoutedExperts.Config:
+def _lora_dist_moe_config(
+    expert_adapter_layout: Literal["per_expert", "shared_outer"] = "per_expert",
+) -> DistMoeRoutedExperts.Config:
     stock = _stock_config()
     base_config = cast(
         DistMoeRoutedExperts.Config,
@@ -77,12 +83,16 @@ def _lora_dist_moe_config() -> DistMoeRoutedExperts.Config:
     )
     return cast(
         DistMoeRoutedExperts.Config,
-        LoRATransform(rank=8, alpha=16.0).transform(base_config),
+        LoRATransform(
+            rank=8, alpha=16.0, expert_adapter_layout=expert_adapter_layout
+        ).transform(base_config),
     )
 
 
-def _build_lora_dist_moe() -> DistMoeRoutedExperts:
-    module = _lora_dist_moe_config().build()
+def _build_lora_dist_moe(
+    expert_adapter_layout: Literal["per_expert", "shared_outer"] = "per_expert",
+) -> DistMoeRoutedExperts:
+    module = _lora_dist_moe_config(expert_adapter_layout).build()
     module.init_states()
     return cast(DistMoeRoutedExperts, module)
 
@@ -139,33 +149,6 @@ def _runtime() -> DistMoeRuntime:
     return runtime
 
 
-class _NativePostprocess(Module):
-    @dataclass(kw_only=True, slots=True)
-    class Config(Module.Config):
-        dim: int
-        eps: float = 1e-8
-        gain_center: float = 1.0
-
-    def __init__(self, config: Config):
-        super().__init__()
-        self.weight = torch.nn.Parameter(torch.ones(config.dim))
-        self.eps = config.eps
-        self.gain_center = config.gain_center
-
-    def forward(self, value_D: torch.Tensor) -> torch.Tensor:
-        return value_D
-
-    def to_dist_moe_postprocess(self) -> dist_moe.RMSNormPostprocess:
-        """Bind this module's current parameter to the annex descriptor."""
-        return dist_moe.RMSNormPostprocess(
-            eps=self.eps,
-            norm_output_dtype=torch.bfloat16,
-            output_dtype=torch.bfloat16,
-            weight=self.weight,
-            gain_center=self.gain_center,
-        )
-
-
 class _CallbackPostprocess(Module):
     @dataclass(kw_only=True, slots=True)
     class Config(Module.Config):
@@ -177,10 +160,6 @@ class _CallbackPostprocess(Module):
 
     def forward(self, value_TD: torch.Tensor) -> torch.Tensor:
         return value_TD * self.weight
-
-    def to_dist_moe_postprocess(self) -> "_CallbackPostprocess":
-        """Return the module so normal forward hooks remain active."""
-        return self
 
 
 def test_runtime_close_releases_context_and_module_bindings() -> None:
@@ -235,15 +214,13 @@ def test_engine_builds_dist_moe_runtime_with_eager_pp_schedule() -> None:
         dist_moe_runtime=runtime_config,
         sdc_replayer=None,
         training=SimpleNamespace(
-            cuda_graph_per_microbatch_group=False,
-            disable_cuda_graphs=True,
+            accelerator_graph_per_microbatch_group=False,
+            disable_accelerator_graphs=True,
             num_tokens_per_microbatch_per_dp_rank=8,
-            mixed_precision_param="bfloat16",
-            mixed_precision_reduce="float32",
             preprocess_microbatch_groups_lazily=False,
         ),
         parallelism=SimpleNamespace(
-            fsdp_defer_gradient_reduction=False,
+            storage_sharding=SimpleNamespace(defer_gradient_reduction=False),
         ),
     )
     engine.model_parts = [Mock()]
@@ -290,15 +267,6 @@ def test_transform_rejects_specialized_routed_experts() -> None:
         DistMoeTransform().transform(specialized)
 
 
-def test_transform_rejects_postprocess_without_native_translation() -> None:
-    """Unsupported postprocessors fail before model construction."""
-    stock = _stock_config()
-    stock.output_postprocess = RMSNorm.Config(normalized_shape=32)
-
-    with pytest.raises(TypeError, match="cannot execute inside Dist-MoE"):
-        DistMoeTransform().transform(stock)
-
-
 def test_bf16_transform_preserves_parameter_layout() -> None:
     """BF16 replacement preserves standard W13/W2 checkpoint keys and values."""
     stock = _stock_config().build()
@@ -326,8 +294,8 @@ def test_transform_propagates_clamped_swiglu_to_annex_config(
     source = replace(
         _stock_config(dim=64),
         activation_fn=ClampedSwiGLU.Config(
-            swiglu_alpha=1.75,
-            swiglu_limit=8.0,
+            alpha=1.75,
+            limit=8.0,
         ),
     )
     transformed = DistMoeTransform(expert_precision=expert_precision).transform(source)
@@ -361,14 +329,42 @@ def test_transform_propagates_plain_swiglu_to_annex_config() -> None:
     assert context_config.activation == "swiglu"
 
 
-def test_transform_rejects_unsupported_source_activation() -> None:
-    """Unsupported source semantics fail instead of silently changing."""
-    source = replace(
-        _stock_config(dim=64),
-        activation_fn=SiTUGLU.Config(),
+@pytest.mark.parametrize("expert_precision", ["bf16", "mxfp8"])
+def test_transform_preserves_situglu_configuration(
+    expert_precision: Literal["bf16", "mxfp8"],
+) -> None:
+    """Both expert paths translate model bounds to the public SiTU-GLU API."""
+    # Not the annex defaults (4.0, 25.0), so a dropped bound fails.
+    gate_beta, up_beta = 3.5, 20.0
+    stock = _stock_config(dim=64)
+    stock.activation_fn = SiTUGLU.Config(beta=gate_beta, linear_beta=up_beta)
+
+    transformed = DistMoeTransform(expert_precision=expert_precision).transform(stock)
+    assert isinstance(transformed, DistMoeRoutedExperts.Config)
+    assert transformed.activation == "situ_glu"
+    assert transformed.situ_glu_gate_beta == gate_beta
+    assert transformed.situ_glu_up_beta == up_beta
+
+    module = cast(DistMoeRoutedExperts, transformed.build())
+    context_config = _runtime()._resolve_context_config(
+        module,
+        max_num_local_input_tokens=128,
+        max_live_activation_slots=1,
+        max_moe_layers_per_activation_slot=2,
     )
-    with pytest.raises(TypeError, match="supports SwiGLU.Config or ClampedSwiGLU"):
-        DistMoeTransform().transform(source)
+    assert context_config.activation == "situ_glu"
+    assert context_config.situ_glu_gate_beta == gate_beta
+    assert context_config.situ_glu_up_beta == up_beta
+    assert (context_config.block_scaled is not None) == (expert_precision == "mxfp8")
+
+
+def test_transform_rejects_unbounded_situglu_up_projection() -> None:
+    """The annex SiTU-GLU contract requires both clipping bounds."""
+    stock = _stock_config()
+    stock.activation_fn = SiTUGLU.Config(beta=4.0, linear_beta=None)
+
+    with pytest.raises(ValueError, match="requires linear_beta"):
+        DistMoeTransform().transform(stock)
 
 
 @pytest.mark.parametrize("targets", [("w13",), ("w2",), ("w13", "w2")])
@@ -451,8 +447,28 @@ def test_lora_dist_moe_weight_operands_match_independent_references() -> None:
     torch.testing.assert_close(actual_w2_EDF, expected_w2_EDF)
 
 
+def test_shared_outer_lora_dist_moe_weight_operands_broadcast_the_shared_factor() -> None:
+    """W13 shares A and W2 shares B; the materialized operands expand them over the experts."""
+    module = _build_lora_dist_moe("shared_outer")
+    _fill_lora_dist_moe_operands(module)
+    assert module.w13.lora_a.weight.shape == (8, 32)
+    assert module.w13.lora_b.weight.shape == (4, 2, 64, 8)
+    assert module.w2.lora_a.weight.shape == (4, 8, 64)
+    assert module.w2.lora_b.weight.shape == (32, 8)
+
+    actual_w13_EFD, actual_w2_EDF = module._weight_operands()
+    expected_w13_EFD = module.w13.weight.flatten(1, 2) + 2.0 * torch.einsum(
+        "efl,li->efi", module.w13.lora_b.weight.flatten(1, 2), module.w13.lora_a.weight
+    )
+    expected_w2_EDF = module.w2.weight + 2.0 * torch.einsum(
+        "dl,elf->edf", module.w2.lora_b.weight, module.w2.lora_a.weight
+    )
+    torch.testing.assert_close(actual_w13_EFD, expected_w13_EFD)
+    torch.testing.assert_close(actual_w2_EDF, expected_w2_EDF)
+
+
 def test_lora_dist_moe_weight_operands_backpropagate_only_to_adapters() -> None:
-    """Local materialization gives every adapter a finite nonzero gradient."""
+    """Every adapter gets a finite nonzero gradient equal to torch.baddbmm's."""
     module = _build_lora_dist_moe()
     with torch.no_grad():
         module.w13.lora_a.weight.fill_(0.25)
@@ -473,6 +489,28 @@ def test_lora_dist_moe_weight_operands_backpropagate_only_to_adapters() -> None:
         w2_EDF.numel(),
         dtype=w2_EDF.dtype,
     ).reshape_as(w2_EDF)
+    adapter_names = (
+        "w13.lora_a.weight",
+        "w13.lora_b.weight",
+        "w2.lora_a.weight",
+        "w2.lora_b.weight",
+    )
+    adapters = [module.get_parameter(name) for name in adapter_names]
+    w13, w2 = module.w13, module.w2
+    expected_w13_EFD = torch.baddbmm(
+        w13.weight.flatten(1, 2),
+        w13.lora_b.weight.flatten(1, -2),
+        w13.lora_a.weight,
+        alpha=w13._lora_scaling,
+    )
+    expected_w2_EDF = torch.baddbmm(
+        w2.weight, w2.lora_b.weight, w2.lora_a.weight, alpha=w2._lora_scaling
+    )
+    expected_gradients = torch.autograd.grad(
+        (expected_w13_EFD, expected_w2_EDF),
+        adapters,
+        (w13_gradient_EFD, w2_gradient_EDF),
+    )
     torch.autograd.backward(
         (w13_EFD, w2_EDF),
         (w13_gradient_EFD, w2_gradient_EDF),
@@ -480,16 +518,14 @@ def test_lora_dist_moe_weight_operands_backpropagate_only_to_adapters() -> None:
 
     assert module.w13.weight.grad is None
     assert module.w2.weight.grad is None
-    for name in (
-        "w13.lora_a.weight",
-        "w13.lora_b.weight",
-        "w2.lora_a.weight",
-        "w2.lora_b.weight",
+    for name, adapter, expected in zip(
+        adapter_names, adapters, expected_gradients, strict=True
     ):
-        gradient = module.get_parameter(name).grad
-        assert gradient is not None
+        gradient = adapter.grad
+        assert gradient is not None, name
         assert torch.isfinite(gradient).all()
         assert torch.count_nonzero(gradient) == gradient.numel()
+        torch.testing.assert_close(gradient, expected)
 
 
 def test_dist_moe_lora_rejects_inplace_wgrad() -> None:
@@ -638,6 +674,34 @@ def test_mxfp8_transform_is_independent_and_uses_prepared_weights() -> None:
     assert list(module.state_dict()) == ["w13.weight", "w2.weight"]
 
 
+def test_mxfp8_mega_fused_inference_builds_inference_weights() -> None:
+    """The transform flag builds both MXFP8 weight wrappers for inference."""
+    module = (
+        DistMoeTransform(
+            expert_precision="mxfp8",
+            block_scaled_config=dist_moe.BlockScaledConfig(pipeline="mega"),
+            mxfp8_mega_fused_inference=True,
+        )
+        .transform(_stock_config())
+        .build()
+    )
+
+    assert module.mega_fused_inference
+    assert module.w13.weight.mega_fused_inference
+    assert module.w2.weight.mega_fused_inference
+
+
+def test_mxfp8_mega_fused_inference_requires_mxfp8_mega() -> None:
+    """Mega fused inference needs MXFP8 experts on the Mega pipeline."""
+    with pytest.raises(ValueError, match="expert_precision='mxfp8'"):
+        DistMoeTransform(mxfp8_mega_fused_inference=True)
+    with pytest.raises(
+        ValueError,
+        match="mxfp8_mega_fused_inference requires block_scaled_config",
+    ):
+        DistMoeTransform(expert_precision="mxfp8", mxfp8_mega_fused_inference=True)
+
+
 @pytest.mark.parametrize(
     "other_transform",
     [
@@ -658,10 +722,10 @@ def test_dist_moe_transform_rejects_incompatible_transforms(
         )
 
 
-def test_forward_passes_native_postprocess_and_wgrad_policy() -> None:
-    """Forward passes module-owned postprocessing and annex-owned WGRAD policy."""
+def test_forward_passes_postprocess_module_and_wgrad_policy() -> None:
+    """Forward passes the postprocess module itself and annex-owned WGRAD policy."""
     stock = _stock_config()
-    stock.output_postprocess = _NativePostprocess.Config(dim=32)
+    stock.output_postprocess = _CallbackPostprocess.Config(dim=32)
     transformed = DistMoeTransform().transform(stock)
     module = cast(DistMoeRoutedExperts, transformed.build())
     module._runtime = _runtime()
@@ -688,9 +752,7 @@ def test_forward_passes_native_postprocess_and_wgrad_policy() -> None:
         )
 
     options = execute.call_args.kwargs["options"]
-    descriptor = options.experts_output_postprocess
-    assert isinstance(descriptor, dist_moe.RMSNormPostprocess)
-    assert descriptor.weight is module.output_postprocess.weight
+    assert options.experts_output_postprocess is module.output_postprocess
     assert options.inplace_wgrad_accum
     assert options.wgrad_parameter_owners is None
     assert "output_postprocess.weight" in module.state_dict()
@@ -698,33 +760,23 @@ def test_forward_passes_native_postprocess_and_wgrad_policy() -> None:
     recompute_needs_tensor.assert_called_once_with(out_TD)
 
 
-def test_eager_postprocess_callback_preserves_module_hooks_and_gradients() -> None:
-    """Callable postprocessing uses Module.__call__ and ordinary autograd."""
+def test_transform_places_postprocess_on_dense_mesh() -> None:
+    """The token-owner postprocess moves from the expert mesh to the dense mesh."""
     stock = _stock_config()
-    stock.output_postprocess = _CallbackPostprocess.Config(dim=32)
-    transformed = DistMoeTransform().transform(stock)
-    module = cast(DistMoeRoutedExperts, transformed.build())
-    postprocess = cast(_CallbackPostprocess, module.output_postprocess)
-    forward_pre_hook = Mock(return_value=None)
-    hook = postprocess.register_forward_pre_hook(forward_pre_hook)
+    stock.output_postprocess = _CallbackPostprocess.Config(
+        dim=32,
+        sharding_config=ShardingConfig(
+            state_shardings={"weight": replicated_param_placement_sparse()}
+        ),
+    )
+    transformed = cast(DistMoeRoutedExperts.Config, DistMoeTransform().transform(stock))
 
-    callback = module._output_postprocess()
-    assert callback is postprocess
-    assert dist_moe.ExecutionOptions(experts_output_postprocess=callback).requires_eager
-    value_TD = torch.randn(2, 32, requires_grad=True)
-    callback(value_TD).square().sum().backward()
-
-    hook.remove()
-    forward_pre_hook.assert_called_once()
-    assert value_TD.grad is not None
-    assert postprocess.weight.grad is not None
-    assert "output_postprocess.weight" in module.state_dict()
-
-    with (
-        patch.object(postprocess, "to_dist_moe_postprocess", return_value=object()),
-        pytest.raises(TypeError, match="RMSNormPostprocess or callable"),
-    ):
-        module._output_postprocess()
+    assert transformed.output_postprocess is not None
+    sharding_config = transformed.output_postprocess.sharding_config
+    assert sharding_config is not None
+    assert sharding_config.state_shardings == {
+        "weight": dense_param_placement(tp=spmd.R)
+    }
 
 
 def _run_forward_with_padding(
@@ -936,11 +988,11 @@ def test_runtime_config_rejects_invalid_values(kwargs, error_type, message) -> N
 
 def test_runtime_config_requires_bfloat16_unsharded_parameters() -> None:
     """Dist-MoE rejects FSDP mixed-precision parameter dtypes it cannot consume."""
-    with pytest.raises(ValueError, match="mixed_precision_param='bfloat16'"):
-        TrainingEngine.Config(
-            dist_moe_runtime=DistMoeRuntime.Config(),
-            training=TrainingConfig(mixed_precision_param="float32"),
-        )
+    config = deepseek_v3_debugmodel()
+    config.dist_moe_runtime = DistMoeRuntime.Config()
+    config.precision = PrecisionConfig(param_dtype="float32")
+    with pytest.raises(ValueError, match="param_dtype='bfloat16'"):
+        config.__post_init__()
 
 
 @pytest.mark.parametrize(
@@ -967,23 +1019,28 @@ def test_dist_moe_bf16_recipes_use_varlen_and_replace_all_experts(
     assert isinstance(runtime, DistMoeRuntime.Config)
     assert runtime.vmm_capacity_factor is None
     assert runtime.scratch_capacity_factor == scratch_capacity_factor
-    assert config.training.mixed_precision_reduce == "bfloat16"
+    assert config.precision.reduce_dtype == "bfloat16"
     assert all(expert.inplace_wgrad_accum for _, expert, _, _ in experts)
     assert all(
-        isinstance(layer.attention.inner_attention, VarlenInnerAttention.Config)
+        isinstance(
+            layer.attention.inner_attention.inner_attention, VarlenInnerAttention.Config
+        )
         for layer in model_config.layers
     )
     assert config.dataloader.max_num_documents == max_documents
 
 
-def test_eager_dist_moe_recipe_supports_cuda_graphs_with_pipeline_parallelism():
+def test_eager_dist_moe_recipe_supports_accelerator_graphs_with_pipeline_parallelism():
     """The eager recipe accepts EP and PP while retaining CUDA graphs."""
-    config = eager_test_recipes.deepseek_v3_debugmodel_dist_moe_bf16(seq_len=128)
-    config.parallelism.expert_parallel_degree = 2
-    config.parallelism.pipeline_parallel_degree = 2
-    config.parallelism.pipeline_parallel_schedule = "Interleaved1F1B"
-
-    config.__post_init__()
+    config = eager_test_recipes.deepseek_v3_debugmodel_dist_moe_bf16(
+        seq_len=128,
+        parallelism=ParallelismConfig(
+            expert_parallel_degree=2,
+            pipeline_parallel_degree=2,
+            pipeline_parallel_schedule="Interleaved1F1B",
+        ),
+    )
+    assert not config.training.disable_accelerator_graphs
 
 
 @pytest.mark.parametrize(
@@ -1023,7 +1080,7 @@ def test_dist_moe_mxfp8_recipes_quantize_dense_linears_and_lm_head(
     assert isinstance(runtime, DistMoeRuntime.Config)
     assert runtime.vmm_capacity_factor is None
     assert runtime.scratch_capacity_factor == scratch_capacity_factor
-    assert config.training.mixed_precision_reduce == "bfloat16"
+    assert config.precision.reduce_dtype == "bfloat16"
     assert all(expert.inplace_wgrad_accum for _, expert, _, _ in experts)
     assert "lm_head" in linears
     assert config.dataloader.max_num_documents == max_documents
@@ -1045,13 +1102,13 @@ def test_dist_moe_671b_recipe_topology(factory, dp_degree, num_microbatches) -> 
     assert config.parallelism.data_parallel_shard_degree == dp_degree
     assert config.parallelism.expert_parallel_degree == 64
     assert config.parallelism.num_pp_microbatches == num_microbatches
-    assert config.training.max_context_length == 4096
+    assert config.model.max_context_length == 4096
     assert config.training.num_tokens_per_microbatch_per_dp_rank == 4096
     assert config.training.num_tokens_per_train_step % 4096 == 0
     assert config.training.num_tokens_per_train_step // 4096 == 15360
-    assert config.training.dtype == "float32"
-    assert config.training.mixed_precision_param == "bfloat16"
-    assert config.training.mixed_precision_reduce == "bfloat16"
+    assert config.precision.dtype == "float32"
+    assert config.precision.param_dtype == "bfloat16"
+    assert config.precision.reduce_dtype == "bfloat16"
     assert config.activation_remat is None
     assert isinstance(config.loss, CrossEntropyLoss.Config)
     assert config.override.imports == [
