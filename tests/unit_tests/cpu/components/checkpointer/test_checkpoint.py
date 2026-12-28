@@ -2322,108 +2322,104 @@ class TestCheckpointManagerGlooProcessGroup(unittest.TestCase):
             )
             self.addCleanup(dist.destroy_process_group)
 
-        with tempfile.TemporaryDirectory() as root:
-            sd_adapter = mock.Mock()
-            sd_adapter.to_hf.side_effect = lambda sd, **_kw: {"hf.weight": sd["weight"]}
-            sd_adapter.from_hf.side_effect = lambda sd, **_kw: {
-                "weight": sd["hf.weight"]
-            }
-            sd_adapter.fqn_to_index_mapping = {"hf.weight": 1}
-            sd_adapter.get_hf_storage_reader.side_effect = (
-                lambda path, _quantized: dist_checkpoint.HuggingFaceStorageReader(path)
-            )
+        root = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, root, ignore_errors=True)
 
-            for async_mode, expect_pg in (("async", True), ("disabled", False)):
-                with self.subTest(async_mode=async_mode):
-                    model = nn.Linear(3, 2, bias=False)
+        sd_adapter = mock.Mock()
+        sd_adapter.to_hf.side_effect = lambda sd, **_kw: {"hf.weight": sd["weight"]}
+        sd_adapter.from_hf.side_effect = lambda sd, **_kw: {"weight": sd["hf.weight"]}
+        sd_adapter.fqn_to_index_mapping = {"hf.weight": 1}
+        sd_adapter.get_hf_storage_reader.side_effect = (
+            lambda path, _quantized: dist_checkpoint.HuggingFaceStorageReader(path)
+        )
+
+        for async_mode, expect_pg in (("async", True), ("disabled", False)):
+            with self.subTest(async_mode=async_mode):
+                model = nn.Linear(3, 2, bias=False)
+                with torch.no_grad():
+                    model.weight.fill_(42.0)
+
+                with mock.patch.object(
+                    dist, "new_group", wraps=dist.new_group
+                ) as wrapped_new_group:
+                    manager = CheckpointManager(
+                        CheckpointManager.Config(
+                            async_mode=async_mode,
+                            folder=os.path.join(root, async_mode),
+                            interval=1,
+                            keep_latest_k=0,
+                            last_save_model_only=False,
+                        ),
+                        model_parts=[model],
+                        optimizers=FakeOptimizersContainer(),
+                        lr_schedulers=FakeLRSchedulersContainer(),
+                        ema=None,
+                        extra_states={},
+                        sd_adapter=sd_adapter,
+                    )
+                if manager.pg is not None:
+                    self.addCleanup(dist.destroy_process_group, manager.pg)
+                self.addCleanup(manager.close)
+
+                if expect_pg:
+                    wrapped_new_group.assert_called_once()
+                    self.assertIsNotNone(manager.pg)
+                    self.assertEqual(dist.get_backend(manager.pg), "gloo")
+                else:
+                    wrapped_new_group.assert_not_called()
+                    self.assertIsNone(manager.pg)
+
+                hf_dir = os.path.join(root, async_mode, "hf")
+                with (
+                    mock.patch.object(
+                        dist_checkpoint, "save", wraps=dist_checkpoint.save
+                    ) as wrapped_save,
+                    mock.patch.object(
+                        dcp_module,
+                        "consolidate_safetensors_files_on_every_rank",
+                        wraps=dcp_module.consolidate_safetensors_files_on_every_rank,
+                    ) as wrapped_consolidate,
+                ):
+                    manager.save(curr_step=1, last_step=True)
+                    manager.dcp_save(
+                        model.state_dict(),
+                        hf_dir,
+                        AsyncMode.DISABLED,
+                        to_hf=True,
+                    )
+                    self.assertEqual(wrapped_save.call_count, 2)
+                    for call in wrapped_save.call_args_list:
+                        self.assertIs(call.kwargs["process_group"], manager.pg)
+                    wrapped_consolidate.assert_called_once()
+                    self.assertIs(
+                        wrapped_consolidate.call_args.kwargs["process_group"],
+                        manager.pg,
+                    )
+
+                with mock.patch.object(
+                    dist_checkpoint, "load", wraps=dist_checkpoint.load
+                ) as wrapped_load:
                     with torch.no_grad():
-                        model.weight.fill_(42.0)
+                        model.weight.zero_()
+                    self.assertTrue(manager.load(step=1))
+                    self.assertTrue(
+                        torch.equal(model.weight, torch.full_like(model.weight, 42.0))
+                    )
 
-                    with mock.patch.object(
-                        dist, "new_group", wraps=dist.new_group
-                    ) as wrapped_new_group:
-                        manager = CheckpointManager(
-                            CheckpointManager.Config(
-                                async_mode=async_mode,
-                                folder=os.path.join(root, async_mode),
-                                interval=1,
-                                keep_latest_k=0,
-                                last_save_model_only=False,
-                            ),
-                            model_parts=[model],
-                            optimizers=FakeOptimizersContainer(),
-                            lr_schedulers=FakeLRSchedulersContainer(),
-                            ema=None,
-                            extra_states={},
-                            sd_adapter=sd_adapter,
-                        )
-                    if manager.pg is not None:
-                        self.addCleanup(dist.destroy_process_group, manager.pg)
-                    self.addCleanup(manager.close)
-
-                    if expect_pg:
-                        wrapped_new_group.assert_called_once_with(backend="gloo")
-                        self.assertIsNotNone(manager.pg)
-                        self.assertEqual(dist.get_backend(manager.pg), "gloo")
-                    else:
-                        wrapped_new_group.assert_not_called()
-                        self.assertIsNone(manager.pg)
-
-                    hf_dir = os.path.join(root, async_mode, "hf")
-                    with (
-                        mock.patch.object(
-                            dist_checkpoint, "save", wraps=dist_checkpoint.save
-                        ) as wrapped_save,
-                        mock.patch.object(
-                            dcp_module,
-                            "consolidate_safetensors_files_on_every_rank",
-                            wraps=dcp_module.consolidate_safetensors_files_on_every_rank,
-                        ) as wrapped_consolidate,
-                    ):
-                        manager.save(curr_step=1, last_step=True)
-                        manager.dcp_save(
-                            model.state_dict(),
-                            hf_dir,
-                            AsyncMode.DISABLED,
-                            to_hf=True,
-                        )
-                        self.assertEqual(wrapped_save.call_count, 2)
-                        for call in wrapped_save.call_args_list:
-                            self.assertIs(call.kwargs["process_group"], manager.pg)
-                        wrapped_consolidate.assert_called_once()
-                        self.assertIs(
-                            wrapped_consolidate.call_args.kwargs["process_group"],
-                            manager.pg,
-                        )
-
-                    with mock.patch.object(
-                        dist_checkpoint, "load", wraps=dist_checkpoint.load
-                    ) as wrapped_load:
-                        with torch.no_grad():
-                            model.weight.zero_()
-                        self.assertTrue(manager.load(step=1))
-                        self.assertTrue(
-                            torch.equal(
-                                model.weight, torch.full_like(model.weight, 42.0)
-                            )
-                        )
-
-                        with torch.no_grad():
-                            model.weight.zero_()
-                        manager._load_checkpoint(
-                            {MODEL: manager.states[MODEL]},
-                            hf_dir,
-                            from_hf=True,
-                            from_quantized=False,
-                        )
-                        self.assertTrue(
-                            torch.equal(
-                                model.weight, torch.full_like(model.weight, 42.0)
-                            )
-                        )
-                        self.assertEqual(wrapped_load.call_count, 2)
-                        for call in wrapped_load.call_args_list:
-                            self.assertIs(call.kwargs["process_group"], manager.pg)
+                    with torch.no_grad():
+                        model.weight.zero_()
+                    manager._load_checkpoint(
+                        {MODEL: manager.states[MODEL]},
+                        hf_dir,
+                        from_hf=True,
+                        from_quantized=False,
+                    )
+                    self.assertTrue(
+                        torch.equal(model.weight, torch.full_like(model.weight, 42.0))
+                    )
+                    self.assertEqual(wrapped_load.call_count, 2)
+                    for call in wrapped_load.call_args_list:
+                        self.assertIs(call.kwargs["process_group"], manager.pg)
 
 
 if __name__ == "__main__":
