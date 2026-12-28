@@ -34,6 +34,7 @@ from torchtitan.distributed.accelerator_graph import (
     wrap_with_accelerator_graph,
 )
 from torchtitan.distributed.pipeline_parallel import (
+    build_pipeline_eval_schedule,
     prepare_pipeline_schedule_for_accelerator_graph,
 )
 from torchtitan.models.common.attention import VarlenInnerAttention
@@ -75,6 +76,7 @@ def _validator(*, schedule=None, first=True, last=True):
         ntokens_since_last_log=0, reset=lambda: None
     )
     validator.pp_schedule = schedule
+    validator._num_microbatches_per_step = 4 if schedule is not None else 1
     validator.pp_has_first_stage = first
     validator.pp_has_last_stage = last
     validator.loss_fn = lambda output, target: ((output - target).square().sum(), {})
@@ -429,15 +431,18 @@ def test_eval_first_reuses_training_workspace():
     assert sizes["train_first"] >= sizes["shared"] + 30 * 1024 * 1024
 
 
-def _run_pp_train_eval(rank, port, schedule_name, reshard, csv_path):
+def _run_pp_train_eval(
+    rank, port, schedule_name, reshard, csv_path, world_size, num_eval_microbatches
+):
     os.environ["MASTER_ADDR"] = "localhost"
     os.environ["MASTER_PORT"] = str(port)
     torch.cuda.set_device(rank)
-    dist.init_process_group("nccl", rank=rank, world_size=4)
+    dist.init_process_group("nccl", rank=rank, world_size=world_size)
     accelerator_graph_manager.capture_allowed = False
     try:
-        mesh = init_device_mesh("cuda", (2, 2), mesh_dim_names=("pp", "dp"))
-        pp_rank, dp_rank = rank // 2, rank % 2
+        dp = world_size // 2
+        mesh = init_device_mesh("cuda", (2, dp), mesh_dim_names=("pp", "dp"))
+        pp_rank, dp_rank = rank // dp, rank % dp
         schedule_cls = (
             ScheduleInterleaved1F1B
             if schedule_name == "CSV"
@@ -500,6 +505,31 @@ def _run_pp_train_eval(rank, port, schedule_name, reshard, csv_path):
         validator = _validator(
             schedule=schedule, first=has_first_stage, last=has_last_stage
         )
+        if num_eval_microbatches != 4:
+            # As _build_pipeline_schedule registers them for training.
+            for stage in stages:
+                schedule.register_post_metadata_inference_cleanup(
+                    stage.submod.reset_iter_state
+                )
+            validator.pp_schedule = build_pipeline_eval_schedule(
+                schedule,
+                num_microbatches=num_eval_microbatches,
+                parallelism=ParallelismConfig(
+                    pipeline_parallel_degree=2,
+                    pipeline_parallel_schedule=schedule_name,
+                ),
+                loss_fn=lambda output, target: (loss_fn(output, target), {}),
+            )
+            validator._num_microbatches_per_step = num_eval_microbatches
+            eval_stages = (
+                [validator.pp_schedule._stage]
+                if num_local == 1
+                else validator.pp_schedule._stages
+            )
+            assert not set(eval_stages) & set(stages)
+            assert list(
+                validator.pp_schedule._post_metadata_inference_cleanups.values()
+            ) == [stage.submod.reset_iter_state for stage in eval_stages]
 
         def body(inputs, target):
             losses = [] if has_last_stage else None
@@ -553,7 +583,7 @@ def _run_pp_train_eval(rank, port, schedule_name, reshard, csv_path):
                 ):
                     torch.testing.assert_close(
                         p.grad.to_local(),
-                        expected_p.grad.chunk(2)[dp_rank],
+                        expected_p.grad.chunk(dp)[dp_rank],
                         rtol=0,
                         atol=0,
                     )
@@ -563,17 +593,24 @@ def _run_pp_train_eval(rank, port, schedule_name, reshard, csv_path):
                 assert current == addresses
             update()
             reference_optimizer.step()
-            prepared = [(x, y, {}) for x, y in zip(inputs.chunk(4), target.chunk(4))]
+            eval_inputs = torch.full(
+                (2 * num_eval_microbatches, 8), 0.1 * (step + 1), device="cuda"
+            )
+            eval_target = torch.full_like(eval_inputs, 0.05 * (step + 1))
+            eval_microbatches = list(
+                zip(
+                    eval_inputs.chunk(num_eval_microbatches),
+                    eval_target.chunk(num_eval_microbatches),
+                )
+            )
+            prepared = [(x, y, {}) for x, y in eval_microbatches]
             with torch.no_grad():
                 actual_eval = _validate_loss(
                     validator, models, prepared, step=step + 1
                 ).clone()
                 if has_last_stage:
                     expected_eval = torch.stack(
-                        [
-                            loss_fn(reference(x), y)
-                            for x, y in zip(inputs.chunk(4), target.chunk(4))
-                        ]
+                        [loss_fn(reference(x), y) for x, y in eval_microbatches]
                     ).sum()
                     torch.testing.assert_close(
                         actual_eval, expected_eval, rtol=0, atol=0
@@ -589,12 +626,12 @@ def _run_pp_train_eval(rank, port, schedule_name, reshard, csv_path):
                 reference_parts[stage_indices[local]].parameters(),
             ):
                 torch.testing.assert_close(
-                    p.to_local(), expected_p.chunk(2)[dp_rank], rtol=0, atol=0
+                    p.to_local(), expected_p.chunk(dp)[dp_rank], rtol=0, atol=0
                 )
                 for key, state in optimizer.state[p].items():
                     expected_state = reference_optimizer.state[expected_p][key]
                     if expected_state.ndim:
-                        expected_state = expected_state.chunk(2)[dp_rank]
+                        expected_state = expected_state.chunk(dp)[dp_rank]
                     actual = state.to_local() if hasattr(state, "to_local") else state
                     torch.testing.assert_close(actual, expected_state, rtol=0, atol=0)
     finally:
@@ -708,7 +745,26 @@ def test_grouped_fsdp_eval_releases_partial_forward_state():
 def test_pp_fsdp_train_eval_shared_pool(schedule, reshard, tmp_path):
     mp.spawn(
         _run_pp_train_eval,
-        args=(get_free_port(), schedule, reshard, str(tmp_path / "schedule.csv")),
+        args=(get_free_port(), schedule, reshard, str(tmp_path / "schedule.csv"), 4, 4),
         nprocs=4,
+        join=True,
+    )
+
+
+@pytest.mark.multi_gpu
+@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="Requires two CUDA devices")
+@pytest.mark.parametrize("schedule", ["1F1B", "Interleaved1F1B"])
+@pytest.mark.parametrize("num_eval_microbatches", [2, 6])
+def test_pp_eval_schedule_with_own_microbatch_count(schedule, num_eval_microbatches):
+    """Eval with fewer or more microbatches than training keeps both exact.
+
+    The eval schedule owns its receive buffers, so captured training replays,
+    gradients, optimizer states and eval losses all match an unpipelined
+    reference.
+    """
+    mp.spawn(
+        _run_pp_train_eval,
+        args=(get_free_port(), schedule, False, "", 2, num_eval_microbatches),
+        nprocs=2,
         join=True,
     )
