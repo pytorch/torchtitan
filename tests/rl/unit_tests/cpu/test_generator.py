@@ -59,6 +59,7 @@ from torchtitan.rl.generator.vllm.session_kv_holder import VLLMSessionKVHolder
 from torchtitan.rl.generator.vllm.simple_cpu_offload_connector import (
     SimpleCPUOffloadConnector,
 )
+from torchtitan.rl.generator.vllm.speculative import MTPDrafter
 from torchtitan.rl.generator.vllm.worker import (
     TorchTitanCudaGraphManager,
     TorchTitanGPUModelRunner,
@@ -129,6 +130,7 @@ def _sample(*, token_ids=(10, 11), finish_reason="stop"):
         token_ids=list(token_ids),
         logprobs=logprobs,
         finish_reason=finish_reason,
+        spec_decode_metrics=None,
     )
 
 
@@ -151,9 +153,15 @@ def _request_output(
     )
 
 
-def _vllm_engine(*, reset_kv_cache_on_model_state_dict_load=False, model=None):
+def _vllm_engine(
+    *,
+    reset_kv_cache_on_model_state_dict_load=False,
+    model=None,
+    drafter=None,
+):
     """A `VLLMEngine` around a fake `LLMEngine` (no engine build)."""
     engine = VLLMEngine.__new__(VLLMEngine)
+    engine.config = SimpleNamespace(drafter=drafter)
     engine._engine = _FakeLLMEngine()
     engine._uses_kv_offload = False
     engine._coordinate_kv_offload = False
@@ -266,7 +274,10 @@ def test_process_finished_requests_splits_topk_logprobs():
             [11, 4, 11], [-0.7, -0.5, -0.7], iter([2, 1, 2]), [None] * 3
         )
         sample = SimpleNamespace(
-            token_ids=[10, 11], logprobs=logprobs, finish_reason="stop"
+            token_ids=[10, 11],
+            logprobs=logprobs,
+            finish_reason="stop",
+            spec_decode_metrics=None,
         )
 
         dispatcher.process_finished_requests(
@@ -532,6 +543,23 @@ def test_admission_rejects_only_the_request_whose_image_does_not_decode():
     assert [kwargs["request_id"] for _, kwargs in llm_engine.add_requests] == ["text"]
 
 
+def test_admission_rejects_one_token_prompts_with_drafts():
+    # vLLM pads a 1-token prompt with placeholder drafts, which GDN's verify kernels can't run.
+    engine = _vllm_engine(drafter=MTPDrafter.Config(num_speculative_tokens=3))
+    one_token = _engine_request("one_token", min_policy_version=6)
+    one_token.prompt = Prompt(token_ids=[1])
+
+    [(request_id, error)] = engine.add_requests(
+        [one_token, _engine_request("two_tokens", min_policy_version=6)]
+    )
+
+    assert request_id == "one_token" and isinstance(error, ValueError)
+    llm_engine = cast(_FakeLLMEngine, engine._engine)
+    assert [kwargs["request_id"] for _, kwargs in llm_engine.add_requests] == [
+        "two_tokens"
+    ]
+
+
 def test_admission_rejects_only_the_invalid_request():
     engine = _vllm_engine()
     invalid = _engine_request("invalid", min_policy_version=6)
@@ -715,6 +743,27 @@ def test_metric_timing_math():
     assert aggregate["generator/inter_token_latency_ms/mean"] == pytest.approx(10)
 
 
+def test_tokens_per_verify_step_is_total_tokens_over_total_verify_steps():
+    def request_metrics(histogram):
+        sample = _sample()
+        sample.spec_decode_metrics = (
+            None if histogram is None else SimpleNamespace(histogram=histogram)
+        )
+        return _prepare_generation_request_metrics(
+            _extract_request_metrics_inputs(_request_output(outputs=[sample]))
+        )
+
+    # k=3: 4 verify steps emitting 1+2+4+4 tokens, then 1 step emitting 1; no drafts.
+    metrics = (
+        request_metrics([1, 1, 0, 2])
+        + request_metrics([1, 0, 0, 0])
+        + request_metrics(None)
+    )
+    aggregate = m.MetricsProcessor._aggregate_metrics(metrics)
+    assert aggregate["generator/tokens_per_verify_step/mean"] == pytest.approx(12 / 5)
+    assert "generator/tokens_per_verify_step/max" not in aggregate
+
+
 def test_decode_metrics_absent_for_single_generated_token():
     metrics = _prepare_generation_request_metrics(
         _extract_request_metrics_inputs(_request_output(num_generation_tokens=1))
@@ -811,6 +860,15 @@ def test_resolve_max_num_seqs():
             VLLMEngine.Config(cuda_graph=VLLMCudaGraphConfig(mode="NONE")),
             True,
             "batch_invariant",
+        ),
+        (
+            _FLEX_MODEL_CONFIG,
+            VLLMEngine.Config(
+                cuda_graph=VLLMCudaGraphConfig(mode="NONE"),
+                drafter=MTPDrafter.Config(num_speculative_tokens=3),
+            ),
+            False,
+            "Speculative decoding needs CUDA",
         ),
         (
             _GDN_MODEL_CONFIG,

@@ -81,14 +81,12 @@ class VLLMSessionKVHolder(Configurable):
         offload_connector: Any | None = None,
     ) -> None:
         del config
-        # Partial-block prefix hits or speculative decoding move the replay point away from the
-        # prompt-end block this holds.
+        # Partial-block prefix hits move the replay point away from the prompt-end block this
+        # holds.
         if scheduler.kv_cache_manager.coordinator.enable_partial_hash_hits:
             raise ValueError(
                 "session_kv_holder does not support partial-block prefix hits"
             )
-        if scheduler.vllm_config.speculative_config is not None:
-            raise ValueError("session_kv_holder does not support speculative decoding")
         self._scheduler = scheduler
         kv_cache_manager = scheduler.kv_cache_manager
         self._coordinator = kv_cache_manager.coordinator

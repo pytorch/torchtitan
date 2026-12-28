@@ -6,7 +6,9 @@
 
 """TorchTitan-owned vLLM worker and model runner customizations."""
 
-from vllm.config import CUDAGraphMode
+from torch import nn
+from vllm.config import CUDAGraphMode, SpeculativeConfig
+from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.worker.gpu.cudagraph_utils import (
@@ -16,6 +18,9 @@ from vllm.v1.worker.gpu.cudagraph_utils import (
 )
 from vllm.v1.worker.gpu.input_batch import InputBatch
 from vllm.v1.worker.gpu.model_runner import BatchReqState, GPUModelRunner
+from vllm.v1.worker.gpu.spec_decode.mtp.config import MTPSpeculatorConfig
+from vllm.v1.worker.gpu.spec_decode.mtp.speculator import MTPSpeculator
+from vllm.v1.worker.gpu.spec_decode.speculator_config import SpeculatorConfig
 from vllm.v1.worker.gpu_worker import Worker as GPUWorker
 
 from torchtitan.distributed.batch_invariant import is_in_batch_invariant_mode
@@ -197,3 +202,44 @@ class TorchTitanGPUWorker(GPUWorker):
 
     def _make_model_runner(self) -> TorchTitanGPUModelRunner:
         return TorchTitanGPUModelRunner(self.vllm_config, self.device)
+
+
+class TorchTitanMTPSpeculatorConfig(MTPSpeculatorConfig):
+    """vLLM's MTP setup, drafting with the target's own MTP layers (`TorchTitanMTPSpeculator`).
+    Registered as the speculative method `TORCHTITAN_MTP_METHOD` (`register_to_vllm`)."""
+
+    speculator_class = "torchtitan.rl.generator.vllm.worker.TorchTitanMTPSpeculator"
+
+    @classmethod
+    def configure(cls, spec: SpeculativeConfig) -> None:
+        # The draft is part of the target model, so there is no draft checkpoint to parse:
+        # the draft model and parallel configs are the target's.
+        SpeculatorConfig.configure(spec)
+
+
+class TorchTitanMTPSpeculator(MTPSpeculator):
+    """vLLM's MTP drafter over the TorchTitan target's MTP layers (`VLLMMTPDraftModel`)."""
+
+    def load_draft_model(
+        self, target_model: nn.Module, target_attn_layer_names: set[str]
+    ) -> nn.Module:
+        # vLLM imports this module to resolve the speculative method's config, before the
+        # engine sets up its model; import the model wrapper only once there is a model.
+        from torchtitan.rl.generator.vllm.model_wrapper import (
+            VLLMModelWrapper,
+            VLLMMTPDraftModel,
+        )
+
+        assert isinstance(target_model, VLLMModelWrapper)
+        draft_model = VLLMMTPDraftModel(target_model)
+        # The target model built the MTP layers' attention, but vLLM takes the draft's
+        # attention layers to be the ones registered after `target_attn_layer_names` was
+        # read, and builds their metadata for draft steps. Remove them from the set that
+        # `BaseSpeculator.load_model` subtracts.
+        # TODO: drop once vLLM lets load_draft_model name the draft's attention layers.
+        target_attn_layer_names.difference_update(
+            module.layer_name
+            for module in draft_model.modules()
+            if isinstance(module, AttentionLayerBase)
+        )
+        return draft_model

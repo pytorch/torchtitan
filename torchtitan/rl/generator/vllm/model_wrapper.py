@@ -18,6 +18,7 @@ from typing import cast
 import torch
 import torch.nn.functional as F
 import vllm.envs as envs
+from torch import nn
 from torch.distributed.tensor import DTensor
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import VllmConfig
@@ -41,6 +42,8 @@ from torchtitan.models.common.attention.gdn import GDN
 from torchtitan.models.common.attention.kda import KDA
 from torchtitan.models.common.decoder import Decoder
 from torchtitan.models.common.dist_moe import DistMoeRoutedExperts, DistMoeRuntime
+from torchtitan.models.common.mtp import MTPDecoder
+from torchtitan.models.qwen3_5.model import Qwen35MTPBlock
 from torchtitan.models.qwen3_8_flash_next.attention import QSAAttention
 from torchtitan.models.qwen3_8_flash_next.embedding import PLELayer
 from torchtitan.rl.generator.engine import ModelStateDictLoadMode
@@ -74,8 +77,13 @@ def _replace_vllm_layer_configs(model_config):
         VLLMMLAInnerAttention,
     )
 
+    # MTP layers (e.g. `Qwen35Model.mtp_layers`) get vLLM layers too: the drafter runs them
+    # (`VLLMMTPDraftModel`).
+    mtp_layers = (
+        model_config.mtp_layers if isinstance(model_config, MTPDecoder.Config) else []
+    )
     new_layers = []
-    for layer_idx, layer_cfg in enumerate(model_config.layers):
+    for layer_idx, layer_cfg in enumerate([*model_config.layers, *mtp_layers]):
         new_layer_cfg = layer_cfg
 
         attention_cfg = getattr(layer_cfg, "attention", None)
@@ -230,7 +238,12 @@ def _replace_vllm_layer_configs(model_config):
 
         new_layers.append(new_layer_cfg)
 
-    model_config = dataclasses.replace(model_config, layers=new_layers)
+    num_layers = len(model_config.layers)
+    model_config = dataclasses.replace(model_config, layers=new_layers[:num_layers])
+    if mtp_layers:
+        model_config = dataclasses.replace(
+            model_config, mtp_layers=new_layers[num_layers:]
+        )
     # TODO: Inference regions are always enabled, so users cannot opt out. Model
     # this as a ModelConfigTransform applied to the generator model config (for
     # example by default in torchtitan_recipes/rl/model_configs.py) so a recipe
@@ -617,3 +630,50 @@ class VLLMModelWrapper(Module):
 
         # Return the names of all loaded parameters so vLLM knows they were handled
         return loaded_param_names
+
+
+class VLLMMTPDraftModel(nn.Module):
+    """vLLM's draft model interface over a TorchTitan target's own MTP layers.
+
+    vLLM's MTP speculator (`TorchTitanMTPSpeculator`) calls ``forward`` once per draft
+    position with the target's hidden states, then ``compute_logits``:
+
+        mtp_layer       the target's one `Qwen35MTPBlock` (`Qwen35Model.mtp_layers[0]`)
+        embedding       the target's `tok_embeddings`
+        lm_head         the target's `lm_head`
+
+    They are the target's modules, so the drafter reads whatever the target holds.
+    """
+
+    def __init__(self, target: VLLMModelWrapper) -> None:
+        super().__init__()
+        mtp_layers = target.model.mtp_layers
+        # VLLMEngine checks the model config; Qwen3.5 checkpoints have one MTP layer.
+        assert len(mtp_layers) == 1 and isinstance(mtp_layers[0], Qwen35MTPBlock)
+        self.mtp_layer = mtp_layers[0]
+        self._embed_input_ids = target.embed_input_ids
+        self._compute_logits = target.compute_logits
+        self._parallelism_context = target.parallelism_context
+
+    def forward(
+        self,
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor,
+        inputs_embeds: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """vLLM required API. The next draft position's hidden states [total_tokens, dim]
+        from the target's hidden states and the tokens one position ahead."""
+        if inputs_embeds is None:
+            inputs_embeds = self._embed_input_ids(input_ids)
+        with self._parallelism_context.activate_spmd():
+            return self.mtp_layer(
+                inputs_embeds,
+                hidden_states,
+                attention_metadata=None,
+                positions=positions,
+            )
+
+    def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
+        """vLLM required API. Logits from the target's lm_head."""
+        return self._compute_logits(hidden_states)
