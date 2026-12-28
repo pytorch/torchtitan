@@ -37,8 +37,10 @@ transports with the usual UCX variables, e.g. `UCX_NET_DEVICES`, `UCX_TLS` and
 then share one NIC. To give each trainer process its own, list one NIC per GPU:
 
 ```python
-config.actor_system.trainer_ucx_net_devices_per_gpu = (
-    "mlx5_0:1", "mlx5_4:1", "mlx5_8:1", "mlx5_12:1",
+config.actor_system = MonarchActorSystem.Config(
+    trainer_ucx_net_devices_per_gpu=(
+        "mlx5_0:1", "mlx5_4:1", "mlx5_8:1", "mlx5_12:1",
+    ),
 )
 ```
 

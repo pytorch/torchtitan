@@ -471,6 +471,7 @@ def test_spawn_proc_mesh_gives_roles_sharing_a_host_mesh_disjoint_gpus(
             gpus_per_node=4,
         ),
         num_generators=6,
+        trainer_ucx_net_devices_per_gpu=(),
     )
 
     assert mesh_a.visible_devices == ["0,1", "2", "3"]
@@ -499,7 +500,10 @@ def test_spawn_proc_mesh_on_this_host_follows_the_visible_devices_mask(
         monkeypatch.setenv(get_visible_devices_env_var(), visible)
 
     provisioning.spawn_proc_mesh(
-        trainer_world_size=2, per_generator_world_size=1, num_generators=2
+        trainer_world_size=2,
+        per_generator_world_size=1,
+        num_generators=2,
+        trainer_ucx_net_devices_per_gpu=(),
     )
 
     assert host.visible_devices == expected
@@ -551,7 +555,10 @@ def test_spawn_proc_mesh_on_this_host_needs_enough_visible_devices(
 
     with pytest.raises(ValueError, match=match):
         provisioning.spawn_proc_mesh(
-            trainer_world_size=2, per_generator_world_size=1, num_generators=2
+            trainer_world_size=2,
+            per_generator_world_size=1,
+            num_generators=2,
+            trainer_ucx_net_devices_per_gpu=(),
         )
     assert host.visible_devices == []
 
@@ -579,6 +586,7 @@ def test_spawn_proc_mesh_checks_gpus_per_host_before_spawning(
                 gpus_per_node=4,
             ),
             num_generators=len(layout),
+            trainer_ucx_net_devices_per_gpu=(),
         )
 
     assert all(mesh.visible_devices == [] for mesh in meshes.values())

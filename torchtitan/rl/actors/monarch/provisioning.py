@@ -9,14 +9,13 @@ CPU meshes on the controller host, and the Monarch client's shutdown."""
 
 import logging
 import os
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 
 import torch
 from monarch.actor import (
     default_bootstrap_cmd,
     HostMesh,
-    Point,
     ProcMesh,
     shutdown_context,
     this_host,
@@ -146,7 +145,7 @@ def _spawn_proc_mesh(
     provisioner: PerHostProvisioner,
     *,
     bootstrap: Callable[[], None],
-    ucx_net_devices_per_gpu: Sequence[str] = (),
+    ucx_net_devices_per_gpu: Sequence[str],
 ) -> ProcMesh:
     """Spawn one role's proc mesh on ``host_mesh``, splitting ``role_world_size``
     evenly across the mesh's hosts.
@@ -181,7 +180,7 @@ def _spawn_proc_mesh(
             "UCX_NET_DEVICES by GPU id: %s", dict(zip(gpu_ids, ucx_net_devices))
         )
 
-        def bootstrap_command(point: Point):
+        def bootstrap_command(point: Mapping[str, int]):
             return default_bootstrap_cmd().with_env(
                 {**env, "UCX_NET_DEVICES": ucx_net_devices[point["gpus"]]}
             )
@@ -248,7 +247,7 @@ def spawn_proc_mesh(
     host_meshes: HostMeshes | None = None,
     *,
     num_generators: int = 1,
-    trainer_ucx_net_devices_per_gpu: Sequence[str] = (),
+    trainer_ucx_net_devices_per_gpu: Sequence[str],
 ) -> tuple[ProcMesh, list[ProcMesh]]:
     """Spawn the trainer and generator proc meshes.
 
@@ -306,6 +305,8 @@ def spawn_proc_mesh(
                 per_generator_world_size,
                 provisioners[id(gen_host_mesh)],
                 bootstrap=_bootstrap_generator,
+                # Generators pull from several trainers, so they keep the host's NIC list.
+                ucx_net_devices_per_gpu=(),
             )
             for gen_host_mesh in generator_host_meshes
         ]
@@ -345,6 +346,7 @@ def spawn_proc_mesh(
                 per_generator_world_size,
                 provisioner,
                 bootstrap=_bootstrap_generator,
+                ucx_net_devices_per_gpu=(),
             )
             for _ in range(num_generators)
         ]
