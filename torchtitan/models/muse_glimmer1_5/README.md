@@ -33,6 +33,10 @@ python -m torchtitan.rl.train --module torchtitan_recipes.rl.muse_glimmer1_5 \
     --config rl_grpo_muse_glimmer1_5_30b_search_r1
 ```
 
+`rl_grpo_muse_glimmer1_5_30b_search_r1` drafts with the DFlash 2 assistant (below), so
+it also needs `meta-models/Muse-Glimmer-1.5-30B-assistant` in
+`./assets/hf/Muse-Glimmer-1.5-30B-assistant`.
+
 ## DFlash 2 speculative decoding
 
 Muse Glimmer 1.5 ships with a DFlash 2 draft
