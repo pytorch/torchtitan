@@ -114,6 +114,15 @@ class MultimodalModel(Decoder):
             apply_fsdp_to_multimodal_encoder,
             resolve_fsdp_mesh,
         )
+        from torchtitan.distributed.storage_sharding import FlexShardConfig
+
+        # FlexShard must see the encoder and decoder in one bucket plan.
+        if isinstance(parallelism_context.storage_sharding, FlexShardConfig):
+            return super()._apply_fsdp(
+                parallelism_context=parallelism_context,
+                precision=precision,
+                parallelism=parallelism,
+            )
 
         # Encoders are CP-invariant, so FSDP shards them over dp_shard only.
         # That differs from the decoder, so they always get their own FSDP
@@ -121,10 +130,6 @@ class MultimodalModel(Decoder):
         dp_mesh, dp_mesh_dims = resolve_fsdp_mesh(
             parallelism_context, shard_on_cp_axis=False
         )
-        # TODO: Shard the encoders with parallelism.storage_sharding, as
-        # Decoder._apply_fsdp shards the decoder. Until then they always use
-        # FSDP2 with its options from that config, and FlexShardConfig rejects
-        # multimodal models.
         for encoder_fqn in self.multimodal_encoder_fqns:
             encoder = getattr(self, encoder_fqn)
             if encoder is not None:

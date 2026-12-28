@@ -7,6 +7,7 @@
 """``parallelism.storage_sharding=FlexShardConfig()`` against FSDP2, bit for bit."""
 
 from itertools import product
+from typing import Any
 
 import pytest
 import spmd_types as spmd
@@ -31,6 +32,8 @@ from torchtitan.distributed.storage_sharding import (
     StorageShardingConfig,
 )
 from torchtitan.models.common.param_init import skip_param_init
+from torchtitan.models.kimi_k3 import build_model_config as build_kimi_k3_config
+from torchtitan.models.kimi_k3.model import KimiK3MultimodalModel
 from torchtitan.models.llama3 import build_model_config as build_llama3_config
 from torchtitan.models.muse_spark import build_model_config as build_muse_spark_config
 from torchtitan.models.qwen3 import build_model_config as build_qwen3_config
@@ -142,9 +145,16 @@ class TestFlexShardDecoder(DTensorTestBase):
                     ep_mesh = parallelism_context.get_mesh("ep")
                     expected = expected.chunk(ep_mesh.size())[ep_mesh.get_local_rank()]
                 mesh = parallelism_context.get_mesh("edp_shard")
-            expected = expected.chunk(mesh.size(), placement.dim)
+            # Kimi K3's one-row residual projections have empty shards.
+            shards = expected.chunk(mesh.size(), placement.dim)
+            rank = mesh.get_local_rank()
+            expected = (
+                shards[rank]
+                if rank < len(shards)
+                else expected.narrow(placement.dim, 0, 0)
+            )
             self.assertTrue(
-                torch.equal(param, expected[mesh.get_local_rank()]),
+                torch.equal(param, expected),
                 msg=f"{context} init {fqn}",
             )
 
@@ -169,8 +179,28 @@ class TestFlexShardDecoder(DTensorTestBase):
                     ).to(self.device_type)
                     for _ in range(2)
                 )
+                batch: dict[str, Any] = {
+                    "input": tokens,
+                    "labels": labels,
+                    "positions": positions,
+                }
+                if isinstance(model_config, KimiK3MultimodalModel.Config) and step != 1:
+                    # One image placeholder, with a text-only step in between.
+                    vision = model_config.vision_encoder
+                    h, w = vision.merge_kernel_size
+                    tokens.clamp_min_(1)
+                    tokens[0] = 0
+                    batch.update(
+                        special_tokens={"image_id": 0},
+                        grid_thw=torch.tensor([[1, h, w]], device=self.device_type),
+                        pixel_values=torch.randn(
+                            h * w,
+                            vision.in_channels * vision.patch_size**2,
+                            generator=generator,
+                        ).to(self.device_type),
+                    )
                 inputs, labels, model_kwargs, _ = model.preprocess_inputs(
-                    {"input": tokens, "labels": labels, "positions": positions},
+                    batch,
                     parallelism_context=parallelism_context,
                     parallelism=parallelism,
                     # The trainer's count for MoE load balancing, without padding.
@@ -295,6 +325,16 @@ class TestFlexShardDecoder(DTensorTestBase):
             cases=product(
                 [(build_qwen3_config, "debugmodel_moe")], ["default"], (1, 2)
             ),
+        )
+
+    @with_comms
+    def test_kimi_k3_matches_fsdp2_with_expert_parallelism(self):
+        self._check_matches_fsdp2(
+            ep=2,
+            cases=[
+                ((build_kimi_k3_config, "debugmodel"), "default", 1),
+                ((build_kimi_k3_config, "debugmodel_mm"), "default", 1),
+            ],
         )
 
     @with_comms
