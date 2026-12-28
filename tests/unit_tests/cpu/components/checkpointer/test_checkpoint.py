@@ -25,6 +25,8 @@ import torch.distributed as dist
 import torch.distributed.checkpoint as dist_checkpoint
 import torch.nn as nn
 from safetensors import safe_open
+from safetensors.torch import save_file
+from torch.distributed.checkpoint import HuggingFaceStorageReader
 from torch.distributed.checkpoint.api import CheckpointException
 from torch.distributed.checkpoint.state_dict_saver import AsyncSaveResponse
 from torch.utils.data import DataLoader
@@ -222,6 +224,7 @@ class TestCheckpointManager(unittest.TestCase):
     @mock.patch("torchtitan.components.checkpointer.dcp.dcp.load")
     def test_quantized_hf_load_requests_quantized_names(self, mock_load):
         sd_adapter = mock.Mock()
+        sd_adapter.hf_aliases.return_value = {}
         sd_adapter.from_hf.return_value = self.model_part.state_dict()
         manager = CheckpointManager(
             model_parts=self.model_parts,
@@ -251,6 +254,71 @@ class TestCheckpointManager(unittest.TestCase):
             storage_reader=sd_adapter.get_hf_storage_reader.return_value,
         )
         manager.close()
+
+    def test_hf_load_skips_aliases_the_checkpoint_does_not_store(self):
+        """An alias loads when a shard stores it and is not requested otherwise."""
+
+        class _AliasAdapter:
+            def to_hf(self, state_dict, *, to_quantized_layout=False):
+                weight = state_dict["weight"]
+                return {"hf_weight": weight, "alias": weight.clone()}
+
+            def from_hf(self, hf_state_dict, *, is_quantized_layout=False):
+                self.loaded_alias = hf_state_dict.get("alias")
+                return {"weight": hf_state_dict["hf_weight"]}
+
+            def hf_aliases(self):
+                return {"alias": "hf_weight"}
+
+            def get_hf_storage_reader(self, path, from_quantized=False):
+                return HuggingFaceStorageReader(path)
+
+        expected = torch.arange(4, dtype=torch.float32).reshape(2, 2)
+        for stored_alias in (True, False):
+            with self.subTest(stored_alias=stored_alias):
+                checkpoint_id = os.path.join(self.test_folder, f"hf_{stored_alias}")
+                os.makedirs(checkpoint_id)
+                tensors = {"hf_weight": expected}
+                if stored_alias:
+                    tensors["alias"] = expected + 1
+                shard = "model-00001-of-00001.safetensors"
+                save_file(tensors, os.path.join(checkpoint_id, shard))
+                # Like the MLPerf warm checkpoint, the index lists the alias
+                # even when no shard stores it.
+                weight_map = {"hf_weight": shard, "alias": shard}
+                with open(
+                    os.path.join(checkpoint_id, "model.safetensors.index.json"), "w"
+                ) as f:
+                    json.dump({"metadata": {}, "weight_map": weight_map}, f)
+                sd_adapter = _AliasAdapter()
+                model = nn.Linear(2, 2, bias=False)
+                manager = CheckpointManager(
+                    model_parts=[model],
+                    optimizers=self.optimizers,
+                    lr_schedulers=self.lr_schedulers,
+                    ema=self.ema,
+                    extra_states=self.states,
+                    config=self.trainer_config.checkpointer,
+                    sd_adapter=sd_adapter,
+                    base_folder=self.trainer_config.dump_folder,
+                )
+                try:
+                    manager._load_checkpoint(
+                        {MODEL: manager.states[MODEL]},
+                        checkpoint_id,
+                        from_hf=True,
+                        from_quantized=False,
+                    )
+                finally:
+                    manager.close()
+                torch.testing.assert_close(model.weight.detach(), expected)
+                if stored_alias:
+                    torch.testing.assert_close(sd_adapter.loaded_alias, expected + 1)
+                else:
+                    self.assertIsNone(
+                        sd_adapter.loaded_alias,
+                        "an alias no shard stores must not be requested",
+                    )
 
     def test_hf_save_skips_index_entries_the_model_does_not_write(self):
         build_config, max_context_length = LLAMA3_MODEL_FLAVORS["debugmodel"]

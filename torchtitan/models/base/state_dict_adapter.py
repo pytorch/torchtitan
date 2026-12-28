@@ -115,6 +115,18 @@ class BaseStateDictAdapter(ABC):
         """
         pass
 
+    def hf_aliases(self) -> dict[str, str]:
+        """Map HF keys that duplicate another HF key's tensor to that key.
+
+        ``to_hf`` emits both keys, so HF saves write both. A checkpoint may
+        store an alias or only its source, so an HF load requests an alias only
+        when the checkpoint stores it, and ``from_hf`` must not require it.
+
+        Returns:
+            ``{alias: source}`` HF keys; empty when the model has no aliases.
+        """
+        return {}
+
     @abstractmethod
     def get_hf_storage_reader(
         self,

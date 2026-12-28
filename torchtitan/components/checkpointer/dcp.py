@@ -43,6 +43,7 @@ from .base import (
     OPTIMIZER,
     purge_thread,
 )
+from .utils import omit_unstored_hf_aliases
 
 logger = logging.getLogger(__name__)
 
@@ -383,6 +384,13 @@ class CheckpointManager(BaseCheckpointManager):
             )
             hf_storage_reader = self.sd_adapter.get_hf_storage_reader(
                 checkpoint_id, from_quantized
+            )
+            # Reads the shard headers once more than the load does; cheap next
+            # to the load itself.
+            omit_unstored_hf_aliases(
+                hf_state_dict,
+                self.sd_adapter.hf_aliases(),
+                lambda: hf_storage_reader.read_metadata().state_dict_metadata,
             )
 
             dcp.load(hf_state_dict, storage_reader=hf_storage_reader)

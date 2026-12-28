@@ -15,6 +15,7 @@ from torchtitan.components.loss import IGNORE_INDEX
 from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.models.common.aux_loss import AuxLoss
 from torchtitan.models.deepseek_v4 import build_model_config
+from torchtitan.models.deepseek_v4.state_dict_adapter import DeepSeekV4StateDictAdapter
 from torchtitan_recipes.tests.models.deepseek_v4 import (
     deepseek_v4_debugmodel,
     deepseek_v4_mtp_debugmodel,
@@ -128,6 +129,15 @@ class TestDeepSeekV4MTPInputs(unittest.TestCase):
         self.assertEqual(len(model_kwargs["mtp_input_valid_masks"]), num_mtp_layers)
         self.assertEqual(len(loss_labels), num_mtp_layers + 1)
         self.assertTrue(torch.equal(loss_labels[0], labels))
+
+
+def test_state_dict_adapter_declares_no_mtp_aliases():
+    """V4 names its MTP layers mtp.N.* in to_hf and stores no V3-style
+    embedding or output-head copies, so it declares no aliases."""
+    config = build_model_config(
+        "debugmodel", n_mtp_layers=1, parallelism=ParallelismConfig()
+    )
+    assert DeepSeekV4StateDictAdapter(config, None).hf_aliases() == {}
 
 
 if __name__ == "__main__":
