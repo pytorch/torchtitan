@@ -45,13 +45,24 @@ Start the dense retriever (e5 index over wiki-18) listening on
 not clash with the RL GPUs:
 
 ```bash
-python <search-r1>/local_dense_retriever/retrieval_server.py \
+python <search-r1>/search_r1/search/retrieval_server.py \
   --index_path $INDEX_PATH/e5_Flat.index \
   --corpus_path $CORPUS_PATH/wiki-18.jsonl \
   --topk 3 --retriever_name e5 --retriever_model intfloat/e5-base-v2 --faiss_gpu
 ```
 
-Override `message_env.search_url` / `message_env.topk` in the config if needed.
+Override `message_env.topk` in the config if needed. On more than one node, rollout workers run
+on other nodes than the retriever, so `127.0.0.1` misses it. Each worker checks `search_url` at
+startup. The server binds all interfaces (`0.0.0.0`), so point `message_env.search_url` at a
+reachable address in a derived recipe:
+
+```python
+def my_search_r1() -> Controller.Config:
+    config = rl_grpo_qwen3_1_7b_search_r1()
+    retriever_host = "<retriever-node>"
+    config.rollouter.worker.message_env.search_url = f"http://{retriever_host}:8000/retrieve"
+    return config
+```
 
 ### 3. Checkpoint
 Download the base checkpoint the config expects. `download_hf_assets.py` writes to a

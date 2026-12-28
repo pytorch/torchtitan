@@ -9,6 +9,7 @@
 import asyncio
 import logging
 import random
+import socket
 from dataclasses import dataclass
 from types import SimpleNamespace
 
@@ -328,6 +329,7 @@ def test_a_failed_rollout_is_kept_logged_once_and_left_out_of_the_advantage(
         (error["type"], error["message"]) for error in failed.logs.get("errors", [])
     ] == errors
     assert caplog.text.count("rollout group=7/rollout=0 failed: ERROR_INFRA") == 1
+    assert f"| host={socket.gethostname()}" in caplog.text
     assert (failed.reward, failed.advantage) == (None, None)
     # Rewards 2 and 3, centered on their mean 2.5.
     assert [rollout.advantage for rollout in scored] == [-0.5, 0.5]
