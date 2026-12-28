@@ -39,6 +39,7 @@ from torchtitan.distributed.pipeline_parallel import (
 )
 from torchtitan.models.common.attention import VarlenInnerAttention
 from torchtitan.models.muse_glimmer import build_model_config
+from torchtitan.observability.metrics import _read
 
 
 @pytest.fixture(autouse=True)
@@ -53,6 +54,7 @@ def _validator(*, schedule=None, first=True, last=True):
     validator.config = SimpleNamespace(steps=1)
     validator._accelerator_graph_enabled = True
     validator._run_eval = None
+    validator._checked_valid_tokens = False
     validator._cuda_graph_annotation_config = None
     validator.parallelism = SimpleNamespace(
         num_pp_microbatches=4 if schedule is not None else 1
@@ -77,6 +79,8 @@ def _validator(*, schedule=None, first=True, last=True):
     )
     validator.pp_schedule = schedule
     validator._num_microbatches_per_step = 4 if schedule is not None else 1
+    validator._validation_dataloader = None
+    validator._initial_dataloader_state = {}
     validator.pp_has_first_stage = first
     validator.pp_has_last_stage = last
     validator.loss_fn = lambda output, target: ((output - target).square().sum(), {})
@@ -84,6 +88,13 @@ def _validator(*, schedule=None, first=True, last=True):
 
 
 class _EvalLoader(list):
+    def state_dict(self):
+        return {}
+
+    def load_state_dict(self, state_dict):
+        """Each list iteration already starts at the first validation row."""
+        pass
+
     def close(self):
         pass
 
@@ -93,14 +104,21 @@ def _validate_loss(validator, model_parts, prepared, *, step):
         SimpleNamespace(
             labels=item[1],
             loss_token_counts=torch.ones(1, dtype=torch.int64),
-            to_input_dict=lambda device, item=item: {"prepared": item},
+            to_input_dict=lambda device, non_blocking=False, item=item: {
+                "prepared": item
+            },
         )
         for item in prepared
     ]
-    validator.dl_config.build = lambda **kwargs: _EvalLoader(rows)
+    # The validator builds its loader once; later events see the new rows.
+    loader = validator._validation_dataloader
+    if loader is None:
+        loader = _EvalLoader()
+        validator.dl_config.build = lambda **kwargs: loader
+    loader[:] = rows
     losses = []
-    validator.metrics_processor.log_validation = (
-        lambda *, loss, step, extra_metrics: losses.append(loss)
+    validator.metrics_processor.log_validation_async = (
+        lambda step, *, loss, extra_metrics: losses.append(loss)
     )
     with patch.object(
         model_parts[0],
@@ -109,7 +127,10 @@ def _validate_loss(validator, model_parts, prepared, *, step):
         side_effect=lambda row, **kwargs: (*row["prepared"], {}),
     ):
         validator.validate(model_parts, step)
-    return torch.tensor(losses[0] * len(prepared), device="cuda")
+    # The validator queues a HostRatio; read it as flush() would.
+    return torch.as_tensor(
+        _read(losses[0]) * len(prepared), dtype=torch.float32, device="cuda"
+    )
 
 
 @pytest.mark.parametrize("optimizer_graph", [False, True])

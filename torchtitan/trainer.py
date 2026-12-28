@@ -270,16 +270,6 @@ class Trainer(Configurable):
 
         # Build validator if validation is configured
         if config.validator is not None:
-            pp_schedule, pp_has_first_stage, pp_has_last_stage = (
-                (
-                    engine.pp_schedule,
-                    engine.pp_has_first_stage,
-                    engine.pp_has_last_stage,
-                )
-                if parallelism_context.pp_enabled
-                else (None, None, None)
-            )
-
             self.validator = config.validator.build(
                 accelerator_graph_enabled=engine._forward_backward_accelerator_graph_enabled,
                 cuda_graph_annotation_config=config.profiler.maybe_cuda_graph_annotation_config(),
@@ -294,9 +284,11 @@ class Trainer(Configurable):
                 metrics_processor=self.metrics_processor,
                 seq_len=config.model.max_context_length,
                 num_tokens_per_microbatch=num_tokens_per_microbatch,
-                pp_schedule=pp_schedule,
-                pp_has_first_stage=pp_has_first_stage,
-                pp_has_last_stage=pp_has_last_stage,
+                pp_schedule=(
+                    engine.pp_schedule if parallelism_context.pp_enabled else None
+                ),
+                pp_has_first_stage=engine.pp_has_first_stage,
+                pp_has_last_stage=engine.pp_has_last_stage,
             )
 
         logger.info(
@@ -541,7 +533,6 @@ class Trainer(Configurable):
                     if config.validator is not None and self.validator.should_validate(
                         engine.num_completed_steps
                     ):
-                        self.metrics_processor.flush()
                         self.validator.validate(
                             engine.model_parts, engine.num_completed_steps
                         )
@@ -581,6 +572,8 @@ class Trainer(Configurable):
     def close(self) -> None:
         if hasattr(self, "dataloader") and self.dataloader:
             self.dataloader.close()
+        if hasattr(self, "validator") and self.validator:
+            self.validator.close()
         if hasattr(self, "engine"):
             self.engine.close()
         if hasattr(self, "metrics_processor") and self.metrics_processor:

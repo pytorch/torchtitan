@@ -22,7 +22,7 @@ from torchtitan.distributed import (
     utils as dist_utils,
 )
 from torchtitan.models.base.model import BaseModel
-from torchtitan.observability.metrics import MetricsProcessor
+from torchtitan.observability.metrics import HostRatio, MetricsProcessor
 from .autoencoder import AutoEncoder
 
 from .data import FluxValidationDatasetConfig
@@ -175,6 +175,10 @@ class FluxValidator(Validator):
         self.t5_encoder = t5_encoder
         self.clip_encoder = clip_encoder
         self.dump_folder = dump_folder
+
+    def close(self) -> None:
+        """Flux builds and closes a temporary loader in each validation event."""
+        pass
 
     @torch.no_grad()
     def validate(
@@ -384,16 +388,12 @@ class FluxValidator(Validator):
         else:
             total_global_elements = total_local_elements
 
-        if parallelism_context.dp_cp_enabled:
-            global_loss_sum = dist_utils.dist_sum(
-                accumulated_loss, parallelism_context.get_optional_mesh("loss")
-            )
-        else:
-            global_loss_sum = float(accumulated_loss.item())
-
-        global_avg_loss = global_loss_sum / int(total_global_elements.item())
-
-        self.metrics_processor.log_validation(loss=global_avg_loss, step=step)
+        global_loss_sum = dist_utils.dist_sum_tensor(
+            accumulated_loss, parallelism_context.get_optional_mesh("loss")
+        )
+        self.metrics_processor.log_validation_async(
+            step, loss=HostRatio(global_loss_sum, total_global_elements)
+        )
 
         # Set model back to train mode
         model.train()
