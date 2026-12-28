@@ -9,7 +9,8 @@
 _mxfp8_linear_import_error: ImportError | None = None
 
 try:
-    # The 32x32 swizzled cast kernels are newer than released torchao builds.
+    # The 32x32 weight cast and fused dual-axis activation cast kernels are
+    # newer than released torchao builds.
     # Keep the package importable for other quantization modes and defer the
     # actionable error to MXFP8LinearTransform.transform.
     from .linear import MXFP8Linear

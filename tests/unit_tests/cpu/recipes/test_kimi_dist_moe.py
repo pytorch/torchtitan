@@ -36,9 +36,14 @@ def test_full_recipe_selects_dist_moe_before_graph_validation(
         "torchtitan.distributed.accelerator_graph.accelerator_graphs_supported",
         lambda: True,
     )
-    # The recipes' dense MXFP8 transform checks for SM100+ at config time.
+    # The recipes' dense MXFP8 transform checks for SM100+ and the CuTeDSL
+    # runtime at config time.
     monkeypatch.setattr(
         "torchtitan.config.transform.quantization.has_cuda_capability",
         lambda major, minor: True,
+    )
+    monkeypatch.setattr(
+        "torchtitan.config.transform.quantization._missing_cutedsl_runtime_packages",
+        list,
     )
     recipe()

@@ -447,6 +447,7 @@ run_b200_tests() {
     tests/unit_tests/cpu/models/common/test_dist_moe.py \
     tests/unit_tests/gpu/models/common/test_dist_moe.py \
     tests/unit_tests/gpu/quantization/test_mxfp8_fsdp.py \
+    tests/unit_tests/gpu/quantization/test_mxfp8_linear.py \
     -v
 
   CUDA_HOME=/usr/local/cuda TORCH_SHOW_CPP_STACKTRACES=1 \
