@@ -7,7 +7,7 @@
 import contextlib
 import functools
 import math
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from typing import Any, TypeGuard
 
@@ -256,14 +256,15 @@ class TensorLogger(Configurable):
             self._recording = False
             self._enabled.fill_(0)
 
-    def collect(self) -> dict[str, float]:
-        """Reduce the recorded rows over all ranks and derive the published fields.
+    def collect(self) -> Callable[[], dict[str, float]] | None:
+        """All-reduce recorded rows and start a non-blocking host copy.
 
-        Returns {} when nothing was recorded since the last call. Every rank must
+        Returns a reader that derives the published fields once the copy lands,
+        or None when nothing was recorded since the last call. Every rank must
         call it on the same steps.
         """
         if not self._has_unpublished_record:
-            return {}
+            return None
         self._has_unpublished_record = False
         if self._process_group is not None:
             dist.all_reduce(
@@ -272,15 +273,35 @@ class TensorLogger(Configurable):
             dist.all_reduce(
                 self._maxima, op=dist.ReduceOp.MAX, group=self._process_group
             )
-        # One device-to-host copy per buffer, on log steps only.
-        sums_by_row = self._sum_statistics.tolist()
-        maxima_by_row = self._maxima.tolist()
-        metrics = {}
-        for row_name, sums, abs_max in zip(
-            self.row_names, sums_by_row, maxima_by_row, strict=True
-        ):
-            metrics.update(_derive_fields(f"tensor_logger/{row_name}", sums, abs_max))
-        return metrics
+        if self._sum_statistics.device.type == "cpu":
+            host_sums = self._sum_statistics.clone()
+            host_maxima = self._maxima.clone()
+            ready: torch.Event | None = None
+        else:
+            # Pinned host destinations keep the copy async so the next step can
+            # queue while the device finishes this one (MetricsProcessor.flush).
+            host_sums = torch.empty_like(
+                self._sum_statistics, device="cpu", pin_memory=True
+            )
+            host_maxima = torch.empty_like(self._maxima, device="cpu", pin_memory=True)
+            host_sums.copy_(self._sum_statistics, non_blocking=True)
+            host_maxima.copy_(self._maxima, non_blocking=True)
+            ready = torch.Event()
+            ready.record()
+
+        def read() -> dict[str, float]:
+            if ready is not None:
+                ready.synchronize()
+            metrics = {}
+            for row_name, sums, abs_max in zip(
+                self.row_names, host_sums.tolist(), host_maxima.tolist(), strict=True
+            ):
+                metrics.update(
+                    _derive_fields(f"tensor_logger/{row_name}", sums, abs_max)
+                )
+            return metrics
+
+        return read
 
     def close(self) -> None:
         global _active_logger

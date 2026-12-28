@@ -19,7 +19,7 @@ from torchtitan.distributed import ParallelismContext
 from torchtitan.distributed.activation_remat import ActivationRematConfig
 from torchtitan.experiments.graph_trainer.common_utils import (
     accumulate_param_grads_,
-    maybe_register_blockmask_pytree_node,
+    maybe_register_attention_metadata_pytree_nodes,
 )
 from torchtitan.experiments.graph_trainer.configs import (
     EpOverlapConfig,
@@ -41,7 +41,7 @@ from torchtitan.experiments.graph_trainer.trainer import (
     GraphTrainingEngine,
 )
 from torchtitan.trainer import Trainer
-from torchtitan.training_engine import ForwardBackwardResult, TrainingEngine
+from torchtitan.training_engine import LossAndMetrics, TrainingEngine
 
 
 @contextmanager
@@ -81,7 +81,7 @@ def build_minimal_trainer(
     *,
     activation_remat: ActivationRematConfig | None = None,
     compile_enable_passes: bool = True,
-    compile_passes: list[str] | None = None,
+    compile_extra_passes: list[str] | None = None,
     compile_ep_overlap_enabled: bool = False,
     compile_ep_overlap_chunk_dim: str = "batch",
     compile_ep_overlap_module_fqn: str = "layers.*",
@@ -107,6 +107,9 @@ def build_minimal_trainer(
     trainer.dataloader = SimpleNamespace(max_num_documents=max_num_documents)
     engine.max_num_documents = max_num_documents
     engine.ntokens_seen = 0
+    engine._forward_backward_num_flops = 0
+    # These numerics and compiler tests do not report MFU.
+    engine.flops_estimator = lambda inputs: 0
     engine.num_completed_steps = 0
     engine.sdc_replayer = None
     engine._accelerator_graph_per_microbatch_group_enabled = False
@@ -118,7 +121,9 @@ def build_minimal_trainer(
         trainer.config = SimpleNamespace(
             compile=GraphTrainerCompileConfig(
                 enable_passes=compile_enable_passes,
-                passes=[] if compile_passes is None else list(compile_passes),
+                extra_passes=[]
+                if compile_extra_passes is None
+                else list(compile_extra_passes),
                 disable_passes=(
                     []
                     if compile_disable_passes is None
@@ -140,7 +145,9 @@ def build_minimal_trainer(
             parallelism=SimpleNamespace(
                 enable_sequence_parallel=False,
                 pipeline_parallel_degree=1,
-                fsdp_reshard_after_forward=fsdp_reshard_after_forward,
+                storage_sharding=SimpleNamespace(
+                    reshard_after_forward=fsdp_reshard_after_forward
+                ),
             ),
         )
         engine._pinned_pool_ctx = None
@@ -156,7 +163,7 @@ def build_minimal_trainer(
             (model_kwargs,) = model_kwargs
 
             if engine._traced_step is None:
-                maybe_register_blockmask_pytree_node()
+                maybe_register_attention_metadata_pytree_nodes()
                 fwd_bwd_fn = make_fwd_bwd_step(model, engine.loss_fn)
                 with parallelism_context.activate_spmd():
                     engine._traced_step = minimal_fx_tracer(fwd_bwd_fn, module=model,)(
@@ -207,7 +214,7 @@ def build_minimal_trainer(
 
         def run_direct_graph_accumulation(
             microbatch_groups, global_loss_token_counts
-        ) -> ForwardBackwardResult:
+        ) -> LossAndMetrics:
             """Run all groups through the test's unsplit graph adapter."""
             accumulated_loss = None
             loss_metrics = []
@@ -225,7 +232,7 @@ def build_minimal_trainer(
                 loss_metrics.append([{} for _ in model_kwargs])
 
             assert accumulated_loss is not None
-            return ForwardBackwardResult(accumulated_loss, loss_metrics)
+            return accumulated_loss, loss_metrics
 
         # Compiler component tests inspect the unsplit graph directly.
         engine._run_forward_backward = run_direct_graph_accumulation
@@ -236,8 +243,10 @@ def build_minimal_trainer(
             training=TrainingConfig(disable_accelerator_graphs=True),
             parallelism=SimpleNamespace(
                 enable_sequence_parallel=False,
-                fsdp_defer_gradient_reduction=False,
-                fsdp_reshard_after_forward="default",
+                storage_sharding=SimpleNamespace(
+                    defer_gradient_reduction=False,
+                    reshard_after_forward="default",
+                ),
             ),
         )
 

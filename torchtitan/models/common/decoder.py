@@ -5,20 +5,19 @@
 # LICENSE file in the root directory of this source tree.
 
 import logging
-from collections.abc import Callable
-from dataclasses import dataclass
+from collections.abc import Mapping
+from dataclasses import dataclass, fields, is_dataclass
 from typing import Any
 
 import spmd_types as spmd
 import torch
 from spmd_types import SpmdType
-from torch import nn
 
-from torchtitan.config import TORCH_DTYPE_MAP, TrainingConfig
+from torchtitan.config import PrecisionConfig
 from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.distributed.parallelism_context import ParallelismContext
 from torchtitan.distributed.spmd_types import annotate_input_spmd_types
-from torchtitan.models.base.model import BaseModel
+from torchtitan.models.base.model import BaseModel, FlopsEstimator
 from torchtitan.models.base.module import Module, ModuleDict
 from torchtitan.models.common.attention import (
     Attention,
@@ -29,10 +28,17 @@ from torchtitan.models.common.attention import (
     SlidingWindowVarlenInnerAttention,
 )
 from torchtitan.models.common.aux_loss import AuxLoss
-from torchtitan.models.common.decoder_sharding import decoder_input_sharding
-from torchtitan.models.common.embedding import Embedding
+from torchtitan.models.common.decoder_sharding import (
+    decoder_input_sharding,
+    loss_kwarg_sharding,
+)
+from torchtitan.models.common.embedding import VocabParallelEmbedding
 from torchtitan.models.common.feed_forward import DenseFeedForward, FeedForward
-from torchtitan.models.common.linear import Linear
+from torchtitan.models.common.flops import (
+    active_parameter_flops_per_token,
+    get_parameter_counts,
+)
+from torchtitan.models.common.linear import Linear, maybe_gather_tp_input
 from torchtitan.models.common.moe import MoE
 from torchtitan.models.common.nn_modules import RMSNorm
 from torchtitan.models.common.rope import RoPE
@@ -82,22 +88,34 @@ class Decoder(BaseModel):
 
     @dataclass(kw_only=True, slots=True)
     class Config(BaseModel.Config):
-        max_context_length: int
         dim: int
         vocab_size: int
         lm_head: Linear.Config
-        tok_embeddings: Embedding.Config
+        tok_embeddings: VocabParallelEmbedding.Config
         norm: RMSNorm.Config
-        # TODO(fegin): revisit
-        # https://github.com/pytorch/torchtitan/pull/2785#discussion_r3033849265
-        # and fix the typing here
-        layers: list  # list[TransformerBlock.Config] or subclass configs
+        layers: list[TransformerBlock.Config]
         # Tie ``tok_embeddings`` and ``lm_head`` to share one weight. Models
         # that support it set this True in their config factories; the tying
-        # itself is handled by ``Decoder.__init__`` / ``Decoder.init_states``.
+        # itself is handled by ``Decoder.__init__``, ``Decoder._parallelize``
+        # and ``Decoder.init_states``.
         enable_weight_tying: bool = False
 
         def __post_init__(self) -> None:
+            if self.enable_weight_tying:
+                # From ``_parallelize`` on, tok_embeddings uses lm_head's
+                # distributed weight, so both must declare the same layout.
+                embedding_layout, lm_head_layout = (
+                    None
+                    if module_config.sharding_config is None
+                    else module_config.sharding_config.state_shardings.get("weight")
+                    for module_config in (self.tok_embeddings, self.lm_head)
+                )
+                if embedding_layout != lm_head_layout:
+                    raise ValueError(
+                        "enable_weight_tying requires tok_embeddings and lm_head "
+                        "to declare the same weight sharding, got "
+                        f"{embedding_layout} and {lm_head_layout}."
+                    )
             sliding_window_sizes: dict[type[InnerAttention], int] = {}
             for layer_config in self.layers:
                 for _, attention, _, _ in layer_config.traverse(Attention.Config):
@@ -153,49 +171,85 @@ class Decoder(BaseModel):
                 None,
             )
 
+        def get_parameter_counts(self, model: Module) -> tuple[int, int]:
+            """Return total and architecturally active native decoder parameters."""
+            return get_parameter_counts(model)
+
+        def build_flops_estimator(
+            self,
+            model: Module,
+            *,
+            seq_len: int,
+            excluded_submodules: tuple[Module | None, ...] = (),
+        ) -> FlopsEstimator:
+            # Attention cost comes from each microbatch's document positions.
+            del seq_len
+            parameter_flops_per_token = active_parameter_flops_per_token(
+                model, excluded_submodules=excluded_submodules
+            )
+
+            def equal_ignoring_param_init(a: object, b: object) -> bool:
+                # Layers often differ only in depth-scaled param_init, which
+                # does not change FLOPs.
+                if is_dataclass(a) and type(a) is type(b):
+                    return all(
+                        field.name == "param_init"
+                        or equal_ignoring_param_init(
+                            getattr(a, field.name), getattr(b, field.name)
+                        )
+                        for field in fields(a)
+                    )
+                return a == b
+
+            # Layers repeat a few attention configs; count each distinct one once.
+            attention_counts: list[tuple[Attention.Config, int]] = []
+            for _, attention, _, _ in self.traverse(Attention.Config):
+                for i, (seen, count) in enumerate(attention_counts):
+                    if equal_ignoring_param_init(seen, attention):
+                        attention_counts[i] = (seen, count + 1)
+                        break
+                else:
+                    attention_counts.append((attention, 1))
+
+            def estimate(input_dict: Mapping[str, Any]) -> int:
+                # Padding does no useful work, so it is not counted.
+                positions = input_dict["positions"][~input_dict["padding_mask"]]
+                return parameter_flops_per_token * positions.numel() + sum(
+                    count * attention.flops(positions)
+                    for attention, count in attention_counts
+                )
+
+            return estimate
+
     # Set by the trainer when ChunkedLossWrapper is used, so lm_head is applied
     # per-chunk inside the loss function instead of in forward().
     # TODO(#ISSUE): Remove after fixing PP backward to skip non-tensor
     # inputs (bool kwargs cause 'has no attribute requires_grad' errors).
     _skip_lm_head: bool = False
 
-    # FSDP's per-parameter dtype override (``param_dtype_override_fn``); None casts every
-    # parameter to ``training.mixed_precision_param``. The generator sets it.
-    # TODO: remove once parameters carry a per-FQN dtype, so FSDP keeps A_log/dt_bias
-    # in float32 without a model attribute.
-    _fsdp_param_dtype_override_fn: Callable[
-        [nn.Parameter], torch.dtype | None
-    ] | None = None
-
     def _apply_fsdp(
         self,
         *,
         parallelism_context: ParallelismContext,
-        training: TrainingConfig,
+        precision: PrecisionConfig,
         parallelism: ParallelismConfig,
     ) -> None:
         from torchtitan.distributed.fsdp import (
-            apply_fsdp_to_decoder,
             resolve_fsdp_mesh,
             resolve_sparse_fsdp_mesh,
         )
 
         dp_mesh, dp_mesh_dims = resolve_fsdp_mesh(parallelism_context)
         edp_mesh, edp_mesh_dims = resolve_sparse_fsdp_mesh(parallelism_context)
-        apply_fsdp_to_decoder(
+        # The storage sharding config GradientClipper clips with, so the two agree.
+        parallelism_context.storage_sharding.apply_to_decoder(
             self,
-            dp_mesh,
-            param_dtype=TORCH_DTYPE_MAP[training.mixed_precision_param],
-            reduce_dtype=TORCH_DTYPE_MAP[training.mixed_precision_reduce],
-            pp_enabled=parallelism_context.pp_enabled,
-            cpu_offload=training.enable_cpu_offload,
-            reshard_after_forward_policy=parallelism.fsdp_reshard_after_forward,
-            ep_degree=parallelism_context.ep,
-            edp_mesh=edp_mesh,
+            dp_mesh=dp_mesh,
             dp_mesh_dims=dp_mesh_dims,
+            edp_mesh=edp_mesh,
             edp_mesh_dims=edp_mesh_dims,
-            symm_mem_scope=parallelism.fsdp_symm_mem_scope,
-            param_dtype_override_fn=self._fsdp_param_dtype_override_fn,
+            pp_enabled=parallelism_context.pp_enabled,
+            precision=precision,
         )
 
     def __init__(self, config: Config):
@@ -236,6 +290,18 @@ class Decoder(BaseModel):
 
         super().__init__()
         self.config = config
+        # TODO: metadata is built once per InnerAttention class, from its first
+        # config, so same-class layers with different configs get wrong metadata.
+        # Validate this at config time (only sliding_window_size is checked now).
+        self._attention_metadata_configs: dict[
+            type[InnerAttention], list[InnerAttention.Config]
+        ] = {}
+        for layer_config in config.layers:
+            for _, inner, _, _ in layer_config.traverse(InnerAttention.Config):
+                backend = inner._owner
+                assert backend is not None and issubclass(backend, InnerAttention)
+                self._attention_metadata_configs.setdefault(backend, []).append(inner)
+        self._uses_aux_loss = next(config.traverse(AuxLoss.Config), None) is not None
 
         self.tok_embeddings = config.tok_embeddings.build()
 
@@ -259,15 +325,26 @@ class Decoder(BaseModel):
 
         self._tie_rope_caches()
 
+    def _parallelize(self, parallelism_context: ParallelismContext) -> None:
+        super()._parallelize(parallelism_context)
+        if self.enable_weight_tying:
+            # Distributing states registers a new Parameter in each module,
+            # which unties the weights. Tie them again before FSDP groups the
+            # tied modules, so it shards and communicates one parameter.
+            self.tok_embeddings.weight = self.lm_head.weight
+        # Share the RoPE caches again too, for code that runs before init_states.
+        self._tie_rope_caches()
+
     def init_states(
         self,
         *,
         buffer_device: torch.device | None = None,
     ) -> None:
         if self.enable_weight_tying:
-            # Re-tie before init: on meta device the ``__init__`` tying may not
-            # have taken effect, and ``tok_embeddings.weight`` is skipped by
-            # ``skip_param_init``, so re-point it at the initialized lm_head
+            # Re-tie before init: a data parallel wrapper that registers new
+            # parameters after ``_parallelize`` (e.g. GraphTrainer's SimpleFSDP)
+            # unties the weights again, and ``tok_embeddings.weight`` is skipped
+            # by ``skip_param_init``, so re-point it at the initialized lm_head
             # weight.
             assert self.tok_embeddings is not None and self.lm_head is not None
             self.tok_embeddings.weight = self.lm_head.weight
@@ -327,7 +404,26 @@ class Decoder(BaseModel):
         h = self.tok_embeddings(tokens) if self.tok_embeddings is not None else tokens
         if self.tok_embeddings is not None:
             tensor_logger.log_fwd(self.tok_embeddings, output=h)
+        return self.forward_embeddings(
+            h,
+            positions,
+            attention_metadata,
+            padding_mask=padding_mask,
+            aux_loss_denominators=aux_loss_denominators,
+        )
 
+    def forward_embeddings(
+        self,
+        h: torch.Tensor,
+        positions: torch.Tensor | None = None,
+        attention_metadata: AttentionMetadataMap | None = None,
+        *,
+        padding_mask: torch.Tensor | None = None,
+        aux_loss_denominators: torch.Tensor | None = None,
+    ):
+        """`forward` after the token embedding: the layers, the final norm and the LM head
+        (unless ``_skip_lm_head``). For callers that build the input embeddings
+        themselves, e.g. the RL generator merging image embeddings into a prompt."""
         with spmd.no_typecheck():
             aux_loss_denominator = (
                 None if aux_loss_denominators is None else aux_loss_denominators[0]
@@ -347,7 +443,7 @@ class Decoder(BaseModel):
             )
             tensor_logger.log_fwd_bwd(layer, output=h)
 
-        h = self.norm(h) if self.norm is not None else h
+        h = self._pre_lm_head_norm_and_gather(h)
 
         # _skip_lm_head is an attribute rather than a forward kwarg because PP backward
         # calls .requires_grad on all stage inputs, which fails on bool kwargs.
@@ -357,6 +453,22 @@ class Decoder(BaseModel):
         output = self.lm_head(h) if self.lm_head is not None else h
         return output
 
+    def _pre_lm_head_norm_and_gather(self, h: torch.Tensor) -> torch.Tensor:
+        """Apply the root norm and gather its output to TP-``Replicate``.
+
+        The vocab-sharded ``lm_head`` needs the full hidden states on every TP
+        rank. The gather runs once here, after the norm, rather than inside
+        ``lm_head``, which ``ChunkedLossWrapper`` calls once per chunk.
+        Pipeline stages without the root norm return ``h`` unchanged.
+
+        TODO: issue the gather from its consumer instead: inside ``lm_head``
+        (a column-parallel linear), with ``ChunkedLossWrapper`` gathering once
+        before it chunks.
+        """
+        if self.norm is None:
+            return h
+        return maybe_gather_tp_input(self.norm, self.norm(h))
+
     def preprocess_inputs(
         self,
         input_dict: dict[str, Any],
@@ -364,7 +476,6 @@ class Decoder(BaseModel):
         parallelism_context: ParallelismContext,
         parallelism: ParallelismConfig,
         max_num_documents: int | None = None,
-        max_context_length: int | None = None,
         global_routing_token_counts: torch.Tensor | None = None,
         **kwargs: Any,
     ) -> tuple[
@@ -383,12 +494,13 @@ class Decoder(BaseModel):
                 positions=positions,
                 padding_mask=padding_mask,
                 max_num_documents=max_num_documents,
-                max_context_length=max_context_length,
             )
             input_dict["attention_metadata"] = attention_metadata
 
         input_shardings = decoder_input_sharding()
-        input_shardings.update(dict.fromkeys(loss_kwargs, input_shardings["labels"]))
+        input_shardings.update(
+            loss_kwarg_sharding(loss_kwargs, input_shardings["labels"])
+        )
         input_dict.update(loss_kwargs)
         if parallelism_context.cp_enabled:
             input_dict = self._cp_shard(
@@ -404,7 +516,7 @@ class Decoder(BaseModel):
         loss_kwargs = {name: input_dict.pop(name) for name in loss_kwargs}
         inputs = input_dict.pop("input")
         labels = input_dict.pop("labels")
-        if next(self.config.traverse(AuxLoss.Config), None) is not None:
+        if self._uses_aux_loss:
             input_dict["aux_loss_denominators"] = global_routing_token_counts
         return inputs, labels, input_dict, loss_kwargs
 
@@ -474,22 +586,17 @@ class Decoder(BaseModel):
         *,
         padding_mask: torch.Tensor | None = None,
         max_num_documents: int | None = None,
-        max_context_length: int | None = None,
     ) -> AttentionMetadataMap:
         attention_metadata: dict[type[InnerAttention], AttentionMetadata] = {}
-        for layer_config in self.config.layers:
-            for _, attention, _, _ in layer_config.traverse(Attention.Config):
-                config = attention.inner_attention
-                backend = config._owner
-                assert backend is not None and issubclass(backend, InnerAttention)
-                if backend in attention_metadata:
-                    continue
+        for backend, configs in self._attention_metadata_configs.items():
+            for config in configs:
                 metadata = config.build_attention_metadata(
                     positions,
                     padding_mask=padding_mask,
                     max_num_documents=max_num_documents,
-                    max_context_length=max_context_length,
+                    max_context_length=self.config.max_context_length,
                 )
                 if metadata is not None:
                     attention_metadata[backend] = metadata
+                    break
         return attention_metadata

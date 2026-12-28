@@ -22,6 +22,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 import torch_remat as remat
 
+from torchtitan.distributed.local_compile import local_compile
 from torchtitan.distributed.parallelism_context import MeshAxisName
 from torchtitan.distributed.spmd_types import spmd_dense_sp_enabled, spmd_mesh_group
 from torchtitan.models.base.module import Module
@@ -29,6 +30,23 @@ from torchtitan.models.common.linear.inplace_wgrad_accum import (
     running_grad,
     uses_inplace_wgrad_accum,
 )
+
+# Shape suffix legend for grouped projections: R = routed rows, E = experts,
+# I = input features, O = flattened output features, including stacked projections.
+
+
+# Inductor can change the score gradient's reduction over I with the row count.
+@local_compile("score_scale", is_batch_invariant=False, is_bitwise=False)
+def scale_rows_by_scores(
+    input_RI: torch.Tensor, scores_R: torch.Tensor
+) -> torch.Tensor:
+    """Scale each row in float32 and return the input dtype.
+
+    Promoting via the scores avoids saving a float32 copy of the input for
+    backward. Compilation can also fuse the multiply and cast to avoid
+    materializing the float32 product.
+    """
+    return (input_RI * scores_R.reshape(-1, 1).to(torch.float32)).to(input_RI.dtype)
 
 
 class Linear(nn.Linear, Module):
@@ -422,17 +440,30 @@ class GroupedLinear(Module):
             torch.empty(config.group_size, *output_shape, config.in_features)
         )
 
-    def forward(self, input_RI: torch.Tensor, offsets_E: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self,
+        input_RI: torch.Tensor,
+        offsets_E: torch.Tensor,
+        *,
+        scores_R: torch.Tensor | None = None,
+    ) -> torch.Tensor:
         """Apply each grouped linear to rows selected by cumulative offsets.
 
         Args:
             input_RI: Input rows grouped by the selected linear.
             offsets_E: Exclusive cumulative row end for each group.
+            scores_R: Optional per-row scores absorbed into the input before
+                projection. MoE typically uses this on W2 to reduce activation
+                retention by scoring the input instead of the routed output.
 
         Returns:
             Output rows with an optional ``num_linears`` axis before the output
             feature axis.
         """
+        if scores_R is not None:
+            # The bare multiply reads scores produced by the dispatch region.
+            remat.recompute_needs_tensor(scores_R)
+            input_RI = scale_rows_by_scores(input_RI, scores_R)
         output_shape = self.weight.shape[1:-1]
         weight_EOI = self.weight.flatten(1, -2)
         output_RO = remat.region(
@@ -463,4 +494,5 @@ __all__ = [
     "Linear",
     "RowParallelLinear",
     "maybe_gather_tp_input",
+    "scale_rows_by_scores",
 ]

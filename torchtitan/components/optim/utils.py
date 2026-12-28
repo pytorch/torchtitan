@@ -15,6 +15,7 @@ DCP can save and reshard. ``init_optim_state`` materializes optimizer state and
 is a precondition for both.
 """
 
+import logging
 from typing import Any
 
 import torch
@@ -24,6 +25,8 @@ __all__ = [
     "get_flat_optim_state_dict",
     "load_flat_optim_state_dict",
 ]
+
+logger = logging.getLogger(__name__)
 
 
 def init_optim_state(optim: torch.optim.Optimizer) -> None:
@@ -117,9 +120,28 @@ def load_flat_optim_state_dict(
     exist (it tells us which state tensors to expect); call ``init_optim_state``
     first. Keys in ``flat_sd`` that this optimizer does not own are ignored, so a
     single flat dict covering several optimizers can be passed to each of them.
-    A saved ``capturable`` value is ignored because the runtime selects it.
+    Only per-param state is loaded; param-group hyperparameters keep their live
+    (config) values, and ``LRSchedulersContainer.load_state_dict`` sets ``lr``.
+    State tensors keep their dtype instead of being cast to the parameter dtype.
+    DCP loads into the live state, so bfloat16 moments stay bfloat16 and stay in
+    their existing buffers.
     """
-    optim.load_state_dict(_unflatten_optim_state_dict(optim, flat_sd))
+    for param_group in optim.param_groups:
+        for fqn in param_group["param_names"][:1]:
+            prefix = f"param_groups.{fqn}."
+            changes = [
+                f"{key}: {flat_sd[prefix + key]} -> {value}"
+                for key, value in param_group.items()
+                if key not in ("params", "param_names", "lr")
+                and flat_sd.get(prefix + key, value) != value
+            ]
+            if changes:
+                logger.warning(
+                    f"{type(optim).__name__}: config overrides checkpoint "
+                    f"hyperparameters ({', '.join(changes)})"
+                )
+    with torch.optim.preserve_state_dtype_on_load():
+        optim.load_state_dict(_unflatten_optim_state_dict(optim, flat_sd))
 
 
 def _optim_state_dict_to_fqn_keys(optim_sd: dict[str, Any]) -> dict[str, Any]:
@@ -192,31 +214,12 @@ def _unflatten_optim_state_dict(
                     state[param_id] = param_state
             param_id += 1
 
-        if not fqns:
-            param_groups.append({"params": ids})
-            continue
-        new_group: dict[str, Any] = {"params": ids}
-        for key in param_group:
-            if key in ("params", "param_names"):
-                continue
-            if key == "capturable":
-                new_group[key] = param_group[key]
-                continue
-            flat_key = f"param_groups.{fqns[0]}.{key}"
-            if flat_key not in flat_sd:
-                raise KeyError(
-                    f"Optimizer param group key {key!r} not found in checkpoint "
-                    f"(looked up via param {fqns[0]!r})."
-                )
-            if (
-                key == "lr"
-                and param_group.get("capturable")
-                and isinstance(param_group[key], torch.Tensor)
-            ):
-                param_group[key].fill_(flat_sd[flat_key])
-                new_group[key] = param_group[key]
-                continue
-            new_group[key] = flat_sd[flat_key]
+        new_group = {
+            key: value
+            for key, value in param_group.items()
+            if key not in ("params", "param_names")
+        }
+        new_group["params"] = ids
         param_groups.append(new_group)
 
     return {"state": state, "param_groups": param_groups}

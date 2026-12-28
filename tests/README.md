@@ -26,12 +26,27 @@ This directory contains tests for the torchtitan project, including unit tests a
   - `b200.py`: Test cases that require SM100 or SM103 GPUs
   - `rl.py`: RL end-to-end suites (`rl`, `rl_h100`, `rl_b200`)
   - `run_tests.py`: The runner for every suite
+  - `hardware_skips/`: Hardware-specific skip list; see
+    [README](integration_tests/hardware_skips/README.md)
 - `assets/`: Contains test assets and fixtures used by the tests
   - `losses/`: Golden loss and gradient norm curves for the numerics guards
   - `tokenizer/`: Tokenizer configuration and vocabulary files for testing
   - `custom_schedule.csv`: Custom PP schedule for testing
 
 ## TorchTitan CI Design
+
+### Draft PRs
+
+A draft PR starts no test job. Lint still runs on drafts, on a GitHub-hosted
+runner. The unit tests start when the PR is marked ready. To run a suite on a
+draft, add its `ciflow/*` label by hand: the `.github/labeler.yml` rules add
+these labels only to ready PRs.
+The GraphTrainer H100 suite is the exception: with `ciflow/h100.8` it still
+starts only once the PR is ready.
+
+`.github/scripts/check_drafts_skip_ci.py` (a pre-commit hook) fails a workflow
+or a `.github/labeler.yml` rule that breaks this. A new workflow that has to run
+on drafts goes in that script's `RUNS_ON_DRAFTS` list.
 
 ### Integration tests (Goal: E2E composability)
 
@@ -157,7 +172,7 @@ hardware-specific workflows.
   marker. The 1-GPU lane selects `not multi_gpu`, while the multi-GPU lane
   selects `multi_gpu` from the same GPU directory.
 - RL unit tests run in a separate 1-GPU CUDA lane with the RL image, which
-  includes vLLM, Monarch, TorchStore, and the example dependencies. Multi-GPU
+  includes vLLM, Monarch, and the example dependencies. Multi-GPU
   RL parity tests and the RL training loop run in the RL integration lane.
 
 ## Running Tests
@@ -176,7 +191,7 @@ pip install -r requirements.txt
 To run the integration tests:
 
 ```bash
-python -m tests.integration_tests.run_tests <output_dir> [--test_suite TEST_SUITE[,TEST_SUITE...]] [--execution_mode {fake_pg,real_pg}] [--test_scope {all,real_pg_required}] [--test_name TEST_NAME] [--ngpu NGPU]
+python -m tests.integration_tests.run_tests <output_dir> [--test_suite TEST_SUITE[,TEST_SUITE...]] [--execution_mode {fake_pg,real_pg}] [--test_scope {all,real_pg_required}] [--test_name TEST_NAME[,TEST_NAME...]] [--ngpu NGPU]
 ```
 
 Arguments:
@@ -185,7 +200,7 @@ Arguments:
 - `--execution_mode`: (Optional) Run with Fake PG or Real PG (default: `real_pg`)
 - `--test_scope`: (Optional) Run all selected tests or only tests marked
   `use_real_pg=True` (default: `all`)
-- `--test_name`: (Optional) Specific test to run by name (default: "all")
+- `--test_name`: (Optional) Comma-separated test names to run (default: "all")
 - `--ngpu`: (Optional) Number of GPUs to use for testing (default: 8)
 - `--export-numerics`: (Optional) Export results for numerical tests instead of
   comparing against their `golden_numerics_path` files
@@ -248,9 +263,38 @@ torchrun --nproc-per-node=2 -m pytest tests/rl/unit_tests/gpu/test_bitwise_parit
 
 The RL CPU and GPU unit workflows (`unit_test_cpu_rl.yaml`, `unit_test_gpu_rl.yaml`) run
 on `main` pushes, every 12 hours, and on PRs with the `ciflow/rl` label, which is added
-automatically to PRs that touch RL code (see `.github/labeler.yml`). When a PR
+automatically to non-draft PRs that touch RL code (see `.github/labeler.yml`). When a PR
 changes `.ci/docker/`, use the existing `ciflow/docker` label to build its image;
 rerun the RL unit job after that image is available.
+
+The H100/B200 RL workflows (`integration_test_rl_h100.yaml`,
+`integration_test_rl_b200.yaml`) share environment setup between standalone GPU
+checks and full GRPO integration:
+
+| Trigger | H100 | B200 |
+| --- | --- | --- |
+| PR tag (`ciflow/rl/*` or `ciflow/b200/*`, respectively) | Standalone checks | Standalone checks |
+| Push to `main` | Standalone checks | No run |
+| Daily at 00:00 UTC on `main` | Standalone checks + GRPO | Standalone checks + GRPO |
+| Daily at 12:00 UTC on `main` | Standalone checks | No run |
+| Manual dispatch | Standalone checks + GRPO | Standalone checks + GRPO |
+
+These workflows still reserve eight-GPU H100/B200 runners. Their GRPO suites
+cover Kimi K3 and DeepSeek V3, plus Dist-MoE on B200; those configurations are
+checked automatically once a day rather than on PR tags or `main` pushes.
+
+Manual runs require repository write access. Select an upstream branch with
+**Run workflow**, or dispatch an upstream branch or tag with the CLI:
+
+```bash
+gh workflow run integration_test_rl_h100.yaml --repo pytorch/torchtitan --ref BRANCH_OR_TAG
+```
+
+For a fork PR, a maintainer must use an upstream branch or tag pointing to the
+desired PR commit, such as its `ciflow/rl/*` or `ciflow/b200/*` tag; the fork branch
+is not available in the upstream branch picker. Manual runs on `main` do not
+cancel scheduled runs; repeated runs on the same non-`main` ref cancel the
+previous run.
 
 ### Running Specific Unit Test Files
 

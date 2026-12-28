@@ -40,7 +40,7 @@ _structured_logger.propagate = False
 # Used to check if handler has been already initialized. If so, re-initializing
 # is a no-op
 _is_initialized: bool = False
-_structured_logger_subprocess_init_fn: Callable[[], None] | None = None
+_structured_logger_subprocess_init_fn: functools.partial[None] | None = None
 
 # Set by ``init_structured_logger(enable=False)`` to make all trace calls no-ops.
 _disabled: bool = False
@@ -148,7 +148,11 @@ def _ensure_root_forwarder() -> None:
         root_logger.addHandler(_StructuredRecordForwarder())
 
 
-def get_structured_logger_subprocess_init_fn() -> Callable[[], None] | None:
+def get_structured_logger_subprocess_init_fn() -> functools.partial[None] | None:
+    """Return ``init_structured_logger`` bound to this process's settings, or None when off.
+
+    A subprocess calls it as is, or overrides keyword arguments: ``fn(source="worker", rank=2)``.
+    """
     if _disabled or not _is_initialized or not _structured_logger.handlers:
         return None
     if _structured_logger_subprocess_init_fn is None:
@@ -292,7 +296,13 @@ def init_structured_logger(
     _ensure_root_forwarder()
 
 
-def log_trace_scalar(scalars: dict[str, float | int], *, stacklevel: int = 2) -> None:
+def log_trace_scalar(
+    scalars: dict[str, float | int],
+    *,
+    step: int | None = None,
+    relative_step: int | None = None,
+    stacklevel: int = 2,
+) -> None:
     """Emit a record per (name, value) pair. Useful when adding more context
     to the trace for debugging, e.g. registering `num_tokens_processed`.
 
@@ -303,6 +313,10 @@ def log_trace_scalar(scalars: dict[str, float | int], *, stacklevel: int = 2) ->
     Args:
         scalars: Mapping of scalar name to numeric value. Non-numeric
             values are skipped with a warning.
+        step: Step to stamp on the records, for values emitted after their
+            step ended. Defaults to the step from ``set_step()``.
+        relative_step: Relative step to stamp with ``step``. Defaults to the
+            one from ``set_step()``. Step tags always come from ``set_step()``.
         stacklevel: Passed through to ``logger.info`` so the ``caller`` field
             in the emitted record points at the real call site. Increase from
             the default 2 if you wrap this function in a helper.
@@ -313,7 +327,8 @@ def log_trace_scalar(scalars: dict[str, float | int], *, stacklevel: int = 2) ->
     """
     if _structured_logger_disabled() or torch.compiler.is_compiling():
         return
-    step = get_step()
+    if step is None:
+        step = get_step()
     bad_keys: list[str] = []
     for name, value in scalars.items():
         if not isinstance(value, (float, int)) or isinstance(value, bool):
@@ -326,6 +341,7 @@ def log_trace_scalar(scalars: dict[str, float | int], *, stacklevel: int = 2) ->
                 event_name=name,
                 value=value,
                 step=step,
+                relative_step=relative_step,
                 log_type=LogType.INSTANT,
             ),
             stacklevel=stacklevel,

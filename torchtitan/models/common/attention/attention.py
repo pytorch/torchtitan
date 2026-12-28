@@ -13,18 +13,14 @@
 #   K = query/key head dimension, V = value head dimension.
 
 from collections.abc import Callable
-from dataclasses import dataclass, field
-from typing import Any, ClassVar, NamedTuple, TYPE_CHECKING, TypeAlias
+from dataclasses import dataclass, field, replace
+from typing import Any, ClassVar, Generic, Literal, TYPE_CHECKING, TypeAlias
 
 import spmd_types as spmd
 import torch
 import torch_remat as remat
-from torch.nn.attention import (
-    activate_flash_attention_impl,
-    current_flash_attention_impl,
-    sdpa_kernel,
-    SDPBackend,
-)
+from torch.export import register_dataclass
+from torch.nn.attention import current_flash_attention_impl, sdpa_kernel, SDPBackend
 from torch.nn.attention.flex_attention import (
     _DEFAULT_SPARSE_BLOCK_SIZE,
     _mask_mod_signature,
@@ -39,6 +35,7 @@ from torch.nn.attention.varlen import (
     AuxRequest as VarlenAuxRequest,
     varlen_attn as _varlen_attn,
 )
+from typing_extensions import TypeVar
 
 from torchtitan.distributed.batch_invariant import is_in_batch_invariant_mode
 from torchtitan.distributed.local_compile import compile
@@ -48,13 +45,19 @@ from torchtitan.models.common.linear import Linear
 from torchtitan.models.common.nn_modules import RMSNorm
 from torchtitan.models.common.rope import RoPE
 from torchtitan.observability import tensor_logger
-from torchtitan.tools.utils import round_up
+from torchtitan.ops.varlen_attn import deterministic_varlen_attn
+from torchtitan.tools.utils import (
+    activate_cuda_flash_attention_impl,
+    flash_attention_accepts_num_splits,
+    round_up,
+)
 
 if TYPE_CHECKING:
     from . import AttentionMetadata
 
 __all__ = [
     "Attention",
+    "DeterministicVarlenInnerAttention",
     "FlexAttentionMetadata",
     "FlexInnerAttention",
     "GQAttention",
@@ -117,6 +120,14 @@ class Attention(Module):
 
         def __post_init__(self):
             assert self.n_heads > 0, "n_heads must be > 0"
+
+        def flops(self, positions: torch.Tensor) -> int:
+            """Training attention contractions, excluding parameter-based work.
+
+            ``positions`` holds each non-padding query's position in its
+            document, e.g. ``[0, 1, 2, 0, 1]`` for documents of lengths 3 and 2.
+            """
+            raise NotImplementedError(type(self).__qualname__)
 
 
 class QKVLinear(Module):
@@ -226,6 +237,27 @@ class GQAttention(Attention):
                     f"n_kv_heads ({n_kv_heads})"
                 )
 
+        def flops(self, positions: torch.Tensor) -> int:
+            from torchtitan.models.common.flops import quadratic_attention_flops
+
+            head_dim = self.head_dim or self.dim // self.n_heads
+            # A causal query at document position p attends to p + 1 keys.
+            num_keys = positions + 1
+            if isinstance(
+                self.inner_attention,
+                (
+                    SlidingWindowFlexInnerAttention.Config,
+                    SlidingWindowVarlenInnerAttention.Config,
+                ),
+            ):
+                num_keys = num_keys.clamp(max=self.inner_attention.sliding_window_size)
+            return quadratic_attention_flops(
+                num_heads=self.n_heads,
+                qk_head_dim=head_dim,
+                v_head_dim=head_dim,
+                num_keys=num_keys,
+            )
+
     def __init__(self, config: Config):
         super().__init__()
         self.n_heads = config.n_heads
@@ -299,7 +331,8 @@ class GQAttention(Attention):
         return self.wo(out_TD)
 
 
-class VarlenAttentionMetadata(NamedTuple):
+@dataclass(frozen=True, slots=True, kw_only=True)
+class VarlenAttentionMetadata:
     """Packed document offsets and attention window limits."""
 
     cu_seq_q: torch.Tensor
@@ -335,17 +368,44 @@ class VarlenAttentionMetadata(NamedTuple):
             spmd.assert_type(self.cu_seq_k, self._OFFSETS_SPMD_TYPE)
 
 
-class VarlenInnerAttention(InnerAttention):
+def _varlen_attn_dtype(value_dtype: torch.dtype) -> torch.dtype:
+    """Return the dtype varlen attention runs in for a value of ``value_dtype``.
+
+    FP16/BF16 values keep their dtype; full-precision values run in BF16.
+    """
+    if value_dtype in (torch.float16, torch.bfloat16):
+        return value_dtype
+    return torch.bfloat16
+
+
+# Register as a pytree so CUDA Graph input updates can copy document offsets.
+register_dataclass(VarlenAttentionMetadata)
+
+_VarlenMetadataT = TypeVar(
+    "_VarlenMetadataT", bound=VarlenAttentionMetadata, default=VarlenAttentionMetadata
+)
+
+# SDPBackend member names that varlen_attn selects between.
+_VarlenSDPBackendName: TypeAlias = Literal["CUDNN_ATTENTION", "FLASH_ATTENTION"]
+
+
+def _default_varlen_sdpa_backends() -> list[_VarlenSDPBackendName]:
+    return ["CUDNN_ATTENTION", "FLASH_ATTENTION"]
+
+
+class VarlenInnerAttention(InnerAttention, Generic[_VarlenMetadataT]):
     @dataclass(kw_only=True, slots=True)
     class Config(InnerAttention.Config):
-        sdpa_backends: list[SDPBackend] = field(
-            default_factory=lambda: [
-                SDPBackend.CUDNN_ATTENTION,
-                SDPBackend.FLASH_ATTENTION,
-            ]
+        sdpa_backends: list[_VarlenSDPBackendName] = field(
+            default_factory=_default_varlen_sdpa_backends
         )
-        """ Backend priority order for varlen_attn, applied via
-            ``sdpa_kernel(..., set_priority=True)``.
+        """ Backend priority order for varlen_attn, as ``SDPBackend`` member
+            names, applied via ``sdpa_kernel(..., set_priority=True)``.
+            Names keep the config plain data for ``to_dict()`` and JSON
+            serialization, since ``SDPBackend`` is a pybind11 enum.
+            Deterministic mode skips cuDNN, whose backward is not
+            deterministic, and so does a backward through the lse that an
+            ``out_transform`` consumes, which only Flash with FA4 supports.
         """
 
         @property
@@ -370,18 +430,54 @@ class VarlenInnerAttention(InnerAttention):
 
     def __init__(self, config: Config) -> None:
         super().__init__()
-        self.sdpa_backends = config.sdpa_backends
+        self.sdpa_backends = [
+            getattr(SDPBackend, name) for name in config.sdpa_backends
+        ]
 
-        from torchtitan.tools.utils import get_cuda_flash_attention_impl
-
-        flash_attention_impl = get_cuda_flash_attention_impl()
-        if (
-            flash_attention_impl is not None
-            and current_flash_attention_impl() != flash_attention_impl
-        ):
-            activate_flash_attention_impl(flash_attention_impl)
+        activate_cuda_flash_attention_impl()
 
     def forward(
+        self,
+        q_THK: torch.Tensor,
+        k_THK: torch.Tensor,
+        v_THV: torch.Tensor,
+        *,
+        attention_metadata: _VarlenMetadataT,
+        scale: float | None = None,
+        out_transform: (
+            Callable[[torch.Tensor, torch.Tensor], torch.Tensor] | None
+        ) = None,
+        **kwargs,
+    ) -> torch.Tensor:
+        """Run varlen attention with this module's metadata type.
+
+        Args:
+            q_THK: Q with shape ``[T, H, K]``.
+            k_THK: K with shape ``[T, H, K]``.
+            v_THV: V with shape ``[T, H, V]``.
+            attention_metadata: Document offsets, length bounds, and window.
+            scale: Softmax scale. ``None`` uses the kernel default.
+            out_transform: Optional function applied to the output and LSE.
+            **kwargs: Additional attention arguments, including ``enable_gqa``.
+
+        Returns:
+            Attention output, optionally processed by ``out_transform``.
+        """
+        assert isinstance(attention_metadata, VarlenAttentionMetadata), (
+            "Varlen attention requires VarlenAttentionMetadata, "
+            f"but got {type(attention_metadata).__name__}."
+        )
+        return self._forward_varlen(
+            q_THK,
+            k_THK,
+            v_THV,
+            attention_metadata=attention_metadata,
+            scale=scale,
+            out_transform=out_transform,
+            **kwargs,
+        )
+
+    def _forward_varlen(
         self,
         q_THK: torch.Tensor,
         k_THK: torch.Tensor,
@@ -394,10 +490,7 @@ class VarlenInnerAttention(InnerAttention):
         ) = None,
         **kwargs,
     ) -> torch.Tensor:
-        assert isinstance(
-            attention_metadata, VarlenAttentionMetadata
-        ), f"attention_metadata must be instance of VarlenAttentionMetadata but got {type(attention_metadata)}"
-
+        """Run the varlen kernel with query and K/V document offsets."""
         cu_seq_q = attention_metadata.cu_seq_q
         cu_seq_k = attention_metadata.cu_seq_k
         max_q = attention_metadata.max_q
@@ -411,11 +504,12 @@ class VarlenInnerAttention(InnerAttention):
         # returns None when FA2 is the implicit default (SM < 9.0).
         # For FA3, only force num_splits=1 in batch-invariant mode
         # to prevent non-deterministic split-k reductions.
-        # ROCm's _flash_attention_forward rejects num_splits entirely.
+        # ROCm's _flash_attention_forward rejects num_splits entirely, and XPU
+        # has no FA2/FA3 kernel that accepts it either.
         fa_impl = current_flash_attention_impl()
         if (
             fa_impl in (None, "FA2") or is_in_batch_invariant_mode()
-        ) and torch.version.hip is None:
+        ) and flash_attention_accepts_num_splits():
             varlen_kwargs["num_splits"] = 1
 
         # Forward enable_gqa from GQAttention when Q and KV head counts differ
@@ -424,13 +518,37 @@ class VarlenInnerAttention(InnerAttention):
 
         varlen_attn_fn = varlen_attn if out_transform is None else varlen_attn_with_lse
 
-        # Align Q/K with V while preserving its FP16/BF16 projection dtype.
-        attn_dtype = v_THV.dtype
-        if attn_dtype not in (torch.float16, torch.bfloat16):
-            # Preserve the legacy BF16 conversion for full-precision callers.
-            attn_dtype = torch.bfloat16
+        attn_dtype = _varlen_attn_dtype(v_THV.dtype)
 
-        with sdpa_kernel(self.sdpa_backends, set_priority=True):
+        sdpa_backends = self.sdpa_backends
+        # TODO: Remove the deterministic case once the cuDNN varlen backward
+        # honors use_deterministic_algorithms (upstream issue not filed yet). It
+        # neither raises nor runs deterministically, so repeated runs differ.
+        # TODO: Relax the lse case once other kernels implement the backward
+        # for the lse that out_transform consumes. Since pytorch/pytorch#206398
+        # only Flash with FA4 does; cuDNN, FA2 and FA3 raise in backward, where
+        # detaching the lse would silently drop part of the q/k gradient.
+        lse_needs_grad = out_transform is not None and torch.is_grad_enabled()
+        if lse_needs_grad and fa_impl != "FA4":
+            raise ValueError(
+                "Backpropagating through out_transform's lse with varlen attention "
+                "needs the FA4 flash attention implementation (SM100). Use "
+                "FlexInnerAttention (attn_backend='flex') on this hardware."
+            )
+        if torch.are_deterministic_algorithms_enabled() or lse_needs_grad:
+            sdpa_backends = [
+                backend
+                for backend in sdpa_backends
+                if backend != SDPBackend.CUDNN_ATTENTION
+            ]
+            if not sdpa_backends:
+                raise ValueError(
+                    "Deterministic mode and backpropagating through out_transform's "
+                    "lse need a varlen backend other than cuDNN. "
+                    'Add "FLASH_ATTENTION" to sdpa_backends.'
+                )
+
+        with sdpa_kernel(sdpa_backends, set_priority=True):
             result = varlen_attn_fn(
                 q_THK.to(attn_dtype),
                 k_THK.to(attn_dtype),
@@ -451,12 +569,25 @@ class VarlenInnerAttention(InnerAttention):
             return result.to(q_THK.dtype)
 
         out_THV, lse_HT = result
+        # TODO: Remove once every torch torchtitan installs includes
+        # pytorch/pytorch#206398; torch 2.15, which the release validation
+        # installs, does not. Before it, varlen_attn returned a
+        # non-differentiable lse, so q and k would silently miss the gradient
+        # through out_transform.
+        if q_THK.requires_grad and not lse_HT.requires_grad:
+            raise ValueError(
+                "This torch returns a non-differentiable lse from varlen_attn, so "
+                "backpropagating through out_transform would drop part of the q/k "
+                "gradient. Use a torch that includes pytorch/pytorch#206398 "
+                "(nightly 2.16.0.dev20261125 or later), or FlexInnerAttention "
+                "(attn_backend='flex')."
+            )
         out_THV = out_THV.to(q_THK.dtype)
         lse_TH = lse_HT.transpose(0, 1)
         return out_transform(out_THV, lse_TH)
 
 
-class SlidingWindowVarlenInnerAttention(VarlenInnerAttention):
+class SlidingWindowVarlenInnerAttention(VarlenInnerAttention[_VarlenMetadataT]):
     """Varlen attention with a causal sliding window."""
 
     @dataclass(kw_only=True, slots=True)
@@ -495,10 +626,81 @@ class SlidingWindowVarlenInnerAttention(VarlenInnerAttention):
                 max_num_documents=max_num_documents,
                 max_context_length=max_context_length,
             )
-            return metadata._replace(window_size=(self.sliding_window_size - 1, 0))
+            return replace(metadata, window_size=(self.sliding_window_size - 1, 0))
+
+
+class DeterministicVarlenInnerAttention(InnerAttention):
+    """Flash varlen attention whose backward is deterministic in any mode.
+
+    Runs ``torchtitan::deterministic_varlen_attn``, so it always uses Flash and
+    has no ``sdpa_backends``. It has no metadata builder: the caller builds the
+    ``VarlenAttentionMetadata``.
+    """
+
+    @dataclass(kw_only=True, slots=True)
+    class Config(InnerAttention.Config):
+        pass
+
+    def __init__(self, config: Config) -> None:
+        super().__init__()
+        activate_cuda_flash_attention_impl()
+
+    def forward(
+        self,
+        q_THK: torch.Tensor,
+        k_THK: torch.Tensor,
+        v_THV: torch.Tensor,
+        *,
+        attention_metadata: VarlenAttentionMetadata,
+        scale: float | None = None,
+    ) -> torch.Tensor:
+        attn_dtype = _varlen_attn_dtype(v_THV.dtype)
+        query_THK = q_THK.to(attn_dtype)
+        key_THK = k_THK.to(attn_dtype)
+        value_THV = v_THV.to(attn_dtype)
+        # ROCm's _flash_attention_forward rejects num_splits entirely, and XPU
+        # has no FA2/FA3 kernel that accepts it either.
+        num_splits = (
+            1
+            if is_in_batch_invariant_mode() and flash_attention_accepts_num_splits()
+            else None
+        )
+        with spmd.no_typecheck():
+            out_THV = deterministic_varlen_attn(
+                query_THK,
+                key_THK,
+                value_THV,
+                attention_metadata.cu_seq_q,
+                attention_metadata.cu_seq_k,
+                attention_metadata.max_q,
+                attention_metadata.max_k,
+                scale,
+                list(attention_metadata.window_size),
+                num_splits,
+            )[0]
+        if spmd.is_type_checking():
+            # The output keeps the query's token and head layout.
+            spmd.assert_type(
+                out_THV,
+                spmd.get_local_type(query_THK),
+                spmd.get_partition_spec(query_THK),
+            )
+        return out_THV.to(q_THK.dtype)
 
 
 FlexAttentionMetadata: TypeAlias = BlockMask
+
+
+def _needs_dq_write_order(kernel_options: dict) -> bool:
+    """Whether the BlockMask needs dQ write-order metadata.
+
+    Only the deterministic FLASH backward reads it, and it requires it. Call this
+    when the mask is built: set_determinism runs after the config is built.
+    """
+    return (
+        kernel_options.get("BACKEND") == "FLASH"
+        and torch.are_deterministic_algorithms_enabled()
+    )
 
 
 class FlexInnerAttention(InnerAttention):
@@ -550,6 +752,7 @@ class FlexInnerAttention(InnerAttention):
                 # on the particular batch
                 # for batch invariance, we disable this optimization
                 separate_full_blocks=not is_in_batch_invariant_mode(),
+                compute_dq_write_order=_needs_dq_write_order(self.kernel_options),
             )
 
     inductor_configs: ClassVar[dict[str, bool]] = {
@@ -732,6 +935,7 @@ class SlidingWindowFlexInnerAttention(FlexInnerAttention):
                 # on the particular batch
                 # for batch invariance, we disable this optimization
                 separate_full_blocks=not is_in_batch_invariant_mode(),
+                compute_dq_write_order=_needs_dq_write_order(self.kernel_options),
             )
 
 

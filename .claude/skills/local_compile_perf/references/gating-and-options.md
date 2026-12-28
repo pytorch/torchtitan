@@ -8,16 +8,16 @@ A gate is an if-branch that picks the rewritten form only when compiling. A rewr
 new form slower in eager?
   no  -> one path, no gate (simplest; also helps GraphTrainer)
   yes -> does it also win under GraphTrainer full Inductor?
-           yes -> compile_friendly()     (if this tree has it; else is_compiling())
+           yes -> is_compiling() or get_proxy_mode() is not None  (make_fx is not Dynamo; see inplace_wgrad_accum.py)
            no / model-dependent -> torch.compiler.is_compiling()
 Dynamo-only hints (mark_static, maybe_mark_dynamic) -> is_compiling()
 ```
 
-Example of `compile_friendly()`: MoE dispatch/combine as a gather-sum costs +3.8 to +4.1 ms per 2 layers in eager (screen) but wins under GraphTrainer. The verdict can flip per model and Inductor config: the ComplexRoPE rewrite was slower under GraphTrainer on two models with default cat lowering, and faster on one of them with ConcatKernel.
+Example of the GraphTrainer branch: MoE dispatch/combine as a gather-sum costs +3.8 to +4.1 ms per 2 layers in eager (screen) but wins under GraphTrainer. The verdict can flip per model and Inductor config: the ComplexRoPE rewrite was slower under GraphTrainer on two models with default cat lowering, and faster on one of them with ConcatKernel.
 
 ## Region options
 
-`@local_compile(name, batch_invariant=..., options={...})` passes options to that region's own `torch.compile`. They're dropped when the region is inlined under an outer compile (block compile, GraphTrainer).
+`@local_compile(name, is_batch_invariant=..., is_bitwise=..., options={...})` passes options to that region's own `torch.compile`. They're dropped when the region is inlined under an outer compile (block compile, GraphTrainer).
 
 | Option | What it does | Caveat |
 |---|---|---|
@@ -30,7 +30,8 @@ Example of `compile_friendly()`: MoE dispatch/combine as a gather-sum costs +3.8
 
 ## Numerics
 
-- Compiled fused pointwise math is not bitwise vs eager: Triton contracts into FMAs, so ~1 bf16 ulp differences appear. Tests should allow ~1 ulp; keep bitwise checks only for batch invariance.
+- Compiled fused pointwise math is rarely bitwise vs eager: Inductor skips eager's bf16 rounding between fused ops, reorders reductions, and decomposes backwards differently (sigmoid backward is `g*(y*(1-y))`), so ~1 ulp differences appear. Tests should allow ~1 ulp unless the region is declared `is_bitwise=True`.
+- What stays bitwise on any GPU: copies, splits and cats without a broadcast (whose backward is a reduction), masking, integer index math, exact casts. Pointwise float math (rotary, logit soft caps) can match eager on one GPU and not another (`rope`: GB300 yes, A10G no). `numerics="strict"` is not a fix: it disables FMA contraction, which eager CUDA kernels use, and leaves reduction order and sigmoid backward unchanged.
 - Routing-dependent tensors (router gate grads) can differ by 0.1 relative under any compile because ties in top-k flip with rounding. Check that eager-vs-eager variants and block compile show the same pattern before blaming your change.
 - Report rel L2 vs fp64; fused fp32 accumulation often makes compiled closer to fp64 than eager.
 - Correctness procedure: measurement.md.
@@ -39,14 +40,9 @@ Example of `compile_friendly()`: MoE dispatch/combine as a gather-sum costs +3.8
 
 It matters, so measure with the AC mode the recipe uses.
 
-- **Activation remat (current main, `torch_remat`):** code outside declared remat regions is always replayed in the backward, including eager glue around `local_compile` regions. A bare consumer of a remat region's output needs `remat.recompute_needs_tensor`. Check how your compile regions line up with the remat regions: a compile region that falls outside a remat region is replayed. Nest compile inside remat, never remat inside a compiled region.
-
-Older trees (eager SelectiveAC):
+- **Activation remat (`torch_remat`):** code outside declared remat regions is always replayed in the backward, including eager glue around `local_compile` regions. A bare consumer of a remat region's output needs `remat.recompute_needs_tensor`. Check how your compile regions line up with the remat regions: a compile region that falls outside a remat region is replayed. Nest compile inside remat, never remat inside a compiled region.
 
 - **Full AC:** each block's forward runs twice. Region forwards run twice too, so a region's forward win counts double, and so does any eager glue left outside regions.
-- **Selective AC (eager):** saves a policy-chosen set of op outputs and recomputes the rest. A `local_compile` region's outputs are not on the save list by default (`torch._inductor.config.wrap_inductor_compiled_regions` is False), so regions are replayed in the backward. Turning that flag on crashed MoE models after a recompile, because SAC keys saved outputs per compiled cache entry.
-- **SAC host overhead:** SAC's dispatch mode costs ~20 µs of CPU per eager op. With many small eager ops (e.g. 4k tokens per rank), the step becomes host-bound: on DSv3 at 4k, regions under SAC were 48.6 ms vs 34.3 ms for block compile + SAC, mostly host time.
-- **Region-level SAC:** calling `torch.utils.checkpoint` with the SAC policy inside a compiled half-block applies the policy at trace time with no runtime dispatch mode; it matched block compile + SAC in our prototype (needs care with side effects and thread-local state inside the checkpoint).
 
 ## Parallelism checklist
 

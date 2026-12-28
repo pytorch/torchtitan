@@ -21,7 +21,7 @@ from torch.distributed.pipelining.schedules import (
 )
 
 from torchtitan.components.loss import LossFunction
-from torchtitan.config import TrainingConfig
+from torchtitan.config import PrecisionConfig, TrainingConfig
 from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.distributed import ParallelismContext
 from torchtitan.distributed.activation_remat import ActivationRematConfig
@@ -31,7 +31,7 @@ from torchtitan.distributed.pipeline_parallel import (
     _generate_llm_fqn_per_model_part,
     _get_pipeline_metadata,
     _get_pp_rank_to_stage_indices_mapping,
-    _split_module,
+    split_module,
 )
 from torchtitan.experiments.graph_trainer.configs import (
     GraphTrainerCompileConfig,
@@ -59,6 +59,9 @@ from torchtitan.models.base.model import BaseModel
 
 
 if TYPE_CHECKING:
+    from torchtitan.experiments.graph_trainer.traced_optimizer import (
+        TracedOptimizerStep,
+    )
     from torchtitan.experiments.graph_trainer.trainer import GraphTrainer
 
 
@@ -201,10 +204,11 @@ def _validate_graph_pp_config(
             "GraphPP does not support compile.precompile_artifact_dir yet. "
             "Trace and graph construction are stage-local runtime operations."
         )
-    if parallelism.fsdp_reshard_after_forward == "always":
+    if parallelism.storage_sharding.reshard_after_forward == "always":
         raise ValueError(
             "GraphPP assumes ZeRO-2 style FSDP with "
-            "parallelism.fsdp_reshard_after_forward='default'/'never', not 'always'."
+            "parallelism.storage_sharding.reshard_after_forward='default'/'never', "
+            "not 'always'."
         )
     schedule_class = get_schedule_class(parallelism.pipeline_parallel_schedule)
     if not issubclass(schedule_class, _PipelineScheduleRuntime):
@@ -296,10 +300,10 @@ def resolve_graph_execution_plan(
     if not pp_enabled and plan.has_gradient_accumulation:
         _validate_spmd_gradient_accumulation_support(compile_config)
     if plan.reuse_unsharded_parameters and (
-        parallelism.fsdp_reshard_after_forward == "always"
+        parallelism.storage_sharding.reshard_after_forward == "always"
     ):
         logger.warning(
-            "Ignoring parallelism.fsdp_reshard_after_forward='always': "
+            "Ignoring parallelism.storage_sharding.reshard_after_forward='always': "
             "compile.spmd_gradient_accumulation.fsdp_param_unshard_mode=%r "
             "reuses unsharded parameters across microbatches",
             unshard,
@@ -434,6 +438,7 @@ def _register_graph_runtime(
     loss_fn: LossFunction,
     parallelism_context: ParallelismContext,
     liveness_schedule: _PipelineScheduleRuntime | None = None,
+    optimizer_step: "TracedOptimizerStep | None",
 ) -> GraphRuntime:
     """Bind GraphTrainer graph construction to an already chosen schedule."""
     graph_provider = GraphTrainerStageGraphProvider(
@@ -441,6 +446,7 @@ def _register_graph_runtime(
         config=config,
         plan=plan,
         parallelism_context=parallelism_context,
+        optimizer_step=optimizer_step,
     )
     return register_graph_schedule(
         schedule,
@@ -457,18 +463,23 @@ def _make_spmd_graph_runtime(
     trainer_config: "GraphTrainer.Config",
     loss_fn: LossFunction,
     parallelism_context: ParallelismContext,
+    optimizer_step: "TracedOptimizerStep | None",
 ) -> GraphRuntime:
     """Build the runtime for either SPMD path."""
     if (
         plan.reuse_unsharded_parameters
-        and trainer_config.parallelism.fsdp_reshard_after_forward != "never"
+        and trainer_config.parallelism.storage_sharding.reshard_after_forward != "never"
     ):
         # Unsharded parameters live until the final RESHARD, so graph passes
         # must not treat FSDP all-gathers as resharded after forward.
         trainer_config = dataclasses.replace(
             trainer_config,
             parallelism=dataclasses.replace(
-                trainer_config.parallelism, fsdp_reshard_after_forward="never"
+                trainer_config.parallelism,
+                storage_sharding=dataclasses.replace(
+                    trainer_config.parallelism.storage_sharding,
+                    reshard_after_forward="never",
+                ),
             ),
         )
     schedule = _make_spmd_runtime_schedule(
@@ -482,6 +493,7 @@ def _make_spmd_graph_runtime(
         config=trainer_config,
         loss_fn=loss_fn,
         parallelism_context=parallelism_context,
+        optimizer_step=optimizer_step,
     )
 
 
@@ -508,6 +520,7 @@ def _make_pipeline_parallel_graph_runtime(
         loss_fn=loss_fn,
         parallelism_context=parallelism_context,
         liveness_schedule=liveness_schedule,
+        optimizer_step=None,
     )
 
 
@@ -518,6 +531,7 @@ def make_graph_runtime(
     parallelism_context: ParallelismContext,
     config: "GraphTrainer.Config | GraphTrainerConfigView",
     loss_fn: LossFunction,
+    optimizer_step: "TracedOptimizerStep | None" = None,
 ) -> GraphRuntime:
     """Build the GraphTrainer schedule and runtime with a stage-graph provider.
 
@@ -719,6 +733,7 @@ def make_graph_runtime(
             the generic pipelining API and supplies only its compile,
             parallelism, and model fields.
         loss_fn: Loss function used by the schedule and graph provider.
+        optimizer_step: Optimizer step to trace into the SPMD joint graph.
     """
     pp_enabled = parallelism_context.pp_enabled
     if not pp_enabled and len(stages) != 1:
@@ -748,6 +763,7 @@ def make_graph_runtime(
         trainer_config=config,
         loss_fn=loss_fn,
         parallelism_context=parallelism_context,
+        optimizer_step=optimizer_step,
     )
 
 
@@ -759,6 +775,7 @@ def make_spmd_graph_runtime(
     device: torch.device,
     loss_fn: LossFunction,
     trainer_config: "GraphTrainer.Config",
+    optimizer_step: "TracedOptimizerStep | None" = None,
 ) -> GraphRuntime:
     """Represent one SPMD model as a single-stage graph runtime."""
     # PipelineStage treats `group=None` as the world group.
@@ -778,6 +795,7 @@ def make_spmd_graph_runtime(
         parallelism_context=parallelism_context,
         config=trainer_config,
         loss_fn=loss_fn,
+        optimizer_step=optimizer_step,
     )
 
 
@@ -786,6 +804,7 @@ def graph_pipeline_llm(
     *,
     parallelism_context: ParallelismContext,
     training: TrainingConfig,
+    precision: PrecisionConfig,
     parallelism: ParallelismConfig,
     compile_config: GraphTrainerCompileConfig,
     activation_remat: ActivationRematConfig | None,
@@ -800,6 +819,7 @@ def graph_pipeline_llm(
         model: The full model before PP stage splitting.
         parallelism_context: TorchTitan parallel dimension helper.
         training: Training config used for local batch size.
+        precision: Parameter, compute, and gradient-reduction dtypes.
         parallelism: Parallelism config used for PP schedule and module split.
         compile_config: GraphTrainer compile config.
         activation_remat: Activation remat config forwarded to the model.
@@ -841,9 +861,10 @@ def graph_pipeline_llm(
     model_parts: list[BaseModel] = []
     stages: list[GraphPipelineStage] = []
     for stage_index in pp_rank_to_stage_indices:
-        model_part = _split_module(model, module_names_per_stage[stage_index])
+        model_part = split_module(model, module_names_per_stage[stage_index])
         model_part = model_part.parallelize(
             parallelism_context=parallelism_context,
+            precision=precision,
             training=training,
             parallelism=parallelism,
             compile_config=compile_config,

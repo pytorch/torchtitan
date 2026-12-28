@@ -9,12 +9,20 @@
 from __future__ import annotations
 
 import abc
+from collections.abc import Callable
 from dataclasses import dataclass
+from typing import Literal, TYPE_CHECKING
 
 import torch
 
 from torchtitan.config import Configurable
 from torchtitan.rl.generator.types import EngineRequest, FinishedRequest
+
+if TYPE_CHECKING:
+    from torchtitan.rl.transport.model_state_dict import TensorShard
+
+
+ModelStateDictLoadMode = Literal["cpu_prefetch", "gpu_fetch"]
 
 
 class GenerationEngine(Configurable, abc.ABC):
@@ -34,7 +42,10 @@ class GenerationEngine(Configurable, abc.ABC):
         model_path: Path to the HF model checkpoint (tokenizer assets and, with a
             ``checkpointer``, initial weights).
         max_num_seqs: Upper bound on concurrently scheduled sequences.
-        model_dtype: Data type for model weights (auto, float16, bfloat16, float32).
+        max_num_topk_logprobs: Upper bound on a request's ``RequestSampling.num_topk_logprobs``.
+        precision: The trainer's parameter and compute dtypes, which the engine's model
+            mirrors: it computes in ``param_dtype`` and receives the trainer's weights
+            in the dtypes the trainer sends them.
         gpu_memory_limit: Fraction of GPU memory the engine may use.
         max_num_batched_tokens: Max tokens scheduled per engine step, or None for the
             engine's default.
@@ -43,16 +54,27 @@ class GenerationEngine(Configurable, abc.ABC):
         dist_moe_runtime: Dist-MoE runtime policy, when the model has Dist-MoE experts.
         debug: Debug and determinism settings.
         reset_kv_cache_on_model_state_dict_load: Whether each model state dict load resets
-            all KV. When False, a request may reuse only KV computed under its
-            ``min_policy_version``.
+            all KV (and vLLM's encoder cache for image prompts). When False, a request may
+            reuse only KV and image embeddings salted with its ``min_policy_version``.
+        model_state_dict_load_mode: ``"cpu_prefetch"`` allocates the pinned CPU buffers of
+            ``prefetched_model_state_dict``; ``"gpu_fetch"`` does not.
+        vision_processor: Preprocesses image prompts' files (`PromptImage.data`). None:
+            text only; requests with images are rejected.
+        mooncake_master_address: ``host:port`` of the Mooncake Store master the
+            controller started when ``config.uses_mooncake_store``, else None.
         rank: Global rank of this process.
-        generator_name: Name of the generator, for engine metrics.
+        generator_name: Name of the generator, unique within a run and shared by its
+            ranks; names engine metrics and per-generator connector resources.
         output_dir: Output directory, for engine metrics.
     """
 
     @dataclass(kw_only=True, slots=True)
     class Config(Configurable.Config):
-        pass
+        @property
+        def uses_mooncake_store(self) -> bool:
+            """Whether the generators share a Mooncake Store. The controller then
+            starts its master and builds the engines with its address."""
+            return False
 
     @property
     @abc.abstractmethod
@@ -66,9 +88,16 @@ class GenerationEngine(Configurable, abc.ABC):
 
     @property
     @abc.abstractmethod
-    def prefetched_model_state_dict(self) -> dict[str, torch.Tensor]:
+    def prefetched_model_state_dict(self) -> dict[str, torch.Tensor] | None:
         """The pinned CPU buffers a model state dict is prefetched into, and loaded from by
-        ``load_prefetched_model_state_dict``. Safe to fill from any thread while no load runs."""
+        a model state dict load. Safe to fill from any thread while no load runs. None with
+        ``model_state_dict_load_mode="gpu_fetch"``."""
+
+    @property
+    @abc.abstractmethod
+    def model_state_dict_load_groups(self) -> list[dict[str, TensorShard]]:
+        """The ``shard_layout`` of the tensors of each ``fetch`` call of a model state
+        dict load, in load order."""
 
     @abc.abstractmethod
     def add_requests(
@@ -79,16 +108,27 @@ class GenerationEngine(Configurable, abc.ABC):
 
     @abc.abstractmethod
     def has_unfinished_requests(self) -> bool:
-        """Whether any admitted request is still running."""
+        """Whether requests or their remaining engine work need more steps.
+
+        All ranks must call this together before stepping: implementations may
+        synchronize local work so every rank makes the same continue/idle decision.
+        """
 
     @abc.abstractmethod
     def step(self) -> list[FinishedRequest]:
         """Run one engine step and return the requests it finished."""
 
     @abc.abstractmethod
-    def load_prefetched_model_state_dict(self) -> None:
-        """Load the prefetched model state dict into the model, and reset the KV cache when
-        configured."""
+    def load_model_state_dict(
+        self, fetch: Callable[[dict[str, torch.Tensor]], None]
+    ) -> None:
+        """Load a model state dict by having ``fetch`` fill the model's weights in place, and
+        reset the KV cache when configured.
+
+        Args:
+            fetch: Fills each tensor of the given subset of the model state dict in place
+                with the new weights.
+        """
 
     @property
     def holds_session_kv(self) -> bool:

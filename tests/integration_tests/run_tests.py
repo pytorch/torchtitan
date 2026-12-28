@@ -17,6 +17,8 @@ import time
 from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 
+import torch
+
 from torchtitan.observability.logging import init_logger
 from torchtitan.trainer import Trainer
 
@@ -27,6 +29,7 @@ from tests.integration_tests import (
     SELF_LAUNCHING_ENTRYPOINTS,
     validate_fake_pg_compatibility,
 )
+from tests.integration_tests.hardware_skips import get_tests_to_skip_on_current_hardware
 
 
 logger = logging.getLogger(__name__)
@@ -217,7 +220,6 @@ def run_single_test(
 ):
     # run_test supports sequence of tests.
     test_name = test_flavor.test_name
-    output_dir_arg = f"--output-dir {output_dir}/{test_name}"
 
     if test_flavor.golden_numerics_path is not None and len(test_flavor.configs) != 1:
         raise ValueError(
@@ -229,13 +231,14 @@ def run_single_test(
     all_ranks = ",".join(map(str, range(test_flavor.ngpu)))
 
     # When running in parallel, pin each test to a disjoint subset of physical
-    # GPUs. Setting both CUDA_/HIP_VISIBLE_DEVICES makes this a no-op for the
-    # architecture that does not apply.
+    # GPUs. Setting CUDA_/HIP_VISIBLE_DEVICES and ZE_AFFINITY_MASK together
+    # makes this a no-op for the two architectures that do not apply.
     base_env = os.environ.copy()
     if gpu_ids is not None:
         visible = ",".join(map(str, gpu_ids))
         base_env["CUDA_VISIBLE_DEVICES"] = visible
         base_env["HIP_VISIBLE_DEVICES"] = visible
+        base_env["ZE_AFFINITY_MASK"] = visible
     base_env["NGPU"] = str(test_flavor.ngpu)
     base_env["LOG_RANK"] = all_ranks
     base_env.pop("COMM_BACKEND", None)
@@ -246,6 +249,7 @@ def run_single_test(
 
     for config_index, config_fn in enumerate(test_flavor.configs):
         test_output_dir = str(Path(output_dir) / test_name)
+        output_dir_arg = shlex.quote(f"--output-dir={test_output_dir}")
         entrypoint = test_flavor.entrypoint(config_index)
         config = config_fn()
         config_module = get_importable_config_module(config_fn)
@@ -262,6 +266,14 @@ def run_single_test(
                 raise ValueError(
                     f"{test_name} sets golden_numerics_path, which only supports "
                     f"{DEFAULT_ENTRYPOINT}, but launches {entrypoint}"
+                )
+            if config.model.local_compile.regions:
+                raise ValueError(
+                    f"{test_name} is compared against a numerics golden, so its "
+                    "config must set model.local_compile.regions = [], but it "
+                    f"enables {config.model.local_compile.regions}. Inductor "
+                    "codegen changes in PyTorch would move the golden even "
+                    "when torchtitan's numerics don't change."
                 )
             # Reuse this integration run for numerics: loss_compare.py runs the
             # config once, extracts full-precision TensorBoard metrics, and
@@ -311,7 +323,7 @@ def run_single_test(
                 )
             if not export_numerics:
                 command.append("--assert-equal")
-            if use_fake_pg:
+            if use_fake_pg or test_flavor.loss_compare_seed_config is None:
                 command.append("--no-seed-checkpoint")
 
             result = subprocess.run(
@@ -340,7 +352,7 @@ def run_single_test(
         else:
             # Tests without a golden run directly and guard E2E execution only;
             # they do not assert loss or gradient-norm values.
-            env["TORCH_TRACE"] = f"{output_dir}/{test_name}/compile_trace"
+            env["TORCH_TRACE"] = f"{test_output_dir}/compile_trace"
             cmd = f"./run_train.sh {output_dir_arg}"
             result = _run_cmd(cmd, timeout=test_flavor.timeout, env=env)
         returncode = result.returncode
@@ -370,21 +382,38 @@ def run_single_test(
             )
 
 
+def _parse_test_names(value: str) -> frozenset[str] | None:
+    """Return the names in a comma-separated ``--test_name``, or None for "all"."""
+    if value == "all":
+        return None
+    return frozenset(name.strip() for name in value.split(",") if name.strip())
+
+
 def _filter_tests(
     args, test_list: list[IntegrationTestDefinition]
-) -> tuple[list[IntegrationTestDefinition], list[IntegrationTestDefinition]]:
-    """Filter tests by name, scope, disabled state, architecture, and GPU count.
+) -> tuple[
+    list[IntegrationTestDefinition],
+    list[IntegrationTestDefinition],
+    list[IntegrationTestDefinition],
+]:
+    """Filter tests by name, scope, disabled state, hardware skips, and GPU count.
 
-    Returns (runnable, skipped_due_to_ngpu).
+    Hardware skips are matched by test name, the same way ``--exclude`` is.
+
+    Returns (runnable, skipped_ngpu, skipped_by_hardware).
     """
     exclude_set = set()
     if hasattr(args, "exclude") and args.exclude:
         exclude_set = {name.strip() for name in args.exclude.split(",")}
+    test_names = _parse_test_names(args.test_name)
+
+    tests_to_skip = get_tests_to_skip_on_current_hardware()
 
     runnable: list[IntegrationTestDefinition] = []
     skipped_ngpu: list[IntegrationTestDefinition] = []
+    skipped_by_hardware: list[IntegrationTestDefinition] = []
     for test_flavor in test_list:
-        if args.test_name != "all" and test_flavor.test_name != args.test_name:
+        if test_names is not None and test_flavor.test_name not in test_names:
             continue
         execution_mode = getattr(args, "execution_mode", "real_pg")
         if execution_mode == "fake_pg" and test_flavor.use_real_pg:
@@ -396,16 +425,14 @@ def _filter_tests(
             continue
         if test_flavor.disabled or test_flavor.test_name in exclude_set:
             continue
-        if (
-            getattr(args, "gpu_arch_type", "cuda") == "rocm"
-            and test_flavor.skip_rocm_test
-        ):
+        if test_flavor.test_name in tests_to_skip:
+            skipped_by_hardware.append(test_flavor)
             continue
         if execution_mode != "fake_pg" and args.ngpu < test_flavor.ngpu:
             skipped_ngpu.append(test_flavor)
             continue
         runnable.append(test_flavor)
-    return runnable, skipped_ngpu
+    return runnable, skipped_ngpu, skipped_by_hardware
 
 
 def run_tests(
@@ -414,7 +441,9 @@ def run_tests(
     parallel: bool = True,
 ):
     """Run all integration tests to test the core features of TorchTitan."""
-    runnable, skipped_ngpu = _filter_tests(args, test_list)
+    runnable, skipped_ngpu, skipped_by_hardware = _filter_tests(args, test_list)
+    for test_flavor in skipped_by_hardware:
+        logger.info(f"Skipping test {test_flavor.test_name} (hardware-specific skip)")
     for test_flavor in skipped_ngpu:
         logger.info(
             f"Skipping test {test_flavor.test_name} that requires {test_flavor.ngpu} gpus,"
@@ -436,6 +465,20 @@ def run_tests(
 
     def physical_ngpu(test_flavor: IntegrationTestDefinition) -> int:
         return 1 if execution_mode == "fake_pg" else test_flavor.ngpu
+
+    # CUDA drops a missing id and every later id from a child's visible-device
+    # mask, so every id the pool hands out or a sequential launch spawns must
+    # exist on the host. Fail before scheduling rather than with rank errors.
+    if runnable:
+        num_devices = torch.accelerator.device_count()
+        required_devices = (
+            args.ngpu if parallel else max(physical_ngpu(t) for t in runnable)
+        )
+        if num_devices < required_devices:
+            raise ValueError(
+                f"Requires {required_devices} accelerator(s), but only "
+                f"{num_devices} accelerator(s) are visible"
+            )
 
     if parallel and runnable:
         # Schedule tests concurrently, packing them onto a fixed pool of
@@ -532,18 +575,19 @@ def main():
     parser.add_argument(
         "--gpu_arch_type",
         default="cuda",
-        choices=["cuda", "rocm"],
-        help="GPU architecture type. Must be specified as either 'cuda' or 'rocm'.",
+        choices=["cuda", "rocm", "xpu"],
+        help="GPU architecture type: 'cuda', 'rocm' or 'xpu'.",
     )
     parser.add_argument(
         "--gpu_arch",
         default=None,
-        choices=["a10g", "h100", "b200", "mi350x"],
+        choices=["a10g", "h100", "b200", "mi350x", "pvc"],
         help=(
             "Specific GPU model, used to select the matching golden numerics "
-            "file. Defaults to 'mi350x' for --gpu_arch_type=rocm and 'a10g' "
-            "otherwise, so a caller can't silently resolve ROCm goldens "
-            "under an A10G path by omitting this flag."
+            "file. Defaults to 'mi350x' for --gpu_arch_type=rocm, 'pvc' for "
+            "--gpu_arch_type=xpu, and 'a10g' otherwise, so a caller can't "
+            "silently resolve ROCm/XPU goldens under an A10G path by "
+            "omitting this flag."
         ),
     )
     parser.add_argument(
@@ -566,7 +610,10 @@ def main():
     parser.add_argument(
         "--test_name",
         default="all",
-        help="Specific test name to run (e.g., 'tp_only', 'full_checkpoint'). Use 'all' to run all tests (default: all)",
+        help=(
+            "Comma-separated test names to run (e.g., 'tp_only,full_checkpoint'). "
+            "Use 'all' to run all tests (default: all)"
+        ),
     )
     parser.add_argument(
         "--ngpu", default=8, type=int, help="Maximum number of GPUs to use"
@@ -603,7 +650,7 @@ def main():
     )
     args = parser.parse_args()
     if args.gpu_arch is None:
-        args.gpu_arch = "mi350x" if args.gpu_arch_type == "rocm" else "a10g"
+        args.gpu_arch = {"rocm": "mi350x", "xpu": "pvc"}.get(args.gpu_arch_type, "a10g")
 
     try:
         test_suites = _parse_test_suites(args.test_suite)
@@ -615,6 +662,18 @@ def main():
         parser.error(f"The {suites} suite(s) only support --execution_mode real_pg")
     if args.execution_mode == "fake_pg" and args.test_scope == "real_pg_required":
         parser.error("real_pg_required test scope requires --execution_mode real_pg")
+    test_lists = {suite: _build_test_list(suite) for suite in test_suites}
+    test_names = _parse_test_names(args.test_name)
+    if test_names is not None:
+        # Fail on a name no selected suite has (e.g. a renamed test): the run
+        # would otherwise skip it and pass.
+        known_names = {t.test_name for tests in test_lists.values() for t in tests}
+        unknown_names = sorted(test_names - known_names)
+        if unknown_names:
+            parser.error(
+                f"--test_name: no test named {', '.join(unknown_names)} in "
+                f"--test_suite {args.test_suite}"
+            )
     if not os.path.exists(args.output_dir):
         os.makedirs(args.output_dir)
     if os.listdir(args.output_dir):
@@ -627,8 +686,7 @@ def main():
             suite_args.output_dir = os.path.join(args.output_dir, test_suite)
             os.makedirs(suite_args.output_dir)
 
-        test_list = _build_test_list(test_suite)
-        run_tests(suite_args, test_list, parallel=suite_args.parallel)
+        run_tests(suite_args, test_lists[test_suite], parallel=suite_args.parallel)
 
 
 if __name__ == "__main__":

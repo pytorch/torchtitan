@@ -12,7 +12,7 @@ import torch
 import torch.nn as nn
 
 from torchtitan.config import Configurable
-from torchtitan.distributed import ParallelismContext, utils as dist_utils
+from torchtitan.distributed import ParallelismContext
 from torchtitan.distributed.accelerator_graph import (
     accelerator_graphs_supported,
     NUM_ACCELERATOR_GRAPH_WARMUP_STEPS,
@@ -45,17 +45,24 @@ class GradientClipper(Configurable):
         *,
         parallelism_context: ParallelismContext,
     ) -> torch.Tensor:
-        """Clip gradients with ``dist_utils.clip_grad_norm_``.
+        """Clip gradients with ``parallelism_context.storage_sharding``, which
+        knows how the parameters are sharded.
 
-        Use ``foreach=True`` and the PP mesh from ``parallelism_context``.
+        Use ``foreach=True``.
         Return the pre-clip global L2 norm as a local zero-dimensional tensor
         with an equivalent value on every rank. Preserve non-finite values and
         do not reuse the returned norm as the clip coefficient or scratch.
         """
-        return dist_utils.clip_grad_norm_(
+        from torchtitan.distributed.fsdp import resolve_sparse_fsdp_mesh
+
+        # The mesh the routed experts were sharded over, as Decoder._apply_fsdp
+        # resolves it for apply_to_decoder.
+        edp_mesh, _ = resolve_sparse_fsdp_mesh(parallelism_context)
+        return parallelism_context.storage_sharding.clip_grad_norm_(
             parameters,
             max_norm,
             foreach=True,
+            edp_mesh=edp_mesh,
             pp_mesh=parallelism_context.get_optional_mesh("pp"),
         )
 
@@ -124,6 +131,7 @@ class Optim(Configurable):
             )
         self.optimizers = config.optimizer.build(
             model_parts=model_parts,
+            parallelism_context=parallelism_context,
             enable_accelerator_graph=enable_accelerator_graph,
         )
         self.lr_schedulers = config.lr_scheduler.build(
@@ -152,10 +160,14 @@ class Optim(Configurable):
 
     def step(self, loss: torch.Tensor, *, current_step: int) -> torch.Tensor:
         """Validate loss and gradients, update parameters, then advance eager state."""
-        if self._is_first_step_call:
+        # TODO(https://github.com/intel/torch-xpu-ops/issues/6125): skip on XPU
+        # until XCCL lets the driver reclaim memory that empty_cache() releases
+        # after XCCL collectives. Today that memory stays allocated, and later
+        # steps run out of device memory.
+        if self._is_first_step_call and device_type != "xpu":
             # Finish GPU work before freeing cached memory for NCCL buffers.
             # https://github.com/pytorch/torchtitan/issues/5019
-            # The sync is skipped while a lazily initialized device (CUDA, XPU)
+            # The sync is skipped while a lazily initialized device (CUDA)
             # is untouched, so a model on CPU never creates a device context.
             # torch.mps has no is_initialized(): MPS is not lazily initialized.
             if torch.accelerator.is_available() and (
@@ -164,7 +176,7 @@ class Optim(Configurable):
             ):
                 device_module.synchronize()
             device_module.empty_cache()
-            self._is_first_step_call = False
+        self._is_first_step_call = False
         grad_norm = self._run_update(loss)
         self.lr_schedulers.step()
         if self.ema is not None:

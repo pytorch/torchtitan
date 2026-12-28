@@ -1,9 +1,9 @@
 # Muse Glimmer
 
 This is a Torchtitan implementation of Muse Glimmer.
-It ports both the **text** decoder and an optional
- **vision/multimodal** path (a vision encoder + adapter that
-`MuseGlimmerModel` owns and runs inside `forward`).
+It ports both the **text** decoder (`MuseGlimmerModel`) and the
+**vision/multimodal** model (`MuseGlimmerMultimodalModel`, which owns a vision
+encoder + adapter and runs them inside `forward`).
 
 ## Quick start
 
@@ -38,16 +38,18 @@ built in [`__init__.py`](./__init__.py).
   output gate applied before `wo`.
 - **iRoPE**: RoPE skipped on NoPE layers (`every_n_layers_nope = 4`), complex
   RoPE backend with `theta = 500_000`.
-- **Per-layer sliding-window vs global attention** from a cyclic pattern;
-  implemented with the **Flex** attention backend currently.
+- **Per-layer sliding-window vs global attention** from a cyclic pattern.
+  The default `attn_backend` is `varlen`, which uses
+  `SlidingWindowVarlenInnerAttention`. `flex` uses
+  `SlidingWindowFlexInnerAttention`.
 - **Post-norm residuals** and a SwiGLU FFN.
 - **`SoftCappedLinear` lm_head** applying the output multiplier + tanh soft-cap
   inside the head (so it stays correct under `ChunkedLossWrapper`).
 
 ## Multimodal (vision)
 
-The `*_mm` flavors make `MuseGlimmerModel` own a vision encoder + adapter
-([shared Spark implementation](../muse_spark/vision_encoder.py)) and run them inside `forward`,
+The `*_mm` flavors build `MuseGlimmerMultimodalModel`, which owns a vision encoder + adapter
+([shared Spark implementation](../muse_spark/vision_encoder.py)) and runs them inside `forward`,
 building packed vision features and gathering them into token embeddings using
 bank indices prepared before token sharding. Multimodal fusion is TP-replicated;
 the first decoder layer restores the standard decoder layout (sequence-parallel

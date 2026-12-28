@@ -13,8 +13,7 @@ from typing import Any
 import torch
 
 from torchtitan.components.data.types import TrainingMicrobatch
-from torchtitan.config import TORCH_DTYPE_MAP
-from torchtitan.distributed import maybe_apply_numa_binding
+from torchtitan.config import PrecisionConfig, TORCH_DTYPE_MAP
 from torchtitan.distributed.accelerator_graph import (
     accelerator_graphs_supported,
     NUM_ACCELERATOR_GRAPH_WARMUP_STEPS,
@@ -33,11 +32,20 @@ from torchtitan.experiments.graph_trainer.paged_stash_memory_policy import (
     PagedStashManager,
     PagedStashRunner,
 )
+from torchtitan.experiments.graph_trainer.passes import resolve_registered_graph_passes
+from torchtitan.experiments.graph_trainer.traced_optimizer import (
+    make_optimizer_capturable,
+    TracedOptimizerStep,
+)
 from torchtitan.models.base import BaseModel
 from torchtitan.models.common.linear import Linear
 from torchtitan.observability import structured_logger as sl
 from torchtitan.trainer import Trainer
-from torchtitan.training_engine import ForwardBackwardResult, TrainingEngine
+from torchtitan.training_engine import (
+    ForwardBackwardResult,
+    LossAndMetrics,
+    TrainingEngine,
+)
 
 
 logger = logging.getLogger(__name__)
@@ -54,12 +62,14 @@ class GraphTrainingEngine(TrainingEngine):
     # enabled. Class-level, so engines without it -- including those a test
     # harness builds without running initialization -- see it as disabled.
     _paged_stash_runner: PagedStashRunner | None = None
+    _optimizer_step: TracedOptimizerStep | None = None
 
     def __init__(
         self,
         config: "GraphTrainer.Config",
         *,
         model_config: BaseModel.Config,
+        precision: PrecisionConfig,
         max_num_documents: int | None,
         output_dir: str,
     ) -> None:
@@ -71,35 +81,44 @@ class GraphTrainingEngine(TrainingEngine):
                 "model.local_compile.regions = [] "
                 f"(got {model_config.local_compile.regions})."
             )
-        if config.parallelism.fsdp_symm_mem_scope is not None:
+        if config.parallelism.storage_sharding.symm_mem_scope is not None:
             raise ValueError(
                 "GraphTrainer's SimpleFSDP does not support "
-                "parallelism.fsdp_symm_mem_scope; set it to None."
+                "parallelism.storage_sharding.symm_mem_scope; set it to None."
             )
         validate_memory_policy_config(config.compile)
+        # Fail before building the model rather than at trace time.
+        resolve_registered_graph_passes(config.compile.extra_passes)
         super().__init__(
             config,
             model_config=model_config,
+            precision=precision,
             max_num_documents=max_num_documents,
             output_dir=output_dir,
         )
         self._pinned_pool_ctx = None
 
-    def _parallelize_compile_kwargs(self) -> dict[str, Any]:
-        """Return the compile kwargs ``model.parallelize``/``model.pipeline`` expect for this engine's models.
+    def _parallelize_kwargs(self) -> dict[str, Any]:
+        """Return the extra kwargs ``model.parallelize``/``model.pipeline`` expect for this engine's models.
 
-        Regular models expect ``local_compile`` (compiled regions); GraphTrainer overrides this to
-        return ``compile_config`` (whole-step compile).
+        GraphTrainer models expect ``compile_config`` (whole-step compile) instead of
+        ``local_compile``, and ``training`` in ``parallelize``: the token-budget check and
+        AutoParallel read it.
         """
         # TODO: apply local compile outside parallelize/pipeline (#5026 review). That needs
         # GraphTrainer to stop reading its compile config there first (apply_compile,
-        # EP-overlap chunking, enable_autoparallel, GraphPP runtime); then delete this hook.
-        return {"compile_config": self.config.compile}
+        # EP-overlap chunking, enable_autoparallel, GraphPP runtime).
+        kwargs: dict[str, Any] = {"compile_config": self.config.compile}
+        # The PP path already receives ``training`` from the core pipeline call.
+        if not self.parallelism_context.pp_enabled:
+            kwargs["training"] = self.config.training
+        return kwargs
 
     def _initialize_forward_backward(self) -> None:
-        if self.config.parallelism.fsdp_defer_gradient_reduction:
+        if self.config.parallelism.storage_sharding.defer_gradient_reduction:
             raise ValueError(
-                "GraphTrainer does not support fsdp_defer_gradient_reduction."
+                "GraphTrainer does not support "
+                "parallelism.storage_sharding.defer_gradient_reduction."
             )
 
         if self.config.dist_moe_runtime is not None:
@@ -129,7 +148,7 @@ class GraphTrainingEngine(TrainingEngine):
                     if graph_runtime is not None
                     else None
                 ),
-                wgrad_dtype=TORCH_DTYPE_MAP[self.config.training.mixed_precision_param],
+                wgrad_dtype=TORCH_DTYPE_MAP[self.precision.param_dtype],
             )
 
         if not self.parallelism_context.pp_enabled:
@@ -145,6 +164,16 @@ class GraphTrainingEngine(TrainingEngine):
                 num_microbatches = (
                     num_tokens_per_train_step // num_tokens_per_microbatch
                 )
+            optimizer_step = None
+            if self.config.compile.trace_optimizer_step:
+                if num_microbatches > 1:
+                    raise ValueError(
+                        "compile.trace_optimizer_step is not supported with "
+                        "gradient accumulation."
+                    )
+                optimizer_step = TracedOptimizerStep(self.optim)
+                self.optim._run_update = optimizer_step.recorded_grad_norm
+                self._optimizer_step = optimizer_step
             graph_runtime = make_spmd_graph_runtime(
                 self.model_parts[0],
                 gradient_accumulation_steps=num_microbatches,
@@ -152,6 +181,7 @@ class GraphTrainingEngine(TrainingEngine):
                 device=self.device,
                 loss_fn=self.loss_fn,
                 trainer_config=self.config,
+                optimizer_step=optimizer_step,
             )
             # The inherited PP execution path calls `pp_schedule.step`
             # GraphRuntime implements that interface and owns the underlying schedule
@@ -208,8 +238,6 @@ class GraphTrainingEngine(TrainingEngine):
                 annotation_config=self.config.profiler.maybe_cuda_graph_annotation_config(),
             )
 
-        maybe_apply_numa_binding(self.device.index, self.device.type)
-
         if self.config.compile.memory_policy == "sac_and_offload":
             from torch._functorch._activation_offloading.offload_ops import (
                 pinned_memory_pool,
@@ -219,6 +247,27 @@ class GraphTrainingEngine(TrainingEngine):
             self._pinned_pool_ctx.__enter__()
         else:
             self._pinned_pool_ctx = None
+
+    def _initialize_optim(self) -> None:
+        super()._initialize_optim()
+        if self.config.compile.trace_optimizer_step:
+            for optimizer in self.optim.optimizers:
+                make_optimizer_capturable(optimizer)
+
+    def forward_backward(
+        self,
+        *,
+        microbatch_groups: list[list[TrainingMicrobatch]],
+        global_loss_token_counts: int | torch.Tensor,
+        global_routing_token_counts: torch.Tensor,
+    ) -> ForwardBackwardResult:
+        if self._optimizer_step is not None and hasattr(self, "checkpointer"):
+            self.checkpointer.maybe_wait_for_staging()
+        return super().forward_backward(
+            microbatch_groups=microbatch_groups,
+            global_loss_token_counts=global_loss_token_counts,
+            global_routing_token_counts=global_routing_token_counts,
+        )
 
     def _preprocess_microbatch_groups(
         self,
@@ -258,6 +307,9 @@ class GraphTrainingEngine(TrainingEngine):
             kwarg_mbs: list[dict[str, Any]] = []
             target_mbs: list[torch.Tensor | tuple[torch.Tensor, ...]] = []
             for microbatch in microbatch_group:
+                self._forward_backward_num_flops += self.flops_estimator(
+                    microbatch.as_input_dict()
+                )
                 input_dict = microbatch.to_input_dict(self.device, non_blocking=True)
                 with (
                     sl.log_trace_span("preprocess_inputs"),
@@ -270,7 +322,6 @@ class GraphTrainingEngine(TrainingEngine):
                         parallelism_context=self.parallelism_context,
                         parallelism=self.config.parallelism,
                         max_num_documents=self.max_num_documents,
-                        max_context_length=self.config.training.max_context_length,
                         global_routing_token_counts=global_routing_token_counts,
                         **self.preprocess_inputs_kwargs,
                     )
@@ -291,7 +342,7 @@ class GraphTrainingEngine(TrainingEngine):
         global_loss_token_counts: torch.Tensor,
         *,
         defer_fsdp_gradient_reduction: bool,
-    ) -> ForwardBackwardResult:
+    ) -> LossAndMetrics:
         """Run microbatch groups through GraphRuntime."""
         assert not defer_fsdp_gradient_reduction
         accumulated_loss: torch.Tensor | None = None
@@ -315,7 +366,7 @@ class GraphTrainingEngine(TrainingEngine):
             loss_metrics.append(group_loss_metrics)
 
         assert accumulated_loss is not None
-        return ForwardBackwardResult(accumulated_loss, loss_metrics)
+        return accumulated_loss, loss_metrics
 
     def _pp_forward_backward_microbatch_group(
         self,
@@ -361,7 +412,7 @@ class GraphTrainingEngine(TrainingEngine):
         global_loss_token_counts: torch.Tensor,
         *,
         defer_fsdp_gradient_reduction: bool,
-    ) -> ForwardBackwardResult:
+    ) -> LossAndMetrics:
         """``_forward_backward_body`` under the paged stash runner.
 
         Wraps every microbatch group of the optimizer step rather than one
@@ -432,6 +483,52 @@ class GraphTrainer(Trainer):
                     "training.preprocess_microbatch_groups_lazily is not supported "
                     "with GraphTrainer."
                 )
+            if self.comm.process_group_options and (
+                self.compile.enable_fsdp_ag_rs_overlap
+                or self.compile.ep_overlap.enabled
+            ):
+                # Both passes move collectives onto new process groups created
+                # with default options, so the configured options would be
+                # dropped for them.
+                raise ValueError(
+                    "comm.process_group_options is not supported with "
+                    "compile.enable_fsdp_ag_rs_overlap or compile.ep_overlap.enabled"
+                )
+            if self.compile.trace_optimizer_step:
+                if self.parallelism.pipeline_parallel_degree > 1:
+                    raise ValueError(
+                        "compile.trace_optimizer_step is not supported with pipeline "
+                        "parallelism yet: the optimizer step would need its own "
+                        "stage and schedule action."
+                    )
+                if self.sdc_replayer is not None:
+                    raise ValueError(
+                        "compile.trace_optimizer_step does not support SDC replay: "
+                        "replay reruns a step whose graph already "
+                        "applied the optimizer step."
+                    )
+                if self.compile.memory_policy == "sac_and_paged_stash":
+                    raise ValueError(
+                        "compile.trace_optimizer_step does not support "
+                        "memory_policy='sac_and_paged_stash': an "
+                        "overflowed step cannot be skipped after its graph applied "
+                        "the optimizer step."
+                    )
+                if self.compile.precompile_artifact_dir:
+                    raise ValueError(
+                        "compile.trace_optimizer_step is not supported with "
+                        "precompiled artifacts."
+                    )
+            if self.activation_remat is not None and (
+                self.activation_remat.offloads_activations
+                or self.activation_remat.quantizes_activations
+            ):
+                raise ValueError(
+                    "Activation offloading and quantization rely on eager "
+                    "saved-tensor hooks, "
+                    "which GraphTrainer's traced step does not run; use its "
+                    "CPU-offload graph pass instead."
+                )
             # to_graph_trainer_config and the flavor builders turn these off;
             # this catches a transform applied afterwards that builds them with
             # the eager default.
@@ -446,6 +543,36 @@ class GraphTrainer(Trainer):
                     "into weight.grad in place. Set inplace_wgrad_accum=False on "
                     f"{enabled}."
                 )
+            from torchtitan.models.common.attention.cp_kda import (
+                ContextParallelInnerKDA,
+            )
+
+            # TODO: trace Attention Gym's state-passing KDA CP once its staged
+            # kernels (state summaries, slot folds, chunk passes) are registered
+            # ops with fake implementations; today they launch raw Triton kernels.
+            untraceable = [
+                fqn
+                for fqn, _, _, _ in self.model.traverse(ContextParallelInnerKDA.Config)
+            ]
+            if untraceable:
+                raise ValueError(
+                    "GraphTrainer cannot trace ContextParallelInnerKDA, Attention "
+                    "Gym's state-passing KDA context parallelism. Use "
+                    f"UlyssesInnerKDA on {untraceable}."
+                )
+            if self.parallelism.pipeline_parallel_degree > 1:
+                from torchtitan.models.common.attention.cp_attention import Ulysses
+
+                # TODO: support once spmd_types' all_to_all uses functional
+                # collectives. Its in-place c10d all_to_all traces with a
+                # ProcessGroup object, which GraphPP's graph partitioning and
+                # compilation cannot handle.
+                ulysses = [fqn for fqn, _, _, _ in self.model.traverse(Ulysses.Config)]
+                if ulysses:
+                    raise ValueError(
+                        "GraphPP does not support Ulysses context parallelism, "
+                        f"used by {ulysses}."
+                    )
 
     engine_cls = GraphTrainingEngine
     engine: GraphTrainingEngine

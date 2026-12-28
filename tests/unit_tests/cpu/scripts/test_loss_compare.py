@@ -4,11 +4,14 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
+import contextlib
+import io
 import os
 import subprocess
 import sys
 import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 from scripts import loss_compare
@@ -122,6 +125,93 @@ class TestLossCompareTensorBoard(unittest.TestCase):
                 with self.subTest(metric=name):
                     self.assertEqual(len(values), num_steps)
                     self.assertEqual(values, expected)
+
+
+class TestLossCompareArgumentValidation(unittest.TestCase):
+    """Invalid flag combinations must exit before setup or training."""
+
+    def test_export_with_assert_exits_before_setup(self):
+        argv = [
+            "loss_compare.py",
+            ".",
+            ".",
+            "--export-result=out.txt",
+            "--assert-equal",
+        ]
+        with (
+            patch.object(sys, "argv", argv),
+            patch.object(
+                loss_compare,
+                "setup_output_directory",
+                side_effect=AssertionError("unexpected setup"),
+            ),
+            contextlib.redirect_stdout(io.StringIO()) as stdout,
+            self.assertRaises(SystemExit) as error,
+        ):
+            loss_compare.main()
+
+        self.assertEqual(error.exception.code, 1)
+        self.assertIn(
+            "--export-result and --assert-equal cannot be used together",
+            stdout.getvalue(),
+        )
+
+    def test_invalid_import_combinations(self):
+        conflict = "--export-result and --import-result cannot be used together"
+        cases = (
+            ("out.txt", False, conflict),
+            ("out.txt", True, conflict),
+            (None, False, "--import-result requires --assert-equal"),
+        )
+        for export, assert_equal, message in cases:
+            with self.subTest(export=export, assert_equal=assert_equal):
+                with (
+                    contextlib.redirect_stdout(io.StringIO()) as stdout,
+                    self.assertRaises(SystemExit) as error,
+                ):
+                    loss_compare.validate_arguments(
+                        baseline_commit=".",
+                        test_commit=".",
+                        baseline_module="m",
+                        test_module="m",
+                        baseline_config="c",
+                        test_config="c",
+                        steps=2,
+                        assert_equal=assert_equal,
+                        export_result=export,
+                        import_result="golden.txt",
+                    )
+                self.assertEqual(error.exception.code, 1)
+                self.assertIn(message, stdout.getvalue())
+                self.assertNotIn("Baseline-only mode", stdout.getvalue())
+
+    def test_export_alone_runs_baseline_only_and_exports(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            export_path = Path(tmp) / "export.txt"
+            argv = [
+                "loss_compare.py",
+                ".",
+                ".",
+                "--steps=2",
+                "--no-seed-checkpoint",
+                f"--export-result={export_path}",
+            ]
+            with (
+                patch.object(sys, "argv", argv),
+                patch.object(
+                    loss_compare, "run_scenario", return_value="mock.log"
+                ) as run,
+                patch.object(
+                    loss_compare,
+                    "extract_metrics_from_tensorboard",
+                    return_value={"loss": {1: 1.0, 2: 0.5}},
+                ),
+            ):
+                loss_compare.main()
+
+            run.assert_called_once()
+            self.assertEqual(run.call_args.args[0], "baseline")
+            self.assertIn("# step loss\n1 1.0\n2 0.5\n", export_path.read_text())
 
 
 if __name__ == "__main__":

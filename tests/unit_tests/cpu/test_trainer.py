@@ -15,19 +15,31 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
+import torch.distributed as dist
+from torch.distributed.device_mesh import init_device_mesh
+from torch.testing._internal.distributed._tensor.common_dtensor import (
+    DTensorTestBase,
+    with_comms,
+)
 from torchtitan.components.data.types import (
     TokenizedTrainingMicrobatch,
     TrainingMicrobatch,
 )
 from torchtitan.components.optim import GradientClipper, Optim
 from torchtitan.distributed.accelerator_graph import wrap_with_accelerator_graph
+from torchtitan.distributed.storage_sharding import FullyShardConfig
 from torchtitan.experiments.graph_trainer.trainer import GraphTrainingEngine
 from torchtitan.models.common.aux_loss import AuxLoss
+from torchtitan.observability.kernel_spans import KernelSpanRecorder
 from torchtitan.observability.metrics import compute_training_performance_metrics
-from torchtitan.observability.profiler import CuspyProfilerConfig, Profiler
+from torchtitan.observability.profiler import CuspyTraceProfiler, Profiler
 from torchtitan.observability.sdc_replayer import SDCReplayMismatch
 from torchtitan.trainer import Trainer
-from torchtitan.training_engine import ForwardBackwardResult, TrainingEngine
+from torchtitan.training_engine import (
+    ForwardBackwardResult,
+    LossAndMetrics,
+    TrainingEngine,
+)
 
 
 def test_common_imports_do_not_require_dist_moe() -> None:
@@ -131,6 +143,7 @@ def _training_loop(trainer: TrainingEngine) -> SimpleNamespace:
         num_pp_microbatches=trainer.num_pp_microbatches,
         metrics_processor=trainer.metrics_processor,
         tensor_logger=None,
+        _local_num_flops_since_last_log=0,
     )
 
 
@@ -296,11 +309,12 @@ def test_preprocess_microbatch_groups_prepares_structured_pp_inputs(
             config=SimpleNamespace(
                 parallelism="PARA",
                 training=SimpleNamespace(
-                    max_context_length=2048,
                     num_tokens_per_microbatch_per_dp_rank=1,
                 ),
             ),
             ntokens_seen=0,
+            flops_estimator=lambda inputs: 100,
+            _forward_backward_num_flops=0,
             device=torch.device("cpu"),
         ),
     )
@@ -374,14 +388,14 @@ def test_pp_forward_backward_copies_global_counts_and_nests_metrics() -> None:
         ),
     )
 
-    result = TrainingEngine._forward_backward_body(
+    _, loss_metrics = TrainingEngine._forward_backward_body(
         engine,
         [(None, [{}, {}], None, [{"advantages": 0}, {"advantages": 1}])],
         torch.tensor(2),
         defer_fsdp_gradient_reduction=False,
     )
 
-    assert result.loss_metrics == [
+    assert loss_metrics == [
         [{"loss/mean": torch.tensor(0.0)}, {"loss/mean": torch.tensor(1.0)}]
     ]
 
@@ -438,17 +452,19 @@ def test_forward_backward_runs_whole_accumulation(
     )
     engine.config = SimpleNamespace(
         parallelism=SimpleNamespace(
-            fsdp_defer_gradient_reduction=False,
-            fsdp_reshard_after_forward="default",
+            storage_sharding=SimpleNamespace(
+                defer_gradient_reduction=False,
+                reshard_after_forward="default",
+            ),
         ),
         training=SimpleNamespace(
             disable_accelerator_graphs=True,
-            max_context_length=2048,
             num_tokens_per_microbatch_per_dp_rank=7,
             preprocess_microbatch_groups_lazily=lazily,
         ),
     )
     engine.preprocess_inputs_kwargs = {"processor": "VALUE"}
+    engine.flops_estimator = lambda inputs: 100
     engine.ntokens_seen = 100
     engine.num_completed_steps = 0
     engine.device = torch.device("cpu")
@@ -482,6 +498,7 @@ def test_forward_backward_runs_whole_accumulation(
         1.0,
         2.0,
     ]
+    assert result.num_flops == 200
     assert engine.num_accumulation_steps == 2
     assert engine.ntokens_seen == 114
     # Lazy preprocessing moves each microbatch to the device just before its forward.
@@ -507,7 +524,6 @@ def test_forward_backward_runs_whole_accumulation(
         "parallelism_context": engine.parallelism_context,
         "parallelism": engine.config.parallelism,
         "max_num_documents": 4,
-        "max_context_length": 2048,
         "processor": "VALUE",
     }
 
@@ -618,22 +634,19 @@ def test_accelerator_graph_wrapper_preserves_structured_args_and_kwargs():
     [
         (Profiler.Config(), None),
         (
-            Profiler.Config(enable_profiling=True, cuspy=CuspyProfilerConfig()),
+            Profiler.Config(trace=CuspyTraceProfiler.Config()),
             {"backend": "cupti", "key_by": "auto"},
         ),
         (
-            Profiler.Config(
-                enable_profiling=True,
-                cuspy=CuspyProfilerConfig(enable_event_node_ids=True),
-            ),
-            {"backend": "cupti", "key_by": "exec"},
+            Profiler.Config(trace=CuspyTraceProfiler.Config(record_py_stacks=True)),
+            {"backend": "cupti", "key_by": "auto", "record_py_stacks": True},
         ),
         (
             Profiler.Config(
-                enable_profiling=True,
-                cuspy=CuspyProfilerConfig(record_py_stacks=True),
+                trace=CuspyTraceProfiler.Config(record_py_stacks=True),
+                kernel_spans=KernelSpanRecorder.Config(),
             ),
-            {"backend": "cupti", "key_by": "auto", "record_py_stacks": True},
+            {"backend": "cupti", "key_by": "exec", "record_py_stacks": True},
         ),
     ],
 )
@@ -641,12 +654,8 @@ def test_training_engine_configures_gradient_accumulation_accelerator_graph(
     profiler: Profiler.Config, annotation_config: dict[str, Any] | None
 ) -> None:
     model = torch.nn.Linear(2, 2)
-    eager_forward_backward = MagicMock(
-        return_value=ForwardBackwardResult(torch.tensor(1.0), [])
-    )
-    accelerator_graph_forward_backward = MagicMock(
-        return_value=ForwardBackwardResult(torch.tensor(2.0), [])
-    )
+    eager_forward_backward = MagicMock(return_value=(torch.tensor(1.0), []))
+    accelerator_graph_forward_backward = MagicMock(return_value=(torch.tensor(2.0), []))
     engine = cast(
         TrainingEngine,
         SimpleNamespace(
@@ -661,8 +670,10 @@ def test_training_engine_configures_gradient_accumulation_accelerator_graph(
                 ),
                 parallelism=SimpleNamespace(
                     enable_sequence_parallel=False,
-                    fsdp_defer_gradient_reduction=True,
-                    fsdp_reshard_after_forward="never",
+                    storage_sharding=SimpleNamespace(
+                        defer_gradient_reduction=True,
+                        reshard_after_forward="never",
+                    ),
                 ),
             ),
             parallelism_context=SimpleNamespace(pp_enabled=False),
@@ -682,10 +693,8 @@ def test_training_engine_configures_gradient_accumulation_accelerator_graph(
         patch("torch.cuda.graph_annotations.is_available", return_value=True),
     ):
         TrainingEngine._initialize_forward_backward(engine)
-        torch.testing.assert_close(
-            engine._run_forward_backward([(), ()], torch.tensor(0)).loss,
-            torch.tensor(2.0),
-        )
+        loss, _ = engine._run_forward_backward([(), ()], torch.tensor(0))
+        torch.testing.assert_close(loss, torch.tensor(2.0))
 
     wrap.assert_called_once()
     assert wrap.call_args.kwargs["num_warmup_iterations"] == 2
@@ -702,12 +711,12 @@ def test_training_engine_replays_one_accelerator_graph_per_microbatch_group() ->
     def run_group(
         microbatch_groups: list[tuple[int]],
         global_loss_token_counts: torch.Tensor,
-    ) -> ForwardBackwardResult:
+    ) -> LossAndMetrics:
         torch.testing.assert_close(global_loss_token_counts, torch.tensor(3))
         assert len(microbatch_groups) == 1
         graph_loss.fill_(microbatch_groups[0][0])
         graph_metric.fill_(microbatch_groups[0][0])
-        return ForwardBackwardResult(graph_loss, [[{"group": graph_metric}]])
+        return graph_loss, [[{"group": graph_metric}]]
 
     group_runner = MagicMock(side_effect=run_group)
     engine = cast(
@@ -723,7 +732,7 @@ def test_training_engine_replays_one_accelerator_graph_per_microbatch_group() ->
                     disable_accelerator_graphs=False,
                 ),
                 parallelism=SimpleNamespace(
-                    fsdp_defer_gradient_reduction=False,
+                    storage_sharding=SimpleNamespace(defer_gradient_reduction=False),
                 ),
             ),
             parallelism_context=SimpleNamespace(pp_enabled=False),
@@ -744,13 +753,13 @@ def test_training_engine_replays_one_accelerator_graph_per_microbatch_group() ->
         ),
     ):
         TrainingEngine._initialize_forward_backward(engine)
-        result = engine._run_forward_backward(
+        loss, loss_metrics = engine._run_forward_backward(
             [(1,), (2,), (3,)],
             torch.tensor(3),
         )
 
-    torch.testing.assert_close(result.loss, torch.tensor(6.0))
-    assert [metrics["group"].item() for [metrics] in result.loss_metrics] == [
+    torch.testing.assert_close(loss, torch.tensor(6.0))
+    assert [metrics["group"].item() for [metrics] in loss_metrics] == [
         1.0,
         2.0,
         3.0,
@@ -767,9 +776,7 @@ def test_training_engine_replays_one_accelerator_graph_per_microbatch_group() ->
 
 
 def test_training_engine_skips_gradient_accumulation_graph_when_unsupported() -> None:
-    eager_forward_backward = MagicMock(
-        return_value=ForwardBackwardResult(torch.tensor(1.0), [])
-    )
+    eager_forward_backward = MagicMock(return_value=(torch.tensor(1.0), []))
     engine = cast(
         TrainingEngine,
         SimpleNamespace(
@@ -784,7 +791,7 @@ def test_training_engine_skips_gradient_accumulation_graph_when_unsupported() ->
                 ),
                 parallelism=SimpleNamespace(
                     enable_sequence_parallel=False,
-                    fsdp_defer_gradient_reduction=False,
+                    storage_sharding=SimpleNamespace(defer_gradient_reduction=False),
                 ),
             ),
             parallelism_context=SimpleNamespace(pp_enabled=False),
@@ -800,10 +807,8 @@ def test_training_engine_skips_gradient_accumulation_graph_when_unsupported() ->
         ),
     ):
         TrainingEngine._initialize_forward_backward(engine)
-        torch.testing.assert_close(
-            engine._run_forward_backward([], torch.tensor(0)).loss,
-            torch.tensor(1.0),
-        )
+        loss, _ = engine._run_forward_backward([], torch.tensor(0))
+        torch.testing.assert_close(loss, torch.tensor(1.0))
 
     eager_forward_backward.assert_called_once()
     wrap.assert_not_called()
@@ -820,6 +825,7 @@ def test_graph_training_engine_rejects_optimizer_accelerator_graph() -> None:
         GraphTrainingEngine(
             config,
             model_config=MagicMock(),
+            precision=MagicMock(),
             max_num_documents=None,
             output_dir="",
         )
@@ -839,6 +845,7 @@ def test_graph_training_engine_rejects_local_compile() -> None:
             model_config=SimpleNamespace(
                 local_compile=SimpleNamespace(regions=["loss"])
             ),
+            precision=MagicMock(),
             max_num_documents=None,
             output_dir="",
         )
@@ -856,6 +863,7 @@ def test_optim_update_clips_before_parameter_update() -> None:
         pp_enabled=False,
         ep_enabled=False,
         get_optional_mesh=lambda name: None,
+        storage_sharding=FullyShardConfig(),
     )
     optim.parameters = []
     optim.optimizers = optimizers
@@ -866,7 +874,7 @@ def test_optim_update_clips_before_parameter_update() -> None:
         return torch.tensor(2.0)
 
     with patch(
-        "torchtitan.components.optim.optim.dist_utils.clip_grad_norm_",
+        "torchtitan.distributed.storage_sharding.fsdp.FullyShardConfig.clip_grad_norm_",
         side_effect=clip_grad_norm,
     ):
         grad_norm = optim._update(torch.tensor(1.0))
@@ -953,6 +961,63 @@ def no_registered_aux_losses():
     AuxLoss._group_counts.update(saved_group_counts)
 
 
+@pytest.mark.parametrize("failure_kind", ["none", "oom", "wrapped_oom"])
+def test_train_passes_failure_to_profiler_close(failure_kind: str) -> None:
+    """train() passes the failure that ended it, or None, to the memory snapshot.
+
+    ``MemorySnapshotProfiler.close`` writes the exit snapshot only on an OOM.
+    """
+    oom = torch.OutOfMemoryError("test OOM")
+    failure = None
+    if failure_kind == "oom":
+        failure = oom
+    elif failure_kind == "wrapped_oom":
+        # Pipeline parallelism wraps the OOM it catches in a RuntimeError.
+        failure = RuntimeError("pipeline failure")
+        failure.__cause__ = oom
+    profiler = Profiler(Profiler.Config())
+    memory_snapshot = MagicMock()
+    profiler.memory_snapshot = memory_snapshot
+    engine = SimpleNamespace(
+        num_completed_steps=0,
+        load_checkpoint=MagicMock(),
+        start_profiler=MagicMock(),
+        profiler=profiler,
+    )
+    engine.close_profiler = partial(TrainingEngine.close_profiler, engine)
+    trainer = cast(
+        Trainer,
+        SimpleNamespace(
+            config=SimpleNamespace(),
+            engine=engine,
+            dataloader=object(),
+            metrics_processor=MagicMock(),
+            microbatch_generator=MagicMock(return_value=iter(())),
+            should_continue_training=MagicMock(return_value=failure is not None),
+            train_step=MagicMock(side_effect=failure),
+        ),
+    )
+
+    if failure is None:
+        with patch("torchtitan.trainer.torch.distributed.get_rank", return_value=1):
+            Trainer.train(trainer)
+        memory_snapshot.close.assert_called_once_with(None)
+    else:
+        with pytest.raises(type(failure)) as excinfo:
+            Trainer.train(trainer)
+        assert excinfo.value is failure
+        memory_snapshot.close.assert_called_once_with(failure)
+
+
+@pytest.fixture
+def fake_dp_mesh():
+    """An 8-way DP mesh on a fake process group, whose collectives change nothing."""
+    dist.init_process_group("fake", rank=0, world_size=8)
+    yield init_device_mesh("cpu", (8,), mesh_dim_names=("dp",))
+    dist.destroy_process_group()
+
+
+@pytest.mark.parametrize("fake_dp", [False, True])
 @pytest.mark.parametrize(
     ("loss_token_counts", "routing_token_counts"),
     (
@@ -962,8 +1027,9 @@ def no_registered_aux_losses():
 )
 @pytest.mark.usefixtures("no_registered_aux_losses")
 def test_trainer_accumulates_reused_accelerator_graph_losses(
-    loss_token_counts, routing_token_counts
+    loss_token_counts, routing_token_counts, fake_dp, request
 ):
+    dp_mesh = request.getfixturevalue("fake_dp_mesh") if fake_dp else None
     graph_loss = torch.tensor(0.0)
     loss_values = iter((1.0, 2.0, 3.0, 4.0, 5.0, 6.0))
 
@@ -976,13 +1042,14 @@ def test_trainer_accumulates_reused_accelerator_graph_losses(
             global_routing_token_counts, routing_token_counts * 3
         )
         graph_loss.fill_(sum(next(loss_values) for _ in microbatch_groups))
-        return ForwardBackwardResult(graph_loss, [])
+        return ForwardBackwardResult(graph_loss, [], 600)
 
     metrics_processor = SimpleNamespace(
         should_log=MagicMock(return_value=True),
         step_last_log=0,
         reset=MagicMock(),
-        log=MagicMock(),
+        log_async=MagicMock(),
+        flush=MagicMock(),
     )
     trainer = cast(
         TrainingEngine,
@@ -1001,12 +1068,15 @@ def test_trainer_accumulates_reused_accelerator_graph_losses(
                 step=MagicMock(return_value=torch.tensor(4.0)),
             ),
             parallelism_context=SimpleNamespace(
-                dp_enabled=False,
+                dp_enabled=fake_dp,
+                dp_replicate=1,
+                dp_shard=1,
                 pp_enabled=False,
-                dp_cp_enabled=False,
+                dp_cp_enabled=fake_dp,
                 ep_enabled=False,
                 dp_replicate_enabled=False,
-                get_optional_mesh=lambda name: None,
+                get_mesh=lambda name: dp_mesh,
+                get_optional_mesh=lambda name: dp_mesh,
             ),
             gradient_accumulation_steps=3,
             num_pp_microbatches=1,
@@ -1028,19 +1098,24 @@ def test_trainer_accumulates_reused_accelerator_graph_losses(
 
     Trainer.train_step(_training_loop(trainer), data_iterator)
 
-    metrics_processor.log.assert_called_once_with(
-        1,
-        6.0,
-        6.0,
-        4.0,
-        extra_metrics={"n_tokens_seen": 3},
-    )
+    metrics_processor.log_async.assert_called_once()
+    args, kwargs = metrics_processor.log_async.call_args
+    assert args[0] == 1
+    assert [float(value) for value in args[1:]] == [6.0, 6.0, 4.0]
+    assert {k: float(v) for k, v in kwargs["extra_metrics"].items()} == {
+        "n_tokens_seen": 3
+    }
+    # A fake process group sums nothing, so the DP mean is the local value.
+    assert float(kwargs["num_flops"]) == 600.0
+    assert kwargs["trace_scalars"] == {
+        "global_valid_tokens": loss_token_counts.reshape(-1)[0] * 3
+    }
     # The first step after loading starts a new metrics window.
     metrics_processor.reset.assert_called_once()
     assert trainer.num_completed_steps == 1
 
     metrics_processor.should_log.return_value = False
-    metrics_processor.log.reset_mock()
+    metrics_processor.log_async.reset_mock()
     metrics_processor.reset.reset_mock()
     Trainer.train_step(
         _training_loop(trainer),
@@ -1049,10 +1124,76 @@ def test_trainer_accumulates_reused_accelerator_graph_losses(
         ),
     )
 
-    metrics_processor.log.assert_not_called()
+    metrics_processor.log_async.assert_not_called()
+    # The step emits the previous logged step after queuing its own work.
+    metrics_processor.flush.assert_called()
     # A step in the middle of a window does not start a new one.
     metrics_processor.reset.assert_not_called()
     assert trainer.num_completed_steps == 2
+
+
+class TestTrainStepLossMetricsUnderCP(DTensorTestBase):
+    device_type = "cpu"
+
+    @property
+    def world_size(self):
+        return 4
+
+    @with_comms
+    def test_max_loss_is_max_of_dp_rank_means(self):
+        # DP2 x CP2. The collator counts the valid tokens of the whole CP group,
+        # 4 per DP rank. The CP ranks of DP rank 0 hold loss sums 3 and 1, and
+        # those of DP rank 1 hold 4 and 4, so the DP rank means are 1 and 2.
+        mesh = init_device_mesh("cpu", (2, 2), mesh_dim_names=("dp", "cp"))
+        meshes = {
+            "dp": mesh["dp"],
+            "cp": mesh["cp"],
+            "loss": mesh["dp", "cp"]._flatten("loss"),
+        }
+        local_loss_sum = (3.0, 1.0, 4.0, 4.0)[self.rank]
+        num_global_tokens = 8
+        metrics_processor = SimpleNamespace(
+            should_log=MagicMock(return_value=True),
+            step_last_log=1,
+            log_async=MagicMock(),
+            flush=MagicMock(),
+        )
+        engine = SimpleNamespace(
+            config=SimpleNamespace(),
+            optim=SimpleNamespace(
+                lr_schedulers=SimpleNamespace(get_metrics=MagicMock(return_value={}))
+            ),
+            parallelism_context=SimpleNamespace(
+                dp_enabled=True,
+                dp_cp_enabled=True,
+                get_mesh=meshes.__getitem__,
+                get_optional_mesh=meshes.get,
+            ),
+            gradient_accumulation_steps=1,
+            num_pp_microbatches=1,
+            device=torch.device("cpu"),
+            forward_backward=MagicMock(
+                return_value=ForwardBackwardResult(
+                    torch.tensor(local_loss_sum / num_global_tokens), [], 0
+                )
+            ),
+            optim_step=MagicMock(return_value=torch.tensor(1.0)),
+            metrics_processor=metrics_processor,
+            num_completed_steps=0,
+            ntokens_seen=0,
+        )
+
+        with patch("torchtitan.trainer.collect_aux_loss_metrics", return_value={}):
+            Trainer.train_step(
+                _training_loop(cast(TrainingEngine, engine)),
+                iter([_batch(loss_token_counts=torch.tensor(4))]),
+            )
+
+        _, global_avg_loss, global_max_loss, _ = metrics_processor.log_async.call_args[
+            0
+        ]
+        torch.testing.assert_close(global_avg_loss, torch.tensor(1.5))
+        torch.testing.assert_close(global_max_loss, torch.tensor(2.0))
 
 
 @pytest.mark.parametrize("disable_accelerator_graphs", [False, True])
@@ -1070,7 +1211,9 @@ def test_engine_prepares_pp_metadata_before_accelerator_graph(
             accelerator_graph_per_microbatch_group=per_group,
             preprocess_microbatch_groups_lazily=False,
         ),
-        parallelism=SimpleNamespace(fsdp_defer_gradient_reduction=False),
+        parallelism=SimpleNamespace(
+            storage_sharding=SimpleNamespace(defer_gradient_reduction=False)
+        ),
         debug=SimpleNamespace(spmd_typechecking=False),
     )
     engine.parallelism_context = SimpleNamespace(
@@ -1113,38 +1256,53 @@ def test_engine_prepares_pp_metadata_before_accelerator_graph(
 
 
 def test_engine_replay_checks_whole_accumulation() -> None:
-    run_forward_backward = MagicMock(
-        return_value=ForwardBackwardResult(torch.tensor(1.0), [])
-    )
-    replayer = SimpleNamespace(
-        run_fwd_bwd=MagicMock(side_effect=lambda fn, **kwargs: fn()),
-    )
+    run_forward_backward = MagicMock(return_value=(torch.tensor(1.0), []))
+
+    def replay(fn, **kwargs):
+        fn()
+        return fn()
+
+    replayer = SimpleNamespace(run_fwd_bwd=MagicMock(side_effect=replay))
     engine = object.__new__(TrainingEngine)
     engine.config = SimpleNamespace(
         training=SimpleNamespace(
-            disable_accelerator_graphs=True, preprocess_microbatch_groups_lazily=False
+            disable_accelerator_graphs=True,
+            preprocess_microbatch_groups_lazily=False,
+            num_tokens_per_microbatch_per_dp_rank=1,
         ),
         parallelism=SimpleNamespace(
-            fsdp_defer_gradient_reduction=False,
-            fsdp_reshard_after_forward="default",
+            storage_sharding=SimpleNamespace(
+                defer_gradient_reduction=False,
+                reshard_after_forward="default",
+            ),
         ),
     )
-    engine.parallelism_context = SimpleNamespace(dp_enabled=False, pp_enabled=False)
-    engine.model_parts = []
+    engine.parallelism_context = SimpleNamespace(
+        dp_enabled=False, pp_enabled=False, cp=1, activate_spmd=contextlib.nullcontext
+    )
+    engine.model_parts = [
+        SimpleNamespace(
+            preprocess_inputs=lambda batch, **kwargs: (
+                batch["input"],
+                batch["labels"],
+                {},
+                {},
+            )
+        )
+    ]
+    engine.max_num_documents = None
+    engine.preprocess_inputs_kwargs = {}
+    engine.ntokens_seen = 0
     engine.device = torch.device("cpu")
     engine.garbage_collector = SimpleNamespace(run=MagicMock())
     engine.optim = SimpleNamespace(zero_grad=MagicMock())
     engine._accelerator_graph_per_microbatch_group_enabled = False
     engine.sdc_replayer = replayer
     engine.num_completed_steps = 0
-    engine._preprocess_microbatch_groups = MagicMock(
-        side_effect=lambda groups, global_routing_token_counts: [
-            ("input", group[0].labels, {}, {}) for group in groups
-        ]
-    )
+    engine.flops_estimator = MagicMock(return_value=100)
     engine._run_forward_backward = run_forward_backward
 
-    TrainingEngine.forward_backward(
+    result = TrainingEngine.forward_backward(
         engine,
         microbatch_groups=[[_batch()], [_batch()]],
         global_loss_token_counts=2,
@@ -1154,7 +1312,19 @@ def test_engine_replay_checks_whole_accumulation() -> None:
     replayer.run_fwd_bwd.assert_called_once()
     assert replayer.run_fwd_bwd.call_args.kwargs["step"] == 1
     assert callable(replayer.run_fwd_bwd.call_args.kwargs["get_loss"])
-    run_forward_backward.assert_called_once()
+    assert run_forward_backward.call_count == 2
+    assert engine.flops_estimator.call_count == 2
+    assert result.num_flops == 200
+
+    next_result = TrainingEngine.forward_backward(
+        engine,
+        microbatch_groups=[[_batch()]],
+        global_loss_token_counts=1,
+        global_routing_token_counts=torch.tensor([1]),
+    )
+    assert next_result.num_flops == 100
+    assert result.num_flops == 200
+    assert engine.flops_estimator.call_count == 3
 
 
 def test_replay_failure_propagates_from_engine():
@@ -1171,8 +1341,10 @@ def test_replay_failure_propagates_from_engine():
             disable_accelerator_graphs=True, preprocess_microbatch_groups_lazily=False
         ),
         parallelism=SimpleNamespace(
-            fsdp_defer_gradient_reduction=False,
-            fsdp_reshard_after_forward="default",
+            storage_sharding=SimpleNamespace(
+                defer_gradient_reduction=False,
+                reshard_after_forward="default",
+            ),
         ),
     )
     engine.parallelism_context = SimpleNamespace(dp_enabled=False, pp_enabled=False)
@@ -1183,6 +1355,7 @@ def test_replay_failure_propagates_from_engine():
     engine._accelerator_graph_per_microbatch_group_enabled = False
     engine.sdc_replayer = SimpleNamespace(run_fwd_bwd=MagicMock(side_effect=mismatch))
     engine.num_completed_steps = 0
+    engine.flops_estimator = MagicMock(return_value=100)
     engine._preprocess_microbatch_groups = MagicMock(
         return_value=[("input", "labels", {}, {})]
     )
@@ -1270,7 +1443,7 @@ def test_compute_training_performance_metrics():
         num_tokens=20,
         elapsed_time=2.0,
         non_data_parallel_size=2,
-        num_flops_per_token=200,
+        num_flops=4000,
         gpu_peak_flops=1000,
         has_quantization=False,
     )
@@ -1280,6 +1453,20 @@ def test_compute_training_performance_metrics():
         "tflops": 1e-9,
         "mfu_percent": 100.0,
     }
+
+
+def test_compute_training_performance_metrics_without_peak_flops():
+    """An unknown device peak omits MFU but keeps TFLOPS."""
+    metrics = compute_training_performance_metrics(
+        num_tokens=20,
+        elapsed_time=2.0,
+        non_data_parallel_size=2,
+        num_flops=4000,
+        gpu_peak_flops=None,
+        has_quantization=False,
+    )
+
+    assert metrics == {"tokens_per_second": 5.0, "tflops": 1e-9}
 
 
 @pytest.mark.parametrize(
@@ -1329,8 +1516,10 @@ def test_accelerator_graph_accumulation_supports_eager_gradient_reduction() -> N
                 ),
                 sdc_replayer=None,
                 parallelism=SimpleNamespace(
-                    fsdp_defer_gradient_reduction=False,
-                    fsdp_reshard_after_forward="never",
+                    storage_sharding=SimpleNamespace(
+                        defer_gradient_reduction=False,
+                        reshard_after_forward="never",
+                    ),
                 ),
             ),
             model_parts=[],
@@ -1363,9 +1552,7 @@ def test_initialize_forward_backward_uses_eager_fsdp_reduction_config(
     configured_defer: bool,
     lazily: bool,
 ) -> None:
-    forward_backward_body = MagicMock(
-        return_value=ForwardBackwardResult(torch.tensor(1.0), [])
-    )
+    forward_backward_body = MagicMock(return_value=(torch.tensor(1.0), []))
     engine = cast(
         TrainingEngine,
         SimpleNamespace(
@@ -1377,8 +1564,10 @@ def test_initialize_forward_backward_uses_eager_fsdp_reduction_config(
                     preprocess_microbatch_groups_lazily=lazily,
                 ),
                 parallelism=SimpleNamespace(
-                    fsdp_defer_gradient_reduction=configured_defer,
-                    fsdp_reshard_after_forward="default",
+                    storage_sharding=SimpleNamespace(
+                        defer_gradient_reduction=configured_defer,
+                        reshard_after_forward="default",
+                    ),
                 ),
                 sdc_replayer=None,
             ),
@@ -1539,15 +1728,15 @@ def test_fsdp_gradient_accumulation_reduction_policy(
         ),
     )
 
-    result = TrainingEngine._forward_backward_body(
+    loss, loss_metrics = TrainingEngine._forward_backward_body(
         engine,
         [("input", "labels", {}, {})] * 2,
         torch.tensor(2),
         defer_fsdp_gradient_reduction=defer_fsdp_gradient_reduction,
     )
 
-    torch.testing.assert_close(result.loss, torch.tensor(3.0))
-    assert result.loss_metrics == [[{}], [{}]]
+    torch.testing.assert_close(loss, torch.tensor(3.0))
+    assert loss_metrics == [[{}], [{}]]
     if defer_fsdp_gradient_reduction:
         assert fsdp_root.is_last_backward_calls == [False, True]
         assert fsdp_root.reshard_after_backward_calls == [False, True]
@@ -1562,9 +1751,13 @@ def test_pp_lazy_preprocessing_prepares_each_group_before_its_step() -> None:
     events: list[str] = []
 
     def preprocess(microbatch_group, *, global_routing_token_counts):
-        events.append(f"preprocess {microbatch_group}")
+        events.append(f"preprocess group{int(microbatch_group[0].input.item())}")
         torch.testing.assert_close(global_routing_token_counts, torch.tensor([5]))
-        return (None, [{}] * 2, None, [{}] * 2)
+        return TrainingEngine._preprocess_microbatch_group(
+            engine,
+            microbatch_group,
+            global_routing_token_counts=global_routing_token_counts,
+        )
 
     def pp_step(*, finalize_gradients, **kwargs):
         events.append(f"step finalize={finalize_gradients}")
@@ -1576,22 +1769,46 @@ def test_pp_lazy_preprocessing_prepares_each_group_before_its_step() -> None:
             parallelism_context=SimpleNamespace(
                 pp_enabled=True,
                 dp_replicate_enabled=False,
+                cp=1,
+                activate_spmd=contextlib.nullcontext,
             ),
-            model_parts=[],
+            model_parts=[
+                SimpleNamespace(
+                    preprocess_inputs=lambda *args, **kwargs: (None, None, {}, {})
+                )
+            ],
+            _forward_backward_num_flops=0,
+            pp_has_first_stage=False,
+            pp_has_last_stage=False,
+            device=torch.device("cpu"),
+            max_num_documents=None,
+            preprocess_inputs_kwargs={},
+            ntokens_seen=0,
+            config=SimpleNamespace(
+                parallelism=None,
+                training=SimpleNamespace(num_tokens_per_microbatch_per_dp_rank=1),
+            ),
+            flops_estimator=lambda inputs: inputs["input"].numel(),
             _preprocess_microbatch_group=preprocess,
             _global_routing_token_counts=torch.tensor([5]),
             _pp_forward_backward_microbatch_group=pp_step,
         ),
     )
 
+    microbatch_groups = [[_batch(), _batch()] for _ in range(2)]
+    for index, group in enumerate(microbatch_groups):
+        for microbatch in group:
+            microbatch.input.fill_(index)
+
     TrainingEngine._forward_backward_body(
         engine,
-        ["group0", "group1"],
+        microbatch_groups,
         torch.tensor(2),
         defer_fsdp_gradient_reduction=True,
         preprocess_microbatch_groups_lazily=True,
     )
 
+    assert engine._forward_backward_num_flops == 4
     assert events == [
         "preprocess group0",
         "step finalize=False",
@@ -1623,15 +1840,15 @@ def test_pp_gradient_accumulation_finalization_policy(
         ),
     )
 
-    result = TrainingEngine._forward_backward_body(
+    loss, loss_metrics = TrainingEngine._forward_backward_body(
         engine,
         [(None, [{}], None, [{}])] * 2,
         torch.tensor(2),
         defer_fsdp_gradient_reduction=defer_fsdp_gradient_reduction,
     )
 
-    torch.testing.assert_close(result.loss, torch.tensor(3.0))
+    torch.testing.assert_close(loss, torch.tensor(3.0))
     assert [
         call.kwargs["finalize_gradients"] for call in pp_forward_backward.call_args_list
     ] == expected_finalize_gradients
-    assert result.loss_metrics == [[{}], [{}]]
+    assert loss_metrics == [[{}], [{}]]

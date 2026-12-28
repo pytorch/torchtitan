@@ -42,11 +42,18 @@ MODULE=torchtitan_recipes.models.deepseek_v3 CONFIG=deepseek_v3_671b ./run_train
   --override torchtitan_recipes.overrides.fused_swiglu.fused_swiglu
 ```
 
-## HuggingFace -> DCP Checkpoint Conversion
+## Checkpoint conversion
 
-We implemented StateDictAdapter to perform HuggingFace safetensor to DCP format conversion. Currently, we only support conversion from HF checkpoints to DCP checkpoints offline (using CPU plain tensor).
+`DeepSeekV3StateDictAdapter` converts between Hugging Face safetensors and DCP offline, on CPU plain tensors. Both directions are supported.
 
-Run the offline conversion script:
+HF to DCP:
 ```bash
 python scripts/checkpoint_conversion/convert_from_hf.py <hf_checkpoints_dir> <dcp_output_dir> --model_name deepseek_v3 --model_flavor 671B
+```
+
+DCP to HF. Pass `--hf_assets_path` for this model. The script default is a Llama assets directory, and the adapter reads `model.safetensors.index.json` from the path you pass:
+```bash
+python scripts/checkpoint_conversion/convert_to_hf.py <dcp_checkpoint_dir> <hf_output_dir> \
+  --model_name deepseek_v3 --model_flavor 671B \
+  --hf_assets_path <hf_assets_dir>
 ```

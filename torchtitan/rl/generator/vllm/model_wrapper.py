@@ -13,17 +13,12 @@ TorchTitan models for vLLM.
 
 import copy
 import dataclasses
-from collections import defaultdict
-from collections.abc import Iterator, Mapping
-from typing import Any, cast
-
-import spmd_types as spmd
+from typing import cast
 
 import torch
-import torch.distributed as dist
-from torch.distributed._composable.fsdp import FSDPModule
-from torch.distributed._state_dict_utils import _create_cpu_state_dict
-from torch.distributed.tensor import DTensor, Replicate
+import torch.nn.functional as F
+import vllm.envs as envs
+from torch.distributed.tensor import DTensor
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import VllmConfig
 from vllm.distributed import tensor_model_parallel_all_reduce
@@ -31,15 +26,10 @@ from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
 from vllm.utils import torch_utils as _torch_utils
 
-# Registers the "loss" local-compile region. The generator shares the trainer's
-# model config, whose local_compile.regions may name it, but never builds a loss.
-from torchtitan.components import loss as _loss  # noqa: F401
 from torchtitan.components.checkpointer import CheckpointManager
-from torchtitan.config import TrainingConfig
+from torchtitan.config import PrecisionConfig, TORCH_DTYPE_MAP
 from torchtitan.distributed import maybe_apply_numa_binding
 from torchtitan.distributed.batch_invariant import is_in_batch_invariant_mode
-from torchtitan.distributed.parallelism_context import ParallelismContext
-from torchtitan.distributed.spmd_types import current_spmd_mesh
 from torchtitan.models.base.module import Module
 from torchtitan.models.common.attention import (
     Attention,
@@ -51,9 +41,22 @@ from torchtitan.models.common.attention.gdn import GDN
 from torchtitan.models.common.attention.kda import KDA
 from torchtitan.models.common.decoder import Decoder
 from torchtitan.models.common.dist_moe import DistMoeRoutedExperts, DistMoeRuntime
-from torchtitan.quantization._fsdp_tensor import _ShardedFSDPTensor
+from torchtitan.models.qwen3_8_flash_next.attention import QSAAttention
+from torchtitan.models.qwen3_8_flash_next.embedding import PLELayer
+from torchtitan.rl.generator.engine import ModelStateDictLoadMode
+from torchtitan.rl.generator.local_compile import inference_regions
+from torchtitan.rl.generator.model import (
+    build_dist_moe_runtime,
+    build_inference_model,
+    compute_logits,
+    get_attention_dimensions,
+    ModelStateDictLoader,
+    route_tp_all_reduce,
+    validate_ep_token_dispatcher_capacity,
+)
 from torchtitan.rl.generator.parallelism import InferenceParallelismConfig
 from torchtitan.rl.generator.vllm.registry import uses_compressed_mla_cache
+from torchtitan.tools.utils import device_type, round_up
 
 
 logger = init_logger(__name__)
@@ -65,10 +68,7 @@ def _replace_vllm_layer_configs(model_config):
     # Defer imports until vLLM constructs the model, after the generator has set
     # that environment. Import the GDN adapter only for hybrid models so other
     # models do not acquire its vLLM-specific dependencies.
-    from torchtitan.rl.generator.vllm.attention.attention import (
-        get_attention_dimensions,
-        VLLMInnerAttention,
-    )
+    from torchtitan.rl.generator.vllm.attention.attention import VLLMInnerAttention
     from torchtitan.rl.generator.vllm.attention.mla import (
         VLLMMLAAttention,
         VLLMMLAInnerAttention,
@@ -79,7 +79,34 @@ def _replace_vllm_layer_configs(model_config):
         new_layer_cfg = layer_cfg
 
         attention_cfg = getattr(layer_cfg, "attention", None)
-        if isinstance(attention_cfg, Attention.Config) and not isinstance(
+        if isinstance(attention_cfg, QSAAttention.Config):
+            from torchtitan.rl.generator.vllm.attention.qsa import (
+                VLLMQSAIndexer,
+                VLLMQSAInnerAttention,
+            )
+
+            indexer = attention_cfg.indexer
+            indexer = VLLMQSAIndexer.Config(
+                **{
+                    field.name: getattr(indexer, field.name)
+                    for field in dataclasses.fields(indexer)
+                },
+                layer_idx=layer_idx,
+            )
+            inner = VLLMQSAInnerAttention.Config(
+                compress_ratio=attention_cfg.inner_attention.compress_ratio,
+                indexer_loss=attention_cfg.inner_attention.indexer_loss,
+                layer_idx=layer_idx,
+                num_kv_heads=attention_cfg.n_kv_heads,
+                head_dim=attention_cfg.head_dim,
+                sharding_config=attention_cfg.inner_attention.sharding_config,
+            )
+            attention_cfg = dataclasses.replace(
+                attention_cfg, indexer=indexer, inner_attention=inner
+            )
+            new_layer_cfg = dataclasses.replace(new_layer_cfg, attention=attention_cfg)
+
+        elif isinstance(attention_cfg, Attention.Config) and not isinstance(
             attention_cfg, LinearAttention.Config
         ):
             (
@@ -182,9 +209,43 @@ def _replace_vllm_layer_configs(model_config):
                 ),
             )
 
+        ple_cfg = getattr(layer_cfg, "ple", None)
+        if isinstance(ple_cfg, PLELayer.Config):
+            from torchtitan.rl.generator.vllm.model.ple import VLLMPLELayer
+
+            if not isinstance(attention_cfg, GDN.Config):
+                raise ValueError(
+                    f"layers[{layer_idx}]: Flash-Next PLE generation keys its history "
+                    "on the same layer's GDN state slots, so the layer needs GDN "
+                    "attention"
+                )
+            ple_cfg = VLLMPLELayer.Config(
+                **{
+                    field.name: getattr(ple_cfg, field.name)
+                    for field in dataclasses.fields(ple_cfg)
+                },
+                state_metadata_prefix=f"model.layers.{layer_idx}.linear_attn",
+            )
+            new_layer_cfg = dataclasses.replace(new_layer_cfg, ple=ple_cfg)
+
         new_layers.append(new_layer_cfg)
 
-    return dataclasses.replace(model_config, layers=new_layers)
+    model_config = dataclasses.replace(model_config, layers=new_layers)
+    # TODO: Inference regions are always enabled, so users cannot opt out. Model
+    # this as a ModelConfigTransform applied to the generator model config (for
+    # example by default in torchtitan_recipes/rl/model_configs.py) so a recipe
+    # can choose the generator's regions.
+    regions = model_config.local_compile.regions
+    return dataclasses.replace(
+        model_config,
+        local_compile=dataclasses.replace(
+            model_config.local_compile,
+            regions=[
+                *regions,
+                *(name for name in inference_regions() if name not in regions),
+            ],
+        ),
+    )
 
 
 # NOTE: Monkeypatch vLLM's weak_ref_tensor to handle DTensor
@@ -206,64 +267,27 @@ def _dtensor_safe_weak_ref_tensor(tensor):
 _torch_utils.weak_ref_tensor = _dtensor_safe_weak_ref_tensor
 
 
-# Process-global: install the op swap at most once even if the generator is
-# re-initialized in the same process (re-wrapping would chain shims).
-_tp_all_reduce_patched = False
-
-
 def _patch_vllm_all_reduce() -> None:
     """Route the generator's tensor-parallel all-reduce through vLLM's custom
-    one-shot/multimem AR instead of DTensor's NCCL ring redistribute (applied
-    when batch-invariant mode is off). Idempotent. Two changes:
+    one-shot/multimem AR instead of NCCL's ring (``route_tp_all_reduce``; applied
+    when batch-invariant mode is off).
 
-    1. Swap torch.ops._c10d_functional.all_reduce (the op every DTensor
-       Partial -> Replicate redistribute calls) for
-       tensor_model_parallel_all_reduce, which reuses vLLM's TP GroupCoordinator
-       -- the same ranks, but the group that owns the custom-AR shared buffers.
-       DTensor wraps the synchronous result in an AsyncCollectiveTensor whose
-       wait_tensor is a no-op. Only sum reductions are routed (the custom AR is
-       sum-only); others fall through to the original op. No-op at world_size 1.
+    ``tensor_model_parallel_all_reduce`` reuses vLLM's TP GroupCoordinator: the
+    same ranks as DTensor's TP mesh group, but the group that owns the custom-AR
+    shared buffers. It guards world_size == 1 and on CUDA dispatches to
+    torch.ops.vllm.all_reduce.
 
-    2. Force the custom AR onto its registered=False path so CUDA graph capture
-       works. registered=True records graph buffers and calls cudaIpcGetMemHandle
-       on them, which fails for the expandable_segments (VMM) memory the RL stack
-       enables for Monarch RDMA. registered=False reduces via the init-time
-       buffer_ptrs (raw cudaMalloc, IPC-able), records no graph buffers, at the
-       cost of one staging copy per AR.
-
-    3. (spmd_types) spmd.redistribute issues an in-place dist.all_reduce that the
-       point-1 swap can't see, so route its Partial -> {R,I} reduce straight to
-       the same custom AR. Guarded on no-grad: the generator is inference-only and
-       the custom AR is sum-only/forward-only; under grad we keep spmd.redistribute
-       (its dst-dependent backward is correct).
-
-    TODO: this is a stopgap to close the generator's TP all-reduce perf gap.
-    Improve our native (DTensor) all-reduce path and remove this patch.
+    The custom AR is also forced onto its registered=False path so CUDA graph
+    capture works. registered=True records graph buffers and calls
+    cudaIpcGetMemHandle on them, which fails for the expandable_segments (VMM)
+    memory the RL stack enables (``rl/_env.py``). registered=False reduces via the
+    init-time buffer_ptrs (raw cudaMalloc, IPC-able), records no graph buffers, at
+    the cost of one staging copy per AR.
     """
-    global _tp_all_reduce_patched
-    if _tp_all_reduce_patched:
-        return
-
     from vllm.distributed import get_tp_group
 
-    c10d = torch.ops._c10d_functional
-    # Op schema: all_reduce(Tensor input, str reduce_op, Any group_name) -> Tensor.
-    original_all_reduce = c10d.all_reduce
+    route_tp_all_reduce(tensor_model_parallel_all_reduce)
 
-    def all_reduce(input, reduce_op, group_name):
-        if reduce_op == "sum":
-            # Use vLLM's helper rather than the incoming group_name: the custom-AR
-            # kernel is bound to vLLM's TP GroupCoordinator and the shared buffers
-            # it registered, so the reduction must run on vLLM's TP group, not
-            # DTensor's TP mesh PG (a different PG over the same ranks -> rank-for-
-            # rank equivalent). The helper resolves that group, guards
-            # world_size==1, and on CUDA dispatches to torch.ops.vllm.all_reduce.
-            return tensor_model_parallel_all_reduce(input)
-        return original_all_reduce(input, reduce_op, group_name)
-
-    c10d.all_reduce = all_reduce
-
-    # Force vLLM's TP custom AR onto its registered=False path (see point 2).
     device_comm = get_tp_group().device_communicator
     ca = getattr(device_comm, "ca_comm", None) if device_comm is not None else None
     if ca is not None and not ca.disabled:
@@ -276,70 +300,20 @@ def _patch_vllm_all_reduce() -> None:
 
         ca.custom_all_reduce = custom_all_reduce
 
-    original_redistribute = spmd.redistribute
-
-    def redistribute(x, group, *, src, dst, **kwargs):
-        if src == spmd.P and dst in (spmd.R, spmd.I) and not torch.is_grad_enabled():
-            return tensor_model_parallel_all_reduce(x)
-        return original_redistribute(x, group, src=src, dst=dst, **kwargs)
-
-    spmd.redistribute = redistribute
-
-    _tp_all_reduce_patched = True
-    logger.info(
-        "vllm_allreduce: routed _c10d_functional.all_reduce (TP sum reductions) "
-        "through vLLM custom all-reduce (registered=False, CUDA-graph-safe)"
-    )
-
-
-def _sharded_param_storages(module: FSDPModule) -> Iterator[torch.Tensor]:
-    """Yield the sharded parameter tensors of ``module``'s FSDP group."""
-    for param_group in module._get_fsdp_state()._fsdp_param_groups:
-        for param in param_group.fsdp_params:
-            sharded_data = param._sharded_param_data
-            if isinstance(sharded_data, _ShardedFSDPTensor):
-                sharded_data = sharded_data._tensor
-            yield sharded_data
-
-
-def _restore_sharded_params(module: FSDPModule) -> None:
-    """Re-allocate the sharded buffers of `module`'s FSDP group so new weights can be copied in.
-
-    before:  sharded: freed                     unsharded: old weights (what CUDA graphs read)
-    after:   sharded: allocated, uninitialized  unsharded: unchanged
-
-    FSDP's own load pre-hook may have resharded the group already (e.g.
-    tok_embeddings), so ``is_sharded`` can be True while the storage is still
-    freed; allocate unconditionally.
-    """
-    from torch.distributed.fsdp._fully_shard._fsdp_param import alloc_storage
-
-    # TODO: replace this with FSDPModule._restore_sharded_params()
-    for sharded_data in _sharded_param_storages(module):
-        alloc_storage(sharded_data)
-
-
-def _unshard_and_free_sharded_params(module: FSDPModule) -> None:
-    """Unshard `module`'s FSDP group into its unsharded buffers, then free its sharded ones.
-
-        before:  sharded: new weights   unsharded: old weights
-        after:   sharded: freed         unsharded: new weights (what CUDA graphs read)
-
-    The unshard is explicit because CUDA graph replays skip FSDP's forward pre-hook.
-    """
-    from torch.distributed.fsdp._fully_shard._fsdp_param import free_storage
-
-    with torch.inference_mode():
-        module.unshard()
-        # TODO: replace this with FSDPModule._free_sharded_params()
-        for sharded_data in _sharded_param_storages(module):
-            free_storage(sharded_data)
-
 
 @support_torch_compile(
+    # The forward arguments whose size follows the step's number of tokens, and which of
+    # their dims that is. vLLM marks that dim dynamic for torch.compile, so one compiled
+    # graph serves every step size.
     dynamic_arg_dims={
+        # (num_tokens,)
         "input_ids": 0,
-        "positions": 0,
+        # (num_tokens,) for 1D RoPE; (3, num_tokens) for M-RoPE models serving image prompts
+        # (temporal, height and width positions). The token dim is the last one in both,
+        # hence -1, as in vLLM's Qwen2-VL.
+        "positions": -1,
+        # (num_tokens, dim): what vLLM passes multimodal models instead of input_ids.
+        "inputs_embeds": 0,
     }
 )
 class VLLMModelWrapper(Module):
@@ -359,219 +333,100 @@ class VLLMModelWrapper(Module):
 
     is_text_generation_model = True  # Required for vLLM runner validation
     supports_pp = False  # Pipeline parallelism not supported yet
-    supports_multimodal = False
 
     def __init__(
         self,
         *,
         model_config: Decoder.Config,
         parallelism: InferenceParallelismConfig,
+        precision: PrecisionConfig,
         checkpointer_config: CheckpointManager.Config | None,
         vllm_config: VllmConfig,
         prefix: str = "",
         dist_moe_runtime: DistMoeRuntime.Config | None = None,
+        model_state_dict_load_mode: ModelStateDictLoadMode,
     ):
         super().__init__()
 
         assert vllm_config is not None, "vllm_config is required"
 
-        # Translate the inference parallelism into torchtitan's full
-        # ParallelismConfig that ParallelismContext and model.parallelize consume.
-        training_parallelism = parallelism.to_training()
         model_config = copy.deepcopy(model_config)
         self.config = _replace_vllm_layer_configs(model_config)
-
-        # Build ParallelismContext from the translated ParallelismConfig so TP/EP
-        # sharding sees the same mesh shape as vLLM. The DP axis is represented
-        # as generator FSDP.
-        self.parallelism_context = ParallelismContext(
-            dp_replicate=training_parallelism.data_parallel_replicate_degree,
-            dp_shard=training_parallelism.data_parallel_shard_degree,
-            cp=training_parallelism.context_parallel_degree,
-            tp=training_parallelism.tensor_parallel_degree,
-            pp=training_parallelism.pipeline_parallel_degree,
-            ep=training_parallelism.expert_parallel_degree,
-            world_size=dist.get_world_size(),
-            enable_sequence_parallel=training_parallelism.enable_sequence_parallel,
-        )
-
+        self._expert_sequence_parallel_size = parallelism.expert_sequence_parallel_size
         logger.debug(f"Creating model with config: {self.config.to_dict()}")
 
-        # Build model on meta device to avoid allocating full model on every GPU
-        with self.parallelism_context.activate_spmd(), torch.device("meta"):
-            self.model = self.config.build()
-        # The GDN kernels read A_log and dt_bias in float32. Keeping them in float32
-        # casts them once per weight load instead of in every step. Frozen: FSDP needs
-        # one dtype among parameters with grad.
-        for module in self.model.modules():
-            if isinstance(module, GDN):
-                for param in (module.A_log, module.dt_bias):
-                    param.data = param.data.float()
-                    param.requires_grad_(False)
-        # FSDP keeps each parameter in its own dtype: the rest are already the model dtype.
-        self.model._fsdp_param_dtype_override_fn = lambda param: param.dtype
-        self.model._skip_lm_head = True
-        if getattr(self.model, "vision_encoder", None) is not None:
-            self.model.vision_encoder = None
-
-        self.model = self.model.parallelize(
-            parallelism_context=self.parallelism_context,
-            training=TrainingConfig(),
-            parallelism=training_parallelism,
-            local_compile=self.config.local_compile,
-            activation_remat=None,
-            dump_folder="",
+        if vllm_config.model_config.dtype != TORCH_DTYPE_MAP[precision.param_dtype]:
+            raise ValueError(
+                f"vLLM computes in {vllm_config.model_config.dtype}, but the trainer computes "
+                f"in precision.param_dtype={precision.param_dtype!r}. Pass "
+                "precision.param_dtype as the engine dtype."
+            )
+        device = cast(torch.device, vllm_config.device_config.device)
+        self.model, self.parallelism_context, frozen_param_keys = build_inference_model(
+            self.config,
+            parallelism=parallelism,
+            precision=precision,
+            device=device,
         )
-
-        # Preserve compute storage addresses across model state dict loads for CUDA graphs
-        assert isinstance(self.model, FSDPModule)
-        self.model.set_keep_unsharded_storage(True)
-
-        # Load initial weights based on checkpoint config.
-        self._checkpointer_config = checkpointer_config
-
-        # Materialize model on GPU — only allocates local shards (not full
-        # model) thanks to EP/TP DTensor sharding applied above.
-        self.model.to_empty(device=vllm_config.device_config.device)
-        # HF checkpoints do not necessarily contain every TorchTitan buffer
-        # (for example MoE expert_bias_E).
-        # TODO: When checkpoint doesn't contains expert_bias_E, check the config
-        # should use loss based load balancing strategy.
-        with torch.no_grad():
-            # spmd_types parameter init needs the current mesh to materialize
-            # local shards for fused parameters, including the fused QKV linear
-            # used by model variants such as Qwen3.
-            # TODO: Consider an init_non_persistent_buffers contract on the
-            # Decoder / Model class so buffer-only init does not need this
-            # spmd context.
-            with self.parallelism_context.activate_spmd():
-                self.model.init_weights(buffer_device=None)
+        # `_pad_for_expert_sequence_parallel` pads a step to a multiple of TP when TP
+        # shards the routed tokens.
+        max_num_batched_tokens = vllm_config.scheduler_config.max_num_batched_tokens
+        validate_ep_token_dispatcher_capacity(
+            self.config,
+            parallelism=parallelism,
+            max_num_tokens_per_step=round_up(
+                max_num_batched_tokens, self._expert_sequence_parallel_size
+            ),
+        )
         self._initialize_dist_moe_runtime(
-            dist_moe_runtime,
-            vllm_config.scheduler_config.max_num_batched_tokens,
-            cast(torch.device, vllm_config.device_config.device),
+            dist_moe_runtime, max_num_batched_tokens, device
         )
-        self._maybe_initial_load_weights()
+        maybe_apply_numa_binding(torch.accelerator.current_device_index(), device_type)
+        # Loads the initial weights, then unshards the model, so vLLM profiles GPU
+        # memory with the model's representation during forward.
+        self.model_state_dict_loader = ModelStateDictLoader(
+            self.model,
+            checkpointer_config=checkpointer_config,
+            model_state_dict_load_mode=model_state_dict_load_mode,
+            frozen_param_keys=frozen_param_keys,
+            hf_assets_path=vllm_config.model_config.model,
+        )
 
         # Give each gpt-oss attention's vLLM backend its sink rescale.
         self._inject_attention_sinks()
 
         # Route the TP all-reduce through vLLM's custom AR (off under
-        # batch-invariant mode, where its size-dependent algorithm breaks).
+        # batch-invariant mode, where its size-dependent algorithm breaks). It sends
+        # every sum all-reduce to the TP group, so it comes after the initial load.
         if self.parallelism_context.tp_enabled and not is_in_batch_invariant_mode():
             _patch_vllm_all_reduce()
-
-        # Build pinned CPU receive buffers for model state dict loads while the model
-        # is still sharded. Bind first so first-touch places them on the
-        # NUMA node local to this rank's GPU.
-        maybe_apply_numa_binding(torch.cuda.current_device(), "cuda")
-        # Receive what the trainer sends: parameters in the model dtype, buffers in their own.
-        # torchstore's RDMA transport copies bytes and asserts matching dtypes;
-        # load_state_dict casts the float32 GDN parameters.
-        buffer_names = {name for name, _ in self.model.named_buffers()}
-        model_state_dict = {
-            name: (
-                tensor
-                if name in buffer_names
-                else tensor.to(vllm_config.model_config.dtype)
-            )
-            for name, tensor in self.model.state_dict().items()
-        }
-        with torch.device("cpu"):
-            self._prefetched_model_state_dict = _create_cpu_state_dict(
-                model_state_dict, pin_memory=True
-            )
-
-        # Unshard the model here so vLLM performs its GPU memory profiling
-        # based on the model's actual representation used during forward
-        for module in self.model.modules():
-            if isinstance(module, FSDPModule):
-                _unshard_and_free_sharded_params(module)
-
-    def load_state_dict(self, state_dict: Mapping[str, Any]):
-        """Copy new weights into `self.model`, allocating about one FSDP group's sharded buffers at a time.
-
-        Each group is allocated right before its first module loads and freed right after its last:
-
-            load order:     tok_embeddings | layers.0 | ... | layers.N | norm     lm_head
-            FSDP group:     [emb]          | [l0]     |     | [lN]     | [norm,   lm_head]
-            allocate:       emb            | l0       |     | lN       | norm
-            unshard, free:  emb            | l0       |     | lN       |          lm_head
-
-        With tied embeddings the group is [tok_embeddings, norm, lm_head], so it stays
-        allocated for the whole load.
-
-        Why this shape:
-          - Memory: allocating every sharded buffer first adds a second copy of the weights at
-            FSDP degree 1: 64.6 GiB extra for bf16 Qwen3.5-35B-A3B at TP1, vs 1.6 GiB here.
-          - Per group: modules from one `fully_shard` call share one FSDP state, so unsharding
-            after `norm` would all-gather `lm_head` before it loads.
-          - Hooks: a `load_state_dict` per module would also load its nested FSDP modules
-            (the root holds every block), whose sharded buffers are still freed.
-
-        Args:
-            state_dict: Keyed like `self.model.state_dict()`, not `self.state_dict()`
-                (no `model.` prefix), e.g. the generator's pinned CPU copy.
-        """
-        # One entry per FSDP group: fully_shard([norm, lm_head]) gives both modules one
-        # state, and its sharded buffers are allocated and freed together.
-        modules_by_fsdp_state = defaultdict(list)
-        for module in self.model.modules():
-            if isinstance(module, FSDPModule):
-                modules_by_fsdp_state[module._get_fsdp_state()].append(module)
-        # Hooks run inside the one load_state_dict call, just before and after each group
-        # loads; a call per module would also load its nested modules while they are freed.
-        handles = []
-        for modules in modules_by_fsdp_state.values():
-            handles.append(
-                modules[0].register_load_state_dict_pre_hook(
-                    lambda module, *args: _restore_sharded_params(module)
-                )
-            )
-            handles.append(
-                modules[-1].register_load_state_dict_post_hook(
-                    lambda module, *args: _unshard_and_free_sharded_params(module)
-                )
-            )
-        incompatible_keys = self.model.load_state_dict(state_dict, strict=True)
-        for handle in handles:
-            handle.remove()
-        return incompatible_keys
-
-    def set_num_valid_tokens(self, num_valid_tokens: int) -> None:
-        """Publish how many of this step's tokens are real, for the padding mask.
-
-        vLLM pads a step (tensor-parallel rounding, CUDA-graph capture size,
-        data-parallel equalization) before the model runs. The runner calls this
-        with the unpadded count. It is a device write with no host sync, so it
-        can run before every graph replay. A no-op for models without Dist-MoE.
-        """
-        if self._num_valid_tokens is not None:
-            self._num_valid_tokens.fill_(num_valid_tokens)
 
     def _dist_moe_num_local_input_tokens(self, num_tokens: int) -> int:
         """Return the Dist-MoE row count every EP rank passes in this step.
 
-        Every EP rank must pass the same count, and the routed tokens are split
-        evenly over TP, so this is the step's token count over TP.
+        Every EP rank must pass the same count: the largest DP replica's token count
+        over TP, rounded up. At TP 4:
+
+            DP 1, padded from 5 rows to 8                -> 8 / 4 = 2
+            DP 2, vLLM's counts [5, 3] (before padding)  -> round_up(5, 4) / 4 = 2
+
+        DP 1's padding comes from ``_pad_for_expert_sequence_parallel``.
         """
         tp = self.parallelism_context.tp
-        # TorchTitanGPUModelRunner pads every step to a multiple of TP when TP
-        # shards the routed tokens, and every DP replica does the same.
-        assert num_tokens % tp == 0, f"TP={tp} does not divide {num_tokens} tokens"
         dp_metadata = get_forward_context().dp_metadata
         if dp_metadata is not None:
             # vLLM DP > 1: vLLM builds DP metadata for every MoE forward (real
             # steps and capture runs alike), and the EP group spans the DP
             # replicas, so every replica uses the largest count:
-            # - without CUDA graphs, DP replicas may run different token counts;
+            # - without CUDA graphs, DP replicas may run different token counts, and
+            #   vLLM syncs them before this wrapper pads each step to a multiple of
+            #   TP, so the max may not divide by TP (hence the round-up);
             # - with CUDA graphs, vLLM already padded every replica to the graph
             #   size outside the model forward, so the max equals this count.
             num_tokens = int(dp_metadata.num_tokens_across_dp_cpu.max())
-            assert num_tokens % tp == 0, f"TP={tp} does not divide {num_tokens} tokens"
         # Otherwise DP = 1: the EP group is the TP group, which shares this
         # step's batch, so this rank's own count is every EP rank's count.
-        return num_tokens // tp
+        return round_up(num_tokens, tp) // tp
 
     def _initialize_dist_moe_runtime(
         self,
@@ -579,57 +434,32 @@ class VLLMModelWrapper(Module):
         max_num_batched_tokens: int,
         device: torch.device,
     ) -> None:
-        """Give the generator's Dist-MoE experts their annex context.
-
-        Dist-MoE experts refuse to run without a runtime. The trainer
-        gets one from ``TrainingEngine``; vLLM constructs this model directly,
-        so the wrapper builds the generator's. The context is built once, before
-        any CUDA-graph capture, so no per-forward Python work runs under
-        capture or replay.
-        """
-        self._dist_moe_runtime = None
-        self._num_valid_tokens: torch.Tensor | None = None
-        if not any(
+        """Build the Dist-MoE runtime (see ``build_dist_moe_runtime``)."""
+        tp = self.parallelism_context.tp
+        if self._expert_sequence_parallel_size != tp and any(
             isinstance(module, DistMoeRoutedExperts) for module in self.model.modules()
         ):
-            if runtime_config is not None:
-                logger.warning(
-                    "Ignoring dist_moe_runtime: the generator model has no "
-                    "Dist-MoE routed experts."
-                )
-            return
-        if runtime_config is None:
+            # Dist-MoE splits each step's tokens over TP, but
+            # `_pad_for_expert_sequence_parallel` pads eager steps to a multiple of TP
+            # only with EP (expert_sequence_parallel_size).
             raise ValueError(
-                "The generator model uses Dist-MoE routed experts but no "
-                "dist_moe_runtime was registered. Pass a "
-                "DistMoeRuntime.Config(inference=True) to register_to_vllm()."
+                "Dist-MoE in the generator needs expert_parallel_degree > 1 when "
+                f"tensor_parallel_degree > 1; got tensor_parallel_degree={tp}, "
+                f"expert_parallel_degree={self.parallelism_context.ep}."
             )
-        if not runtime_config.inference:
-            raise ValueError(
-                "dist_moe_runtime must set inference=True; got "
-                f"{runtime_config!r}. The generator runs no "
-                "backward, so a training context's activation slots would reserve "
-                "memory it can never use."
-            )
-        # An inference context rejects any operand carrying requires_grad, and
-        # it tests the attribute rather than whether grad is enabled.
-        for module in self.model.modules():
-            if isinstance(module, DistMoeRoutedExperts):
-                module.requires_grad_(False)
-        self._dist_moe_runtime = runtime_config.build(
-            model_parts=[self.model],
+        self._dist_moe_runtime = build_dist_moe_runtime(
+            self.model,
+            runtime_config,
             parallelism_context=self.parallelism_context,
             device=device,
-            num_tokens_per_microbatch_per_dp_rank=max_num_batched_tokens,
-            pp_schedule=None,
+            max_num_tokens_per_step=max_num_batched_tokens,
         )
-        # The runner writes each step's real token count here before the forward
-        # runs, and forward builds the padding mask from it on the device, so
-        # CUDA-graph replay sees the current count. The address must stay fixed
-        # from before capture. Until a step publishes, every token counts as real.
-        self._num_valid_tokens = torch.full(
-            (), torch.iinfo(torch.int32).max, dtype=torch.int32, device=device
-        )
+        if self._dist_moe_runtime is not None and not envs.VLLM_MOE_SKIP_PADDING:
+            raise ValueError(
+                "Dist-MoE in the generator needs VLLM_MOE_SKIP_PADDING=1 (vLLM's "
+                "default); got 0. Only then does vLLM rewrite ForwardContext.is_padding "
+                "every step, and Dist-MoE uses it to skip padding rows."
+            )
 
     # TODO: followup with potentially adding extra kwarg ``sinks`` to vLLM attn
     def _inject_attention_sinks(self) -> None:
@@ -687,31 +517,70 @@ class VLLMModelWrapper(Module):
         if input_ids is None:
             raise ValueError("Either input_ids or inputs_embeds must be provided")
 
+        num_tokens = input_ids.shape[0]
+        input_ids, positions = self._pad_for_expert_sequence_parallel(
+            input_ids, positions
+        )
         with self.parallelism_context.activate_spmd():
-            # Rows past the real token count are padding that vLLM added (true
-            # for padding). Only the MoE reads this mask: Dist-MoE routes those
-            # rows to expert -1. Attention takes its metadata from vLLM, which
-            # already excludes padding.
-            model_kwargs = {}
-            if self._dist_moe_runtime is not None:
-                assert self._num_valid_tokens is not None
-                num_tokens = input_ids.shape[0]
-                model_kwargs["padding_mask"] = (
-                    torch.arange(num_tokens, device=input_ids.device)
-                    >= self._num_valid_tokens
-                )
-                self._dist_moe_runtime.set_num_local_input_tokens_per_call(
-                    self._dist_moe_num_local_input_tokens(num_tokens)
-                )
             h = self.model(
-                input_ids, attention_metadata=None, positions=positions, **model_kwargs
+                input_ids,
+                attention_metadata=None,
+                positions=positions,
+                **self._prepare_step_kwargs(input_ids.shape[0]),
             )
-        # Inference disables sequence parallelism, so final hidden states should
-        # already be replicated before returning to vLLM.
-        if isinstance(h, DTensor):
-            assert all(isinstance(p, Replicate) for p in h.placements)
-            h = h._local_tensor
-        return h
+        return h[:num_tokens]
+
+    def _pad_for_expert_sequence_parallel(
+        self, tokens: torch.Tensor, positions: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Pad the step's tokens to a multiple of TP with EP. Callers drop the extra rows.
+
+            TP 4 with EP, 5 tokens:  tokens (5,) or (5, dim)  -> 8 rows
+                                     positions (5,) or (3, 5)  -> 8 on the last dim
+            EP off:                  unchanged
+
+        With EP, the MoE splits each step's tokens evenly over TP, but vLLM runs eager
+        steps of any size: a 3-token decode at TP 4 would crash every rank. This
+        replaces TorchTitan's override of the V1 runner's
+        `_pad_for_sequence_parallelism`, a vLLM method that vLLM 0.33 removed and the V2
+        runner never had. CUDA-graph steps already run at a capture size, which is a
+        multiple of TP (`VLLMCudaGraphConfig`), so only eager steps grow. Attention
+        reads only the real rows (its metadata's token count), and the Dist-MoE padding
+        mask keeps the extra rows off its network. Only the generator needs this: the
+        trainer's token counts already divide by TP.
+        """
+        num_padding_rows = -tokens.shape[0] % self._expert_sequence_parallel_size
+        if num_padding_rows:
+            # F.pad lists dims from the last one: (0, 0) per trailing dim, then dim 0.
+            tokens = F.pad(tokens, (0, 0) * (tokens.ndim - 1) + (0, num_padding_rows))
+            positions = F.pad(positions, (0, num_padding_rows))
+        return tokens, positions
+
+    def _prepare_step_kwargs(self, num_tokens: int) -> dict[str, torch.Tensor]:
+        """Set this step's Dist-MoE token count and return the layers' padding-mask kwarg.
+
+        Call once per forward.
+        """
+        # Only Dist-MoE reads the padding mask: padding rows go to expert -1.
+        if self._dist_moe_runtime is None:
+            return {}
+
+        # True for the rows vLLM added: padding to a CUDA-graph size (the same on every DP
+        # replica), or an idle DP rank's dummy batch. vLLM refills this buffer before every
+        # step, so a CUDA-graph replay reads the current mask.
+        padding_mask = get_forward_context().is_padding
+        assert padding_mask is not None, "vLLM set no ForwardContext.is_padding"
+
+        # The rows `_pad_for_expert_sequence_parallel` added to reach a multiple of TP
+        # are padding too.
+        num_padding_rows = num_tokens - padding_mask.shape[0]
+        if num_padding_rows:
+            padding_mask = F.pad(padding_mask, (0, num_padding_rows), value=True)
+
+        self._dist_moe_runtime.set_num_local_input_tokens_per_call(
+            self._dist_moe_num_local_input_tokens(num_tokens)
+        )
+        return {"padding_mask": padding_mask}
 
     def compute_logits(
         self,
@@ -721,59 +590,7 @@ class VLLMModelWrapper(Module):
         """vLLM required API.
         Compute logits from hidden states."""
 
-        with self.parallelism_context.activate_spmd():
-            logits = self.model.lm_head(hidden_states)
-
-            # lm_head returns vocab-sharded logits under TP; gather to the
-            # full local logits tensor that vLLM expects.
-            if self.parallelism_context.tp_enabled:
-                mesh = current_spmd_mesh()
-                assert mesh is not None
-                logits = spmd.redistribute(
-                    logits,
-                    mesh.get_group("tp"),
-                    src=spmd.S(-1),
-                    dst=spmd.R,
-                    backward_options={"op_dtype": logits.dtype},
-                )
-
-        return logits
-
-    def _maybe_initial_load_weights(self) -> None:
-        """Load initial HF weights via CheckpointManager.
-
-        A configured manager loads initial weights. ``None`` skips loading for
-        the RL loop, where weights arrive via TorchStore.
-        """
-        cfg = self._checkpointer_config
-        if cfg is None:
-            return
-
-        adapter_cls = type(self.model).state_dict_adapter_cls
-        sd_adapter = None
-        if adapter_cls is not None:
-            sd_adapter = adapter_cls(
-                model_config=self.config,
-                hf_assets_path=cfg.initial_load_path,
-            )
-
-        # Model-only CheckpointManager: initial_load_model_only=True (default)
-        # ensures only MODEL state is loaded, so None optimizer/lr_scheduler
-        # are never accessed.
-        checkpointer = cfg.build(
-            model_parts=[self.model],
-            optimizers=None,
-            lr_schedulers=None,
-            ema=None,
-            extra_states={},
-            sd_adapter=sd_adapter,
-        )
-        checkpointer.load()
-        # Free the large transient allocations the HF load/from_hf conversion left in the
-        # caching allocator, so the later CUDA-graph capture (which needs its own private
-        # pool) has room. Without this, large models (e.g. 235B) OOM capture even though
-        # the live weights fit.
-        torch.cuda.empty_cache()
+        return compute_logits(self.model, hidden_states, self.parallelism_context)
 
     def load_weights(self, weights_iter):
         """

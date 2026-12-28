@@ -15,15 +15,80 @@ from torch.distributed._functional_collectives import all_to_all_single
 from torchtitan.distributed.parallelism_context import MeshAxisName
 from torchtitan.distributed.spmd_types import maybe_set_sparse_mesh, spmd_mesh_group
 from torchtitan.models.base.module import Module
-from torchtitan.ops.scatter_add import deterministic_scatter_add
+
+
+# T = local tokens, K = routes per token, N = T*K, D = model width.
+# R = routed rows on this rank, E = global experts, e = local experts.
+# A route pairs token t with top-k slot k. In router order, its index is r = t * K + k.
+
+
+@spmd.register_local_autograd_function
+class _PermuteRows(torch.autograd.Function):
+    """Reorder rows, ``out[i] = x[perm[i]]``, where ``perm`` lists every row once.
+
+    Forward and backward are both gathers.
+
+    Example, 3 rows:
+        perm     = [2, 0, 1]                        out row 0 takes x row 2, and so on
+        x        = [a, b, c]
+        out      = x[perm]        = [c, a, b]       forward
+        grad_out = [gc, ga, gb]                     gc is row c's grad
+        grad_x   = grad_out[inv]  = [ga, gb, gc]    backward, inv = [1, 2, 0]
+
+    Why not plain ``x[perm]``:
+    1. Its backward can't assume ``perm`` is a permutation, so it adds the grads into
+       a zero-filled tensor: a sort, a fill and an accumulate.
+    2. A permutation moves each row once, so gathering by ``inv`` gives the same grads.
+    """
+
+    @staticmethod
+    def forward(  # pyrefly: ignore[bad-override]
+        ctx, x_RD: torch.Tensor, perm_R: torch.Tensor
+    ) -> torch.Tensor:
+        ctx.save_for_backward(perm_R)
+        return x_RD[perm_R]
+
+    @staticmethod
+    def backward(ctx, grad_RD: torch.Tensor):  # pyrefly: ignore[bad-override]
+        (perm_R,) = ctx.saved_tensors
+        return grad_RD[_inverse_permutation(perm_R)], None
+
+
+def _inverse_permutation(perm_R: torch.Tensor) -> torch.Tensor:
+    """Return the permutation that undoes ``perm_R``: ``x[perm_R][inv_R] == x``.
+
+    Example:
+        perm_R = [2, 0, 1]     row 2 moved to position 0, so inv_R[2] = 0
+        inv_R  = [1, 2, 0]
+    """
+    positions_R = torch.arange(
+        perm_R.shape[0], device=perm_R.device, dtype=perm_R.dtype
+    )
+    return torch.empty_like(perm_R).scatter_(0, perm_R, positions_R)
+
+
+def _weighted_gather_sum(
+    routed_output_ND: torch.Tensor,
+    *,
+    topk_scores_TK: torch.Tensor,
+    row_of_route_N: torch.Tensor,
+    output_dtype: torch.dtype,
+) -> torch.Tensor:
+    """Restore router order and round once after summing each token's routes."""
+    rows_TKD = _PermuteRows.apply(routed_output_ND, row_of_route_N).unflatten(
+        0, topk_scores_TK.shape
+    )
+    # Promote the product without saving a float32 copy of the rows for backward.
+    return (rows_TKD * topk_scores_TK.float().unsqueeze(-1)).sum(dim=1).to(output_dtype)
 
 
 @dataclass(frozen=True, kw_only=True)
 class LocalDispatchMetadata:
     """Metadata returned by LocalTokenDispatcher.dispatch() for use in combine()."""
 
-    token_indices_experts_sorted_N: torch.Tensor  # noqa: N815
-    topk_scores_experts_sorted_N: torch.Tensor  # noqa: N815
+    topk_scores_TK: torch.Tensor  # noqa: N815
+    # row_of_route_N[r] is the expert-sorted row for route r.
+    row_of_route_N: torch.Tensor  # noqa: N815
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -52,6 +117,15 @@ class LocalTokenDispatcher(Module):
         super().__init__()
         self.num_experts = config.num_experts
         self.top_k = config.top_k
+        # Expert ids are sorted as keys on the narrowest integer type that holds
+        # [0, num_experts): the CUDA radix sort's passes scale with key width, so int64
+        # ids take 8x the passes of uint8 ids. Same order.
+        if config.num_experts <= 256:
+            self._expert_ids_sort_dtype = torch.uint8
+        elif config.num_experts <= 2**15:
+            self._expert_ids_sort_dtype = torch.int16
+        else:
+            self._expert_ids_sort_dtype = torch.int64
 
     def init_buffer(self) -> None:
         """Initialize backend communication buffers, if any."""
@@ -59,40 +133,14 @@ class LocalTokenDispatcher(Module):
     def _local_reorder(
         self,
         x_TD: torch.Tensor,
-        topk_scores_TK: torch.Tensor,
         topk_expert_ids_TK: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Reorder tokens by expert assignment for local expert computation.
-
-        Groups tokens by expert index via argsort. Routing scores are applied
-        to the expert outputs in ``combine``, after expert computation.
-
-        Args:
-            x_TD: ``(T, D)`` input tokens
-            topk_scores_TK: ``(T, K)`` routing scores
-            topk_expert_ids_TK: ``(T, K)`` expert indices
-
-        Returns:
-            routed_input_ND: ``(N, D)`` where N = T*K. Tokens in expert-sorted
-                order.
-            token_indices_experts_sorted_N: ``(N,)`` token-to-original mapping
-            topk_scores_experts_sorted_N: ``(N,)`` scores in expert-sorted order
-        """
-        # Reorder the token indices to match the order of the experts where N = T*K
-        token_indices_experts_sorted_N = torch.argsort(
-            topk_expert_ids_TK.view(-1), stable=True
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Group tokens by expert and record the sorted row for each flat route."""
+        route_indices_experts_sorted_N = torch.argsort(
+            topk_expert_ids_TK.view(-1).to(self._expert_ids_sort_dtype), stable=True
         )
-        topk_scores_experts_sorted_N = topk_scores_TK.view(-1)[
-            token_indices_experts_sorted_N
-        ]
-        token_indices_experts_sorted_N = token_indices_experts_sorted_N // self.top_k
-        routed_input_ND = x_TD[token_indices_experts_sorted_N]
-
-        return (
-            routed_input_ND,
-            token_indices_experts_sorted_N,
-            topk_scores_experts_sorted_N,
-        )
+        routed_input_ND = x_TD[route_indices_experts_sorted_N // self.top_k]
+        return routed_input_ND, _inverse_permutation(route_indices_experts_sorted_N)
 
     def dispatch(
         self,
@@ -101,7 +149,7 @@ class LocalTokenDispatcher(Module):
         topk_expert_ids_TK: torch.Tensor,
         routing_map_TE: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor, LocalDispatchMetadata]:
-        """Reorder tokens by expert assignment for local expert computation.
+        """Reorder tokens by expert for local computation.
 
         Args:
             x_TD: ``(T, D)`` all input tokens
@@ -117,14 +165,10 @@ class LocalTokenDispatcher(Module):
         """
         num_local_tokens_per_expert_E = routing_map_TE.sum(dim=0)
         # R = N (no EP all-to-all)
-        (
-            routed_input_RD,
-            token_indices_experts_sorted_N,
-            topk_scores_experts_sorted_N,
-        ) = self._local_reorder(x_TD, topk_scores_TK, topk_expert_ids_TK)
+        routed_input_RD, row_of_route_N = self._local_reorder(x_TD, topk_expert_ids_TK)
         metadata = LocalDispatchMetadata(
-            token_indices_experts_sorted_N=token_indices_experts_sorted_N,
-            topk_scores_experts_sorted_N=topk_scores_experts_sorted_N,
+            topk_scores_TK=topk_scores_TK,
+            row_of_route_N=row_of_route_N,
         )
         return routed_input_RD, num_local_tokens_per_expert_E, metadata
 
@@ -134,7 +178,7 @@ class LocalTokenDispatcher(Module):
         metadata: LocalDispatchMetadata,
         x_TD: torch.Tensor,
     ) -> torch.Tensor:
-        """Score and scatter_add routed expert outputs.
+        """Weight routed expert outputs by their scores and sum each token's rows.
 
         Args:
             routed_output_RD: ``(R, D)`` expert outputs
@@ -143,33 +187,13 @@ class LocalTokenDispatcher(Module):
         Returns:
             out_TD: ``(T, D)`` combined output.
         """
-        # The scatter-add reads the expert outputs with bare ops.
+        # The gather-sum reads the expert outputs with bare ops.
         remat.recompute_needs_tensor(routed_output_RD)
-        return self._score_and_scatter_add(
+        return _weighted_gather_sum(
             routed_output_RD,
-            metadata.topk_scores_experts_sorted_N,
-            metadata.token_indices_experts_sorted_N,
-            x_TD,
-        )
-
-    def _score_and_scatter_add(
-        self,
-        routed_output_ND: torch.Tensor,
-        topk_scores_N: torch.Tensor,
-        token_indices_N: torch.Tensor,
-        x_TD: torch.Tensor,
-    ) -> torch.Tensor:
-        """Weight expert-sorted outputs by their router scores and sum them per token."""
-        # Type promotion computes the product in float32 without materializing a
-        # float32 copy of the routed output, which the multiply would save for
-        # backward (twice the bytes of the routed output itself).
-        routed_output_ND = (
-            routed_output_ND * topk_scores_N.reshape(-1, 1).to(torch.float32)
-        ).to(routed_output_ND.dtype)
-        return deterministic_scatter_add(
-            torch.zeros_like(x_TD),
-            token_indices_N.reshape(-1, 1).expand(-1, x_TD.shape[-1]),
-            routed_output_ND,
+            topk_scores_TK=metadata.topk_scores_TK,
+            row_of_route_N=metadata.row_of_route_N,
+            output_dtype=x_TD.dtype,
         )
 
 
@@ -229,7 +253,7 @@ class AllToAllTokenDispatcher(BaseEPTokenDispatcher):
 
     With EP, each of dispatch and combine is one remat region,
     ``<fqn>.dispatch`` and ``<fqn>.combine``, covering its local reordering,
-    collectives, and (for combine) the score-weighted scatter-add.
+    collectives, and (for combine) the score-weighted gather-sum.
 
     The EP mesh is resolved from the ambient SPMD runtime.
     """
@@ -395,8 +419,7 @@ class AllToAllTokenDispatcher(BaseEPTokenDispatcher):
         (
             routed_input_RD,
             num_global_tokens_per_local_expert_e,
-            token_indices_experts_sorted_N,
-            topk_scores_experts_sorted_N,
+            row_of_route_N,
             permuted_indices,
             input_splits,
             output_splits,
@@ -405,10 +428,7 @@ class AllToAllTokenDispatcher(BaseEPTokenDispatcher):
             self.remat_region_name("dispatch"),
             recompute=self.remat_should_recompute("dispatch"),
         )(
-            x_TD,
-            topk_scores_TK,
-            topk_expert_ids_TK,
-            num_local_tokens_per_expert_E,
+            x_TD, topk_expert_ids_TK, num_local_tokens_per_expert_E
         )
         # MoE.forward reads the counts with bare ops, and the metadata below
         # reads the splits.
@@ -421,8 +441,8 @@ class AllToAllTokenDispatcher(BaseEPTokenDispatcher):
         input_splits_list = input_splits.tolist()
         output_splits_list = output_splits.tolist()
         metadata = AllToAllDispatchMetadata(
-            token_indices_experts_sorted_N=token_indices_experts_sorted_N,
-            topk_scores_experts_sorted_N=topk_scores_experts_sorted_N,
+            topk_scores_TK=topk_scores_TK,
+            row_of_route_N=row_of_route_N,
             # Pre-permute shape: the all-to-all output, which padding
             # dispatchers (TorchAO) may grow in _permute.
             input_shape=torch.Size((sum(output_splits_list), x_TD.shape[-1])),
@@ -435,7 +455,6 @@ class AllToAllTokenDispatcher(BaseEPTokenDispatcher):
     def _dispatch(
         self,
         x_TD: torch.Tensor,
-        topk_scores_TK: torch.Tensor,
         topk_expert_ids_TK: torch.Tensor,
         num_local_tokens_per_expert_E: torch.Tensor,
     ) -> tuple[torch.Tensor, ...]:
@@ -447,11 +466,7 @@ class AllToAllTokenDispatcher(BaseEPTokenDispatcher):
         the splits come back as CPU tensors.
         """
         # (N, D) where N = T*K; the all-to-all below produces (R, D).
-        (
-            routed_input_ND,
-            token_indices_experts_sorted_N,
-            topk_scores_experts_sorted_N,
-        ) = self._local_reorder(x_TD, topk_scores_TK, topk_expert_ids_TK)
+        routed_input_ND, row_of_route_N = self._local_reorder(x_TD, topk_expert_ids_TK)
 
         with maybe_set_sparse_mesh():
             ep_group = spmd_mesh_group(MeshAxisName.EP)
@@ -507,8 +522,7 @@ class AllToAllTokenDispatcher(BaseEPTokenDispatcher):
         return (
             routed_input_RD,
             num_global_tokens_per_local_expert_e,
-            token_indices_experts_sorted_N,
-            topk_scores_experts_sorted_N,
+            row_of_route_N,
             permuted_indices,
             input_splits,
             output_splits,
@@ -561,16 +575,20 @@ class AllToAllTokenDispatcher(BaseEPTokenDispatcher):
 
         num_global_tokens_per_local_expert_e = t_mat.sum(0)
         return (
-            routed_input_RD[permuted_indices, :],
+            _PermuteRows.apply(routed_input_RD, permuted_indices),
             permuted_indices,
             num_global_tokens_per_local_expert_e,
         )
 
     def _unpermute(self, routed_output_RD, input_shape, permuted_indices):
         """Reverse expert-major reordering."""
-        out_unpermuted_RD = routed_output_RD.new_empty(input_shape)
-        out_unpermuted_RD[permuted_indices, :] = routed_output_RD
-        return out_unpermuted_RD
+        # Undo _permute with a gather by the inverse permutation: the same rows as the
+        # scatter out[permuted_indices] = y, and faster (see _PermuteRows).
+        # input_shape is unused because the gather keeps every row; TorchAO's padded
+        # override of this method needs it.
+        return _PermuteRows.apply(
+            routed_output_RD, _inverse_permutation(permuted_indices)
+        )
 
     # pyrefly: ignore [bad-override]
     def combine(
@@ -579,7 +597,7 @@ class AllToAllTokenDispatcher(BaseEPTokenDispatcher):
         metadata: AllToAllDispatchMetadata,
         x_TD: torch.Tensor,
     ) -> torch.Tensor:
-        """Reverse the dispatch: unpermute + all-to-all + score + scatter_add.
+        """Reverse the dispatch: unpermute + all-to-all + score-weighted gather-sum.
 
         Args:
             routed_output_RD: ``(R, D)`` expert outputs in expert-major order
@@ -604,28 +622,28 @@ class AllToAllTokenDispatcher(BaseEPTokenDispatcher):
             recompute=self.remat_should_recompute("combine"),
         )(
             routed_output_RD,
-            metadata.topk_scores_experts_sorted_N,
-            metadata.token_indices_experts_sorted_N,
+            metadata.topk_scores_TK,
+            metadata.row_of_route_N,
             metadata.permuted_indices,
             metadata.input_shape,
             metadata.input_splits,
             metadata.output_splits,
-            x_TD,
+            x_TD.dtype,
         )
         return out_TD
 
     def _combine(
         self,
         routed_output_RD: torch.Tensor,
-        topk_scores_experts_sorted_N: torch.Tensor,
-        token_indices_experts_sorted_N: torch.Tensor,
+        topk_scores_TK: torch.Tensor,
+        row_of_route_N: torch.Tensor,
         permuted_indices: torch.Tensor,
         input_shape: torch.Size,
         input_splits: list[int],
         output_splits: list[int],
-        x_TD: torch.Tensor,
+        output_dtype: torch.dtype,
     ) -> torch.Tensor:
-        """Unpermute, all-to-all back to token ranks, then score and scatter-add.
+        """Unpermute, all-to-all back to token ranks, then score and gather-sum.
 
         Runs as the single ``<fqn>.combine`` remat region.
         """
@@ -642,11 +660,11 @@ class AllToAllTokenDispatcher(BaseEPTokenDispatcher):
             routed_output_RD = spmd.reinterpret_mesh(
                 routed_output_RD, spmd.current_mesh()
             )
-        return self._score_and_scatter_add(
+        return _weighted_gather_sum(
             routed_output_RD,
-            topk_scores_experts_sorted_N,
-            token_indices_experts_sorted_N,
-            x_TD,
+            topk_scores_TK=topk_scores_TK,
+            row_of_route_N=row_of_route_N,
+            output_dtype=output_dtype,
         )
 
 
@@ -694,11 +712,7 @@ class TorchAOTokenDispatcher(AllToAllTokenDispatcher):
         # num_local_tokens_per_expert_E is already the
         # full per-expert count.
         num_local_tokens_per_expert_E = routing_map_TE.sum(dim=0)
-        (
-            routed_input_ND,
-            token_indices_experts_sorted_N,
-            topk_scores_experts_sorted_N,
-        ) = self._local_reorder(x_TD, topk_scores_TK, topk_expert_ids_TK)
+        routed_input_ND, row_of_route_N = self._local_reorder(x_TD, topk_expert_ids_TK)
 
         input_shape = routed_input_ND.shape
         (
@@ -708,8 +722,8 @@ class TorchAOTokenDispatcher(AllToAllTokenDispatcher):
         ) = self._permute(routed_input_ND, num_local_tokens_per_expert_E, ep_size=1)
 
         metadata = AllToAllDispatchMetadata(
-            token_indices_experts_sorted_N=token_indices_experts_sorted_N,
-            topk_scores_experts_sorted_N=topk_scores_experts_sorted_N,
+            topk_scores_TK=topk_scores_TK,
+            row_of_route_N=row_of_route_N,
             input_shape=input_shape,
             permuted_indices=permuted_indices,
             # Unused in the EP=1 combine path (no all-to-all to reverse).
@@ -731,9 +745,7 @@ class TorchAOTokenDispatcher(AllToAllTokenDispatcher):
                 x_TD,
             )
 
-        # EP=1: strip the padding (via _unpermute) to recover expert-sorted
-        # order, then apply the local score + scatter_add used by the EP=1
-        # path. Mirrors LocalTokenDispatcher.combine, plus the unpad.
+        # With EP=1, strip padding to recover expert-sorted rows before combining.
         assert isinstance(metadata, AllToAllDispatchMetadata)
         # The unpermute reads the expert outputs with bare ops.
         remat.recompute_needs_tensor(routed_output_RD)
@@ -741,12 +753,7 @@ class TorchAOTokenDispatcher(AllToAllTokenDispatcher):
             routed_output_RD, metadata.input_shape, metadata.permuted_indices
         )
 
-        return self._score_and_scatter_add(
-            routed_output_RD,
-            metadata.topk_scores_experts_sorted_N,
-            metadata.token_indices_experts_sorted_N,
-            x_TD,
-        )
+        return LocalTokenDispatcher.combine(self, routed_output_RD, metadata, x_TD)
 
     def _permute(
         self,
@@ -796,9 +803,10 @@ class TorchAOTokenDispatcher(AllToAllTokenDispatcher):
 
 @dataclass(frozen=True, kw_only=True)
 class EPDispatchMetadata:
-    """Metadata for DeepEP and HybridEP token dispatch."""
+    """Backend-specific dispatch state and expert-row-aligned router scores."""
 
     state: object  # Backend-specific dispatch state.
+    scores_R: torch.Tensor  # noqa: N815
 
 
 class DeepEPTokenDispatcher(BaseEPTokenDispatcher):
@@ -809,11 +817,10 @@ class DeepEPTokenDispatcher(BaseEPTokenDispatcher):
     from its deduplicated output into expert-major order; expand dispatch already returns
     the static expert-major layout. Combine is synchronized before returning its result.
 
-    Dispatch and combine share one remat policy (``ep_communication``) because combine
-    consumes the handle produced by dispatch. A remat policy replays both unless
-    ``ep_communication`` is saved (the full policy never saves it); a replay
-    must receive rows in the forward's order, so ``init_buffer`` then makes the buffer
-    deterministic (a sort per dispatch).
+    Dispatch replay follows the ``ep_communication`` policy. A replay must receive
+    rows in the forward's order, so ``init_buffer`` makes the buffer deterministic
+    when dispatch is replayed (a sort per dispatch). Combine is a pure reduction
+    and is never replayed.
     """
 
     @dataclass(kw_only=True, slots=True)
@@ -850,7 +857,7 @@ class DeepEPTokenDispatcher(BaseEPTokenDispatcher):
         from torchtitan.distributed.deepep import deepep  # noqa: F401
 
     def _replays_communication(self) -> bool:
-        """Whether activation remat replays dispatch/combine during backward."""
+        """Whether activation remat replays dispatch during backward."""
         # Without activation remat the regions have no fqn and do not affect execution
         # (remat_should_recompute is then True, since nothing is saved).
         return bool(self._remat_module_fqn) and self.remat_should_recompute(
@@ -861,7 +868,7 @@ class DeepEPTokenDispatcher(BaseEPTokenDispatcher):
         """Eagerly create the DeepEP buffer.
 
         Runs after activation checkpointing is applied, so it can make the buffer
-        deterministic when activation remat replays dispatch/combine.
+        deterministic when activation remat replays dispatch.
         """
         ep_group = _ep_process_group()
         assert ep_group is not None
@@ -898,7 +905,12 @@ class DeepEPTokenDispatcher(BaseEPTokenDispatcher):
 
         from torchtitan.distributed.deepep.deepep import dispatch_tokens
 
-        hidden_states_RD, num_global_tokens_per_local_expert_e, state = dispatch_tokens(
+        (
+            hidden_states_RD,
+            num_global_tokens_per_local_expert_e,
+            scores_R,
+            state,
+        ) = dispatch_tokens(
             x_TD,
             topk_expert_ids_TK,
             topk_scores_TK,
@@ -910,7 +922,7 @@ class DeepEPTokenDispatcher(BaseEPTokenDispatcher):
             cuda_graph_compatible=self.cuda_graph_compatible,
         )
 
-        metadata = EPDispatchMetadata(state=state)
+        metadata = EPDispatchMetadata(state=state, scores_R=scores_R)
         return hidden_states_RD, num_global_tokens_per_local_expert_e, metadata
 
     # pyrefly: ignore [bad-override]
@@ -920,19 +932,19 @@ class DeepEPTokenDispatcher(BaseEPTokenDispatcher):
         metadata: EPDispatchMetadata,
         x_TD: torch.Tensor,
     ) -> torch.Tensor:
-        """Combine tokens via DeepEP and wait for completion."""
+        """Combine scored tokens via DeepEP and wait for completion."""
         del x_TD
         from torchtitan.distributed.deepep.deepep import combine_tokens, sync_combine
 
-        # combine_tokens applies routing scores with bare ops.
-        remat.recompute_needs_tensor(routed_output_RD)
-
-        combined_TD = combine_tokens(
-            routed_output_RD,
-            metadata.state,  # pyrefly: ignore [bad-argument-type]
-            remat_region_name=self.remat_region_name("ep_communication.combine"),
-            recompute=self._replays_communication(),
-        )
+        # Replaying unpermute requires retaining or rebuilding W2's output. Wrap
+        # all of combine_tokens in one SAVE region to avoid that replay, saving
+        # only R int64 routing indices for unpermute backward: 8R bytes
+        # (~256 KiB at R=32768).
+        combined_TD = remat.region(
+            combine_tokens,
+            self.remat_region_name("ep_communication.combine"),
+            recompute=False,
+        )(routed_output_RD, metadata.state)
         sync_combine()
         return combined_TD
 
@@ -940,8 +952,11 @@ class DeepEPTokenDispatcher(BaseEPTokenDispatcher):
 class HybridEPTokenDispatcher(BaseEPTokenDispatcher):
     """Token dispatcher using HybridEP for efficient token dispatch/combine.
 
-    Uses HybridEP library kernels (GB200/NVLink72) instead of standard
-    all-to-all collectives.
+    Uses HybridEP library kernels instead of standard all-to-all collectives.
+    Dispatch replay follows ``ep_communication``; combine is never replayed.
+    Backward consumes the forward dispatch handle. HybridEP's integer prefix
+    scans preserve expert-row order on dispatch replay, so its activations and
+    scores still match the forward handle used by the saved combine.
     """
 
     @dataclass(kw_only=True, slots=True)
@@ -988,8 +1003,7 @@ class HybridEPTokenDispatcher(BaseEPTokenDispatcher):
         self.hidden_dim = config.hidden_dim
         self.num_max_tokens_per_rank = config.num_max_tokens_per_rank
 
-        # Import to register custom ops so SAC saves communication outputs
-        # instead of recomputing them. This must happen before apply_ac.
+        # Register the custom ops before compilation and activation remat.
         from torchtitan.distributed.deepep import hybridep  # noqa: F401
 
     def init_buffer(self) -> None:
@@ -1032,18 +1046,25 @@ class HybridEPTokenDispatcher(BaseEPTokenDispatcher):
 
         from torchtitan.distributed.deepep.hybridep import dispatch_tokens
 
-        hidden_states_RD, num_global_tokens_per_local_expert_e, state = dispatch_tokens(
+        (
+            hidden_states_RD,
+            num_global_tokens_per_local_expert_e,
+            scores_R,
+            state,
+        ) = dispatch_tokens(
             x_TD,
             topk_expert_ids_TK,
             topk_scores_TK,
             num_local_experts,
             self.num_experts,
             ep_group,
+            remat_region_name=self.remat_region_name("ep_communication.dispatch"),
+            recompute=self.remat_should_recompute("ep_communication"),
             non_blocking_expert_capacity_factor=self.non_blocking_capacity_factor,
             pad_multiple=self.pad_multiple,
         )
 
-        metadata = EPDispatchMetadata(state=state)
+        metadata = EPDispatchMetadata(state=state, scores_R=scores_R)
         return hidden_states_RD, num_global_tokens_per_local_expert_e, metadata
 
     # pyrefly: ignore [bad-override]
@@ -1058,11 +1079,12 @@ class HybridEPTokenDispatcher(BaseEPTokenDispatcher):
 
         from torchtitan.distributed.deepep import hybridep
 
-        # combine_tokens applies routing scores and combines with bare ops.
-        remat.recompute_needs_tensor(routed_output_RD)
+        # Scores are already applied by RoutedExperts. Saving combine avoids
+        # retaining or rebuilding W2's output just to replay communication.
         combined_TD = hybridep.combine_tokens(
             routed_output_RD,
             metadata.state,  # pyrefly: ignore [bad-argument-type]
+            remat_region_name=self.remat_region_name("ep_communication.combine"),
             pad_multiple=self.pad_multiple,
         )
         return combined_TD

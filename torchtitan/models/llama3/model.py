@@ -10,7 +10,6 @@ from dataclasses import dataclass, field
 
 import torch
 import torch_remat as remat
-from torch import nn
 
 from torchtitan.distributed.local_compile import LocalCompileConfig
 from torchtitan.models.common.attention import (
@@ -19,10 +18,7 @@ from torchtitan.models.common.attention import (
 )
 from torchtitan.models.common.decoder import Decoder, TransformerBlock
 from torchtitan.models.common.feed_forward import DenseFeedForward
-from torchtitan.models.common.flops import (
-    get_nparams_and_active_nparams,
-    quadratic_attention_flops_per_token,
-)
+from torchtitan.models.common.norm import residual_sum_and_norm
 from .state_dict_adapter import Llama3StateDictAdapter
 
 
@@ -62,8 +58,8 @@ class Llama3TransformerBlock(TransformerBlock):
         attn_out = self.attention(self.attention_norm(x), attention_metadata, positions)
         # The residual add reads the attention output with bare ops.
         remat.recompute_needs_tensor(attn_out)
-        h = x + attn_out
-        ffn_out = self.feed_forward(self.ffn_norm(h))
+        h, ffn_input = residual_sum_and_norm(x, attn_out, self.ffn_norm)
+        ffn_out = self.feed_forward(ffn_input)
         # Trailing add, always saved: it saves nothing for backward, so replay skips
         # it and its inputs need no persisting, matching checkpoint early stop.
         return remat.region(
@@ -87,29 +83,14 @@ class Llama3Model(Decoder):
         vocab_size: int = 128256
         local_compile: LocalCompileConfig = field(
             default_factory=lambda: LocalCompileConfig(
-                regions=["loss", "fused_binary_activation", "rope"]
+                regions=[
+                    "loss",
+                    "fused_binary_activation",
+                    "rope",
+                    "residual_sum_and_norm",
+                ]
             )
         )
-
-        def get_nparams_and_flops(
-            self, model: nn.Module, seq_len: int
-        ) -> tuple[int, int]:
-            nparams, active_nparams = get_nparams_and_active_nparams(model)
-            attention_op_flops = 0
-            for layer in self.layers:
-                attention = layer.attention
-                head_dim = (
-                    attention.head_dim
-                    if attention.head_dim is not None
-                    else attention.dim // attention.n_heads
-                )
-                attention_op_flops += quadratic_attention_flops_per_token(
-                    num_heads=attention.n_heads,
-                    qk_head_dim=head_dim,
-                    v_head_dim=head_dim,
-                    seq_len=seq_len,
-                )
-            return nparams, 6 * active_nparams + attention_op_flops
 
     def __init__(self, config: Config):
         super().__init__(config)

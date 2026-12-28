@@ -4,6 +4,12 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
+
+def _collect(logger):
+    read = logger.collect()
+    return {} if read is None else read()
+
+
 import dataclasses
 import functools
 import math
@@ -112,7 +118,7 @@ def test_remat_records_each_observation_once():
                 else:
                     for x_TD in microbatches:
                         model(x_TD).square().sum().backward()
-            metrics = logger.collect()
+            metrics = _collect(logger)
         finally:
             logger.close()
         return metrics
@@ -145,7 +151,7 @@ def test_collect_follows_cadence_and_derives_stats():
     try:
         with logger.maybe_record(step=1):
             tensor_logger.log_fwd(module, scores=scores)
-        assert logger.collect() == {}
+        assert _collect(logger) == {}
 
         # Outside maybe_record nothing is recorded, e.g. a validation forward.
         tensor_logger.log_fwd(module, scores=scores)
@@ -162,7 +168,7 @@ def test_collect_follows_cadence_and_derives_stats():
             hidden = x * 3
             tensor_logger.log_fwd_bwd(module, hidden=hidden)
             hidden.sum().backward()
-        metrics = logger.collect()
+        metrics = _collect(logger)
     finally:
         logger.close()
 

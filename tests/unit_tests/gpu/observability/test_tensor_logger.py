@@ -110,7 +110,8 @@ def test_graph_capture_on_a_non_recording_step_keeps_logging():
             module.zero_grad(set_to_none=True)
             with logger.maybe_record(step):
                 run(x)
-            published[step] = logger.collect()
+            read = logger.collect()
+            published[step] = {} if read is None else read()
     finally:
         logger.close()
         accelerator_graph_teardown()
@@ -129,16 +130,37 @@ def test_graph_capture_on_a_non_recording_step_keeps_logging():
 
 
 # kimi_k3 and muse_glimmer override Decoder.forward and some module forwards.
-@pytest.mark.parametrize("name", ["llama3", "deepseek_v3", "kimi_k3", "muse_glimmer"])
-def test_shared_callsites_record_each_tensor_once(name):
+@pytest.mark.parametrize(
+    "name, attn_backend, dtype",
+    [
+        ("llama3", "varlen", torch.float32),
+        ("deepseek_v3", "varlen", torch.float32),
+        ("deepseek_v4", None, torch.bfloat16),
+        ("kimi_k2_7", "flex", torch.bfloat16),
+        ("kimi_k3", "varlen", torch.float32),
+        ("muse_glimmer", "varlen", torch.float32),
+        ("muse_spark", "varlen", torch.bfloat16),
+        ("qwen3_5", "varlen", torch.bfloat16),
+        ("qwen3_8_flash_next", None, torch.bfloat16),
+        ("inkling2", None, torch.bfloat16),
+    ],
+)
+def test_shared_callsites_record_each_tensor_once(name, attn_backend, dtype):
     """Every registered row is observed once per microbatch, forward and backward."""
     torch.manual_seed(0)
     module = importlib.import_module(f"torchtitan.models.{name}")
-    model_config = module.build_model_config(
-        "debugmodel", attn_backend="varlen", parallelism=ParallelismConfig()
-    )
-    with torch.device(device_type):
-        model = model_config.build()
+    flavor = "debug-small" if name == "inkling2" else "debugmodel"
+    kwargs = {"parallelism": ParallelismConfig()}
+    if attn_backend is not None:
+        kwargs["attn_backend"] = attn_backend
+    model_config = module.build_model_config(flavor, **kwargs)
+    prev_dtype = torch.get_default_dtype()
+    try:
+        torch.set_default_dtype(dtype)
+        with torch.device(device_type):
+            model = model_config.build()
+    finally:
+        torch.set_default_dtype(prev_dtype)
     model.init_states()
     num_documents, seq_len = 2, 64
     tokens = torch.randint(
@@ -163,7 +185,8 @@ def test_shared_callsites_record_each_tensor_once(name):
                 ),
             )
             output.float().square().mean().backward()
-        metrics = logger.collect()
+        read = logger.collect()
+        metrics = {} if read is None else read()
     finally:
         logger.close()
     counts = {

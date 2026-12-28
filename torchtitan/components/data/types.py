@@ -13,6 +13,7 @@ from typing import Any
 import grain.python as grain
 import torch
 
+from torchtitan.components.data.multimodal.vision_processor import VisionProcessor
 from torchtitan.components.tokenizer import BaseTokenizer
 
 
@@ -94,6 +95,13 @@ class DatasetBuildContext:
     read_options: grain.ReadOptions
     max_num_documents: int | None = None
     num_mtp_layers: int = 0
+    per_sample_pad_multiple: int = 1
+    vision_processor: VisionProcessor | None = None
+    """The model's image and video preprocessing. None: no image or video
+    inputs."""
+    build_mrope_positions: bool = False
+    """Whether to build 3D M-RoPE positions for image and video tokens: the model's
+    `MultimodalModel.Config.uses_mrope_positions`."""
 
 
 @dataclass(frozen=True, kw_only=True, slots=True)

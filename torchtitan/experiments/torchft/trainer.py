@@ -13,12 +13,11 @@ from datetime import timedelta
 from typing import Any
 
 import torch
-from torch.distributed.elastic.multiprocessing.errors import record
 
 from torchtitan.components.checkpointer import DATALOADER
 from torchtitan.components.data.loader import DataloaderExhaustedError
 from torchtitan.components.data.types import TrainingMicrobatch
-from torchtitan.config import apply_overrides, Configurable
+from torchtitan.config import apply_overrides, Configurable, PrecisionConfig
 from torchtitan.distributed import ParallelismContext, utils as dist_utils
 from torchtitan.distributed.accelerator_graph import accelerator_graphs_supported
 from torchtitan.experiments.torchft.checkpoint import TorchFTCheckpointManager
@@ -30,6 +29,8 @@ from torchtitan.experiments.torchft.optimizer import (
 )
 from torchtitan.models.base import BaseModel
 from torchtitan.models.common.aux_loss import collect_aux_loss_metrics
+from torchtitan.models.common.multimodal import MultimodalModel
+from torchtitan.observability import structured_logger as sl
 from torchtitan.observability.metrics import (
     build_device_memory_monitor,
     ensure_pp_loss_visible,
@@ -50,6 +51,7 @@ class FaultTolerantTrainingEngine(TrainingEngine):
         config: TrainingEngine.Config,
         *,
         model_config: BaseModel.Config,
+        precision: PrecisionConfig,
         max_num_documents: int | None,
         output_dir: str,
         fault_tolerance: FaultTolerance,
@@ -61,6 +63,7 @@ class FaultTolerantTrainingEngine(TrainingEngine):
         super().__init__(
             config,
             model_config=model_config,
+            precision=precision,
             max_num_documents=max_num_documents,
             output_dir=output_dir,
         )
@@ -87,7 +90,7 @@ class FaultTolerantTrainingEngine(TrainingEngine):
         )
         topology = dist_utils.init_distributed(
             config.comm,
-            enable_cpu_backend=config.training.enable_cpu_offload,
+            enable_cpu_backend=config.parallelism.storage_sharding.enable_cpu_offloading,
             base_folder=self.output_dir,
             ranks=global_ranks,
             pipeline_parallel_degree=config.parallelism.pipeline_parallel_degree,
@@ -103,7 +106,10 @@ class FaultTolerantTrainingEngine(TrainingEngine):
                     "a slow process group reconfiguration can otherwise abort the replica."
                 )
         self.parallelism_context = ParallelismContext.from_config(
-            config.parallelism, topology, dump_folder=self.output_dir
+            config.parallelism,
+            topology,
+            dump_folder=self.output_dir,
+            process_group_options=config.comm.process_group_options,
         )
         dist_utils.set_pg_timeouts(
             timeout=timedelta(seconds=config.comm.init_timeout_seconds),
@@ -136,6 +142,42 @@ class FaultTolerantTrainingEngine(TrainingEngine):
             self.optim.configure_fault_tolerance(self.ft_manager)
         if isinstance(self.optim.optimizers, TorchFTOptimizersContainer):
             self.optim.optimizers.configure_fault_tolerance(self.ft_manager)
+
+    @property
+    def step_committed(self) -> bool:
+        """Whether TorchFT committed the last optim_step (the replica group's
+        vote, the same on every rank of the group)."""
+        optimizers = self.optim.optimizers
+        return (
+            not isinstance(optimizers, TorchFTOptimizersContainer)
+            or optimizers.step_committed
+        )
+
+    def optim_step(self) -> torch.Tensor:
+        """With a per-step quorum, advance the step only if TorchFT committed
+        it, and keep the step and the LR schedule that a recovery loaded.
+
+        A recovery loads the healthy replica's train state and LR schedule
+        before the optimizer steps: in should_commit with an async quorum, in
+        start_quorum with a synchronous one. The base engine would overwrite
+        that step with the one it computed before the recovery, and advances
+        the step and the LR schedule on every attempt, committed or not.
+        """
+        # use_async_quorum is True for every per-step quorum, async or not.
+        if not (self.ft_manager.enabled and self.ft_manager.use_async_quorum):
+            return super().optim_step()
+        assert isinstance(self.optim.optimizers, TorchFTOptimizersContainer)
+        with sl.log_trace_span("optim_step"):
+            if hasattr(self, "checkpointer"):
+                self.checkpointer.maybe_wait_for_staging()
+            grad_norm = self.optim.step(
+                self.loss, current_step=self.num_completed_steps + 1
+            )
+            # TorchFTOptim.step advances the LR schedule only on a commit, so a
+            # voted-out step runs again with the same step and LR.
+            if self.step_committed:
+                self.num_completed_steps += 1
+            return grad_norm
 
     def _initialize_checkpointer(
         self,
@@ -172,10 +214,28 @@ class FaultTolerantTrainer(Configurable):
                 raise ValueError(
                     "tensor_logger is not supported with FaultTolerantTrainer."
                 )
+            # optim_step reads the commit vote of a per-step quorum from the
+            # TorchFT optimizer container.
+            if (
+                self.fault_tolerance.enable
+                and self.fault_tolerance.semi_sync_method is None
+                and not (
+                    isinstance(self.optim, TorchFTOptim.Config)
+                    and isinstance(
+                        self.optim.optimizer, TorchFTOptimizersContainer.Config
+                    )
+                )
+            ):
+                raise ValueError(
+                    "Fault tolerance with a per-step quorum needs optim to be a "
+                    "TorchFTOptim.Config and optim.optimizer a "
+                    "TorchFTOptimizersContainer.Config, not "
+                    f"{type(self.optim).__name__} and "
+                    f"{type(self.optim.optimizer).__name__}."
+                )
 
     engine: FaultTolerantTrainingEngine
 
-    @record
     def __init__(self, config: Config):
         self.config = config
         config.model = copy.deepcopy(config.model)
@@ -186,6 +246,7 @@ class FaultTolerantTrainer(Configurable):
         self.engine = FaultTolerantTrainingEngine(
             config,
             model_config=model_config,
+            precision=config.precision,
             max_num_documents=config.dataloader.max_num_documents,
             output_dir=config.dump_folder,
             fault_tolerance=config.fault_tolerance,
@@ -209,6 +270,15 @@ class FaultTolerantTrainer(Configurable):
             if config.tokenizer is not None
             else None
         )
+        self.vision_processor = (
+            config.vision_processor.build()
+            if config.vision_processor is not None
+            else None
+        )
+        self.build_mrope_positions = (
+            isinstance(config.model, MultimodalModel.Config)
+            and config.model.uses_mrope_positions
+        )
 
         num_pp_microbatches = (
             config.parallelism.num_pp_microbatches
@@ -223,8 +293,10 @@ class FaultTolerantTrainer(Configurable):
             dp_world_size=dp_degree,
             dp_rank=dp_rank,
             tokenizer=self.tokenizer,
-            max_context_length=config.training.max_context_length,
+            max_context_length=config.model.max_context_length,
             num_tokens_per_microbatch=num_tokens_per_microbatch,
+            vision_processor=self.vision_processor,
+            build_mrope_positions=self.build_mrope_positions,
         )
 
         # metrics logging (FT addition: ft_enable, ft_replica_id)
@@ -237,6 +309,7 @@ class FaultTolerantTrainer(Configurable):
             ft_replica_id=config.fault_tolerance.replica_id,
             config_dict=config.to_dict(),
         )
+        self._local_num_flops_since_last_log = 0
         color = self.metrics_processor.color
 
         self.num_pp_microbatches = num_pp_microbatches
@@ -280,12 +353,12 @@ class FaultTolerantTrainer(Configurable):
                 pp_schedule=config.parallelism.pipeline_parallel_schedule,
                 color=color,
             )
-        self.metrics_processor.num_flops_per_token = engine.num_flops_per_token
 
         # initialize device memory monitor and get peak flops for MFU calculation
         device_memory_monitor = engine.device_memory_monitor
         gpu_peak_flops = utils.get_peak_flops(device_memory_monitor.device_name)
-        logger.info(f"Peak FLOPS used for computing MFU: {gpu_peak_flops:.3e}")
+        if gpu_peak_flops is not None:
+            logger.info(f"Peak FLOPS used for computing MFU: {gpu_peak_flops:.3e}")
         logger.info(
             f"{engine.device.type.upper()} memory usage for model: "
             f"{engine.model_device_mem_stats.max_reserved_gib:.2f}GiB"
@@ -316,10 +389,12 @@ class FaultTolerantTrainer(Configurable):
                 dp_world_size=dp_degree,
                 dp_rank=dp_rank,
                 tokenizer=self.tokenizer,
+                vision_processor=self.vision_processor,
+                build_mrope_positions=self.build_mrope_positions,
                 parallelism_context=parallelism_context,
                 loss_fn=engine.loss_fn,
                 metrics_processor=self.metrics_processor,
-                seq_len=config.training.max_context_length,
+                seq_len=config.model.max_context_length,
                 num_tokens_per_microbatch=num_tokens_per_microbatch,
                 pp_schedule=pp_schedule,
                 pp_has_first_stage=pp_has_first_stage,
@@ -331,7 +406,7 @@ class FaultTolerantTrainer(Configurable):
             f"{num_tokens_per_dp_rank} tokens per DP rank, "
             f"{num_tokens_per_train_step} tokens per train step, "
             f"gradient accumulation steps {self.gradient_accumulation_steps}, "
-            f"maximum context length {config.training.max_context_length}, "
+            f"maximum context length {config.model.max_context_length}, "
             f"total steps {config.training.steps} "
             f"(warmup {config.optim.lr_scheduler.warmup_steps})"
         )
@@ -358,15 +433,18 @@ class FaultTolerantTrainer(Configurable):
     def train_step(self, data_iterator: Iterator[TrainingMicrobatch]):
         engine = self.engine
         current_step = engine.num_completed_steps + 1
-        # Save the current step learning rate for logging
-        lr = engine.optim.lr_schedulers.schedulers[0].get_last_lr()[0]
         should_log = self.metrics_processor.should_log(current_step)
         # Start a new metrics window on the first step after loading and right
         # after the last log or validation, so it leaves out a checkpoint saved
         # or a validation run at that step. should_log() above initializes
-        # step_last_log on the first step, so keep this check after it.
-        if self.metrics_processor.step_last_log == engine.num_completed_steps:
+        # step_last_log on the first step, so keep this check after it. A retry
+        # of a voted-out step continues the window.
+        if (
+            self.metrics_processor.step_last_log == engine.num_completed_steps
+            and engine.step_committed
+        ):
             self.metrics_processor.reset()
+            self._local_num_flops_since_last_log = 0
 
         # Keep these variables local to shorten the code as these are
         # the major variables that are used in the training loop.
@@ -406,7 +484,7 @@ class FaultTolerantTrainer(Configurable):
                 local_loss_token_counts.reshape(-1),
                 local_routing_token_counts.reshape(-1),
             )
-        ).to(engine.device)
+        ).to(engine.device, non_blocking=True)
         if parallelism_context.dp_enabled:
             global_token_counts = dist_utils.dist_sum_tensor(
                 global_token_counts, parallelism_context.get_mesh("dp")
@@ -417,6 +495,10 @@ class FaultTolerantTrainer(Configurable):
         global_routing_token_counts = global_token_counts[num_loss_objectives:].reshape(
             local_routing_token_counts.shape
         )
+        # Emit the previous logged step before forward_backward: its zero_grad
+        # starts the next quorum, which may reconfigure ft_pg, so the previous
+        # step's logging all-reduces on ft_pg must finish first.
+        self.metrics_processor.flush()
         forward_backward_result = engine.forward_backward(
             microbatch_groups=microbatch_groups,
             global_loss_token_counts=global_loss_token_counts,
@@ -428,52 +510,95 @@ class FaultTolerantTrainer(Configurable):
             else global_loss_token_counts[0]
         )
 
+        # The LR the optimizer steps with. With a per-step quorum, a recovery in
+        # should_commit() during optim_step can replace it, so the TorchFT
+        # optimizer container records it right before the optimizer steps.
+        optimizers = engine.optim.optimizers
+        lr = optimizers.optimizers[0].param_groups[0]["lr"]
         grad_norm = engine.optim_step()
+        if isinstance(optimizers, TorchFTOptimizersContainer):
+            lr = optimizers.step_lr
+        self._local_num_flops_since_last_log += forward_backward_result.num_flops
 
         # log metrics
+        # A recovery moves the step forward or backward; shift the window's
+        # start by that so its step count is the committed steps this group
+        # ran. The time, flops and tokens of voted-out attempts stay in the
+        # window; only the step divisor leaves them out.
+        expected_step = current_step if engine.step_committed else current_step - 1
+        if engine.num_completed_steps != expected_step:
+            assert self.metrics_processor.step_last_log is not None
+            # Adjusted here because experiments don't change the core MetricsProcessor.
+            self.metrics_processor.step_last_log += (
+                engine.num_completed_steps - expected_step
+            )
+        if not engine.step_committed:
+            # A voted-out step runs again as the same step, unlogged.
+            should_log = False
+        elif engine.num_completed_steps != current_step:
+            # After a recovery, decide on the committed step, which all groups
+            # that committed share, so they agree on the loss_sync_pg reduction.
+            should_log = self.metrics_processor.should_log(engine.num_completed_steps)
         if not should_log:
             return
 
         accumulated_loss = forward_backward_result.loss
+        mean_num_flops = self._local_num_flops_since_last_log
 
         if parallelism_context.dp_cp_enabled:
             # FT addition: use ft_manager.loss_sync_pg for extra process group
             ft_pg = engine.ft_manager.loss_sync_pg
-            loss_mesh = parallelism_context.get_optional_mesh("loss")
+            loss_mesh = parallelism_context.get_mesh("loss")
 
             # For global_avg_loss, we want the average loss across all ranks:
             # accumulated_loss = local_loss_sum / global_valid_tokens
             # global_avg_loss = sum(local_loss_sum) / global_valid_tokens
             #                 = sum(accumulated_loss)
             #
-            # For global_max_loss, we want the max of local average losses across ranks:
-            # local_avg_loss = local_loss_sum / local_valid_tokens
-            #                = (accumulated_loss * global_valid_tokens) / local_valid_tokens
-            # global_max_loss = max(local_avg_loss)
-            local_avg_loss = (
-                accumulated_loss
+            # For global_max_loss, we want the max of the DP-local average losses.
+            # local_valid_tokens counts the tokens of the whole CP group, so the
+            # DP-local loss sum also sums over CP:
+            # dp_local_avg_loss = dp_local_loss_sum / local_valid_tokens
+            #                   = sum_cp(accumulated_loss) * global_valid_tokens
+            #                     / local_valid_tokens
+            # global_max_loss = max_dp(dp_local_avg_loss)
+            dp_local_loss = dist_utils.dist_sum_tensor(
+                accumulated_loss, parallelism_context.get_optional_mesh("cp")
+            )
+            dp_local_avg_loss = (
+                dp_local_loss
                 * global_main_loss_token_count
                 / local_main_loss_token_count
             )
+            dp_mesh = parallelism_context.get_optional_mesh("dp")
             global_avg_loss, global_max_loss, global_ntokens_seen = (
-                dist_utils.dist_sum(accumulated_loss, loss_mesh, ft_pg),
-                dist_utils.dist_max(local_avg_loss, loss_mesh, ft_pg),
-                dist_utils.dist_sum(
-                    torch.tensor(
-                        engine.ntokens_seen,
-                        dtype=torch.int64,
-                        device=engine.device,
+                dist_utils.dist_sum_tensor(accumulated_loss, loss_mesh, ft_pg),
+                dist_utils.dist_max_tensor(dp_local_avg_loss, dp_mesh, ft_pg),
+                dist_utils.dist_sum_tensor(
+                    torch.tensor(engine.ntokens_seen, dtype=torch.int64).to(
+                        engine.device, non_blocking=True
                     ),
                     loss_mesh,
                     ft_pg,
                 ),
             )
+            if dp_mesh is not None or ft_pg is not None:
+                mean_num_flops = dist_utils.dist_sum_tensor(
+                    torch.tensor(mean_num_flops, dtype=torch.float64).to(
+                        engine.device, non_blocking=True
+                    ),
+                    dp_mesh,
+                    ft_pg,
+                )
+                if dp_mesh is not None:
+                    mean_num_flops /= dp_mesh.size()
             # ft_pg is None in semi-sync training.
             if ft_pg is not None:
                 # Avoid artificial jumps in logged loss when replicas leave or rejoin.
                 global_avg_loss /= ft_pg.size()
+                mean_num_flops /= ft_pg.size()
         else:
-            global_avg_loss = global_max_loss = accumulated_loss.item()
+            global_avg_loss = global_max_loss = accumulated_loss
             global_ntokens_seen = engine.ntokens_seen
 
         extra_metrics = {
@@ -481,15 +606,15 @@ class FaultTolerantTrainer(Configurable):
             "lr": lr,
             **collect_aux_loss_metrics(engine.parallelism_context),
         }
-        self.metrics_processor.log(
+        self.metrics_processor.log_async(
             engine.num_completed_steps,
             global_avg_loss,
             global_max_loss,
-            grad_norm.item(),
+            grad_norm,
             extra_metrics=extra_metrics,
+            num_flops=mean_num_flops,
         )
 
-    @record
     def train(self):
         config = self.config
         engine = self.engine
@@ -524,12 +649,18 @@ class FaultTolerantTrainer(Configurable):
             ),
         ):
             data_iterator = self.microbatch_generator(self.dataloader)
+            train_timeouts_set = False
             while self.should_continue_training():
                 try:
                     self.train_step(data_iterator)
                 except DataloaderExhaustedError:
                     logger.warning("Ran out of data; last step was canceled.")
                     break
+                # A step TorchFT did not commit runs again as the same step;
+                # checkpoint and validate it once, when it commits.
+                # fault_tolerance.max_retries bounds the retries.
+                if not engine.step_committed:
+                    continue
 
                 engine.save_checkpoint(
                     last_step=(engine.num_completed_steps == config.training.steps),
@@ -540,6 +671,7 @@ class FaultTolerantTrainer(Configurable):
                     self.config.validator is not None
                     and self.validator.should_validate(engine.num_completed_steps)
                 ):
+                    self.metrics_processor.flush()
                     self.validator.validate(
                         engine.model_parts, engine.num_completed_steps
                     )
@@ -547,13 +679,16 @@ class FaultTolerantTrainer(Configurable):
                 # signal the profiler that the next profiling step has started
                 profiler.step()
 
-                # reduce timeout after first train step for faster signal
-                # (assuming lazy init and compilation are finished)
-                if engine.num_completed_steps == 1:
+                # reduce timeout after the first committed step for faster
+                # signal (assuming lazy init and compilation are finished); a
+                # recovery can move the step past 1
+                if not train_timeouts_set:
+                    train_timeouts_set = True
                     dist_utils.set_pg_timeouts(
                         timeout=timedelta(seconds=config.comm.train_timeout_seconds),
                         parallelism_context=engine.parallelism_context,
                     )
+            self.metrics_processor.flush()
 
         if torch.distributed.get_rank() == 0:
             logger.info("Sleeping 2 seconds for other ranks to complete")
