@@ -264,7 +264,13 @@ def deepseek_v4_1_debugmodel(
         training=TrainingConfig(
             num_tokens_per_microbatch_per_dp_rank=2 * seq_len,
             steps=10,
-            disable_accelerator_graphs=True,
+            # The stock all-to-all EP dispatcher and the reference attention
+            # backend sync with the CPU, so they cannot run under accelerator
+            # graphs.
+            disable_accelerator_graphs=(
+                parallelism.expert_parallel_degree > 1
+                or attention_backend == "reference"
+            ),
         ),
         debug=DebugConfig(
             seed=42,
@@ -281,6 +287,17 @@ def deepseek_v4_1_debugmodel(
         ),
         checkpointer=None,
     )
+
+
+def deepseek_v4_1_debugmodel_fsdp2() -> Trainer.Config:
+    """FSDP2 with the report's optimizers, forward and backward in one accelerator graph."""
+    config = deepseek_v4_1_debugmodel(
+        parallelism=ParallelismConfig(data_parallel_shard_degree=2)
+    )
+    config.optim.optimizer = deepseek_v4_1_optimizer(
+        config.model, parallelism=config.parallelism, lr=8e-4
+    )
+    return config
 
 
 def deepseek_v4_1_debugmodel_fsdp2_ep2() -> Trainer.Config:

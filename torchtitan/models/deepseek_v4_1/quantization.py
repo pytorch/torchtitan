@@ -30,14 +30,17 @@ def fp8_activation(x: torch.Tensor, *, block_size: int = 32) -> torch.Tensor:
 
 
 def fp4_values(x: torch.Tensor) -> torch.Tensor:
-    """Round to E2M1, including round-to-nearest-even at each midpoint."""
-    levels = x.new_tensor([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0])
-    midpoints = x.new_tensor([0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0])
+    """Round to E2M1, including round-to-nearest-even at each midpoint.
+
+    E2M1 magnitudes step by 0.5 below 2, by 1 below 4, and by 2 up to 6. Each
+    range starts at an even code, so ``torch.round`` (half to even) within a
+    range rounds midpoints to the even code. Computed without lookup tables,
+    which would copy from the host on every call. Expects fp32 input (the
+    float steps promote lower-precision inputs to fp32).
+    """
     magnitude = x.abs().clamp_max(6)
-    codes = torch.bucketize(magnitude.contiguous(), midpoints)
-    midpoint = midpoints[codes.clamp_max(6)]
-    codes = codes + ((magnitude == midpoint) & (codes.remainder(2) == 1)).long()
-    return torch.copysign(levels[codes], x)
+    step = torch.where(magnitude < 2, 0.5, torch.where(magnitude < 4, 1.0, 2.0))
+    return torch.copysign(torch.round(magnitude / step) * step, x)
 
 
 def fp4_activation(x: torch.Tensor, *, compressed_kv: bool = False) -> torch.Tensor:
