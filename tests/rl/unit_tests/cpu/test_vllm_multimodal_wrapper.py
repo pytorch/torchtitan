@@ -103,6 +103,7 @@ def test_forward_pads_the_step_for_expert_sequence_parallel() -> None:
     )
     object.__setattr__(wrapper, "_expert_sequence_parallel_size", 4)
     object.__setattr__(wrapper, "_dist_moe_runtime", None)
+    object.__setattr__(wrapper, "_aux_hidden_states", None)
 
     hidden_states = wrapper.forward(
         positions=torch.zeros(3, 3, dtype=torch.long), inputs_embeds=torch.ones(3, 8)
