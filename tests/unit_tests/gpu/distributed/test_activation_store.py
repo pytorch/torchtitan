@@ -23,14 +23,17 @@ from torch.distributed.elastic.utils.distributed import get_free_port
 from torch.distributed.fsdp import CPUOffloadPolicy, fully_shard
 from torch.testing._internal.two_tensor import TwoTensor
 
-from torchtitan.distributed.activation_quantization import Float8Blockwise128Quantizer
+from torchtitan.distributed.activation_quantization import (
+    Float8Blockwise128Quantizer,
+    QuantizedStorage,
+)
 from torchtitan.distributed.activation_remat import (
     ActivationRematConfig,
     BlockRematOverride,
     DefaultActivationRematConfig,
     FullActivationRematConfig,
 )
-from torchtitan.distributed.activation_store import ActivationStore
+from torchtitan.distributed.activation_store import _PackedStorage, ActivationStore
 from torchtitan.models.base.module import Module, ModuleDict
 from torchtitan.models.common.linear import Linear
 from torchtitan.quantization._fsdp_tensor import _ShardedFSDPTensor
@@ -1001,6 +1004,50 @@ def _store(model: _Model) -> ActivationStore:
     store = model.store
     assert store is not None, "no ActivationStore installed on the model"
     return store
+
+
+@unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
+class TestPackedStorageLoad(unittest.TestCase):
+    def test_reader_stream_keeps_reloaded_memory(self):
+        """A reloaded copy allocated on the compute stream but read on another
+        stream (the MoE shared experts' side stream) is not handed back to the
+        compute stream before that read finishes; for a quantized storage the
+        same holds for the payload the side stream dequantizes."""
+
+        class _CopyQuantized(QuantizedStorage):
+            def dequantize(self, parts):
+                return parts[0].clone()
+
+        nbytes = 1 << 22
+        side = torch.cuda.Stream()
+        for quantized in (None, _CopyQuantized(dtype=torch.uint8)):
+            # Baseline: an untagged freed block is reused at once.
+            part = torch.empty(nbytes, dtype=torch.uint8, device="cuda")
+            address = part.data_ptr()
+            del part
+            part = torch.empty(nbytes, dtype=torch.uint8, device="cuda")
+            self.assertEqual(part.data_ptr(), address, "baseline: no immediate reuse")
+            storage = _PackedStorage(
+                device_parts=[part],
+                kind=remat.SavedTensorKind.BACKWARD,
+                region="test",
+                nbytes=nbytes,
+                quantized=quantized,
+            )
+            del part
+            side.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(side):
+                torch.cuda._sleep(100_000_000)
+                storage.load().sum()
+            storage.device_parts = storage.dequantized = None
+            reused = torch.empty(nbytes, dtype=torch.uint8, device="cuda")
+            self.assertNotEqual(
+                reused.data_ptr(),
+                address,
+                f"reused before the read (quantized={quantized is not None})",
+            )
+            del reused
+            torch.cuda.synchronize()
 
 
 if __name__ == "__main__":

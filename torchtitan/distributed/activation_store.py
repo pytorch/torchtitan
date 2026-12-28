@@ -22,9 +22,11 @@ the checkpoint keeps for backward, with its kind and save region.
   makes the compute stream wait on it.
 
 GPU memory is allocated and freed on the compute stream, with explicit event
-waits across streams (no ``record_stream``), as in FSDP2. Pinned host buffers
-come from a pool reused in stream order (see _PinnedBufferPool), which keeps
-the code CUDA-graph capturable. Groups live on the autograd graph, not on the
+waits across the offload and reload streams, as in FSDP2. The only exception is
+``_PackedStorage.load``: reloaded memory that a backward node reads on another
+stream is tagged with ``record_stream``. Pinned host buffers come from a pool
+reused in stream order (see _PinnedBufferPool), which keeps the code CUDA-graph
+capturable. Groups live on the autograd graph, not on the
 module, so several microbatches can be in flight (gradient accumulation,
 pipeline parallelism). See torchtitan/distributed/ACTIVATION_STORE.md for the
 design and torchtitan/distributed/ACTIVATION_REMAT.md for the saved-tensor hook
@@ -161,20 +163,33 @@ class _PackedStorage:
         self.part_nbytes = tuple(part.numel() for part in self.device_parts)
 
     def load(self) -> torch.Tensor:
-        """The storage's bytes on GPU, as a flat uint8 tensor."""
+        """The storage's bytes on GPU, as a flat uint8 tensor.
+
+        A backward node may read it on another stream than the one that
+        allocated it (e.g. the MoE shared experts' side stream, while reloads
+        allocate on the compute stream), so the returned tensor is tagged with
+        the reading stream: its memory is not reused before that read.
+        """
+        stream = torch.cuda.current_stream()
         if self.state is _State.RELOADING:
             assert self.reload_event is not None
-            torch.cuda.current_stream().wait_event(self.reload_event)
+            stream.wait_event(self.reload_event)
         if self.quantized is None:
             assert self.device_parts is not None
-            return self.device_parts[0]
-        if self.dequantized is None:
-            assert self.device_parts is not None
-            dequantized = self.quantized.dequantize(self.device_parts)
-            self.dequantized = dequantized.view(torch.uint8)
-            if self.state is not _State.OFFLOADING:
-                self.device_parts = None
-        return self.dequantized
+            loaded = self.device_parts[0]
+        else:
+            if self.dequantized is None:
+                assert self.device_parts is not None
+                dequantized = self.quantized.dequantize(self.device_parts)
+                self.dequantized = dequantized.view(torch.uint8)
+                if self.state is not _State.OFFLOADING:
+                    # The dequantize just enqueued on this stream reads them.
+                    for part in self.device_parts:
+                        part.record_stream(stream)
+                    self.device_parts = None
+            loaded = self.dequantized
+        loaded.record_stream(stream)
+        return loaded
 
 
 @dataclass
