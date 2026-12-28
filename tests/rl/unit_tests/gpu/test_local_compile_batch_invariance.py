@@ -14,9 +14,7 @@ registers, none from other test modules.
 
 from __future__ import annotations
 
-import importlib
 import os
-import pkgutil
 import subprocess
 import sys
 import types
@@ -30,18 +28,22 @@ import pytest
 import torch
 from torch.utils import _pytree as pytree
 
+from tests.utils import local_compile_functions_declaring
+
 _BIG_TOKENS = 2048
 _SMALL_TOKENS = 16
 
 
 @dataclass(frozen=True)
 class BatchInvariantCase:
-    """One `@local_compile(..., batch_invariant=True)` function and how to run it.
+    """One `@local_compile(..., is_batch_invariant=True)` function and how to run it.
 
     Example:
 
         BatchInvariantCase(
             target=OffsetRMSNorm.forward,
+            region="offset_rmsnorm",
+            region="offset_rmsnorm",
             call=lambda forward, x_TD: forward(norm, x_TD),
             inputs_big=[x_TD],  # [2048, 4096]
         )
@@ -50,6 +52,8 @@ class BatchInvariantCase:
     """
 
     target: Callable[..., Any]
+    region: str
+    """The region to enable in ``LocalCompileConfig``."""
     call: Callable[..., Any]
     """`call(target, *inputs)` runs one forward; it closes over modules and inputs without a T dim."""
     inputs_big: list[torch.Tensor]
@@ -205,43 +209,19 @@ def _assert_region_batch_invariant(
     LocalCompileConfig().apply()
 
 
-def _import_registering_packages() -> None:
-    """Import every module that can register a `@local_compile` function.
-
-    SGLang is an optional install that the RL GPU CI image does not have.
-    """
-    import torchtitan.components
-    import torchtitan.distributed
-    import torchtitan.models
-    import torchtitan.rl
-
-    for package in (
-        torchtitan.components,
-        torchtitan.distributed,
-        torchtitan.models,
-        torchtitan.rl,
-    ):
-        for module in pkgutil.walk_packages(package.__path__, f"{package.__name__}."):
-            if not module.name.startswith("torchtitan.rl.generator.sglang"):
-                importlib.import_module(module.name)
-
 
 def _request_layout(
     num_tokens: int, device: torch.device
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Split `num_tokens` packed rows into 8-token vLLM requests, with state slots 1, 2, ...
+    """Two real vLLM requests (8 + 4 tokens, state slots 1 and 0) followed by padding rows.
 
-    Example:
-
-        _request_layout(16, device)
-        # -> (query_start_loc=[0, 8, 16], state_indices=[1, 2])
+    Keeping rows 12..num_tokens-1 as padding at every T exercises masking branches in
+    `_zero_padding_rows`, `vllm_query_positions`, `_decode_hashes`, and `_decode_conv`
+    while keeping rows 0..15 identical between T=16 and T=2048.
     """
-    query_start_loc = torch.arange(
-        0, num_tokens + 1, 8, device=device, dtype=torch.int32
-    )
-    state_indices = torch.arange(
-        1, query_start_loc.numel(), device=device, dtype=torch.int32
-    )
+    assert num_tokens >= 16
+    query_start_loc = torch.tensor([0, 8, 12], device=device, dtype=torch.int32)
+    state_indices = torch.tensor([1, 0], device=device, dtype=torch.int32)
     return query_start_loc, state_indices
 
 
@@ -261,11 +241,14 @@ def _build_cases(device: torch.device) -> list[BatchInvariantCase]:
         InnerGDN,
     )
     from torchtitan.models.common.attention.mla import materialize_mla_kv
+    from torchtitan.models.common.dist_moe.routed_experts import _mask_padded_routes
     from torchtitan.models.common.linear.hi_mid_lo_linear import _split_into_bf16_pieces
     from torchtitan.models.common.norm import GatedRMSNorm
     from torchtitan.models.common.rope import ComplexRoPE, CosSinRoPE
     from torchtitan.models.deepseek_v3 import build_model_config as build_dsv3_config
     from torchtitan.models.deepseek_v3.attention import DeepSeekMLAAttention
+    from torchtitan.models.inkling2.model import _mix_blocks
+    from torchtitan.models.kimi_k3.attention import KimiMLAAttention
     from torchtitan.models.muse_glimmer.model import SoftCappedLinear
     from torchtitan.models.muse_spark.model import (
         MuseSparkAttention,
@@ -291,6 +274,7 @@ def _build_cases(device: torch.device) -> list[BatchInvariantCase]:
         GroupedOffsetRMSNorm,
         InputDtypeGatedRMSNorm,
     )
+    from torchtitan.rl.generator.local_compile import INFERENCE_BATCH_INVARIANT_REGION
     from torchtitan.rl.generator.vllm.attention.qsa import _zero_padding_rows
     from torchtitan.rl.generator.vllm.attention.query_positions import (
         vllm_query_positions,
@@ -413,14 +397,16 @@ def _build_cases(device: torch.device) -> list[BatchInvariantCase]:
     input_ids_T[::50] = eos_token_id
     document_positions_T = torch.arange(tokens, device=device) % 37
 
-    # Generator decode state: 8-token requests, each 5 tokens into its sequence.
+    # Generator decode state: rows 0..7 in req 0 (slot 1), rows 8..11 in req 1 (slot 0),
+    # and rows 12..tokens-1 as padding (decode_valid_T=False).
     query_start_loc, state_indices = _request_layout(tokens, device)
-    request_T = torch.arange(tokens, device=device) // 8
-    decode_positions_T = 5 + torch.arange(tokens, device=device) % 8
+    row_T = torch.arange(tokens, device=device)
+    request_T = (row_T >= 8).long().clamp(max=1)
+    decode_positions_T = 5 + row_T % 8
     decode_state_T = state_indices[request_T].long()
     decode_starts_T = query_start_loc[request_T]
-    decode_valid_T = torch.ones(tokens, device=device, dtype=torch.bool)
-    num_state_slots = state_indices.numel() + 1
+    decode_valid_T = row_T < int(query_start_loc[-1].item())
+    num_state_slots = int(state_indices.max().item()) + 2
     id_state_BI = torch.randint(
         0, 4096, (num_state_slots, ple_layer.id_window), device=device
     )
@@ -462,6 +448,11 @@ def _build_cases(device: torch.device) -> list[BatchInvariantCase]:
     indexer_blocks_TB[:, -2:] = -1
     owned_weight_RE = torch.randn(1000, 64, device=device, dtype=dtype)
 
+    # Inkling 2 block-mix query (no T dim): 2 queries over dim 1024.
+    inkling2_query_QD = torch.randn(2, 1024, device=device, dtype=torch.float32)
+    route_ids_TK = torch.randint(0, 64, (tokens, 8), device=device, dtype=torch.int32)
+    route_pad_T = (torch.arange(tokens, device=device) % 7) == 0
+
     # Qwen3.5 27B GDN at TP4: 4 key heads, per key head [q 128 | k 128 | v 384 | z 384 | a 3 | b 3].
     gdn_split_sizes = [128, 128, 384, 384, 3, 3]
 
@@ -469,41 +460,49 @@ def _build_cases(device: torch.device) -> list[BatchInvariantCase]:
         # ---- norms and residuals ----
         BatchInvariantCase(
             target=OffsetRMSNorm.forward,
+            region="offset_rmsnorm",
             call=lambda forward, x: forward(offset_norm_4096, x),
             inputs_big=[randn(4096)],
         ),
         BatchInvariantCase(
             target=OffsetRMSNorm.forward,
+            region="offset_rmsnorm",
             call=lambda forward, x: forward(offset_norm_5120, x),
             inputs_big=[randn(5120)],
         ),
         BatchInvariantCase(
             target=GroupedOffsetRMSNorm.forward,
+            region="offset_rmsnorm",
             call=lambda forward, x: forward(grouped_offset_norm, x),
             inputs_big=[randn(4 * 2560)],
         ),
         BatchInvariantCase(
             target=GatedRMSNorm.forward,
+            region="gated_rmsnorm",
             call=lambda forward, x, gate: forward(gated_norm, x, gate),
             inputs_big=[randn(16, 128), randn(16, 128)],
         ),
         BatchInvariantCase(
             target=InputDtypeGatedRMSNorm.forward,
+            region="gated_rmsnorm",
             call=lambda forward, x, gate: forward(input_dtype_gated_norm, x, gate),
             inputs_big=[randn(16, 128), randn(16, 128)],
         ),
         BatchInvariantCase(
             target=MuseSparkRMSNorm.forward,
+            region="muse_spark_rmsnorm",
             call=lambda forward, x: forward(muse_spark_norm, x),
             inputs_big=[randn(8192)],
         ),
         BatchInvariantCase(
             target=MuseSparkRMSNormWithInputScale.forward,
+            region="muse_spark_input_scaled_rmsnorm",
             call=lambda forward, x: forward(muse_spark_input_scaled_norm, x),
             inputs_big=[randn(8192)],
         ),
         BatchInvariantCase(
             target=MuseSparkNormPreservingResidualConnection.forward,
+            region="muse_spark_residual",
             call=lambda forward, stream, branch: forward(
                 muse_spark_residual, stream, branch
             ),
@@ -511,6 +510,7 @@ def _build_cases(device: torch.device) -> list[BatchInvariantCase]:
         ),
         BatchInvariantCase(
             target=MuseSparkAttention._flatten_attention_output,
+            region="muse_spark_attention_output",
             call=lambda flatten, output, gate: flatten(
                 muse_spark_attention_stub, output, gate
             ),
@@ -519,28 +519,53 @@ def _build_cases(device: torch.device) -> list[BatchInvariantCase]:
         # ---- Flash-Next gated residual: 4 streams of 2560, rank 320 ----
         BatchInvariantCase(
             target=GatedResidual.mix_activation,
+            region="gated_residual",
             call=lambda mix_activation, down: mix_activation(down, 4),
             inputs_big=[randn(320)],
         ),
         BatchInvariantCase(
             target=GatedResidual.write_gates,
+            region="gated_residual",
             call=lambda write_gates, inject: write_gates(inject, 4),
             inputs_big=[randn(4)],
         ),
         BatchInvariantCase(
             target=GatedResidual.read_streams,
+            region="gated_residual",
             call=lambda read_streams, logits, x_norm: read_streams(logits, x_norm, 4),
             inputs_big=[randn(4 * 2560), randn(4 * 2560)],
         ),
         BatchInvariantCase(
             target=Qwen38FlashNextBlock.add_residuals,
+            region="gated_residual",
             call=lambda add_residuals, *inputs: add_residuals(*inputs),
             inputs_big=[randn(2560), randn(4 * 2560), randn(4)],
+        ),
+        BatchInvariantCase(
+            target=_mix_blocks,
+            region="inkling2_block_mix",
+            call=lambda mix_blocks, partial, block0: mix_blocks(
+                inkling2_query_QD, partial, block0, eps=1e-6
+            ),
+            inputs_big=[randn(1024), randn(1024, dtype=torch.float32)],
+        ),
+        BatchInvariantCase(
+            target=KimiMLAAttention._apply_output_gate,
+            region="attn_output_gate",
+            call=lambda apply_gate, out, gate: apply_gate(out, gate),
+            inputs_big=[randn(16, 128), randn(16 * 128)],
+        ),
+        BatchInvariantCase(
+            target=_mask_padded_routes,
+            region="dist_moe_padded_route_mask",
+            call=lambda mask_routes, ids, scores, pad: mask_routes(ids, scores, pad),
+            inputs_big=[route_ids_TK, randn(8), route_pad_T],
         ),
         # ---- activations and gates ----
         *(
             BatchInvariantCase(
                 target=BinaryActivationFn.__call__,
+                region="fused_binary_activation",
                 call=lambda activate, gate_up, activation=activation: activate(
                     activation, gate_up
                 ),
@@ -550,32 +575,38 @@ def _build_cases(device: torch.device) -> list[BatchInvariantCase]:
         ),
         BatchInvariantCase(
             target=sigmoid_gate,
+            region="shared_expert_gate",
             call=lambda gate_fn, gate, out: gate_fn(gate, out),
             inputs_big=[randn(1), randn(4096)],
         ),
         BatchInvariantCase(
             target=Qwen35Attention._apply_output_gate,
+            region="attn_output_gate",
             call=lambda apply_gate, out, gate: apply_gate(out, gate),
             inputs_big=[randn(16, 256), randn(16, 256)],
         ),
         BatchInvariantCase(
             target=SoftCappedLinear.postprocess_logits,
+            region="muse_glimmer_logit_postprocess",
             call=lambda postprocess, logits: postprocess(soft_capped_linear, logits),
             inputs_big=[randn(4096)],
         ),
         BatchInvariantCase(
             target=MuseSparkLMHead.postprocess_logits,
+            region="muse_spark_logit_postprocess",
             call=lambda postprocess, logits: postprocess(muse_spark_lm_head, logits),
             inputs_big=[randn(4096)],
         ),
         BatchInvariantCase(
             target=_split_into_bf16_pieces,
+            region="fp32_to_bf16_split",
             call=lambda split, x: split(x, 3, 1),
             inputs_big=[randn(4096, dtype=torch.float32)],
         ),
         # ---- RoPE: DeepSeek-V3 (128 heads of 64 rope dims) and 128-dim heads ----
         BatchInvariantCase(
             target=ComplexRoPE.forward,
+            region="rope",
             call=lambda forward, query, key, pos: forward(
                 complex_rope, query, key, pos
             ),
@@ -583,6 +614,7 @@ def _build_cases(device: torch.device) -> list[BatchInvariantCase]:
         ),
         BatchInvariantCase(
             target=CosSinRoPE.forward,
+            region="rope",
             call=lambda forward, query, key, pos: forward(
                 cos_sin_rope, query, key, pos
             ),
@@ -590,6 +622,7 @@ def _build_cases(device: torch.device) -> list[BatchInvariantCase]:
         ),
         BatchInvariantCase(
             target=Qwen35Attention._partial_rope,
+            region="partial_rope",
             call=lambda partial_rope, query, key, pos: partial_rope(
                 qwen35_attention, query, key, pos
             ),
@@ -601,6 +634,7 @@ def _build_cases(device: torch.device) -> list[BatchInvariantCase]:
         ),
         BatchInvariantCase(
             target=DeepSeekMLAAttention._apply_rope_to_q_and_k_pe,
+            region="mla_qk",
             call=lambda apply_rope, query, k_pe, pos: apply_rope(
                 dsv3_attention, query, k_pe, pos
             ),
@@ -616,12 +650,14 @@ def _build_cases(device: torch.device) -> list[BatchInvariantCase]:
         # DeepSeek-V3 at TP8: 16 heads, nope 128 + rope 64, values 128.
         BatchInvariantCase(
             target=materialize_mla_kv,
+            region="mla_kv",
             call=lambda materialize, *inputs: materialize(*inputs),
             inputs_big=[randn(16, 192), randn(16, 256), randn(64)],
         ),
         # ---- GDN ----
         BatchInvariantCase(
             target=InnerGDN._compute_gdn_gates,
+            region="gdn_gate",
             call=lambda compute_gates, a, b: compute_gates(
                 a, b, gdn_a_log_H, gdn_dt_bias_H
             ),
@@ -629,17 +665,20 @@ def _build_cases(device: torch.device) -> list[BatchInvariantCase]:
         ),
         BatchInvariantCase(
             target=_split_in_proj_with_grad,
+            region="gdn_split_in_proj",
             call=lambda split, projected: split(projected, gdn_split_sizes, 128),
             inputs_big=[randn(4 * sum(gdn_split_sizes))],
         ),
         BatchInvariantCase(
             target=_split_in_proj_no_grad,
+            region="gdn_split_in_proj",
             call=lambda split, projected: split(projected, gdn_split_sizes, 128),
             inputs_big=[randn(4 * sum(gdn_split_sizes))],
             with_grad=False,
         ),
         BatchInvariantCase(
             target=SplitInProjGDN._split_projections_with_grad,
+            region="gdn_split_in_proj",
             call=lambda split, projection, gates: split(
                 projection, gates, gdn_split_sizes, 128
             ),
@@ -647,6 +686,7 @@ def _build_cases(device: torch.device) -> list[BatchInvariantCase]:
         ),
         BatchInvariantCase(
             target=SplitInProjGDN._split_projections_no_grad,
+            region="gdn_split_in_proj",
             call=lambda split, projection, gates: split(
                 projection, gates, gdn_split_sizes, 128
             ),
@@ -656,6 +696,7 @@ def _build_cases(device: torch.device) -> list[BatchInvariantCase]:
         # ---- Flash-Next indexer: 4 heads of 128 ----
         BatchInvariantCase(
             target=_selected_block_scores,
+            region="indexer_scores",
             call=lambda scores, query, blocks: scores(
                 query, indexer_key_GK, blocks, scale=128**-0.5
             ),
@@ -664,6 +705,7 @@ def _build_cases(device: torch.device) -> list[BatchInvariantCase]:
         # ---- Flash-Next PLE, training ----
         BatchInvariantCase(
             target=NGramEmbedding.hash_ids,
+            region="ple_hash_ids",
             call=lambda hash_ids, ids, doc_positions: hash_ids(
                 ple_layer.ple_embedding, ids, document_positions_T=doc_positions
             ),
@@ -672,6 +714,7 @@ def _build_cases(device: torch.device) -> list[BatchInvariantCase]:
         ),
         BatchInvariantCase(
             target=PLELayer._conv,
+            region="ple_conv",
             call=lambda conv, gated, normed, doc_positions: conv(
                 ple_layer, gated, normed, doc_positions
             ),
@@ -680,30 +723,35 @@ def _build_cases(device: torch.device) -> list[BatchInvariantCase]:
         # ---- vLLM generator, no_grad ----
         BatchInvariantCase(
             target=vllm_query_requests,
+            region=INFERENCE_BATCH_INVARIANT_REGION,
             call=query_requests,
             inputs_big=[torch.arange(tokens, device=device)],
             with_grad=False,
         ),
         BatchInvariantCase(
             target=vllm_query_positions,
+            region=INFERENCE_BATCH_INVARIANT_REGION,
             call=query_positions,
             inputs_big=[torch.arange(tokens, device=device)],
             with_grad=False,
         ),
         BatchInvariantCase(
             target=_zero_padding_rows,
+            region=INFERENCE_BATCH_INVARIANT_REGION,
             call=zero_padding_rows,
             inputs_big=[randn(4, 64)],
             with_grad=False,
         ),
         BatchInvariantCase(
             target=VLLMPLELayer._decode_hashes,
+            region=INFERENCE_BATCH_INVARIANT_REGION,
             call=decode_hashes,
             inputs_big=[input_ids_T, decode_positions_T],
             with_grad=False,
         ),
         BatchInvariantCase(
             target=VLLMPLELayer._decode_conv,
+            region="ple_conv",
             call=lambda decode_conv, gated, normed, *coordinates: decode_conv(
                 ple_layer, gated, normed, *coordinates, conv_state_BWC, None
             ),
@@ -719,6 +767,7 @@ def _build_cases(device: torch.device) -> list[BatchInvariantCase]:
         ),
         BatchInvariantCase(
             target=_owned_rows,
+            region=INFERENCE_BATCH_INVARIANT_REGION,
             call=lambda owned_rows, hashes: owned_rows(
                 hashes, owned_weight_RE, row_start=100, dtype=dtype
             ),
@@ -730,15 +779,11 @@ def _build_cases(device: torch.device) -> list[BatchInvariantCase]:
 
 def _run_worker() -> None:
     from torchtitan.distributed.batch_invariant import set_batch_invariance
-    from torchtitan.distributed.local_compile import (
-        batch_invariant_targets,
-        LocalCompileConfig,
-    )
+    from torchtitan.distributed.local_compile import LocalCompileConfig
 
-    _import_registering_packages()
     set_batch_invariance(True)
 
-    # attention_residual is marked batch_invariant=False and must be rejected.
+    # attention_residual is marked is_batch_invariant=False and must be rejected.
     with pytest.raises(ValueError, match="attention_residual"):
         LocalCompileConfig(regions=["attention_residual"]).apply()
     LocalCompileConfig().apply()
@@ -746,17 +791,17 @@ def _run_worker() -> None:
     torch.manual_seed(0)
     cases = _build_cases(torch.device("cuda"))
 
-    region_by_target = {target: region for region, target in batch_invariant_targets()}
+    declared = local_compile_functions_declaring("is_batch_invariant")
     covered = {_qualname(case.target) for case in cases}
-    assert covered == set(region_by_target), (
-        "Every @local_compile(..., batch_invariant=True) function needs a case in _build_cases. "
-        f"Missing: {sorted(set(region_by_target) - covered)}; "
-        f"not registered: {sorted(covered - set(region_by_target))}"
+    assert covered == declared, (
+        "Every @local_compile(..., is_batch_invariant=True) function needs a case in _build_cases. "
+        f"Missing: {sorted(declared - covered)}; "
+        f"not declared: {sorted(covered - declared)}"
     )
 
     for case in cases:
         _assert_region_batch_invariant(
-            region_by_target[_qualname(case.target)],
+            case.region,
             lambda *inputs, case=case: case.call(case.target, *inputs),
             lambda *inputs, case=case: case.call(case.target.__wrapped__, *inputs),
             case.inputs_big,

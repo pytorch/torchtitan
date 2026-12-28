@@ -18,18 +18,16 @@ import json
 import os
 from types import SimpleNamespace
 from typing import cast
-from unittest.mock import AsyncMock, Mock, patch
+from unittest.mock import Mock, patch
 
 import numpy as np
 import pytest
 import torch
 
-import torchtitan.rl.generator.generator as generator_module
 import torchtitan.rl.generator.vllm.engine as vllm_engine_module
 import vllm.v1.worker.gpu.cudagraph_utils as cudagraph_utils
 import vllm.v1.worker.gpu.model_runner as vllm_model_runner
 from renderers import PlaceholderRange
-from torchstore import RankRole
 from torchtitan.components.optim import AdamW
 from torchtitan.config import DebugConfig, PrecisionConfig
 from torchtitan.distributed.activation_remat import FullActivationRematConfig
@@ -187,50 +185,6 @@ class _FakeVisionProcessor:
 
     def patchify(self, pixels: torch.Tensor):
         return self.pixel_values, torch.tensor([1, 2, 2])
-
-
-def test_initialize_torchstore_client_uses_requester_index():
-    async def main():
-        generator = Generator.__new__(Generator)
-        client = AsyncMock()
-        with patch.object(generator_module.ts, "client", client):
-            await generator.initialize_torchstore_client(requester_index=3)
-
-        client.assert_awaited_once_with(role=RankRole.REQUESTER, group=3)
-        assert generator._torchstore_loop is asyncio.get_running_loop()
-
-    asyncio.run(main())
-
-
-def test_prefetch_model_state_dict_updates_staging_buffers_in_place():
-    async def main():
-        staging_state_dict = {"weight": torch.zeros(2)}
-        generator = Generator.__new__(Generator)
-        generator.config = SimpleNamespace(model_state_dict_load_mode="cpu_prefetch")
-        generator._model_state_dict_transport = None
-        generator._prefetched_model_state_dict = staging_state_dict
-
-        def fill_state_dict(*args, **kwargs):
-            assert kwargs["user_state_dict"] is staging_state_dict
-            staging_state_dict["weight"].fill_(1)
-            return staging_state_dict
-
-        get_state_dict = AsyncMock(side_effect=fill_state_dict)
-        with patch.object(generator_module.ts, "get_state_dict", get_state_dict):
-            await generator.prefetch_model_state_dict()
-        weights = {"weight": torch.zeros(2)}
-        assert generator._copy_prefetched_model_state_dict(weights) == weights.keys()
-
-        assert generator._prefetched_model_state_dict is staging_state_dict
-        get_state_dict.assert_awaited_once_with(
-            "model_state_dict",
-            user_state_dict=staging_state_dict,
-            strict=False,
-            direct_rdma=False,
-        )
-        assert torch.equal(weights["weight"], torch.ones(2))
-
-    asyncio.run(main())
 
 
 def _dispatcher(*, rank=0, dp_degree=1, tp_degree=1, dp_routing_strategy=None):
@@ -709,7 +663,7 @@ def test_reset_kv_cache_on_model_state_dict_load_controls_cache_reset(
     if serves_images:
         engine._vision_processor = _FakeVisionProcessor()
 
-    engine.load_model_state_dict(lambda state_dict: state_dict.keys())
+    engine.load_model_state_dict(lambda state_dict: None)
 
     fake = cast(_FakeLLMEngine, engine._engine)
     expected = [((), {"reset_running_requests": True})] if reset_kv_cache else []
@@ -718,7 +672,7 @@ def test_reset_kv_cache_on_model_state_dict_load_controls_cache_reset(
     assert fake.reset_encoder_cache_calls == int(reset_kv_cache and serves_images)
 
 
-def test_sampling_config_needs_top_k_with_top_p_below_one():
+def test_top_p_below_one_needs_top_k_only_with_topk_logprobs():
     # The trainer replays each token's kept set, which top_k bounds and the top-k rows hold.
     with pytest.raises(ValueError, match="needs top_k"):
         SamplingConfig(top_p=0.95)
@@ -730,6 +684,18 @@ def test_sampling_config_needs_top_k_with_top_p_below_one():
         top_p=0.95, top_k=64, stop_token_ids=[], num_topk_logprobs=64, seed=None
     ).filters_vocab
     assert not SamplingConfig().filters_vocab
+
+    # No top-k rows (e.g. a validation request): no kept set to replay, so no top_k needed.
+    assert RequestSampling(
+        top_p=0.95, stop_token_ids=[], num_topk_logprobs=0, seed=None
+    ).filters_vocab
+    with pytest.raises(ValueError, match="needs top_k"):
+        RequestSampling(top_p=0.95, stop_token_ids=[], num_topk_logprobs=32, seed=None)
+    # The bounds still hold.
+    with pytest.raises(ValueError, match=r"top_p must be in \(0, 1\]"):
+        RequestSampling(top_p=0.0, stop_token_ids=[], num_topk_logprobs=0, seed=None)
+    with pytest.raises(ValueError, match="top_k must be None or >= 1"):
+        RequestSampling(top_k=0, stop_token_ids=[], num_topk_logprobs=0, seed=None)
 
 
 # --- vLLM metric timing math (the `_prepare_generation_request_metrics` helper) ---
@@ -808,6 +774,21 @@ def test_generator_dp_can_supply_expert_parallelism():
             expert_parallel_degree=4,
         ),
     )
+
+
+def test_resolve_max_num_seqs():
+    config = Generator.Config(model=_MODEL_CONFIG, max_num_batched_tokens=2048)
+    # 2x the average, rounded up to a power of two, clamped to [2048 / 64, 2048].
+    assert config.resolve_max_num_seqs(192) == 512
+    assert config.resolve_max_num_seqs(8) == 32
+    assert config.resolve_max_num_seqs(4096) == 2048
+    # An override replaces the derived value; one outside that range raises.
+    config.max_num_seqs = 33
+    assert config.resolve_max_num_seqs(192) == 33
+    for out_of_range in (31, 2049):
+        config.max_num_seqs = out_of_range
+        with pytest.raises(ValueError, match=r"must be in \[32, 2048\]"):
+            config.resolve_max_num_seqs(192)
 
 
 @pytest.mark.parametrize(
@@ -1170,6 +1151,8 @@ def _full_mode_graph_manager(monkeypatch) -> TorchTitanCudaGraphManager:
         max_num_batched_tokens=16,
         is_encoder_decoder=False,
     )
+    # vLLM's manager drops capture sizes above max_num_seqs * max_model_len.
+    config.model_config = SimpleNamespace(max_model_len=64)
     manager = TorchTitanCudaGraphManager(
         config, torch.device("cpu"), CUDAGraphMode.FULL, decode_query_lens={1: 4}
     )

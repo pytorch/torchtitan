@@ -44,6 +44,10 @@ from torchtitan.models.common.multimodal import (
 from torchtitan.models.common.nn_modules import RMSNorm
 from torchtitan.models.common.vision_encoder_sharding import multimodal_input_sharding
 
+# Registers the DSA indexer local-compile regions (from deepseek_v4/compressor.py).
+# Kimi K3.1 shares KimiK3Model.Config, whose defaults list them, while Kimi K3 never builds DSA.
+from . import dsa as _dsa  # noqa: F401
+
 from .attention import KimiMLAAttention
 from .moe import KimiLatentMoE
 from .state_dict_adapter import KimiK3StateDictAdapter
@@ -68,7 +72,9 @@ class AttentionResidual(Function[torch.Tensor]):
     # N grows across attention-residual blocks, so keep one shape-polymorphic graph.
     # Not batch-invariant: at D=7168 the compiled output changes with the graph
     # (dynamic vs static T, grad vs no_grad). Eager does not.
-    @local_compile("attention_residual", batch_invariant=False, dynamic=True)
+    @local_compile(
+        "attention_residual", is_batch_invariant=False, is_bitwise=False, dynamic=True
+    )
     def __call__(
         self,
         partial_block_TD: torch.Tensor | None,
@@ -237,7 +243,12 @@ class KimiK3Model(Decoder):
                     "fused_binary_activation",
                     "fp32_to_bf16_split",
                     "attention_residual",
+                    "attn_output_gate",
                     "mla_kv",
+                    "score_scale",
+                    "indexer_teacher",
+                    "sparse_indexer_scores",
+                    "indexer_loss",
                 ]
             )
         )
