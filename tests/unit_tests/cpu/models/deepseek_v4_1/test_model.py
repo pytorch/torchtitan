@@ -13,6 +13,7 @@ import torch.nn.functional as F
 from torchtitan.config.parallelism import ParallelismConfig
 
 from torchtitan.distributed.activation_remat import DefaultActivationRematConfig
+from torchtitan.distributed.pipeline_parallel import DecoderStageIO
 from torchtitan.models.deepseek_v4_1 import build_model_config
 from torchtitan.models.deepseek_v4_1.state_dict_adapter import (
     DeepSeekV41StateDictAdapter,
@@ -142,3 +143,55 @@ def test_training_remat_preserves_gradients_and_routing_state(model):
         torch.testing.assert_close(actual_buffers[name], value, rtol=0, atol=0)
     assert model.layers["8"].attention.compressor.wkv.weight.grad.norm() > 0
     assert model.layers["10"].attention.indexer.wq_b.weight.grad.norm() > 0
+
+
+def test_pipeline_stage_metadata_matches_carried_state_at_every_cut(model):
+    """Static PP boundary shapes must equal what each block actually returns.
+
+    Fake and real PP receives allocate buffers from this metadata, so a wrong
+    width or dtype would silently corrupt the carried state.
+    """
+    # Two context lengths of tokens, so the compressed pool is wider than
+    # max_k // ratio, as in the packed CI recipe.
+    max_k = model.config.max_context_length
+    num_tokens = 2 * max_k
+    positions = torch.cat(
+        (torch.arange(20), torch.arange(max_k), torch.arange(num_tokens - 20 - max_k))
+    )
+    # A document capacity makes max_k static, as PP requires.
+    metadata = model._get_attention_metadata(positions=positions, max_num_documents=4)
+    outputs = []
+    hooks = [
+        block.register_forward_hook(lambda module, args, output: outputs.append(output))
+        for block in model.layers.values()
+    ]
+    model.train()
+    model(
+        torch.arange(num_tokens) % model.config.vocab_size,
+        positions=positions,
+        attention_metadata=metadata,
+        aux_loss_denominators=torch.tensor([float(num_tokens)]),
+    )
+    for hook in hooks:
+        hook.remove()
+    num_layers = len(model.config.layers)
+    stage_io = DecoderStageIO(
+        decoder_input=torch.empty(num_tokens, dtype=torch.int64, device="meta"),
+        hidden=torch.empty(
+            num_tokens, model.config.dim, device="meta", requires_grad=True
+        ),
+        decoder_output=torch.empty(
+            num_tokens, model.config.vocab_size, device="meta", requires_grad=True
+        ),
+    )
+    for stage in range(num_layers - 1):
+        expected = model._pipeline_stage_metadata(
+            stage,
+            num_layers,
+            module_fqns=[[f"layers.{layer}"] for layer in range(num_layers)],
+            stage_io=stage_io,
+        )["output_args"]
+        for actual, example in zip(outputs[stage], expected, strict=True):
+            assert actual.shape == example.shape, (stage, actual.shape, example.shape)
+            assert actual.dtype == example.dtype, (stage, actual.dtype)
+            assert actual.requires_grad == example.requires_grad, stage

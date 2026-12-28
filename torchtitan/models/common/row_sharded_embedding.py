@@ -341,6 +341,19 @@ def row_sharded_embedding_sharding_config() -> ShardingConfig:
     )
 
 
+def row_owner_mesh(parallelism_context: ParallelismContext) -> DeviceMesh | None:
+    """The mesh whose ranks own a row-sharded table's rows, or None if local.
+
+    DP ranks own the rows. TP shards the table's columns, which only the
+    row-sharded lookup handles, so without a DP mesh (DP=1) under TP the
+    size-1 dp_shard mesh owns all rows.
+    """
+    row_mesh = parallelism_context.get_optional_mesh("dp")
+    if row_mesh is None and parallelism_context.get_optional_mesh("tp") is not None:
+        row_mesh = parallelism_context.get_mesh("dp_shard")
+    return row_mesh
+
+
 class RowShardedEmbedding(nn.Embedding, Module):
     """Embedding table whose rows are owned by data-parallel ranks.
 
@@ -364,12 +377,7 @@ class RowShardedEmbedding(nn.Embedding, Module):
     def _parallelize(self, parallelism_context: ParallelismContext) -> None:
         global_shape = torch.Size((self.num_embeddings, self.embedding_dim))
         global_stride = self.weight.stride()
-        self.row_mesh = parallelism_context.get_optional_mesh("dp")
-        tp_mesh = parallelism_context.get_optional_mesh("tp")
-        if self.row_mesh is None and tp_mesh is not None:
-            # TP shards the table's columns, which only the row-sharded lookup
-            # handles. Without a DP mesh (DP=1), use the size-1 dp_shard mesh.
-            self.row_mesh = parallelism_context.get_mesh("dp_shard")
+        self.row_mesh = row_owner_mesh(parallelism_context)
         if self.row_mesh is not None and self.num_embeddings % self.row_mesh.size():
             # SPMD meta allocation pads uneven shards; owners store only valid rows.
             raise ValueError(

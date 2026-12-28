@@ -251,8 +251,6 @@ def _make_config(
     multimodal,
     attention_backend,
 ):
-    if parallelism.pipeline_parallel_degree > 1:
-        raise ValueError("V4.1 currently supports FSDP, TP and EP with PP=1.")
     enable_sp = parallelism.enable_sequence_parallel
     enable_ep = parallelism.expert_parallel_degree > 1
     if parallelism.context_parallel_degree > 1:
@@ -544,6 +542,10 @@ def _make_config(
         )
     model_config_cls = DeepSeekV41Model.Config
     vision_fields = {}
+    if multimodal and parallelism.pipeline_parallel_degree > 1:
+        raise ValueError(
+            "DeepSeek V4.1 pipeline parallelism supports the text model only."
+        )
     if multimodal:
         model_config_cls = DeepSeekV41MultimodalModel.Config
         vision, image_embeddings = _vision_configs(

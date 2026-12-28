@@ -146,6 +146,46 @@ def _query_geometry(positions_T, cu_seqlens, *, ratio: int):
     return limits_T, compressed_cu_seqlens(cu_seqlens, ratio)[docs_T]
 
 
+def _hierarchy_widths(
+    num_pool_keys, *, max_seqlen, ratio, topk, num_candidate_blocks, block_size
+):
+    """Reachable pool width, selection width, and candidate width per query."""
+    width = min(num_pool_keys, max_seqlen // ratio)
+    candidate_width = min(num_candidate_blocks, -(-width // block_size)) * block_size
+    return width, min(topk, width), candidate_width
+
+
+def selection_widths(
+    config: "Indexer.Config",
+    *,
+    num_pool_keys: int,
+    max_seqlen: int,
+    num_carried_candidates: int,
+) -> tuple[int, int]:
+    """Widths of the selections and candidates an indexer returns per query.
+
+    The lightning indexer always returns ``min(topk, max_seqlen // ratio)``
+    slots. On the candidate hierarchy both widths are bounded by the pool keys
+    a document can reach, and a Reindex layer selects among the carried
+    candidates only. Candidates are empty except at the candidate source.
+    """
+    if not (config.candidate_source or config.uses_candidates):
+        return min(config.topk, max_seqlen // config.ratio), 0
+    _, selected, candidates = _hierarchy_widths(
+        num_pool_keys,
+        max_seqlen=max_seqlen,
+        ratio=config.ratio,
+        topk=config.topk,
+        num_candidate_blocks=config.num_candidate_blocks
+        if config.candidate_source
+        else 0,
+        block_size=config.candidate_block_size,
+    )
+    if config.uses_candidates:
+        selected = min(selected, num_carried_candidates)
+    return selected, candidates
+
+
 @torch.no_grad()
 def hierarchical_select(
     q_THD,
@@ -171,10 +211,13 @@ def hierarchical_select(
     candidate source pins the newest reachable block before selecting blocks.
     Later Reindex layers gather and score only those candidate IDs.
     """
-    width = min(k_SD.size(0), max_seqlen // ratio)
-    selected_width = min(topk, width)
-    candidate_width = (
-        min(num_candidate_blocks, (width + block_size - 1) // block_size) * block_size
+    width, selected_width, candidate_width = _hierarchy_widths(
+        k_SD.size(0),
+        max_seqlen=max_seqlen,
+        ratio=ratio,
+        topk=topk,
+        num_candidate_blocks=num_candidate_blocks,
+        block_size=block_size,
     )
     limits_T, offsets_T = _query_geometry(positions_T, cu_seqlens, ratio=ratio)
     selected, candidates = [], []
@@ -367,7 +410,12 @@ class Indexer(Module):
                     q_THD.unsqueeze(0),
                     index_k_SD.unsqueeze(0),
                     weights_TH.unsqueeze(0),
-                    min(cfg.topk, max_seqlen // cfg.ratio),
+                    selection_widths(
+                        cfg,
+                        num_pool_keys=index_k_SD.size(0),
+                        max_seqlen=max_seqlen,
+                        num_carried_candidates=0,
+                    )[0],
                     causal=True,
                     compress_ratio=cfg.ratio,
                     cu_seqlens=cu_seqlens,

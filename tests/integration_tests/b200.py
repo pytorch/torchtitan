@@ -24,7 +24,7 @@ from torchtitan_recipes.tests.models.deepseek_v3 import (
 )
 from torchtitan_recipes.tests.models.deepseek_v4_1 import (
     deepseek_v4_1_debugmodel_fsdp2_ep2,
-    deepseek_v4_1_debugmodel_tp2_ep2,
+    deepseek_v4_1_debugmodel_fsdp2_tp2_pp2_ep2,
 )
 from torchtitan_recipes.tests.models.gpt_oss import gpt_oss_debugmodel
 from torchtitan_recipes.tests.models.multimodal import (
@@ -378,9 +378,10 @@ def build_b200_tests_list() -> list[IntegrationTestDefinition]:
             golden_numerics_path="tests/assets/losses/real_pg/deepseek_v4_1_b200.txt",
         ),
         IntegrationTestDefinition(
-            configs=[deepseek_v4_1_debugmodel_tp2_ep2],
-            test_descr="DeepSeek V4.1 Flash TP+SP+EP",
-            test_name="deepseek_v4_1_tp+sp+ep",
-            ngpu=2,
+            configs=[deepseek_v4_1_debugmodel_fsdp2_tp2_pp2_ep2],
+            test_descr="DeepSeek V4.1 Flash FSDP+TP+SP+PP+EP",
+            test_name="deepseek_v4_1_fsdp+tp+sp+pp+ep",
+            ngpu=8,
+            use_real_pg=True,
         ),
     ]

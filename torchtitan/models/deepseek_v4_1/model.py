@@ -11,12 +11,15 @@ K: selected keys, P: candidate keys, L: Engram layers, Q: hash columns,
 V: aligned visual tokens, M: image marker rows.
 """
 
+import copy
 from dataclasses import dataclass, field
+from functools import partial
 
 import spmd_types as spmd
 import torch
 import torch_remat as remat
 
+from torchtitan.components.loss import ChunkedLossWrapper
 from torchtitan.distributed.local_compile import LocalCompileConfig
 from torchtitan.distributed.parallelism_context import MeshAxisName
 from torchtitan.distributed.spmd_types import (
@@ -42,11 +45,17 @@ from torchtitan.models.common.row_sharded_embedding import (
     exclude_row_sharded_embeddings_from_fsdp,
     max_ids_per_owner,
     prepare_row_sharded_embedding,
+    row_owner_mesh,
 )
 from torchtitan.models.common.vision_encoder_sharding import multimodal_input_sharding
 from torchtitan.models.deepseek_v4.mhc import HcPost
 
-from .attention import CSA2InnerAttention, DeepSeekV41Attention, rms_norm
+from .attention import (
+    CSA2InnerAttention,
+    DeepSeekV41Attention,
+    rms_norm,
+    selection_widths,
+)
 from .engram import Engram, EngramHash
 from .mhc import HcCoefficients, initial_pre_mix, mix_branches
 from .moe import ModalityMoE, update_image_expert_bias
@@ -223,6 +232,157 @@ class DeepSeekV41Model(Decoder):
             parallelism=parallelism,
         )
 
+    def pipeline(self, **kwargs):
+        """Split the blocks into stages that exchange the carried state."""
+        from torchtitan.distributed.pipeline_parallel import (
+            build_decoder_stage_io,
+            get_module_fqns_per_model_part,
+            pipeline_llm,
+        )
+
+        parallelism_context = kwargs["parallelism_context"]
+        pp_mesh = parallelism_context.get_mesh("pp")
+        if torch.distributed.get_backend(pp_mesh.get_group("pp")) == "fake":
+            # Fake receives hand later stages uninitialized carried state,
+            # whose int32 selection indices would gather out of bounds.
+            raise ValueError(
+                "DeepSeek V4.1 does not support pipeline parallelism on a fake "
+                "process group."
+            )
+        # As in pipeline_with_first_last_stage_modules: replace() would rerun
+        # validation, which rejects an explicit split next to layers_per_stage.
+        parallelism = copy.copy(kwargs.pop("parallelism"))
+        module_fqns = parallelism.pipeline_parallel_module_fqns_per_model_part
+        if module_fqns is None:
+            module_fqns = get_module_fqns_per_model_part(
+                self,
+                first_stage_module_fqns=(),
+                last_stage_module_fqns=(),
+                parallelism_context=parallelism_context,
+                parallelism=parallelism,
+                model_config=kwargs["model_config"],
+            )
+        # Every stage preprocesses the raw batch, which needs the stateless
+        # Engram hash.
+        module_fqns = [
+            list(fqns) if "engram_hash" in fqns else [*fqns, "engram_hash"]
+            for fqns in module_fqns
+        ]
+        if not all(
+            any(fqn.startswith("layers.") for fqn in fqns) for fqns in module_fqns
+        ):
+            # The static boundary shapes start from a block's carried state.
+            raise ValueError(
+                "DeepSeek V4.1 pipeline stages must each contain a transformer "
+                "block; adjust pipeline_parallel_first_stage_less_layers or "
+                "pipeline_parallel_layers_per_stage."
+            )
+        # The decoder's token input, hidden shape and dtype, and head output;
+        # FSDP wraps the model even at dp_shard=1, so activations always take
+        # the mixed-precision param dtype.
+        stage_io = build_decoder_stage_io(
+            parallelism_context=parallelism_context,
+            parallelism=parallelism,
+            training=kwargs["training"],
+            precision=kwargs["precision"],
+            model_config=self.config,
+            lm_head_in_loss=isinstance(kwargs["loss_fn"], ChunkedLossWrapper),
+        )
+        parallelism.pipeline_parallel_module_fqns_per_model_part = module_fqns
+        return pipeline_llm(
+            self,
+            parallelism=parallelism,
+            stage_metadata_factory=partial(
+                self._pipeline_stage_metadata,
+                module_fqns=module_fqns,
+                stage_io=stage_io,
+            ),
+            **kwargs,
+        )
+
+    def _pipeline_stage_metadata(self, stage_idx, num_stages, *, module_fqns, stage_io):
+        """Static boundary shapes for the carried state.
+
+        PyTorch's dynamic metadata probe runs a stage on uninitialized inputs,
+        which would gather with garbage selection indices. The shapes follow the
+        indexer's sizing; ``max_num_documents`` makes the attention metadata's
+        ``max_k`` equal ``max_context_length``.
+        """
+        config = self.config
+        max_k = config.max_context_length
+        num_tokens = stage_io.decoder_input.shape[0]
+        hidden_tokens = stage_io.hidden.shape[0]
+        dtype = stage_io.hidden.dtype
+        first_indexer = config.layers[config.kv_source_layers[0]].attention.indexer
+        assert first_indexer is not None
+        index_head_dim = first_indexer.head_dim
+
+        def example(*shape, dtype=dtype, requires_grad=True):
+            return torch.empty(
+                shape, dtype=dtype, device="meta", requires_grad=requires_grad
+            )
+
+        def boundary(stage):
+            last_layer = max(
+                int(name.split(".")[1])
+                for names in module_fqns[: stage + 1]
+                for name in names
+                if name.startswith("layers.")
+            )
+            pool_tokens = selected_keys = candidate_keys = 0
+            for layer in config.layers[: last_layer + 1]:
+                attention = layer.attention
+                if attention.compressor is not None:
+                    pool_tokens = num_tokens // attention.ratio
+                if (indexer := attention.indexer) is not None:
+                    selected_keys, new_candidate_keys = selection_widths(
+                        indexer,
+                        num_pool_keys=pool_tokens,
+                        max_seqlen=max_k,
+                        num_carried_candidates=candidate_keys,
+                    )
+                    if indexer.candidate_source:
+                        candidate_keys = new_candidate_keys
+            has_pool = last_layer >= config.kv_source_layers[0]
+            return (
+                example(hidden_tokens, config.hc_mult, config.dim),
+                example(hidden_tokens, config.hc_mult, dtype=torch.float32),
+                example(
+                    pool_tokens,
+                    config.layers[0].attention.head_dim,
+                    requires_grad=has_pool,
+                ),
+                example(pool_tokens, index_head_dim, requires_grad=has_pool),
+                example(
+                    num_tokens, selected_keys, dtype=torch.int32, requires_grad=False
+                ),
+                example(
+                    num_tokens,
+                    selected_keys,
+                    dtype=torch.float32,
+                    requires_grad=has_pool,
+                ),
+                example(
+                    num_tokens, candidate_keys, dtype=torch.int32, requires_grad=False
+                ),
+            )
+
+        is_first, is_last = stage_idx == 0, stage_idx == num_stages - 1
+        inputs = (stage_io.decoder_input,) if is_first else boundary(stage_idx - 1)
+        outputs = (stage_io.decoder_output,) if is_last else boundary(stage_idx)
+        return {
+            "input_args": inputs,
+            "output_args": outputs,
+            "input_grads": tuple(
+                value.detach() if value.requires_grad else None for value in inputs
+            ),
+            "output_grads": (None,)
+            if is_last
+            else tuple(
+                value.detach() if value.requires_grad else None for value in outputs
+            ),
+        }
+
     @classmethod
     def _register_optimizer_hooks(cls, optimizers, model_parts, parallelism_context):
         from torchtitan.models.common.aux_loss import register_aux_loss_zero_hook
@@ -242,6 +402,14 @@ class DeepSeekV41Model(Decoder):
     ):
         from .sharding import engram_hash_placement
 
+        if parallelism_context.pp_enabled and kwargs.get("max_num_documents") is None:
+            # The carried selections are sized from the attention metadata's
+            # max_k, which is static only with a document capacity. The
+            # dataloader config reaches the model only here.
+            raise ValueError(
+                "DeepSeek V4.1 pipeline parallelism requires "
+                "dataloader.max_num_documents."
+            )
         with spmd.no_typecheck():
             extras = {
                 "engram_hashes": self.engram_hash(
@@ -258,7 +426,7 @@ class DeepSeekV41Model(Decoder):
             parallelism=parallelism,
             **kwargs,
         )
-        routings = self._engram_routings(extras["engram_hashes"])
+        routings = self._engram_routings(extras["engram_hashes"], parallelism_context)
         if routings is not None:
             model_kwargs["engram_routings"] = routings
         extras = annotate_input_spmd_types(
@@ -267,22 +435,28 @@ class DeepSeekV41Model(Decoder):
         model_kwargs.update(extras)
         return inputs, labels, model_kwargs, loss_kwargs
 
-    def _engram_routings(self, engram_hashes_TLQ):
-        """Route each Engram layer's hashes to the DP ranks owning its rows."""
+    def _engram_routings(self, engram_hashes_TLQ, parallelism_context):
+        """Route every Engram layer's hashes to the DP ranks owning its rows.
+
+        Routing depends only on the config and the row-owner mesh, so it covers
+        Engram layers in every pipeline chunk of this rank, not only the chunk
+        that runs preprocess_inputs.
+        """
+        row_mesh = row_owner_mesh(parallelism_context)
+        if row_mesh is None:
+            return None
         routings = []
         for index, layer_id in enumerate(self.config.engram_layer_ids):
-            engram = self.layers[str(layer_id)].engram
+            engram = self.config.layers[layer_id].engram
             assert engram is not None
-            table = engram.embed
-            if table.row_mesh is None:
-                return None
+            num_embeddings = engram.embed.num_embeddings
             with spmd.no_typecheck():
                 hashes_TQ = engram_hashes_TLQ[:, index]
                 routings.append(
                     prepare_row_sharded_embedding(
                         hashes_TQ,
-                        num_embeddings=table.num_embeddings,
-                        row_mesh=table.row_mesh,
+                        num_embeddings=num_embeddings,
+                        row_mesh=row_mesh,
                         # Packing pads every microbatch to the configured token
                         # count, so the bound agrees on all row owners.
                         max_ids_per_owner=max_ids_per_owner(
@@ -291,27 +465,48 @@ class DeepSeekV41Model(Decoder):
                                 for order in self.config.engram_hash.primes[index]
                                 for rows in order
                             ],
-                            num_embeddings=table.num_embeddings,
+                            num_embeddings=num_embeddings,
                             num_tokens=hashes_TQ.shape[0],
-                            num_owners=table.row_mesh.size(),
+                            num_owners=row_mesh.size(),
                         ),
                     )
                 )
         return tuple(routings)
 
-    def forward(
+    # On stage 0 ``tokens`` holds token ids; later pipeline stages receive the
+    # carried state positionally, starting with the residual branches.
+    def forward(  # pyrefly: ignore [bad-param-name-override]
         self,
         tokens,
+        pre_mix=None,
+        global_k=None,
+        index_k=None,
+        selected_indices=None,
+        selected_scores=None,
+        candidates=None,
+        *,
         positions=None,
         attention_metadata=None,
-        *,
         padding_mask=None,
         aux_loss_denominators=None,
         engram_hashes=None,
         engram_routings=None,
     ):
+        if self.tok_embeddings is None:
+            state = (
+                tokens,
+                pre_mix,
+                global_k,
+                index_k,
+                selected_indices,
+                selected_scores,
+                candidates,
+            )
+            tokens = None
+        else:
+            state = self._initial_state(self.tok_embeddings(tokens), tokens)
         return self._forward_backbone(
-            self.tok_embeddings(tokens),
+            state,
             tokens,
             positions=positions,
             attention_metadata=attention_metadata,
@@ -322,27 +517,8 @@ class DeepSeekV41Model(Decoder):
             image_mask_T=None,
         )
 
-    def _forward_backbone(
-        self,
-        hidden_TD,
-        tokens,
-        *,
-        positions,
-        attention_metadata,
-        padding_mask,
-        aux_loss_denominators,
-        engram_hashes,
-        engram_routings,
-        image_mask_T,
-    ):
-        """Run the blocks on token embeddings; image positions skip Engram."""
-        if positions is None:
-            positions = torch.arange(tokens.size(0), device=tokens.device)
-        token_mask_T = _engram_token_mask(padding_mask, image_mask_T)
-        if engram_hashes is None:
-            engram_hashes = self.engram_hash(
-                tokens, positions, token_mask_T=token_mask_T
-            )
+    def _initial_state(self, hidden_TD, tokens):
+        """Residual branches, mHC mix, and the empty shared KV/index state."""
         h_TCD = hidden_TD[:, None, :].expand(-1, self.config.hc_mult, -1)
         pre_mix = initial_pre_mix(h_TCD)
         # Empty shared state is replicated across TP, unlike the residual.
@@ -368,6 +544,52 @@ class DeepSeekV41Model(Decoder):
             spmd.assert_type(
                 (global_k, index_k, selected_indices, selected_scores, candidates),
                 replicated_activation_placement(),
+            )
+        return (
+            h_TCD,
+            pre_mix,
+            global_k,
+            index_k,
+            selected_indices,
+            selected_scores,
+            candidates,
+        )
+
+    def _forward_backbone(
+        self,
+        state,
+        tokens,
+        *,
+        positions,
+        attention_metadata,
+        padding_mask,
+        aux_loss_denominators,
+        engram_hashes,
+        engram_routings,
+        image_mask_T,
+    ):
+        """Run this stage's blocks; image positions skip Engram.
+
+        Returns the carried state on a stage without the final norm, else the
+        logits (or the normalized hidden state when the loss owns the head).
+        """
+        (
+            h_TCD,
+            pre_mix,
+            global_k,
+            index_k,
+            selected_indices,
+            selected_scores,
+            candidates,
+        ) = state
+        if positions is None:
+            assert tokens is not None
+            positions = torch.arange(tokens.size(0), device=tokens.device)
+        token_mask_T = _engram_token_mask(padding_mask, image_mask_T)
+        if engram_hashes is None:
+            assert tokens is not None
+            engram_hashes = self.engram_hash(
+                tokens, positions, token_mask_T=token_mask_T
             )
         with spmd.no_typecheck():
             denominator = (
@@ -412,6 +634,16 @@ class DeepSeekV41Model(Decoder):
                 engram_token_mask_T=token_mask_T,
                 engram_routing=layer_routing,
                 aux_loss_denominator=denominator,
+            )
+        if self.norm is None:
+            return (
+                h_TCD,
+                pre_mix,
+                global_k,
+                index_k,
+                selected_indices,
+                selected_scores,
+                candidates,
             )
         hidden_TD = maybe_gather_tp_input(
             self.norm, rms_norm(self.norm, mix_branches(h_TCD, pre_mix))
@@ -557,7 +789,8 @@ class DeepSeekV41MultimodalModel(DeepSeekV41Model, MultimodalModel):
             hidden_TD = merged_TD
         return hidden_TD
 
-    def forward(
+    # Multimodal PP is rejected, so no stage receives the carried state.
+    def forward(  # pyrefly: ignore [bad-param-name-override, bad-override]
         self,
         tokens,
         positions=None,
@@ -584,7 +817,7 @@ class DeepSeekV41MultimodalModel(DeepSeekV41Model, MultimodalModel):
                 token_types=token_types,
             )
         return self._forward_backbone(
-            replicate_to_residual(hidden_TD),
+            self._initial_state(replicate_to_residual(hidden_TD), tokens),
             tokens,
             positions=positions,
             attention_metadata=attention_metadata,

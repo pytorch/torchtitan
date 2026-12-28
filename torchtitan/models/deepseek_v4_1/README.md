@@ -39,9 +39,12 @@ config = build_model_config(
 )
 ```
 
-Supported parallelisms are FSDP, EP, and TP with or without sequence
-parallelism; TP requires `expert_parallel_degree >= tensor_parallel_degree`.
-PP and CP are not supported yet. The standard CUDA recipe
+Supported parallelisms are FSDP, EP, TP with or without sequence parallelism,
+and PP; TP requires `expert_parallel_degree >= tensor_parallel_degree`. Pipeline
+stages exchange the residual branches, the mHC mix, and the shared KV/index
+state, so PP needs a real process group and `dataloader.max_num_documents`
+(fixed stage shapes). PP supports the text model only. CP is not
+supported yet. The standard CUDA recipe
 uses the public attention-gym fused kernels. The explicit `reference` backend
 uses eager PyTorch attention for independent CPU comparisons. Training runs the
 full graph; optimized serving prefill is not implemented here.
@@ -64,7 +67,8 @@ follows the V4.1 report (Sections 2.5 and 4.2.2):
 
 SinkhornMomentum all-reduces its row and column norms over the mesh axes that
 shard them, so no rank gathers a table. DistMuon requires
-`tensor_parallel_degree=1` and `pipeline_parallel_degree=1`.
+`tensor_parallel_degree=1` and `pipeline_parallel_degree=1`, so the TP and PP
+recipes use AdamW.
 
 ## Images
 
@@ -99,7 +103,8 @@ Engram tables are row-owned by DP ranks
 ([ROW_SHARDED_EMBEDDING.md](../common/ROW_SHARDED_EMBEDDING.md)) and padded to
 multiples of 1024 rows; the adapter trims the padding for HF checkpoints.
 
-Verified: FSDP+EP and TP+SP+EP on the debug model (CI `deepseek_v4_1_fsdp+ep`,
-`deepseek_v4_1_tp+sp+ep`), and
+Verified: FSDP+EP, TP+SP+EP and FSDP+TP+SP+PP+EP with interleaved stages on the
+debug model (CI `deepseek_v4_1_fsdp+ep` and
+`deepseek_v4_1_fsdp+tp+sp+pp+ep`), and
 the released Flash checkpoint trained for 100 steps on 64 GB300 GPUs with
 FSDP64+EP64.
