@@ -53,6 +53,7 @@ _MUON_LR_FACTOR = 0.18 / 0.2
 def deepseek_v4_1_optimizer(
     model_config: DeepSeekV41Model.Config,
     *,
+    parallelism: ParallelismConfig,
     lr: float,
 ) -> OptimizersContainer.Config:
     """The V4.1 report's optimizers (Sections 2.5 and 4.2.2).
@@ -64,7 +65,15 @@ def deepseek_v4_1_optimizer(
     of its query and key RMSNorms), and the biases and scaling factors without.
     Sinkhorn-balanced momentum updates the token and image marker embeddings,
     the Engram tables (at 5x the learning rate) and the LM head.
+
+    Requires ``tensor_parallel_degree=1``: the DistMuon layouts shard compute
+    over ``dp_shard`` only.
     """
+    if parallelism.tensor_parallel_degree > 1:
+        raise ValueError(
+            "The DeepSeek V4.1 DistMuon layouts do not declare the tp axis; use "
+            "tensor_parallel_degree=1 with deepseek_v4_1_optimizer."
+        )
     owned = ComputeLayout(
         shardings_by_mesh_axis={"dp_shard": Owned()}, compute_dtype=torch.bfloat16
     )
@@ -275,5 +284,17 @@ def deepseek_v4_1_debugmodel_fsdp2_ep2() -> Trainer.Config:
             expert_parallel_degree=2,
         )
     )
-    config.optim.optimizer = deepseek_v4_1_optimizer(config.model, lr=8e-4)
+    config.optim.optimizer = deepseek_v4_1_optimizer(
+        config.model, parallelism=config.parallelism, lr=8e-4
+    )
     return config
+
+
+def deepseek_v4_1_debugmodel_tp2_ep2() -> Trainer.Config:
+    """TP2 with sequence parallelism; experts are sharded over the TP ranks."""
+    return deepseek_v4_1_debugmodel(
+        parallelism=ParallelismConfig(
+            tensor_parallel_degree=2,
+            expert_parallel_degree=2,
+        )
+    )

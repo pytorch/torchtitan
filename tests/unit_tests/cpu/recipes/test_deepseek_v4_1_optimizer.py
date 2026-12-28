@@ -33,7 +33,9 @@ def test_every_matrix_weight_goes_to_muon(flavor):
     )
     with torch.device("meta"):
         model = model_config.build()
-    optimizers = deepseek_v4_1_optimizer(model_config, lr=8e-4).optimizers
+    optimizers = deepseek_v4_1_optimizer(
+        model_config, parallelism=ParallelismConfig(), lr=8e-4
+    ).optimizers
     claimed = {}
     for optimizer in optimizers:
         pattern = re.compile(optimizer.pattern)

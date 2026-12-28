@@ -39,7 +39,9 @@ config = build_model_config(
 )
 ```
 
-Supported parallelisms are FSDP and EP; TP, PP and CP are not supported yet. The standard CUDA recipe
+Supported parallelisms are FSDP, EP, and TP with or without sequence
+parallelism; TP requires `expert_parallel_degree >= tensor_parallel_degree`.
+PP and CP are not supported yet. The standard CUDA recipe
 uses the public attention-gym fused kernels. The explicit `reference` backend
 uses eager PyTorch attention for independent CPU comparisons. Training runs the
 full graph; optimized serving prefill is not implemented here.
@@ -97,6 +99,7 @@ Engram tables are row-owned by DP ranks
 ([ROW_SHARDED_EMBEDDING.md](../common/ROW_SHARDED_EMBEDDING.md)) and padded to
 multiples of 1024 rows; the adapter trims the padding for HF checkpoints.
 
-Verified: FSDP and FSDP+EP on the debug model (CI `deepseek_v4_1_fsdp+ep`), and
+Verified: FSDP+EP and TP+SP+EP on the debug model (CI `deepseek_v4_1_fsdp+ep`,
+`deepseek_v4_1_tp+sp+ep`), and
 the released Flash checkpoint trained for 100 steps on 64 GB300 GPUs with
 FSDP64+EP64.
