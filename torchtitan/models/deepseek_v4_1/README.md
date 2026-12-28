@@ -58,11 +58,11 @@ follows the V4.1 report (Sections 2.5 and 4.2.2):
 | Linear weights, including the ViT and its projector; query projections (and ViT key projections) split by head | DistMuon, update RMS 0.18 |
 | Norm weights | AdamW, weight decay 0.1 |
 | Biases and scaling factors | AdamW, no weight decay |
-| Token and image marker embeddings, Engram tables (5x learning rate), LM head | AdamW, no weight decay |
+| Token and image marker embeddings, Engram tables (5x learning rate), LM head | SinkhornMomentum: Nesterov momentum with Sinkhorn balancing |
 
-The report updates the token and image marker embeddings, Engram tables and
-LM head with Sinkhorn-balanced momentum, which TorchTitan does not implement.
-DistMuon requires `tensor_parallel_degree=1` and `pipeline_parallel_degree=1`.
+SinkhornMomentum all-reduces its row and column norms over the mesh axes that
+shard them, so no rank gathers a table. DistMuon requires
+`tensor_parallel_degree=1` and `pipeline_parallel_degree=1`.
 
 ## Images
 

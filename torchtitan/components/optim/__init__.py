@@ -8,6 +8,7 @@ from .ema import EMA
 from .lr_scheduler import LRSchedulersContainer
 from .optim import GradientClipper, Optim
 from .optimizer import Adam, AdamW, BaseOptimizer, DistMuon, OptimizersContainer
+from .sinkhorn import SinkhornMomentum
 
 __all__ = [
     "Adam",
@@ -19,4 +20,5 @@ __all__ = [
     "LRSchedulersContainer",
     "OptimizersContainer",
     "Optim",
+    "SinkhornMomentum",
 ]

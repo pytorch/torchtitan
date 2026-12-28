@@ -22,6 +22,7 @@ from torchtitan.components.optim import (
     LRSchedulersContainer,
     Optim,
     OptimizersContainer,
+    SinkhornMomentum,
 )
 from torchtitan.config import DebugConfig, TrainingConfig
 from torchtitan.config.parallelism import ParallelismConfig
@@ -54,16 +55,15 @@ def deepseek_v4_1_optimizer(
     *,
     lr: float,
 ) -> OptimizersContainer.Config:
-    """The V4.1 report's optimizers (Sections 2.5 and 4.2.2), without Sinkhorn.
+    """The V4.1 report's optimizers (Sections 2.5 and 4.2.2).
 
     Muon updates the linear weights, including the ViT and its vision-language
     projector, with momentum 0.95 and Nesterov. It splits query projections, and
     the ViT's key projections, by head (head-wise Muon). AdamW updates the norm
     weights with decay, including Engram's ``q_weight``/``k_weight`` (the gains
     of its query and key RMSNorms), and the biases and scaling factors without.
-    The token and image marker embeddings, Engram tables and LM head, which the
-    report updates with Sinkhorn-balanced momentum, use AdamW without decay;
-    Engram's learning rate is scaled by 5 as in the report.
+    Sinkhorn-balanced momentum updates the token and image marker embeddings,
+    the Engram tables (at 5x the learning rate) and the LM head.
     """
     owned = ComputeLayout(
         shardings_by_mesh_axis={"dp_shard": Owned()}, compute_dtype=torch.bfloat16
@@ -196,18 +196,9 @@ def deepseek_v4_1_optimizer(
                 weight_decay=0.0,
                 **adamw,
             ),
-            # TODO: Sinkhorn-balanced momentum replaces AdamW for these tables.
-            AdamW.Config(
-                pattern=r"\.engram\.embed\.weight$",
-                lr=5 * lr,
-                weight_decay=0.0,
-                **adamw,
-            ),
-            AdamW.Config(
-                pattern=r"^(?:tok_embeddings|image_embeddings|lm_head)\.weight$",
-                lr=lr,
-                weight_decay=0.0,
-                **adamw,
+            SinkhornMomentum.Config(pattern=r"\.engram\.embed\.weight$", lr=5 * lr),
+            SinkhornMomentum.Config(
+                pattern=r"^(?:tok_embeddings|image_embeddings|lm_head)\.weight$", lr=lr
             ),
             # Norm weights.
             AdamW.Config(pattern=r".*", lr=lr, weight_decay=0.1, **adamw),
