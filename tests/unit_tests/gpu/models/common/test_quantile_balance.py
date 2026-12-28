@@ -165,6 +165,7 @@ class TestQuantileBalancingDistributed(DTensorTestBase):
                 topk_scores_TK,
                 topk_expert_ids_TK,
                 routing_map_TE,
+                padding_mask_T=None,
             )
             self.assertEqual(routed_input_RD.shape, (8, 4))
 

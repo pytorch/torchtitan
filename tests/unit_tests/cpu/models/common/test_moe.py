@@ -139,7 +139,7 @@ class _IdentityDispatcher(nn.Module):
         topk_expert_ids_TK,
         routing_map_TE,
         *,
-        padding_mask_T=None,
+        padding_mask_T,
     ):
         del topk_scores_TK, topk_expert_ids_TK
         self.padding_mask_T = padding_mask_T
@@ -240,12 +240,15 @@ class TestMoE(unittest.TestCase):
             routed_experts.output_postprocess.weight.fill_(3.0)
         x_TD = torch.arange(8, dtype=torch.float32).reshape(2, 4).requires_grad_()
 
+        padding_mask_T = torch.tensor([False, True])
         output_TD = routed_experts(
             x_TD,
             torch.ones(2, 1),
             torch.zeros(2, 1, dtype=torch.int64),
             torch.tensor([[True, False], [True, False]]),
+            padding_mask_T=padding_mask_T,
         )
+        self.assertIs(routed_experts.token_dispatcher.padding_mask_T, padding_mask_T)
         expected_TD = F.rms_norm(
             x_TD + 1,
             (4,),
@@ -730,33 +733,6 @@ class TestMoE(unittest.TestCase):
                 grouped_linear.sharding_config.state_shardings["weight"],
                 dense_param_placement(tp=spmd.R),
             )
-
-    def test_routed_experts_forwards_padding_mask_to_token_dispatcher(self):
-        routed = RoutedExperts.__new__(RoutedExperts)
-        nn.Module.__init__(routed)
-        routed.token_dispatcher = _IdentityDispatcher()
-        routed.w13 = _AddOneW13()
-        routed.activation_fn = _SelectGate()
-        routed.w2 = _IdentityW2()
-        routed.output_postprocess = None
-
-        x_TD = torch.zeros(4, 2)
-        topk_scores_TK = torch.ones(4, 1)
-        topk_expert_ids_TK = torch.zeros(4, 1, dtype=torch.long)
-        routing_map_TE = torch.tensor([[True, False]] * 4)
-        padding_mask_T = torch.tensor([False, False, True, True])
-
-        routed(
-            x_TD,
-            topk_scores_TK,
-            topk_expert_ids_TK,
-            routing_map_TE,
-            padding_mask_T=padding_mask_T,
-        )
-        self.assertIs(routed.token_dispatcher.padding_mask_T, padding_mask_T)
-
-        routed(x_TD, topk_scores_TK, topk_expert_ids_TK, routing_map_TE)
-        self.assertIsNone(routed.token_dispatcher.padding_mask_T)
 
 
 if __name__ == "__main__":

@@ -146,6 +146,8 @@ class RoutedExperts(Module):
         real tokens, while the router already leaves them out of load-balancing
         statistics).
         """
+        # TODO(acisseJZhong): skip padding rows' dispatch, expert compute and
+        # combine in the stock token dispatchers too, as Dist-MoE does.
         (
             routed_input_RD,
             num_global_tokens_per_local_expert_e,
