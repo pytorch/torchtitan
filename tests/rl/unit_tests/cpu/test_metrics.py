@@ -21,10 +21,10 @@ import numpy as np
 import pytest
 
 from torchtitan.observability.metrics import TensorBoardLogger, WandBLogger
-from torchtitan.rl.controller.metrics import compute_rollout_metrics
 
 from torchtitan.rl.observability import metrics as m
 from torchtitan.rl.rollout import Rollout, RolloutStatus, RolloutTurn
+from torchtitan.rl.rollout.metrics import compute_rollout_metrics
 from torchtitan.rl.rollout.types import RolloutTurnID
 
 

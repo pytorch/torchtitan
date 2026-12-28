@@ -24,7 +24,6 @@ from torchtitan.rl.controller.controller import AsyncLoopConfig
 from torchtitan.rl.generator.generator import Generator
 from torchtitan.rl.generator.parallelism import InferenceParallelismConfig
 from torchtitan.rl.generator.types import SamplingConfig
-from torchtitan.rl.rollout.recorder import RolloutSampleRecorder
 from torchtitan.rl.rollout.rollouter import BaseRolloutWorker
 from torchtitan.rl.rollout.types import RolloutGroup
 from torchtitan.rl.routing.inter_generator import InterGeneratorRouter
@@ -139,7 +138,6 @@ def _make_stub_rl_trainer(tmp_path):
         async_loop = AsyncLoopConfig()
         metrics = m.MetricsProcessor.Config()
         dump_folder = str(tmp_path)
-        rollout_recorder = RolloutSampleRecorder.Config()
         hf_assets_path = "./tests/assets/tokenizer"
         # __init__ builds these too; stub them so construction does no real work.
         tokenizer = SimpleNamespace(
@@ -596,7 +594,10 @@ def test_the_close_endpoint_reaches_each_worker_process(tmp_path):
             assert list(tmp_path.glob("closed-*")) == []
 
             await workers.setup_async.call(
-                tokenizer_config=None, renderer_config=None, hf_assets_path=""
+                tokenizer_config=None,
+                renderer_config=None,
+                hf_assets_path="",
+                dump_dir=str(tmp_path),
             )
             await workers.close.call()
             await system.stop_rollout_workers()

@@ -412,7 +412,7 @@ def test_env_walks_through_follow_up_turns() -> None:
 
 
 def test_rollouter_builds_one_env_per_group_member(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, tmp_path
 ) -> None:
     _patch_names(monkeypatch)
     config = _alphabet_sort_rollouter_config(max_rollout_tokens=2048)
@@ -423,6 +423,8 @@ def test_rollouter_builds_one_env_per_group_member(
             tokenizer_config=HuggingFaceTokenizer.Config(),
             renderer_config=from_renderers(Qwen3RendererConfig(enable_thinking=False)),
             hf_assets_path="tests/assets/tokenizer",
+            dump_dir=str(tmp_path),
+            worker_rank=0,
         )
     )
     sample = rollouter.get_training_sample()
