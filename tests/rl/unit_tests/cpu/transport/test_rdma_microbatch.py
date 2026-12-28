@@ -32,10 +32,9 @@ from torchtitan.rl.trainer.training_sample_builder import (
     TrainingSample,
     TrainingSampleGroup,
 )
-from torchtitan.rl.transport import rdma_microbatch
+from torchtitan.rl.transport import rdma_object
 from torchtitan.rl.transport.rdma_microbatch import (
     _NUM_MICROBATCHES_READ_AHEAD,
-    _TensorRef,
     RDMAMicrobatch,
     RDMAMicrobatchPrefetcher,
 )
@@ -129,7 +128,7 @@ class _FakeTransport:
 
 
 async def _wait_all(works, *, timeout: float) -> None:
-    assert timeout == rdma_microbatch._READ_TIMEOUT_S
+    assert timeout == rdma_object._READ_TIMEOUT_S
     for work in works:
         work.run()
 
@@ -139,12 +138,12 @@ def fake_transport(monkeypatch) -> _FakeTransport:
     transport = _FakeTransport("nixl")
     # One fake plays both owner and reader.
     monkeypatch.setattr(
-        rdma_microbatch,
+        rdma_object,
         "_owner",
-        (transport, transport.bind(), rdma_microbatch._OwnerPool(transport)),
+        (transport, transport.bind(), rdma_object._OwnerPool(transport)),
     )
-    monkeypatch.setattr(rdma_microbatch, "_reader", (transport, set()))
-    monkeypatch.setattr(rdma_microbatch, "wait_all", _wait_all)
+    monkeypatch.setattr(rdma_object, "_reader", (transport, set()))
+    monkeypatch.setattr(rdma_object, "wait_all", _wait_all)
     return transport
 
 
@@ -180,8 +179,8 @@ def test_rdma_microbatch_round_trips_every_field_and_drops_its_buffers(
     fake_transport,
 ) -> None:
     # At 509 tokens the int64 (4072 B), float (2036 B) and routed-id (2036 B, in model_kwargs) tensors
-    # go by ref, unaligned so the read must skip padding; the bool masks (509 B), token counts and
-    # empty tensor go by value.
+    # go out of band, unaligned so the read must skip padding; the bool masks (509 B), token counts
+    # and empty tensor stay in the pickle bytes.
     microbatch = _microbatch(num_tokens=509)
 
     min_bytes = 1024
@@ -194,32 +193,33 @@ def test_rdma_microbatch_round_trips_every_field_and_drops_its_buffers(
     )
     # A trainer rank gets a pickled copy, without the owner's registrations.
     received = pickle.loads(pickle.dumps(registered))
-    assert registered.registered and not received.registered
+    assert registered.rdma_object.registered and not received.rdma_object.registered
     read_microbatch = asyncio.run(received.read())
 
+    # The owner registers one pool chunk; the reader reads the microbatch at once into one
+    # buffer, then unregisters it.
+    [pool_memory, read_memory] = fake_transport.memories
+    assert read_memory.unregistered
+    read_start = read_memory.data.data_ptr()
     names = [field.name for field in dataclasses.fields(microbatch)]
     leaves = pytree.tree_leaves({name: getattr(microbatch, name) for name in names})
-    rdma_leaves = pytree.tree_leaves(registered.fields)
     read_leaves = pytree.tree_leaves(
         {name: getattr(read_microbatch, name) for name in names}
     )
-    for leaf, rdma_leaf, read_leaf in zip(
-        leaves, rdma_leaves, read_leaves, strict=True
-    ):
-        if not isinstance(leaf, torch.Tensor):  # e.g. vision_processor, by value
-            assert rdma_leaf == leaf == read_leaf
+    for leaf, read_leaf in zip(leaves, read_leaves, strict=True):
+        if not isinstance(leaf, torch.Tensor):  # e.g. vision_processor
+            assert read_leaf == leaf
             continue
-        assert isinstance(rdma_leaf, _TensorRef) == (leaf.nbytes >= min_bytes)
         assert torch.equal(leaf, read_leaf) and leaf.dtype == read_leaf.dtype
+        # Out-of-band tensors are views of the read buffer, not copies.
+        offset = read_leaf.data_ptr() - read_start
+        in_read_buffer = 0 <= offset < read_memory.data.numel()
+        assert in_read_buffer == (leaf.nbytes >= min_bytes)
 
-    # The owner registers one pool chunk; the reader reads it all at once into one buffer, then
-    # unregisters it.
-    [pool_memory, read_memory] = fake_transport.memories
-    assert read_memory.unregistered
     asyncio.run(registered.drop())
     # The owner keeps the chunk registered and frees its range for later microbatches.
-    [chunk] = rdma_microbatch._owner[2]._chunks
-    assert not pool_memory.unregistered and not registered.registered
+    [chunk] = rdma_object._owner[2]._chunks
+    assert not pool_memory.unregistered and not registered.rdma_object.registered
     assert chunk.free == [(0, chunk.buffer.numel())]
 
 
@@ -227,7 +227,7 @@ def _build_training_batch_builder(
     rdma_min_tensor_bytes: int | None,
 ) -> TrainingBatchBuilder:
     # One group per batch, one 256-token microbatch: the int64 (2 KiB) and float32 (1 KiB) fields
-    # reach 1 KiB; the bool masks and token counts stay in the message.
+    # reach 1 KiB; the bool masks and token counts stay in the pickle bytes.
     return TrainingBatchBuilder.Config(
         rdma_min_tensor_bytes=rdma_min_tensor_bytes
     ).build(
@@ -285,7 +285,10 @@ def test_training_batch_builder_reuses_released_pool_ranges(fake_transport) -> N
 
     def pool_ranges(batch) -> list[tuple[int, int]]:
         return [
-            (id(microbatch.remote.memory), microbatch.remote.offset)
+            (
+                id(microbatch.rdma_object.remote_buffer.memory),
+                microbatch.rdma_object.remote_buffer.offset,
+            )
             for group in batch.microbatch_groups
             for row in group
             for microbatch in row
@@ -305,29 +308,6 @@ def test_training_batch_builder_reuses_released_pool_ranges(fake_transport) -> N
         1,
         2,
     ]
-
-
-def test_owner_pool_merges_freed_ranges_and_grows_without_unregistering(
-    monkeypatch,
-) -> None:
-    monkeypatch.setattr(rdma_microbatch, "_MIN_POOL_CHUNK_BYTES", 64)
-    transport = _FakeTransport("nixl")
-    pool = rdma_microbatch._OwnerPool(transport)
-
-    allocations = [pool.allocate(32), pool.allocate(32), pool.allocate(16)]
-    (chunk, _), _, (grown, _) = allocations
-    # The third doesn't fit, so the pool registers a second chunk as large as itself.
-    assert [offset for _, offset in allocations] == [0, 32, 0]
-    assert grown is not chunk and grown.buffer.numel() == 64
-    # A freed range merges with the free range after it.
-    chunk.release(32, 32)
-    chunk.release(0, 32)
-    assert chunk.free == [(0, 64)]
-    grown.release(0, 16)
-    assert grown.free == [(0, 64)]
-    assert pool.allocate(64) == (chunk, 0)
-    assert len(transport.memories) == 2
-    assert not any(memory.unregistered for memory in transport.memories)
 
 
 class _ReadMicrobatch(int):
@@ -435,10 +415,10 @@ class _TrainerRank(Actor):
 @pytest.fixture
 def real_nixl(monkeypatch):
     """Fresh module-level transports, closed afterwards so no NIXL agent outlives the test."""
-    monkeypatch.setattr(rdma_microbatch, "_owner", None)
-    monkeypatch.setattr(rdma_microbatch, "_reader", None)
+    monkeypatch.setattr(rdma_object, "_owner", None)
+    monkeypatch.setattr(rdma_object, "_reader", None)
     yield
-    for transport_state in (rdma_microbatch._owner, rdma_microbatch._reader):
+    for transport_state in (rdma_object._owner, rdma_object._reader):
         if transport_state is not None:
             transport_state[0].close()
 
@@ -450,7 +430,7 @@ def test_reads_stay_correct_when_owner_memory_is_reused(monkeypatch, real_nixl) 
     # The real_nixl fixture's fresh transports make UCX read the setting.
     monkeypatch.setenv("UCX_RCACHE_ENABLE", "n")
     # Fail fast if the bug returns: a broken read otherwise waits out the 60 s timeout.
-    monkeypatch.setattr(rdma_microbatch, "_READ_TIMEOUT_S", 10.0)
+    monkeypatch.setattr(rdma_object, "_READ_TIMEOUT_S", 10.0)
     for batch_index in range(3):
         microbatch = dataclasses.replace(
             _microbatch(num_tokens=512),

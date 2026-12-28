@@ -25,7 +25,7 @@ from torchtitan.rl.rollout.types import (
 )
 
 from torchtitan.rl.trainer.training_batch_builder import TrainingBatchBuilder
-from torchtitan.rl.transport.rdma_microbatch import _TensorRef
+from torchtitan.rl.transport.rdma_microbatch import RDMAMicrobatch
 
 _TRAINING_BATCH_BUILDER_KWARGS = dict(
     num_tokens_per_microbatch_per_dp_rank=256,
@@ -140,11 +140,8 @@ def test_training_batch_builder_actor_returns_the_in_process_batch(tmp_path) -> 
     ]
     batch_b = results[4][0]
     assert [results[2][0].group_ids, batch_b.group_ids] == [[0, 1, 2], [3, 4]]
-    # int64 fields (2 KiB) cross processes by ref; the token counts go by value.
-    assert isinstance(batch_b.microbatch_groups[0][0][0].fields["input"], _TensorRef)
-    assert isinstance(
-        batch_b.microbatch_groups[0][0][0].fields["loss_token_counts"], torch.Tensor
-    )
+    # Each microbatch crosses processes as one RDMA object, read back below.
+    assert isinstance(batch_b.microbatch_groups[0][0][0], RDMAMicrobatch)
 
     def comparable(batch) -> dict:
         # assert_close can't compare metric objects; every other field must match exactly.
