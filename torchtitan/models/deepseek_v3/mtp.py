@@ -20,6 +20,7 @@ from torchtitan.models.common.decoder import TransformerBlock
 from torchtitan.models.common.linear import Linear, maybe_gather_tp_input
 from torchtitan.models.common.moe import MoE
 from torchtitan.models.common.nn_modules import RMSNorm
+from torchtitan.models.common.norm import residual_sum_and_norm
 
 
 class DeepSeekV3MTPBlock(TransformerBlock):
@@ -85,15 +86,15 @@ class DeepSeekV3MTPBlock(TransformerBlock):
         attn_out = self.attention(self.attention_norm(h), attention_metadata, positions)
         # The residual add reads the attention output with a bare op.
         remat.recompute_needs_tensor(attn_out)
-        h = h + attn_out
+        h, ffn_input = residual_sum_and_norm(h, attn_out, self.ffn_norm)
         if isinstance(self.feed_forward, MoE):
             ffn_out = self.feed_forward(
-                self.ffn_norm(h),
+                ffn_input,
                 padding_mask_T=mtp_padding_mask_T,
                 aux_loss_denominator=aux_loss_denominator,
             )
         else:
-            ffn_out = self.feed_forward(self.ffn_norm(h))
+            ffn_out = self.feed_forward(ffn_input)
         # The residual add reads the feed-forward output with a bare op.
         remat.recompute_needs_tensor(ffn_out)
         h = h + ffn_out

@@ -18,10 +18,15 @@ Same as Qwen3.8-Flash-Next.
 
 `35B-A3B` is the text-only decoder and `35B-A3B_mm` is the released
 multimodal model: the plain name is the text variant and `_mm` adds the vision
-encoder, following the Qwen3.5 and Kimi K3.1 flavor naming. Relative to `125B-A6B` it halves the width and the expert count
-(2,560 -> 2,048, 48 -> 40 layers, 512 -> 256 experts top-8, 48 -> 32 GDN value
-heads, 24 -> 16 QSA heads, hyper-connection rank 320 -> 256), uses a 10M-base
-PLE table padded to 512 rows (from 20M / 128), and raises the positional limit
+encoder, following the Qwen3.5 and Kimi K3.1 flavor naming. Relative to
+`125B-A6B`, width is 2,560 -> 2,048 (not half) and the expert count is halved
+(512 -> 256). Layers are 48 -> 40, top-k is 10 -> 8, GDN value heads are
+48 -> 32, QSA heads are 24 -> 16, and the hyper-connection rank is 320 -> 256.
+The PLE hash tables use `ple_vocab_base` 10,000,000 (125B uses 20,000,000)
+and 16 heads (`heads_per_ngram * 2`). Those sizes sum to 160,003,086 and pad
+to a multiple of `ple_table_divisible_by` 512 (125B uses 128), which is
+160,003,584 rows. The embedding dim is 2,048 // 16 = 128, so the table is
+20,480,458,752 parameters, about 20.5B. It raises the positional limit
 to 1,048,576 tokens. The 248,320-entry vocabulary is unchanged. The released
 checkpoint is about 57B BF16 parameters, including the ~20B PLE table and one
 MTP draft layer that this model does not build.
@@ -34,8 +39,7 @@ MTP draft layer that this model does not build.
 
 The recipe loads the released HF checkpoint and trains the decoder on C4, with
 PLE rows sharded over the same 4 ranks and one accelerator graph for
-forward/backward. Throughput is measured with expert routing forced to
-round-robin (perfect load balance).
+forward/backward.
 
 ## Numerical Parity
 

@@ -114,7 +114,7 @@ generator                    TrainingBatchBuilder            PolicyGradientLoss
 - SGLang: its sampling mask in "support" mode returns each kept set and `q_S` over it; the
   engine writes them into the rows (a kept set wider than the rows raises).
 - Verifiers: the generation server sends the rows and the kept sets (`sampling_mask`) to
-  `renderers`, which makes each token's trace head its kept set.
+  `renderers`, which returns each token's kept set as its sampler support.
 
 With score centering, the head is the kept set: it holds all of the generator's probability,
 so no tail model is needed and the centering is exact.

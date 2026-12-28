@@ -264,7 +264,9 @@ def build_inference_engine(config: Controller.Config) -> LLMEngine:
     )
 
     engine_kwargs["max_model_len"] = gen_config.model.max_context_length
-    max_num_seqs = config.max_num_seqs_per_generator_dp_rank
+    max_num_seqs = gen_config.resolve_max_num_seqs(
+        config.avg_num_seqs_per_generator_dp_rank
+    )
     engine_kwargs["max_num_seqs"] = max_num_seqs
     expert_sequence_parallel_size = gen_config.parallelism.expert_sequence_parallel_size
     vllm_compilation_config = gen_config.engine.cuda_graph.get_vllm_compilation_config(
@@ -315,11 +317,10 @@ def _sync_trainer_weights_to_vllm(trainer_model, engine) -> None:
             else:
                 vparam.copy_(full)
 
-    def fetch(state_dict: dict[str, torch.Tensor]) -> list[str]:
+    def fetch(state_dict: dict[str, torch.Tensor]) -> None:
         with torch.no_grad():
             for key, tensor in state_dict.items():
                 tensor.copy_(vllm_sd[key])
-        return list(state_dict)
 
     wrapper.model_state_dict_loader.load(fetch)
 

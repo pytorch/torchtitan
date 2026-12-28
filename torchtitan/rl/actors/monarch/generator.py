@@ -8,6 +8,9 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+from typing import Any
+
 from monarch.actor import Channel, concurrent_endpoint, context, current_rank
 
 from torchtitan.components.data.multimodal.vision_processor import VisionProcessor
@@ -24,6 +27,12 @@ from torchtitan.rl.transport.model_state_dict import (
 )
 
 
+def _open_monarch_result_channel() -> tuple[Any, Callable[[], Any]]:
+    """Open a Monarch channel and adapt it to RequestDispatcher's blocking receive contract."""
+    port, receiver = Channel.open()
+    return port, lambda: receiver.recv().get()
+
+
 class _GeneratorActorEndpoints:
     def __init__(
         self,
@@ -31,7 +40,7 @@ class _GeneratorActorEndpoints:
         *,
         precision: PrecisionConfig,
         model_path: str,
-        max_num_seqs: int,
+        avg_num_seqs_per_dp_rank: int,
         max_num_topk_logprobs: int,
         output_dir: str,
         vision_processor: VisionProcessor.Config | None = None,
@@ -41,19 +50,15 @@ class _GeneratorActorEndpoints:
             config,
             precision=precision,
             model_path=model_path,
-            max_num_seqs=max_num_seqs,
+            avg_num_seqs_per_dp_rank=avg_num_seqs_per_dp_rank,
             max_num_topk_logprobs=max_num_topk_logprobs,
             output_dir=output_dir,
             rank=current_rank().rank,
             generator_name=context().actor_instance.actor_id.actor_name,
-            open_result_channel=Channel.open,
+            open_result_channel=_open_monarch_result_channel,
             vision_processor=vision_processor,
             mooncake_master_address=mooncake_master_address,
         )
-
-    @concurrent_endpoint
-    async def initialize_torchstore_client(self, requester_index: int) -> None:
-        await super().initialize_torchstore_client(requester_index)
 
     @concurrent_endpoint
     async def model_state_dict_layout(self) -> tuple[int, dict[str, TensorShard]]:

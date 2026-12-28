@@ -77,19 +77,19 @@ class GatedResidual(Module):
         )
 
     @staticmethod
-    @local_compile("gated_residual", batch_invariant=True)
+    @local_compile("gated_residual", is_batch_invariant=True, is_bitwise=False)
     def mix_activation(down_TR: torch.Tensor, num_streams: int) -> torch.Tensor:
         """SiLU of the down projection scaled by ``1 / num_streams``."""
         return F.silu(down_TR / num_streams)
 
     @staticmethod
-    @local_compile("gated_residual", batch_invariant=True)
+    @local_compile("gated_residual", is_batch_invariant=True, is_bitwise=False)
     def write_gates(inject_TS: torch.Tensor, num_streams: int) -> torch.Tensor:
         """Per-stream write gates in (0, 2)."""
         return 2 * (inject_TS / num_streams).sigmoid()
 
     @staticmethod
-    @local_compile("gated_residual", batch_invariant=True)
+    @local_compile("gated_residual", is_batch_invariant=True, is_bitwise=False)
     def read_streams(
         read_logits_TC: torch.Tensor, x_norm_TC: torch.Tensor, num_streams: int
     ) -> torch.Tensor:
@@ -139,7 +139,7 @@ class Qwen38FlashNextBlock(TransformerBlock):
         self.ple = config.ple.build() if config.ple is not None else None
 
     @staticmethod
-    @local_compile("gated_residual", batch_invariant=True)
+    @local_compile("gated_residual", is_batch_invariant=True, is_bitwise=False)
     def add_residuals(
         update_TD: torch.Tensor, residual_TC: torch.Tensor, write_TS: torch.Tensor
     ) -> torch.Tensor:
@@ -227,6 +227,7 @@ class Qwen38FlashNextModel(Qwen35Model):
                     "fp32_to_bf16_split",
                     "attn_output_gate",
                     "gdn_gate",
+                    "score_scale",
                     "gated_residual",
                     "indexer_scores",
                     "indexer_loss",

@@ -17,6 +17,7 @@ from torchtitan.components.optim.utils import (
     get_flat_optim_state_dict,
     init_optim_state,
 )
+from torchtitan.tools.utils import device_module, device_type
 
 if TYPE_CHECKING:
     from torchtitan.distributed.parallelism_context import ParallelismContext
@@ -62,6 +63,15 @@ class TorchFTOptimizersContainer(OptimizersContainer):
             init_optim_state(optim)
         self.cache_state_dict: dict[str, Any] = {}
         self._quorum_manager = None
+        self._pre_quorum_hooks: list[Callable[[], None]] = []
+        # What the last step's should_commit() returned. It is the same on every
+        # rank of a replica group, unlike the Manager's step after a recovery
+        # that worked on some ranks only.
+        self.step_committed = True
+        # The learning rate of the first optimizer's first param group in the
+        # last committed step, read right before the optimizer stepped, after
+        # any recovery in should_commit() or start_quorum().
+        self.step_lr: float | None = None
 
     def configure_fault_tolerance(self, ft_manager: "TorchFTManager") -> None:
         """Configure quorum handling after the optimizer is built."""
@@ -69,6 +79,22 @@ class TorchFTOptimizersContainer(OptimizersContainer):
         self._quorum_manager = (
             ft_manager.manager if ft_manager.use_async_quorum else None
         )
+
+    def register_pre_quorum_hook(self, hook: Callable[[], None]) -> None:
+        """Run ``hook`` in :meth:`zero_grad` right before it starts the quorum.
+
+        The hook runs on the training thread while no forward or backward is
+        running, and the optimizer doesn't update the parameters until this
+        step commits, so the hook can capture the state the quorum sends to a
+        recovering replica.
+        """
+        # Semi-sync training starts the quorum itself, so the hook would never
+        # run.
+        assert self._quorum_manager is not None, (
+            "pre-quorum hooks need zero_grad() to start the quorum; call "
+            "configure_fault_tolerance() first, without semi-sync training"
+        )
+        self._pre_quorum_hooks.append(hook)
 
     def init_cache_state_dict(self) -> None:
         self.cache_state_dict = super().state_dict()
@@ -94,11 +120,12 @@ class TorchFTOptimizersContainer(OptimizersContainer):
 
     def step(self, closure: Callable[[], float] | None = None) -> float | None:
         assert closure is None, "OptimizersContainer does not support closures"
-        if (
-            self._quorum_manager is not None
-            and not self._quorum_manager.should_commit()
-        ):
+        if self._quorum_manager is not None:
+            # should_commit() votes, so it is called once per step.
+            self.step_committed = self._quorum_manager.should_commit()
+        if not self.step_committed:
             return None
+        self.step_lr = self.optimizers[0].param_groups[0]["lr"]
         # Call inner optimizers directly to avoid re-entering container hooks.
         for optimizer in self.optimizers:
             optimizer.step()
@@ -106,6 +133,8 @@ class TorchFTOptimizersContainer(OptimizersContainer):
 
     def zero_grad(self, set_to_none: bool = True) -> None:
         if self._quorum_manager is not None:
+            for hook in self._pre_quorum_hooks:
+                hook()
             self._quorum_manager.start_quorum()
         super().zero_grad(set_to_none=set_to_none)
 
@@ -133,6 +162,33 @@ class TorchFTOptim(Optim):
         self._quorum_manager = (
             ft_manager.manager if ft_manager.use_async_quorum else None
         )
+
+    def step(self, loss: torch.Tensor, *, current_step: int) -> torch.Tensor:
+        """Optim.step, except that a step TorchFT votes out leaves the LR
+        schedule and the EMA as they are, for its retry."""
+        if self._quorum_manager is None:
+            return super().step(loss, current_step=current_step)
+        # Matches Optim.step's first-step block.
+        # TODO(https://github.com/intel/torch-xpu-ops/issues/6125): skip on XPU
+        # until XCCL lets the driver reclaim memory that empty_cache() releases
+        # after XCCL collectives.
+        if self._is_first_step_call and device_type != "xpu":
+            if torch.accelerator.is_available() and (
+                not hasattr(device_module, "is_initialized")
+                or device_module.is_initialized()
+            ):
+                device_module.synchronize()
+            device_module.empty_cache()
+        self._is_first_step_call = False
+        grad_norm = self._run_update(loss)
+        # A voted-out step runs again: its LR epoch, the param groups' LRs and
+        # the EMA stay as they are, or as a recovery in should_commit() or
+        # start_quorum() loaded them.
+        if self.optimizers.step_committed:
+            self.lr_schedulers.step()
+            if self.ema is not None:
+                self.ema.step(current_step)
+        return grad_norm
 
     def _update(self, loss: torch.Tensor) -> torch.Tensor:
         if self._quorum_manager is None:

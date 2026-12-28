@@ -1,5 +1,5 @@
 ---
-name: cuda_graph_trace_compaction
+name: cuda-graph-trace-compaction
 description: Make a CUDA-graph PyTorch profiler trace readable in Perfetto by packing replay streams into semantic lanes, and optionally merge per-rank pipeline-parallel traces into one aligned timeline with send/recv flow arrows. Use when a trace captured with CUDA graphs shows hundreds of one-kernel stream rows, or when the user wants to view several PP rank traces together.
 ---
 

@@ -104,15 +104,16 @@ _STATE_ENTRY_ALIGNMENT_BYTES = 16
 
 def _flat_shape_in_dtype(
     shape: tuple[int, ...], dtype: torch.dtype, storage_dtype: torch.dtype
-) -> tuple[int]:
-    """The 1-D shape of a ``storage_dtype`` tensor with the bytes of a ``dtype`` tensor
-    of ``shape``, padded to ``_STATE_ENTRY_ALIGNMENT_BYTES``; ``_unflatten_state_entry``
-    restores the tensor."""
+) -> tuple[int, int]:
+    """The ``(1, n)`` shape of a ``storage_dtype`` tensor with the bytes of a ``dtype``
+    tensor of ``shape``, padded to ``_STATE_ENTRY_ALIGNMENT_BYTES``;
+    ``_unflatten_state_entry`` restores the tensor. The leading 1 keeps axis 1, the TP
+    axis SGLang assumes for every KDA conv entry, valid."""
     num_bytes = math.prod(shape) * dtype.itemsize
     num_bytes = (
         -(-num_bytes // _STATE_ENTRY_ALIGNMENT_BYTES) * _STATE_ENTRY_ALIGNMENT_BYTES
     )
-    return (num_bytes // storage_dtype.itemsize,)
+    return (1, num_bytes // storage_dtype.itemsize)
 
 
 def _unflatten_state_entry(
@@ -121,7 +122,7 @@ def _unflatten_state_entry(
     """View a ``_flat_shape_in_dtype`` pool entry, one row per slot, as the ``dtype``
     tensor of ``shape`` per slot, with dense per-slot rows."""
     num_elements = math.prod(shape) * dtype.itemsize // storage.element_size()
-    return storage[:, :num_elements].view(dtype).unflatten(-1, shape)
+    return storage.flatten(1)[:, :num_elements].view(dtype).unflatten(-1, shape)
 
 
 class TorchTitanKDAAttnBackend(TorchTitanLinearAttnBackend):
@@ -202,7 +203,7 @@ class TorchTitanKDAAttnBackend(TorchTitanLinearAttnBackend):
             ).transpose(0, 1)
         # SGLang's extra_buffer prefix cache: copy the states of the requests at a
         # tracked position into their track slots, once, after the last layer.
-        self._track_mamba_state_decode(
+        self.track_mamba_state_decode(
             forward_batch,
             conv_state,
             recurrent_state,
@@ -214,7 +215,7 @@ class TorchTitanKDAAttnBackend(TorchTitanLinearAttnBackend):
             # state holds no tokens. SGLang does not copy the replay entries, so zero
             # the track slots' replay counts.
             count_N = replay_state[-1][:, 0]
-            track_slots = self.forward_metadata.mamba_track_indices.clamp(min=0).long()
+            track_slots = self.state_tracking_indices.clamp(min=0).long()
             count_N[track_slots] = torch.where(
                 forward_batch.mamba_track_mask, 0, count_N[track_slots]
             )
