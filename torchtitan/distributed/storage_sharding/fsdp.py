@@ -26,6 +26,7 @@ if TYPE_CHECKING:
 
     from torchtitan.config import PrecisionConfig
     from torchtitan.models.common.decoder import Decoder
+    from torchtitan.models.common.mtp import MTPDecoder
 
 logger = logging.getLogger(__name__)
 
@@ -68,6 +69,7 @@ class FullyShardConfig(StorageShardingConfig):
             enable_fsdp_symm_mem,
             mixed_precision_policy,
         )
+        from torchtitan.models.common.mtp import MTPDecoder
 
         # resolve_sparse_fsdp_mesh gives an expert mesh only under expert
         # parallelism, with ep in it.
@@ -195,19 +197,83 @@ class FullyShardConfig(StorageShardingConfig):
         # in EP could interfere with implicit prefetching in FSDP, and when
         # unsharding in the current stream, as all-gathers issued on the compute
         # stream only overlap with compute if they are issued ahead of time
-        if ep_degree == 1 and not unshard_in_current_stream:
+        explicit_prefetch = ep_degree > 1 or unshard_in_current_stream
+        if explicit_prefetch:
+            fsdp_modules = [
+                cast(FSDPModule, m) for m in self._decoder_prefetch_order(model)
+            ]
+            for module, next_module in zip(fsdp_modules, fsdp_modules[1:]):
+                module.set_modules_to_forward_prefetch([next_module])
+                next_module.set_modules_to_backward_prefetch([module])
+
+            if unshard_in_current_stream:
+                assert isinstance(model, FSDPModule)
+                model.set_unshard_in_current_stream(True)
+
+        if isinstance(model, MTPDecoder) and model.mtp_layers:
+            assert embedding is not None
+            self._configure_mtp(
+                model,
+                explicit_prefetch=explicit_prefetch,
+                reshard_after_forward=embedding.reshard_after_forward,
+            )
+
+    @staticmethod
+    def _configure_mtp(
+        model: MTPDecoder, *, explicit_prefetch: bool, reshard_after_forward: bool
+    ) -> None:
+        from torchtitan.distributed.fsdp_lifecycle import complete_fsdp_grouped_forward
+
+        decoder_layers = cast(list[FSDPModule], list(model.layers.values()))
+        if explicit_prefetch:
+            # The normal chain has the last decoder layer prefetch the first MTP
+            # block, but the MTP pass first runs tok_embeddings.
+            decoder_layers[-1].set_modules_to_forward_prefetch(
+                [
+                    cast(FSDPModule, model.tok_embeddings),
+                    cast(FSDPModule, model.mtp_layers[0]),
+                ]
+            )
+
+        # With _skip_lm_head (chunked loss), lm_head runs after the model
+        # forward, so the root forward would force-complete the norm/lm_head
+        # unit and hook it onto every model output. The MTP outputs never use
+        # that unit, yet a gradient reaching them after norm's backward resharded
+        # it would all-gather it again. Complete the unit on norm's output.
+        def complete_head_forward(module: nn.Module, _, output: Any) -> Any:
+            if model._skip_lm_head:
+                return complete_fsdp_grouped_forward(cast(FSDPModule, module), output)
+            return output
+
+        cast(nn.Module, model.norm).register_forward_hook(complete_head_forward)
+
+        # Tied, tok_embeddings shares the norm/lm_head unit, which does not
+        # reshard after forward unless the policy is "always".
+        if model.enable_weight_tying or not reshard_after_forward:
             return
 
-        fsdp_modules = [
-            cast(FSDPModule, m) for m in self._decoder_prefetch_order(model)
-        ]
-        for module, next_module in zip(fsdp_modules, fsdp_modules[1:]):
-            module.set_modules_to_forward_prefetch([next_module])
-            next_module.set_modules_to_backward_prefetch([module])
+        # The MTP pass calls tok_embeddings once per depth. From the end of the
+        # trunk to the end of the last MTP block, keep it unsharded and
+        # prefetching nothing: one all-gather for the MTP pass instead of one
+        # per depth, and no repeated prefetch of the first decoder layer.
+        # Activation remat replays only the wrapped block forward, not module
+        # hooks, so these run once per forward.
+        embedding = cast(FSDPModule, model.tok_embeddings)
+        # FullyShardConfig.apply_to_decoder's explicit forward prefetch of the
+        # first decoder layer.
+        forward_prefetch = [decoder_layers[0]] if explicit_prefetch else []
 
-        if unshard_in_current_stream:
-            assert isinstance(model, FSDPModule)
-            model.set_unshard_in_current_stream(True)
+        def keep_unsharded(*_) -> None:
+            embedding.set_reshard_after_forward(False)
+            embedding.set_modules_to_forward_prefetch([])
+
+        def reshard(*_) -> None:
+            embedding.reshard()
+            embedding.set_reshard_after_forward(True)
+            embedding.set_modules_to_forward_prefetch(forward_prefetch)
+
+        cast(nn.Module, decoder_layers[-1]).register_forward_hook(keep_unsharded)
+        model.mtp_layers[-1].register_forward_hook(reshard)
 
     @torch.no_grad()
     def clip_grad_norm_(

@@ -36,6 +36,7 @@ from torchtitan.models.common.moe import MoE
 __all__ = [
     "StorageShardingUnit",
     "apply_fsdp_to_multimodal_encoder",
+    "decoder_blocks",
     "decoder_storage_sharding_units",
     "disable_fsdp_gradient_division",
     "enable_fsdp_symm_mem",
@@ -123,6 +124,11 @@ class StorageShardingUnit(NamedTuple):
     routed_experts: nn.Module | None = None
 
 
+def decoder_blocks(model: "Decoder") -> list[nn.Module]:
+    """Return the trunk and any MTP layers in forward order."""
+    return [*model.layers.values(), *(getattr(model, "mtp_layers", None) or ())]
+
+
 def decoder_storage_sharding_units(
     model: "Decoder",
     *,
@@ -131,7 +137,6 @@ def decoder_storage_sharding_units(
     pp_enabled: bool,
     ep_degree: int = 1,
     edp_mesh: DeviceMesh | None = None,
-    extra_blocks: tuple[nn.Module, ...] = (),
 ) -> tuple[
     StorageShardingUnit | None, StorageShardingUnit | None, list[StorageShardingUnit]
 ]:
@@ -140,8 +145,8 @@ def decoder_storage_sharding_units(
 
     The embedding unit also holds the norm and output projection when weights
     are tied, and there is no ``norm_and_lm_head`` unit then. Each transformer
-    block is a unit. The root unit, ``fully_shard(model)``, takes the parameters
-    left over and doesn't reshard after forward.
+    block, including each MTP layer, is a unit. The root unit takes the
+    remaining parameters and doesn't reshard after forward.
 
     Args:
         model: The decoder.
@@ -151,7 +156,6 @@ def decoder_storage_sharding_units(
         ep_degree: The expert-parallel degree.
         edp_mesh: The FSDP mesh for params whose declared layout has the EP
             axis, when ``ep_degree > 1``.
-        extra_blocks: Decoder blocks registered outside ``model.layers``.
     """
     reshard_after_forward = get_fsdp_reshard_after_forward_policy(
         reshard_after_forward_policy, pp_enabled
@@ -184,7 +188,7 @@ def decoder_storage_sharding_units(
             )
 
     blocks = []
-    for transformer_block in (*model.layers.values(), *extra_blocks):
+    for transformer_block in decoder_blocks(model):
         # A stacked Linear keeps W1/W3 separate from the matrix-row dimension.
         # Shard matrix rows so every rank retains both projections.
         placements = linear_param_shard_placements(transformer_block)

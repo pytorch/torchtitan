@@ -419,13 +419,17 @@ def deepseek_v4_mtp_debugmodel(
 def deepseek_v4_mtp_debugmodel_flex4_ep4() -> Trainer.Config:
     """Exercise FP32 parameters and MTP with the FlexShard storage backend."""
     seq_len = 512
+    num_mtp_layers = 1
     parallelism = ParallelismConfig(
         data_parallel_shard_degree=4,
         expert_parallel_degree=4,
         storage_sharding=FlexShardConfig(),
     )
     model = build_model_config(
-        "debugmodel", seq_len=seq_len, n_mtp_layers=1, parallelism=parallelism
+        "debugmodel",
+        seq_len=seq_len,
+        n_mtp_layers=num_mtp_layers,
+        parallelism=parallelism,
     )
     return Trainer.Config(
         model=model,
@@ -448,7 +452,7 @@ def deepseek_v4_mtp_debugmodel_flex4_ep4() -> Trainer.Config:
         dataloader=GrainDataLoader.Config(
             dataset=ConcatThenSplitPackingConfig(dataset=DATASETS["c4_test"]),
             max_num_documents=64,
-            num_mtp_layers=1,
+            num_mtp_layers=num_mtp_layers,
         ),
         activation_remat=None,
         checkpointer=None,
