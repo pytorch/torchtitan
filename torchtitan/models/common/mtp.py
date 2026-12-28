@@ -151,6 +151,15 @@ class MTPDecoder(Decoder):
             layer_config.build() for layer_config in config.mtp_layers
         )
 
+    @property
+    def num_mtp_depths(self) -> int:
+        """Extra prediction depths ``preprocess_inputs`` prepares labels for.
+
+        One per MTP layer here; a subclass whose MTP layers jointly predict
+        several depths overrides it.
+        """
+        return len(self.mtp_layers)
+
     def _remat_block_container_fqns(self) -> list[str]:
         if not self.mtp_layers:
             return super()._remat_block_container_fqns()
@@ -289,7 +298,7 @@ class MTPDecoder(Decoder):
         if positions is None:
             raise ValueError("MTP input preprocessing requires positions.")
 
-        depths = range(1, len(self.mtp_layers) + 1)
+        depths = range(1, self.num_mtp_depths + 1)
         input_shardings = decoder_input_sharding()
         for depth in depths:
             mtp_input_tokens, mtp_input_valid_mask = roll_mtp_sequence(

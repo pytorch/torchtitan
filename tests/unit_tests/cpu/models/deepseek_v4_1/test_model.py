@@ -20,13 +20,10 @@ from torchtitan.models.deepseek_v4_1.state_dict_adapter import (
 )
 
 
-@pytest.fixture
-def model():
-    previous = torch.get_num_threads()
-    torch.set_num_threads(1)
+def _build(flavor):
     torch.manual_seed(42)
     config = build_model_config(
-        "debugmodel",
+        flavor,
         parallelism=ParallelismConfig(data_parallel_shard_degree=1),
         seq_len=32,
         attention_backend="reference",
@@ -37,7 +34,14 @@ def model():
     model.to_empty(device="cpu")
     model.init_states()
     model.eval()
-    yield model
+    return model
+
+
+@pytest.fixture
+def model():
+    previous = torch.get_num_threads()
+    torch.set_num_threads(1)
+    yield _build("debugmodel")
     torch.set_num_threads(previous)
 
 
@@ -73,12 +77,23 @@ def test_forward_is_causal_with_shared_decoder_kv(model, prefix_length, token_co
     assert torch.count_nonzero(embeddings[0].grad[prefix_length:]) == 0
 
 
-def test_checkpoint_roundtrip_is_exact(model):
+@pytest.mark.parametrize("flavor", ["debugmodel", "debugmodel_dspark"])
+def test_checkpoint_roundtrip_is_exact(flavor):
+    model = _build(flavor)
     adapter = DeepSeekV41StateDictAdapter(model.config)
     original = model.state_dict()
     hf = adapter.to_hf(original)
     restored = adapter.from_hf(hf)
     assert original.keys() == restored.keys()
+    if model.mtp_layers:
+        # The drafter keeps the released mtp.* names.
+        for key in (
+            "mtp.0.main_proj.weight",
+            "mtp.0.ffn.experts.3.w2.weight",
+            "mtp.2.markov_head.head.weight",
+            "mtp.2.confidence_head.proj.weight",
+        ):
+            assert key in hf
     assert "layers.2.attn.compressor.wgate.weight" in hf
     assert "layers.3.attn.compressor.wkv.weight" not in hf
     assert "layers.10.attn.indexer.wk.weight" not in hf

@@ -8,12 +8,14 @@
 
 T: tokens, C: HC branches, D: model width, S: global KV tokens,
 K: selected keys, P: candidate keys, L: Engram layers, Q: hash columns,
-V: aligned visual tokens, M: image marker rows.
+V: aligned visual tokens, M: image marker rows, F: concatenated DSpark
+features, N: DSpark draft tokens.
 """
 
 import copy
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import partial
+from typing import cast, TYPE_CHECKING
 
 import spmd_types as spmd
 import torch
@@ -32,6 +34,7 @@ from torchtitan.models.common.decoder import Decoder, TransformerBlock
 from torchtitan.models.common.decoder_sharding import token_id_placement
 from torchtitan.models.common.embedding import VocabParallelEmbedding
 from torchtitan.models.common.linear import maybe_gather_tp_input
+from torchtitan.models.common.mtp import MTPDecoder
 from torchtitan.models.common.multimodal import (
     add_zero_vision_dependency,
     build_dummy_vision_inputs,
@@ -61,6 +64,9 @@ from .mhc import HcCoefficients, initial_pre_mix, mix_branches
 from .moe import ModalityMoE, update_image_expert_bias
 from .state_dict_adapter import DeepSeekV41StateDictAdapter
 from .vision import VisionEncoder
+
+if TYPE_CHECKING:
+    from .dspark import DSparkBlock
 
 
 def _engram_token_mask(padding_mask_T, image_mask_T):
@@ -172,17 +178,20 @@ class DeepSeekV41TransformerBlock(TransformerBlock):
         )
 
 
-class DeepSeekV41Model(Decoder):
+class DeepSeekV41Model(MTPDecoder):
     """Teacher-forced training evaluates the complete causal encoder and decoder.
 
     Full layers replace the shared global pool. Reindex replaces selections;
     Reuse consumes both. Carried tensors keep autograd history, and are scoped to one forward/microbatch.
+
+    With ``mtp_layers``, the model trains the DSpark drafter on a frozen
+    backbone (see ``dspark.py``).
     """
 
     state_dict_adapter_cls = DeepSeekV41StateDictAdapter
 
     @dataclass(kw_only=True, slots=True)
-    class Config(Decoder.Config):
+    class Config(MTPDecoder.Config):
         # pyrefly: ignore [bad-override]
         layers: list[DeepSeekV41TransformerBlock.Config]
         hc_mult: int
@@ -192,6 +201,15 @@ class DeepSeekV41Model(Decoder):
         index_source_layers: tuple[int, ...]
         engram_layer_ids: tuple[int, ...]
         engram_hash: EngramHash.Config
+        # DSpark: its blocks, the backbone layers whose inputs it reads, the
+        # token id that fills draft positions 2..S, the draft positions per
+        # block, and the main tokens each draft query attends.
+        # pyrefly: ignore [bad-override]
+        mtp_layers: list["DSparkBlock.Config"] = field(default_factory=list)
+        dspark_target_layer_ids: tuple[int, ...] = ()
+        dspark_noise_token_id: int | None = None
+        dspark_block_size: int | None = None
+        dspark_window: int | None = None
         local_compile: LocalCompileConfig = field(
             default_factory=lambda: LocalCompileConfig(
                 regions=["loss", "fused_binary_activation", "rope"]
@@ -216,6 +234,99 @@ class DeepSeekV41Model(Decoder):
                     raise ValueError(
                         "Shared KV consumers must use their producer's compression ratio."
                     )
+            dspark_fields = (
+                self.dspark_noise_token_id,
+                self.dspark_block_size,
+                self.dspark_window,
+            )
+            if any(
+                bool(self.mtp_layers) != (value is not None) for value in dspark_fields
+            ) or bool(self.mtp_layers) != bool(self.dspark_target_layer_ids):
+                raise ValueError(
+                    "DSpark needs mtp_layers and all dspark_* fields together."
+                )
+            if any(
+                size is not None and size < 1
+                for size in (self.dspark_block_size, self.dspark_window)
+            ):
+                raise ValueError("DSpark block size and window must be positive.")
+            if self.mtp_layers:
+                first, last = self.mtp_layers[0], self.mtp_layers[-1]
+                if first.main_proj is None or last.markov_head is None:
+                    raise ValueError(
+                        "DSpark's first block needs main_proj and its last "
+                        "block the heads."
+                    )
+                if first.main_proj.in_features != self.dim * len(
+                    self.dspark_target_layer_ids
+                ):
+                    raise ValueError(
+                        "DSpark main_proj must read one model width per target layer."
+                    )
+                if set(self.dspark_target_layer_ids) & set(self.engram_layer_ids):
+                    # The released drafter reads each target layer's input after
+                    # its Engram update, which runs inside the block here.
+                    raise ValueError("DSpark target layers must not have Engram.")
+
+        def build_flops_estimator(self, model, *, seq_len, excluded_submodules=()):
+            if not self.mtp_layers:
+                return super(DeepSeekV41Model.Config, self).build_flops_estimator(
+                    model, seq_len=seq_len, excluded_submodules=excluded_submodules
+                )
+            from torchtitan.models.common.flops import (
+                active_parameter_flops_per_token,
+                quadratic_attention_flops,
+            )
+
+            # Training FLOPs of the backbone alone, from this config without
+            # the drafter; the frozen backbone runs forward only (a third).
+            backbone_estimate = Decoder.Config.build_flops_estimator(
+                replace(
+                    self,
+                    mtp_layers=[],
+                    dspark_target_layer_ids=(),
+                    dspark_noise_token_id=None,
+                    dspark_block_size=None,
+                    dspark_window=None,
+                ),
+                model,
+                seq_len=seq_len,
+                excluded_submodules=(*excluded_submodules, model.mtp_layers),
+            )
+            # Every token anchors block_size draft tokens; main_proj runs once
+            # per main token. The frozen head runs the draft tokens' forward
+            # and input gradient (2 + 2 FLOPs per weight).
+            block_size, window = self.dspark_block_size, self.dspark_window
+            assert block_size is not None and window is not None
+            main_proj_flops = active_parameter_flops_per_token(
+                model.mtp_layers[0].main_proj
+            )
+            draft_flops_per_token = main_proj_flops + block_size * (
+                active_parameter_flops_per_token(model.mtp_layers)
+                - main_proj_flops
+                + 4 * model.lm_head.weight.numel()
+            )
+
+            def estimate(input_dict) -> int:
+                positions = input_dict["positions"][~input_dict["padding_mask"]]
+                # Each draft query attends at most window context keys and
+                # its block.
+                num_keys = block_size * ((positions + 1).clamp(max=window) + block_size)
+                return (
+                    backbone_estimate(input_dict) // 3
+                    + draft_flops_per_token * positions.numel()
+                    + sum(
+                        quadratic_attention_flops(
+                            num_heads=layer.attention.n_heads,
+                            qk_head_dim=layer.attention.head_dim,
+                            v_head_dim=layer.attention.head_dim,
+                            num_keys=num_keys,
+                        )
+                        for layer in self.mtp_layers
+                    )
+                )
+
+            return estimate
 
     def __init__(self, config: Config):
         super().__init__(config)
@@ -223,6 +334,11 @@ class DeepSeekV41Model(Decoder):
         # pyrefly: ignore [bad-override]
         self.layers: ModuleDict[DeepSeekV41TransformerBlock]
         self.engram_hash = config.engram_hash.build()
+
+    @property
+    def num_mtp_depths(self) -> int:
+        """Each DSpark block sees all draft positions, so depths are positions."""
+        return self.config.dspark_block_size or 0
 
     def _apply_fsdp(self, *, parallelism_context, precision, parallelism):
         exclude_row_sharded_embeddings_from_fsdp(self)
@@ -388,7 +504,29 @@ class DeepSeekV41Model(Decoder):
         from torchtitan.models.common.aux_loss import register_aux_loss_zero_hook
         from torchtitan.models.common.moe import register_moe_load_balancing_hook
 
-        register_moe_load_balancing_hook(optimizers, model_parts, parallelism_context)
+        balanced_parts = model_parts
+        if any(part.mtp_layers for part in model_parts):
+            trainable = [
+                name
+                for part in model_parts
+                for name, parameter in part.named_parameters()
+                if parameter.requires_grad and not name.startswith("mtp_layers.")
+            ]
+            if trainable:
+                raise ValueError(
+                    "DSpark trains on a frozen backbone; freeze everything but "
+                    "mtp_layers (e.g. LoRATransform(target_modules=[], "
+                    f"trainable_modules=['mtp_layers'])). Trainable: {trainable[:3]}"
+                )
+            # Only the drafter's expert biases move: the balancing hook reads
+            # the blocks of a part's ``layers``. The frozen backbone's routers
+            # keep counting tokens, which nothing reads or resets.
+            balanced_parts = [
+                torch.nn.ModuleDict({"layers": part.mtp_layers}) for part in model_parts
+            ]
+        register_moe_load_balancing_hook(
+            optimizers, balanced_parts, parallelism_context
+        )
         register_aux_loss_zero_hook(optimizers, model_parts, parallelism_context)
 
     def preprocess_inputs(
@@ -491,7 +629,19 @@ class DeepSeekV41Model(Decoder):
         aux_loss_denominators=None,
         engram_hashes=None,
         engram_routings=None,
+        mtp_input_valid_masks=None,
     ):
+        if self.mtp_layers:
+            return self._forward_dspark(
+                tokens,
+                positions=positions,
+                attention_metadata=attention_metadata,
+                padding_mask=padding_mask,
+                aux_loss_denominators=aux_loss_denominators,
+                engram_hashes=engram_hashes,
+                engram_routings=engram_routings,
+                mtp_input_valid_masks=mtp_input_valid_masks,
+            )
         if self.tok_embeddings is None:
             state = (
                 tokens,
@@ -567,11 +717,14 @@ class DeepSeekV41Model(Decoder):
         engram_hashes,
         engram_routings,
         image_mask_T,
+        feature_layer_ids=(),
     ):
         """Run this stage's blocks; image positions skip Engram.
 
         Returns the carried state on a stage without the final norm, else the
         logits (or the normalized hidden state when the loss owns the head).
+        With ``feature_layer_ids``, returns the normalized hidden state and the
+        branch-mean inputs of those layers, concatenated.
         """
         (
             h_TCD,
@@ -600,7 +753,10 @@ class DeepSeekV41Model(Decoder):
             if attention_metadata is None
             else attention_metadata.get(CSA2InnerAttention)
         )
+        features = []
         for layer_id, layer in self.layers.items():
+            if int(layer_id) in feature_layer_ids:
+                features.append(h_TCD.mean(-2))
             layer_routing = None
             if layer.engram is not None:
                 assert engram_hashes is not None
@@ -648,8 +804,108 @@ class DeepSeekV41Model(Decoder):
         hidden_TD = maybe_gather_tp_input(
             self.norm, rms_norm(self.norm, mix_branches(h_TCD, pre_mix))
         )
+        if feature_layer_ids:
+            return hidden_TD, torch.cat(features, -1)
         output = hidden_TD if self._skip_lm_head else self.lm_head(hidden_TD)
         return output
+
+    def _forward_dspark(
+        self,
+        tokens,
+        *,
+        positions,
+        attention_metadata,
+        padding_mask,
+        aux_loss_denominators,
+        engram_hashes,
+        engram_routings,
+        mtp_input_valid_masks,
+    ):
+        """Run the frozen backbone, then the draft block of every token.
+
+        ``tokens`` holds the main tokens and, per depth k, the tokens rolled by
+        k (``MTPDecoder.preprocess_inputs``): row p of depth k is token p + k.
+        Returns the main logits ``[T, V]``, the draft logits ``[T, S, V]`` and
+        the confidence logits ``[T, S]``.
+        """
+        from .dspark import draft_attention_indices
+
+        if self._skip_lm_head:
+            raise ValueError(
+                "DSpark adds its Markov bias to the logits in forward; use "
+                "DSparkLoss without ChunkedLossWrapper."
+            )
+        main_tokens_T, *depth_tokens = tokens
+        block_size = self.num_mtp_depths
+        if len(depth_tokens) != block_size or mtp_input_valid_masks is None:
+            raise ValueError(
+                f"DSpark needs {block_size} rolled token tensors and their "
+                "validity masks."
+            )
+        num_tokens = main_tokens_T.size(0)
+        hidden_TD, features_TF = cast(
+            tuple[torch.Tensor, torch.Tensor],
+            self._forward_backbone(
+                self._initial_state(self.tok_embeddings(main_tokens_T), main_tokens_T),
+                main_tokens_T,
+                positions=positions,
+                attention_metadata=attention_metadata,
+                padding_mask=padding_mask,
+                aux_loss_denominators=aux_loss_denominators,
+                engram_hashes=engram_hashes,
+                engram_routings=engram_routings,
+                image_mask_T=None,
+                feature_layer_ids=self.config.dspark_target_layer_ids,
+            ),
+        )
+        # Block p reads token p + 1, then noise tokens, at positions p + 1..p + S.
+        noise_token_id = self.config.dspark_noise_token_id
+        window = self.config.dspark_window
+        assert noise_token_id is not None and window is not None
+        noise_TS = torch.full_like(
+            main_tokens_T[:, None].expand(-1, block_size - 1), noise_token_id
+        )
+        draft_x_ND = self.tok_embeddings(
+            torch.cat((depth_tokens[0][:, None], noise_TS), -1).flatten()
+        )
+        draft_h_NCD = draft_x_ND[:, None, :].expand(-1, self.config.hc_mult, -1)
+        offsets_S = torch.arange(1, block_size + 1, device=positions.device)
+        with spmd.no_typecheck():
+            draft_denominator = (
+                None
+                if aux_loss_denominators is None
+                else aux_loss_denominators[1:].sum()
+            )
+        draft_kwargs = dict(
+            main_features_TF=features_TF,
+            positions=(positions[:, None] + offsets_S).flatten(),
+            main_positions_T=positions,
+            draft_indices_NK=draft_attention_indices(
+                positions,
+                block_size=block_size,
+                window=window,
+            ),
+            # Position i's previous token is p + 1 + i.
+            previous_tokens_N=torch.stack(depth_tokens, -1).flatten(),
+            padding_mask=~torch.stack(mtp_input_valid_masks, -1).flatten(),
+            aux_loss_denominator=draft_denominator,
+        )
+        outputs = (draft_h_NCD, initial_pre_mix(draft_h_NCD), None)
+        for layer in self.mtp_layers:
+            outputs = layer(*outputs, **draft_kwargs)
+        draft_hidden_ND, bias_NV, confidence_N = cast(
+            tuple[torch.Tensor, torch.Tensor, torch.Tensor], outputs
+        )
+        # One head call: FSDP gathers the frozen head once for all logits. Its
+        # backward also builds the main rows' discarded input gradient.
+        main_logits_TV, draft_logits_NV = self.lm_head(
+            torch.cat((hidden_TD, draft_hidden_ND))
+        ).split((num_tokens, num_tokens * block_size))
+        return (
+            main_logits_TV,
+            (draft_logits_NV + bias_NV).view(num_tokens, block_size, -1),
+            confidence_N.view(num_tokens, block_size),
+        )
 
 
 class DeepSeekV41MultimodalModel(DeepSeekV41Model, MultimodalModel):

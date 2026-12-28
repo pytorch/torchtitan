@@ -89,6 +89,33 @@ positions get no Engram update and route with their own expert biases, which
 an optimizer hook balances from image-token counts. A rank without images runs
 the encoder on a dummy image so FSDP still reduces the encoder's gradients.
 
+## DSpark drafter
+
+The `debugmodel_dspark` and `deepseek_v4_1_flash_dspark` flavors add DSpark,
+V4.1's speculative-decoding drafter (HF `mtp.0`-`mtp.2`), as the model's
+`mtp_layers`. They train the drafter on a frozen backbone, the dedicated
+stage of the V4.1 tech report (Sec. 2.4.3).
+
+Every token p anchors one draft block: token p + 1, then four noise tokens, at
+positions p + 1..p + 5. Position i predicts token p + 2 + i, so it is MTP depth
+i + 1, and `MTPDecoder.preprocess_inputs` supplies its rolled labels.
+
+```text
+backbone layers 37-39 inputs -> main_proj -> drafter KV of the last 128 tokens
+token p + 1, noise x 4 -> 3 DSpark blocks (sliding window + own block) -> frozen head
+previous token -> Markov head -> logit bias          confidence head -> c_k
+```
+
+`DSparkLoss` is the DSpark paper's objective (arXiv:2607.05147, Eq. 8-12):
+position-weighted cross entropy, L1 distance to the backbone's distribution,
+and a confidence BCE against `1 - L1 / 2`. Train with
+`LoRATransform(target_modules=[], trainable_modules=["mtp_layers"])`, which
+freezes everything else, and `dataloader.num_mtp_layers=5`. The recipe
+`deepseek_v4_1_debugmodel_dspark_fsdp2_ep2` is the example.
+
+Not supported yet: training the drafter alongside the backbone (post-training),
+TP, and PP.
+
 ## Validation
 
 ```bash
@@ -105,6 +132,7 @@ multiples of 1024 rows; the adapter trims the padding for HF checkpoints.
 
 Verified: FSDP+EP, TP+SP+EP and FSDP+TP+SP+PP+EP with interleaved stages on the
 debug model (CI `deepseek_v4_1_fsdp+ep` and
-`deepseek_v4_1_fsdp+tp+sp+pp+ep`), and
+`deepseek_v4_1_fsdp+tp+sp+pp+ep`), DSpark drafter training on the debug model
+(CI `deepseek_v4_1_dspark_fsdp+ep`), and
 the released Flash checkpoint trained for 100 steps on 64 GB300 GPUs with
 FSDP64+EP64.

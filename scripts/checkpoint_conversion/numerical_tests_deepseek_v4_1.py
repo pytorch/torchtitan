@@ -179,7 +179,7 @@ def _float32_experts(config):
         }
         return target_type(**fields)
 
-    for layer in config.layers:
+    for layer in (*config.layers, *config.mtp_layers):
         experts = convert(
             layer.feed_forward.routed_experts, Float32RoutedExperts.Config
         )
@@ -203,6 +203,134 @@ class IdentityTokenizer:
         return f"token_{token_id}"
 
 
+def compare_dspark(
+    drafter, *, reference, adapter, tokens_T, reference_features_1TF, anchors
+):
+    """Compare every-token draft blocks with the author's per-anchor drafter.
+
+    The author drafts one block after a prefill of the context; the native
+    model drafts a block for every token at once. Row p of native depth k is
+    the block's k-th input token, so feeding the author's greedy tokens there
+    compares the Markov head on identical previous tokens.
+    """
+    num_tokens = tokens_T.numel()
+    block_size = drafter.num_mtp_depths
+    depth_tokens = [torch.randint_like(tokens_T, 3, 2000) for _ in range(block_size)]
+    expected = {}
+
+    def draft(anchor, *, grad):
+        first_B = depth_tokens[0][anchor : anchor + 1]
+        forward_spec = type(reference).forward_spec
+        features_1TF = reference_features_1TF
+        if grad:
+            # Run the body without its inference-mode decorator.
+            forward_spec = forward_spec.__wrapped__
+            features_1TF = features_1TF.clone()
+        forward_spec(reference, first_B, features_1TF[:, :anchor], start_pos=0)
+        return forward_spec(
+            reference,
+            first_B,
+            features_1TF[:, anchor : anchor + 1],
+            start_pos=anchor,
+        )
+
+    with torch.no_grad():
+        for anchor in anchors:
+            output_ids_BS, logits_BSV, confidence_BS = draft(anchor, grad=False)
+            for depth in range(block_size):
+                depth_tokens[depth][anchor] = output_ids_BS[0, depth]
+            expected[anchor] = (logits_BSV[0], confidence_BS[0])
+    inputs = (tokens_T, *depth_tokens)
+    valid = tuple(torch.ones_like(tokens_T, dtype=torch.bool) for _ in depth_tokens)
+    with torch.no_grad():
+        _, draft_logits_TSV, confidence_TS = drafter(
+            inputs, positions=torch.arange(num_tokens), mtp_input_valid_masks=valid
+        )
+    logit_error = confidence_error = 0.0
+    for anchor, (logits_SV, reference_confidence_S) in expected.items():
+        torch.testing.assert_close(
+            draft_logits_TSV[anchor], logits_SV, rtol=2e-4, atol=2e-5
+        )
+        torch.testing.assert_close(
+            confidence_TS[anchor], reference_confidence_S, rtol=2e-4, atol=2e-5
+        )
+        logit_error = max(
+            logit_error, (draft_logits_TSV[anchor] - logits_SV).abs().max().item()
+        )
+        confidence_error = max(
+            confidence_error,
+            (confidence_TS[anchor] - reference_confidence_S).abs().max().item(),
+        )
+
+    # One anchor's objective; production freezes everything but the drafter.
+    anchor = anchors[-2]
+    for name, parameter in drafter.named_parameters():
+        parameter.requires_grad_(name.startswith("mtp_layers."))
+    for module in (reference.embed, reference.head):
+        module.weight.requires_grad_(False)
+    targets_S = torch.randint(3, 2000, (block_size,))
+    with torch.autograd.graph.allow_mutation_on_saved_tensors():
+        _, reference_logits_BSV, reference_confidence_BS = draft(anchor, grad=True)
+        _, draft_logits_TSV, confidence_TS = drafter(
+            inputs, positions=torch.arange(num_tokens), mtp_input_valid_masks=valid
+        )
+        losses = [
+            F.cross_entropy(logits_SV, targets_S)
+            + F.binary_cross_entropy_with_logits(
+                confidence_S, torch.full_like(confidence_S, 0.5)
+            )
+            for logits_SV, confidence_S in (
+                (draft_logits_TSV[anchor], confidence_TS[anchor]),
+                (reference_logits_BSV[0], reference_confidence_BS[0]),
+            )
+        ]
+        torch.testing.assert_close(losses[0], losses[1], rtol=2e-5, atol=2e-6)
+        for loss in losses:
+            loss.backward()
+    gradients = adapter.to_hf(
+        {
+            name: parameter.grad
+            for name, parameter in drafter.named_parameters()
+            if parameter.grad is not None
+        }
+    )
+    assert all(name.startswith("mtp.") for name in gradients)
+    expected_names = {
+        name
+        for name, parameter in reference.named_parameters()
+        if name.startswith("mtp.") and parameter.grad is not None
+    }
+    assert expected_names <= gradients.keys(), expected_names - gradients.keys()
+    gradient_error, num_idle_experts = 0.0, 0
+    for name, gradient in gradients.items():
+        expected_gradient = reference.get_parameter(name).grad
+        if expected_gradient is None:
+            # The author's expert loop skips experts no token chose.
+            assert ".ffn.experts." in name, name
+            expected_gradient = torch.zeros_like(gradient)
+            num_idle_experts += 1
+        torch.testing.assert_close(
+            gradient, expected_gradient, rtol=2e-4, atol=2e-6, msg=name
+        )
+        gradient_error = max(
+            gradient_error, (gradient - expected_gradient).abs().max().item()
+        )
+    for module in (reference.embed, reference.head):
+        module.weight.requires_grad_(True)
+    reference.zero_grad(set_to_none=True)
+    return {
+        "dspark_anchors": list(anchors),
+        "dspark_draft_logit_max_abs_error": logit_error,
+        "dspark_confidence_max_abs_error": confidence_error,
+        "dspark_gradient_objective": "one anchor: five-position CE plus confidence BCE",
+        "dspark_loss": losses[0].item(),
+        "reference_dspark_loss": losses[1].item(),
+        "dspark_parameter_grad_max_abs_error": gradient_error,
+        "num_dspark_parameter_gradients": len(gradients),
+        "num_idle_dspark_expert_gradients": num_idle_experts,
+    }
+
+
 def compare(reference_dir, *, seq_len):
     torch.set_num_threads(1)
     torch.set_default_dtype(torch.float32)
@@ -220,6 +348,18 @@ def compare(reference_dir, *, seq_len):
     native.init_states(buffer_device=torch.device("cpu"))
     native.eval()
     adapter = DeepSeekV41StateDictAdapter(config, "")
+    dspark_config = build_model_config(
+        "debugmodel_dspark",
+        parallelism=ParallelismConfig(),
+        seq_len=seq_len,
+        indexer_loss_coeff=0.0,
+        attention_backend="reference",
+    )
+    _float32_experts(dspark_config)
+    drafter = dspark_config.build()
+    drafter.init_states(buffer_device=torch.device("cpu"))
+    drafter.eval()
+    dspark_adapter = DeepSeekV41StateDictAdapter(dspark_config, "")
     engram_rows = []
     for layer_id in config.engram_layer_ids:
         engram_config = config.layers[layer_id].engram
@@ -235,7 +375,7 @@ def compare(reference_dir, *, seq_len):
         dim=config.dim,
         moe_inter_dim=128,
         n_layers=len(config.layers),
-        n_mtp_layers=0,
+        n_mtp_layers=3,
         n_heads=8,
         n_routed_experts=8,
         n_shared_experts=1,
@@ -274,10 +414,14 @@ def compare(reference_dir, *, seq_len):
         vision_inter_dim=128,
         vision_patch_size=2,
         vision_downsample_ratio=3,
-        dspark_block_size=0,
+        dspark_block_size=drafter.num_mtp_depths,
+        dspark_noise_token_id=dspark_config.dspark_noise_token_id,
+        dspark_target_layer_ids=dspark_config.dspark_target_layer_ids,
         dspark_markov_rank=32,
-        dspark_n_routed_experts=8,
-        dspark_n_activated_experts=2,
+        dspark_n_routed_experts=dspark_config.mtp_layers[0].feed_forward.num_experts,
+        dspark_n_activated_experts=dspark_config.mtp_layers[
+            0
+        ].feed_forward.router.top_k,
     )
     reference = (
         author.Transformer(args, IdentityTokenizer(config.vocab_size)).float().eval()
@@ -299,12 +443,35 @@ def compare(reference_dir, *, seq_len):
         original_forward = embedding.forward
         embedding.forward = lambda ids, read=original_forward: read(ids).float()
     weights = adapter.to_hf(native.state_dict())
+    weights.update(
+        {
+            key: value
+            for key, value in dspark_adapter.to_hf(drafter.state_dict()).items()
+            if key.startswith("mtp.")
+        }
+    )
+    # The drafter model shares the multimodal model's backbone.
+    drafter.load_state_dict(
+        dspark_adapter.from_hf(
+            {
+                key: value
+                for key, value in weights.items()
+                if not key.startswith(
+                    ("vision.", "aligner.", "image_start", "image_newline", "image_end")
+                )
+            }
+        ),
+        strict=True,
+    )
     for layer_id in config.engram_layer_ids:
         weights[f"layers.{layer_id}.engram.embed.scale"] = torch.ones_like(
             reference.layers[layer_id].engram.embed.scale
         )
     # The Python reference registers aliases for the shared embedding and head;
     # the published safetensors checkpoint stores each shared weight only once.
+    for index in range(len(dspark_config.mtp_layers)):
+        weights[f"mtp.{index}.embed.weight"] = weights["embed.weight"]
+        weights[f"mtp.{index}.head.weight"] = weights["head.weight"]
     reference.load_state_dict(weights, strict=True)
     original_head = reference.head.forward
     reference.head.forward = lambda hidden, full_logits=True: original_head(
@@ -413,6 +580,15 @@ def compare(reference_dir, *, seq_len):
             (native_shared[name] - reference_shared[name]).abs().max().item()
         )
     torch.testing.assert_close(actual, expected.squeeze(0), rtol=1e-4, atol=2e-5)
+    dspark = compare_dspark(
+        drafter,
+        reference=reference,
+        adapter=dspark_adapter,
+        tokens_T=tokens,
+        reference_features_1TF=reference_context,
+        # A partial window, a full window, and the last tokens.
+        anchors=(1, 12, seq_len - 6, seq_len - 1),
+    )
     patches = torch.randn(36, 12, requires_grad=True)
     reference_patches = patches.detach().clone().requires_grad_()
     encoded = native.vision.encode(patches, grid_hw=((6, 6),))
@@ -551,9 +727,7 @@ def compare(reference_dir, *, seq_len):
             name: parameter.grad
             for name, parameter in native.named_parameters()
             if parameter.grad is not None
-            and not name.startswith(
-                ("vision.", "aligner.", "image_embeddings.", "drafter.")
-            )
+            and not name.startswith(("vision.", "aligner.", "image_embeddings."))
         }
     )
     reference_whole_gradient_names = {
@@ -597,6 +771,7 @@ def compare(reference_dir, *, seq_len):
         .sqrt()
     )
     return {
+        **dspark,
         "revision": REVISION,
         "source_sha256": SOURCE_HASHES,
         "dtype": "float32",
@@ -661,12 +836,16 @@ def compare_checkpoint_manifest(index_path):
     with torch.device("meta"):
         model = config.build()
     keys = set(DeepSeekV41StateDictAdapter(config).to_hf(model.state_dict()))
+    dspark_config = build_model_config(
+        "deepseek_v4_1_flash_dspark", parallelism=ParallelismConfig(), seq_len=128
+    )
+    with torch.device("meta"):
+        dspark_model = dspark_config.build()
+    keys |= set(
+        DeepSeekV41StateDictAdapter(dspark_config).to_hf(dspark_model.state_dict())
+    )
     manifest = json.loads(index_path.read_text())["weight_map"]
-    expected = {
-        key
-        for key in manifest
-        if not key.endswith(".scale") and not key.startswith(("mtp.",))
-    }
+    expected = {key for key in manifest if not key.endswith(".scale")}
     if keys != expected:
         raise AssertionError(
             f"Checkpoint keys differ: missing={sorted(expected - keys)}, "
