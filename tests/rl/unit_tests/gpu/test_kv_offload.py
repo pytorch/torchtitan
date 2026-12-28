@@ -102,10 +102,7 @@ def _generator_worker(
             extra_engine_args={
                 "async_scheduling": async_scheduling,
                 **(
-                    {
-                        "prefix_match_unit": prefix_match_unit,
-                        "mamba_cache_mode": "align",
-                    }
+                    {"prefix_match_unit": prefix_match_unit}
                     if prefix_match_unit is not None
                     else {}
                 ),
@@ -148,7 +145,6 @@ def _generator_worker(
             with torch.no_grad():
                 for name, tensor in state_dict.items():
                     tensor.copy_(engine.prefetched_model_state_dict[name])
-            return state_dict.keys()
 
         engine.load_model_state_dict(fetch)
         loaded_version = 0
