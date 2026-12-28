@@ -70,7 +70,17 @@ def test_forward_and_gradients(device, shape):
 
 
 @pytest.mark.parametrize(
-    "case", ["dtype", "multi", "gap", "layout", "product", "metadata", "subclass"]
+    "case",
+    [
+        "dtype",
+        "multi",
+        "mutation",
+        "random",
+        "layout",
+        "product",
+        "metadata",
+        "subclass",
+    ],
 )
 def test_reject_unsupported_pattern(case):
     a = torch.randn(7, 13)
@@ -81,7 +91,9 @@ def test_reject_unsupported_pattern(case):
 
     def pattern(x, y):
         prod = x * y
-        other = x.sin() if case == "gap" else x
+        if case == "mutation":
+            x.view(-1).add_(1)
+        other = torch.rand_like(x) if case == "random" else x
         out = prod.to(torch.float16 if case == "dtype" else torch.bfloat16)
         return out, prod if case == "multi" else other
 
@@ -128,16 +140,22 @@ def test_joint_graph_training():
     )
 
     def loss_fn(scale, x):
-        return _reference(x, scale).float().square().mean()
+        prod = x * scale
+        # A separate reduction and view can be scheduled before the cast.
+        bias = x.float().sum(dim=1).view(-1, 1)
+        return (prod.bfloat16().float() + bias).square().mean()
 
     generator = torch.Generator().manual_seed(42)
     x = torch.randn(31, 67, dtype=torch.bfloat16, generator=generator)
     scale = torch.randn(31, 1, generator=generator)
     step = torch.func.grad_and_value(loss_fn)
     gm = make_fx(step)(scale, x)
+    # Backward has its own adjacent mul/cast. Check the forward pair directly.
+    prod = next(n for n in gm.graph.nodes if n.target is torch.ops.aten.mul.Tensor)
+    (cast,) = prod.users
     (rewrite,) = resolve_registered_graph_passes(["mul_cast_fusion_pass"])
     gm = rewrite(gm, (scale, x))
-    assert any(n.target is mul_cast for n in gm.graph.nodes)
+    assert cast.target is mul_cast
     for _ in range(20):
         x = torch.randn(31, 67, dtype=torch.bfloat16, generator=generator)
         grad, loss = gm(scale, x)

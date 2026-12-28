@@ -126,7 +126,6 @@ def _match(cast):
     if (
         not isinstance(mul, fx.Node)
         or mul.op != "call_function"
-        or mul is not cast.prev
         or mul.target is not torch.ops.aten.mul.Tensor
         or len(mul.users) != 1
         or len(mul.args) != 2
@@ -158,15 +157,32 @@ def _match(cast):
 
 @register_graph_pass
 def mul_cast_fusion_pass(gm: fx.GraphModule, example_inputs=None) -> fx.GraphModule:
-    """Fuse single-use FP32 mul -> BF16 cast, wherever explicitly present."""
+    """Fuse a single-use FP32 mul into its BF16 cast across pure tensor ops."""
     del example_inputs
     changed = False
-    for cast in list(gm.graph.nodes):
-        mul = _match(cast)
-        if mul is None:
+    pending: set[fx.Node] = set()
+    for node in list(gm.graph.nodes):
+        if node.target is torch.ops.aten.mul.Tensor:
+            pending.add(node)
             continue
+        if not pending:
+            continue
+        # Fusion delays both input reads until the cast. A write through any
+        # alias or an opaque operation can invalidate all pending products.
+        if (
+            node.op != "call_function"
+            or not isinstance(node.target, torch._ops.OpOverload)
+            or node.target.namespace not in {"aten", "prims"}
+            or node.is_impure()
+        ):
+            pending.clear()
+            continue
+        mul = _match(node)
+        if mul is None or mul not in pending:
+            continue
+        pending.remove(mul)
         # Retain the cast node and its metadata, including the BF16 output.
-        cast.target, cast.args, cast.kwargs = mul_cast, mul.args, {}
+        node.target, node.args, node.kwargs = mul_cast, mul.args, {}
         gm.graph.erase_node(mul)
         changed = True
     if changed:
