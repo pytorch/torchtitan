@@ -18,18 +18,18 @@ from torch.export import register_dataclass
 
 from torchtitan.distributed.batch_invariant import is_in_batch_invariant_mode
 from torchtitan.models.common.attn_gym import (
-    _ConfiguredShortConv,
     _L2Norm,
     _ShortConv,
     is_missing_kernel,
     KernelOptions,
+    TritonShortConv,
 )
 
 from .attention import Attention, VarlenAttentionMetadata
 
 # The shared Attention Gym kernels run on rank-local heads inside each family's
 # local SPMD region. Family modules register their family-specific kernels.
-for _kernel_function in (_ShortConv, _ConfiguredShortConv, _L2Norm):
+for _kernel_function in (_ShortConv, TritonShortConv, _L2Norm):
     if not is_missing_kernel(_kernel_function):
         spmd.register_local_autograd_function(_kernel_function)
 
