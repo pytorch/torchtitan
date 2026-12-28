@@ -51,7 +51,7 @@ from torchtitan.distributed.storage_sharding.protocol import StorageShardingConf
 
 if TYPE_CHECKING:
     # pyrefly: ignore [missing-import]
-    from flex_shard import BucketSpec
+    from flex_shard import BucketSpec, Placement
     from spmd_types import SpmdType
     from torch.distributed.fsdp import DataParallelMeshDims
 
@@ -128,10 +128,8 @@ class FlexShardConfig(StorageShardingConfig):
         apply_fsdp = getattr(model_cls, "_apply_fsdp", None)
         if apply_fsdp is MultimodalModel._apply_fsdp:
             # A multi-encoder model can skip encoders depending on the dataset.
-            if getattr(model_cls, "multimodal_encoder_fqns", ()) != ("vision_encoder",):
-                unsupported.append(
-                    "multimodal models other than a single vision encoder"
-                )
+            if len(getattr(model_cls, "multimodal_encoder_fqns", ())) != 1:
+                unsupported.append("multimodal models with multiple encoders")
         elif apply_fsdp is not Decoder._apply_fsdp:
             name = (
                 type(model_config).__qualname__
@@ -285,24 +283,18 @@ class FlexShardConfig(StorageShardingConfig):
             ep_degree=1 if edp_mesh is None else edp_mesh["ep"].size(),
             edp_mesh=edp_mesh,
         )
-        units = [unit for unit in (embedding, norm_and_lm_head) if unit is not None]
-        param_dtype = TORCH_DTYPE_MAP[precision.param_dtype]
-        reduce_dtype = TORCH_DTYPE_MAP[precision.reduce_dtype]
-        encoder = None
+        encoders: tuple[torch.nn.Module, ...] = ()
         if isinstance(model, MultimodalModel):
-            encoder = model.get_submodule("vision_encoder")
-            # Like FSDP2, shard the whole tower over dp_shard, including its projector.
+            encoders = tuple(
+                model.get_submodule(name) for name in model.multimodal_encoder_fqns
+            )
+        units = [unit for unit in (embedding, norm_and_lm_head) if unit is not None]
+        # As in FSDP2, shard the whole encoder, including its projector, over DP.
+        for encoder in encoders:
             reshard = get_fsdp_reshard_after_forward_policy(
                 self.reshard_after_forward, pp_enabled
             )
             units.append(StorageShardingUnit([encoder], reshard, {}))
-
-            # The caller sees the stored weight dtype. FSDP2 casts the patches
-            # on entry to the tower, but FlexShard only casts parameters.
-            def cast_patches(_, args):
-                return (args[0].to(param_dtype), *args[1:])
-
-            encoder.register_forward_pre_hook(cast_patches)
         units += blocks
         # The MoE blocks' parameters that FSDP2 stores over edp_mesh.
         expert_param_layouts = {}
@@ -320,12 +312,17 @@ class FlexShardConfig(StorageShardingConfig):
             for param, placement in unit.placements.items()
         }
 
-        def placement_fn(named_params, mesh):
+        def placement_fn(
+            named_params: list[tuple[str, torch.nn.Parameter]], mesh: DeviceMesh
+        ) -> "dict[str, tuple[Placement, ...]]":
             del mesh
             return {
                 fqn: (custom_placements.Shard(shard_dims.get(param, 0)),)
                 for fqn, param in named_params
             }
+
+        param_dtype = TORCH_DTYPE_MAP[precision.param_dtype]
+        reduce_dtype = TORCH_DTYPE_MAP[precision.reduce_dtype]
 
         def bucket(
             patterns: list[str],
@@ -352,8 +349,7 @@ class FlexShardConfig(StorageShardingConfig):
         def parameter_buckets(
             params: Iterable[torch.nn.Parameter], reshard_after_forward: bool
         ) -> list[BucketSpec]:
-            # FlexShard gathers one dtype per bucket. Keep KDA's A_log and dt_bias
-            # at their declared precision, as FSDP2's mixed_precision_policy does.
+            # Match FSDP2's per-parameter precision with one dtype per bucket.
             groups: dict[tuple[bool, torch.dtype], list[str]] = defaultdict(list)
             for param in params:
                 dtype = (
@@ -374,11 +370,13 @@ class FlexShardConfig(StorageShardingConfig):
                 )
             return specs
 
+        params_in_units = set()
         unit_buckets: list[list[BucketSpec]] = []
         for unit in units:
             unit_params = dict.fromkeys(
                 param for module in unit.modules for param in module.parameters()
             )
+            params_in_units.update(unit_params)
             if (
                 expert_mesh is None or unit.routed_experts is None
             ) and preserved.isdisjoint(unit_params):
@@ -391,12 +389,6 @@ class FlexShardConfig(StorageShardingConfig):
         buckets = [spec for specs in unit_buckets for spec in specs]
         # fully_shard(model) puts the remaining parameters in the root unit, which
         # FSDP2 does not reshard after forward.
-        params_in_units = {
-            param
-            for unit in units
-            for module in unit.modules
-            for param in module.parameters()
-        }
         root_params = (param for param in param_fqns if param not in params_in_units)
         buckets.extend(parameter_buckets(root_params, reshard_after_forward=False))
 
@@ -405,7 +397,7 @@ class FlexShardConfig(StorageShardingConfig):
         if expert_mesh is not None:
             self._configure_prefetch(
                 model,
-                encoder=encoder,
+                encoders=encoders,
                 units=units,
                 unit_buckets=unit_buckets,
                 storages=flex_shard_module.sharded_bucket_storages,
@@ -578,7 +570,7 @@ class FlexShardConfig(StorageShardingConfig):
     def _configure_prefetch(
         model: "Decoder",
         *,
-        encoder: torch.nn.Module | None,
+        encoders: tuple[torch.nn.Module, ...],
         units: "list[StorageShardingUnit]",
         unit_buckets: "list[list[BucketSpec]]",
         storages: list[Any],
@@ -608,10 +600,12 @@ class FlexShardConfig(StorageShardingConfig):
             for storage in storages_of_unit[1:]:
                 storage.set_buckets_to_forward_prefetch([])
                 storage.set_buckets_to_backward_prefetch([])
-        modules = FlexShardConfig._decoder_prefetch_order(model)
-        if encoder is not None:
-            modules.insert(1, encoder)  # Embedding -> vision -> first decoder block.
-        order = [unit_storages[module] for module in modules]
+        order = [
+            unit_storages[module]
+            for module in FlexShardConfig._decoder_prefetch_order(
+                model, encoders=encoders
+            )
+        ]
         for current, following in zip(order, order[1:]):
             current[0].set_buckets_to_forward_prefetch(following)
             # In backward, FSDP2 prefetches a module's groups in reverse.

@@ -118,6 +118,15 @@ class MultimodalModel(Decoder):
 
         # FlexShard must see the encoder and decoder in one bucket plan.
         if isinstance(parallelism_context.storage_sharding, FlexShardConfig):
+            # The encoder input is prepared using the stored weight dtype.
+            # FlexShard casts weights, but unlike FSDP2 it does not cast inputs.
+            param_dtype = TORCH_DTYPE_MAP[precision.param_dtype]
+
+            def cast_patches(_, args):
+                return (args[0].to(param_dtype), *args[1:])
+
+            (encoder_fqn,) = self.multimodal_encoder_fqns
+            self.get_submodule(encoder_fqn).register_forward_pre_hook(cast_patches)
             return super()._apply_fsdp(
                 parallelism_context=parallelism_context,
                 precision=precision,

@@ -7,7 +7,6 @@
 """``parallelism.storage_sharding=FlexShardConfig()`` against FSDP2, bit for bit."""
 
 from itertools import product
-from typing import Any
 
 import pytest
 import spmd_types as spmd
@@ -179,7 +178,7 @@ class TestFlexShardDecoder(DTensorTestBase):
                     ).to(self.device_type)
                     for _ in range(2)
                 )
-                batch: dict[str, Any] = {
+                batch: dict[str, object] = {
                     "input": tokens,
                     "labels": labels,
                     "positions": positions,
