@@ -207,15 +207,7 @@ class TestApplyFsdpMoESharding(DTensorTestBase):
         model = _build_qwen3_moe_model(num_experts=4, enable_ep=True)
         model = model.to(self.device_type)
 
-        apply_fsdp_to_decoder(
-            model,
-            dp_mesh,
-            param_dtype=torch.bfloat16,
-            reduce_dtype=torch.float32,
-            pp_enabled=False,
-            ep_degree=4,
-            edp_mesh=edp_mesh,
-        )
+        _fully_shard(model, dp_mesh=dp_mesh, edp_mesh=edp_mesh)
 
         self.assertEqual(_get_expert_shard_dims(model), (0, 0))
 

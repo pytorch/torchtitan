@@ -1312,12 +1312,12 @@ def test_validate_rolls_out_each_prompt_n_times(
     controller.config = SimpleNamespace(
         async_loop=SimpleNamespace(
             validation=ValidationConfig(
-                steps=2, num_samples_per_prompt=num_samples_per_prompt
+                steps=2, num_samples_per_prompt=num_samples_per_prompt, top_p=0.95
             )
         )
     )
     controller._sampling = RequestSampling(
-        temperature=0.8, stop_token_ids=[1], num_topk_logprobs=0, seed=7
+        temperature=0.8, stop_token_ids=[1], num_topk_logprobs=20, seed=7
     )
     controller._validation_group_ids = itertools.count(start=-1, step=-1)
     controller.generator_router = SimpleNamespace(
@@ -1339,8 +1339,9 @@ def test_validate_rolls_out_each_prompt_n_times(
 
     calls = run_group_rollouts.call_args_list
     assert [call.kwargs["group_size"] for call in calls] == [num_samples_per_prompt] * 2
+    # Validation drops the top-k rows, so its top_p < 1 needs no top_k.
     expected_sampling = RequestSampling(
-        temperature=1.0, stop_token_ids=[1], num_topk_logprobs=0, seed=7
+        temperature=1.0, top_p=0.95, stop_token_ids=[1], num_topk_logprobs=0, seed=7
     )
     assert [call.kwargs["sampling"] for call in calls] == [expected_sampling] * 2
     aggregated = m.MetricsProcessor._aggregate_metrics(metrics)
@@ -1352,6 +1353,10 @@ def test_validate_rolls_out_each_prompt_n_times(
 def test_validation_config_rejects_bad_sampling() -> None:
     with pytest.raises(ValueError, match="temperature"):
         ValidationConfig(temperature=-1.0)
+    with pytest.raises(ValueError, match="top_p"):
+        ValidationConfig(top_p=0.0)
+    with pytest.raises(ValueError, match="top_p"):
+        ValidationConfig(top_p=1.5)
     with pytest.raises(ValueError, match="num_samples_per_prompt"):
         ValidationConfig(num_samples_per_prompt=0)
     with pytest.raises(ValueError, match="greedy"):

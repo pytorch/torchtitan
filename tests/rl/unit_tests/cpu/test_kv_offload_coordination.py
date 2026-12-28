@@ -25,11 +25,9 @@ from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.encoder_cache_manager import EncoderCacheManager
 from vllm.v1.core.kv_cache_manager import KVCacheManager
 from vllm.v1.core.sched.request_queue import FCFSRequestQueue, SchedulingPolicy
-from vllm.v1.kv_cache_interface import (
-    FullAttentionSpec,
-    KVCacheConfig,
-    KVCacheGroupSpec,
-)
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheGroup
+from vllm.v1.metrics.iteration_workload import QueuedWorkloadTally
 from vllm.v1.outputs import KVConnectorOutput, ModelRunnerOutput
 from vllm.v1.request import Request, RequestStatus
 from vllm.v1.simple_kv_offload.manager import SimpleCPUOffloadScheduler
@@ -93,7 +91,7 @@ def test_cpu_receive_cleanup_preserves_lru_order_across_local_ids():
     scheduler = kv_offload_scheduler.KVOffloadScheduler.__new__(
         kv_offload_scheduler.KVOffloadScheduler
     )
-    # vLLM 0.34 Scheduler state the code paths below read.
+    # vLLM 0.35 Scheduler state the code paths below read.
     scheduler._kv_fetch_stages = None
     scheduler.deferred_loads = {}
     scheduler.aux_output_connector = None
@@ -106,6 +104,7 @@ def test_cpu_receive_cleanup_preserves_lru_order_across_local_ids():
         for local_id, shared_request_id in (("local-z", "first"), ("local-a", "second"))
     }
     scheduler.finished_recving_kv_req_ids = set()
+    scheduler._kv_transfer_req_ids = set()
     assigned = dict(zip(scheduler.requests, blocks))
 
     def complete(output):
@@ -191,7 +190,7 @@ def _coordinate_worker(rank, rendezvous):
             scheduler = kv_offload_scheduler.KVOffloadScheduler.__new__(
                 kv_offload_scheduler.KVOffloadScheduler
             )
-            # vLLM 0.34 Scheduler state the code paths below read.
+            # vLLM 0.35 Scheduler state the code paths below read.
             scheduler._kv_fetch_stages = None
             scheduler.deferred_loads = {}
             scheduler.aux_output_connector = None
@@ -288,7 +287,7 @@ def test_priority_ties_use_shared_request_ids(suffix):
     scheduler = kv_offload_scheduler.KVOffloadScheduler.__new__(
         kv_offload_scheduler.KVOffloadScheduler
     )
-    # vLLM 0.34 Scheduler state the code paths below read.
+    # vLLM 0.35 Scheduler state the code paths below read.
     scheduler._kv_fetch_stages = None
     scheduler.deferred_loads = {}
     scheduler.aux_output_connector = None
@@ -297,10 +296,13 @@ def test_priority_ties_use_shared_request_ids(suffix):
     scheduler.shared_to_local_request_ids = {}
     scheduler.requests = {}
     scheduler.connector = None
-    scheduler.log_stats = False
+    scheduler.ec_connector = None
+    scheduler.collect_stats = False
     scheduler.spec_decode_metrics_level = "none"
-    scheduler.waiting = kv_offload_scheduler._SharedIDRequestQueue()
-    scheduler.kv_holding_waiting = kv_offload_scheduler._SharedIDRequestQueue()
+    # With a tally (vLLM's iteration-detail stats), the queues report what waits in them.
+    tally = scheduler.queued_workload_tally = QueuedWorkloadTally()
+    scheduler.waiting = scheduler._shared_id_request_queue()
+    scheduler.kv_holding_waiting = scheduler._shared_id_request_queue()
     scheduler.deferred_waiting = set()
     requests = []
     for shared_request_id in ("request-5", "request"):
@@ -318,6 +320,7 @@ def test_priority_ties_use_shared_request_ids(suffix):
         )
         scheduler.add_request(request)
         requests.append(request)
+    assert tally.summary().num_prefill_requests == 2
     earlier = requests[1]
     assert scheduler.waiting.pop_request() is earlier
     scheduler.waiting.prepend_request(earlier)
@@ -327,6 +330,7 @@ def test_priority_ties_use_shared_request_ids(suffix):
     assert scheduler.waiting.pop_request() is earlier
     assert scheduler.waiting.pop_request() is requests[0]
     assert not scheduler.waiting
+    assert tally.summary().num_prefill_requests == 0
 
 
 @pytest.mark.parametrize("late_receive", [False, True])
@@ -339,7 +343,7 @@ def test_terminal_cleanup_preserves_block_identity(late_receive, finished_status
     scheduler = kv_offload_scheduler.KVOffloadScheduler.__new__(
         kv_offload_scheduler.KVOffloadScheduler
     )
-    # vLLM 0.34 Scheduler state the code paths below read.
+    # vLLM 0.35 Scheduler state the code paths below read.
     scheduler._kv_fetch_stages = None
     scheduler.deferred_loads = {}
     scheduler.aux_output_connector = None
@@ -352,10 +356,12 @@ def test_terminal_cleanup_preserves_block_identity(late_receive, finished_status
     scheduler.finished_req_ids_dict = None
     scheduler.finished_recving_kv_req_ids = set()
     scheduler.failed_recving_kv_req_ids = set()
+    scheduler._kv_transfer_req_ids = set()
+    scheduler.queued_workload_tally = None
     scheduler.requests = {}
     scheduler.shared_to_local_request_ids = {}
     scheduler.spec_decode_metrics_level = "none"
-    scheduler.log_stats = False
+    scheduler.collect_stats = False
     scheduler.running = []
     scheduler.waiting = FCFSRequestQueue()
     scheduler.kv_holding_waiting = FCFSRequestQueue()
@@ -371,11 +377,17 @@ def test_terminal_cleanup_preserves_block_identity(late_receive, finished_status
             num_blocks=5,
             kv_cache_tensors=[],
             kv_cache_groups=[
-                KVCacheGroupSpec(
-                    ["layer"],
-                    FullAttentionSpec(
-                        block_size=16, num_kv_heads=1, head_size=8, dtype=torch.float16
-                    ),
+                KVCacheGroup.from_layers(
+                    {
+                        "layer": FullAttentionManager.layer_config(
+                            AttentionSpec(
+                                block_size=16,
+                                num_kv_heads=1,
+                                head_size=8,
+                                dtype=torch.float16,
+                            )
+                        )
+                    }
                 )
             ],
         ),
