@@ -60,13 +60,12 @@ class Rollouter(Configurable):
     turns a problem into rollouts: its worker builds the envs, drives them against the inference engine
     (via a `generate_fn` the controller provides), and scores the results with `score_group`.
 
-    The flow for one prompt group: the controller passes a `generate_fn` callable; each rollout
-    drives its own calls, so the generator runs a whole group's calls together in one continuous
-    batch.
+    The flow for one prompt group: each rollout drives its own calls to `generate_fn`, so the
+    generator runs a whole group's calls together in one continuous batch.
 
+        await rollouter.setup_async(generate_fn=generate_fn, ...)   # once
         index, sample = rollouter.get_training_sample()
         group = await rollouter.run_group_rollouts(     # one worker runs and scores the group
-            generate_fn=generate_fn, release_session_fn=release_session_fn,
             sample=sample, group_id=index,
             group_size=N, sampling=sampling)
 
@@ -180,6 +179,8 @@ class Rollouter(Configurable):
         self,
         *,
         actor_system: ActorSystem,
+        generate_fn: GenerateFn,
+        release_session_fn: ReleaseSessionFn,
         tokenizer_config: HuggingFaceTokenizer.Config,
         renderer_config: RendererConfig,
         hf_assets_path: str,
@@ -209,6 +210,8 @@ class Rollouter(Configurable):
             ),
         )
         await self._worker_actors.setup_async.call(
+            generate_fn=generate_fn,
+            release_session_fn=release_session_fn,
             tokenizer_config=tokenizer_config,
             renderer_config=renderer_config,
             hf_assets_path=hf_assets_path,
@@ -275,8 +278,6 @@ class Rollouter(Configurable):
     async def run_group_rollouts(
         self,
         *,
-        generate_fn: GenerateFn,
-        release_session_fn: ReleaseSessionFn,
         sample: object,
         group_id: int,
         group_size: int,
@@ -285,9 +286,6 @@ class Rollouter(Configurable):
         """Send one prompt group to a rollout worker and return its scored group.
 
         Args:
-            generate_fn: Async callable that returns a Completion given a prompt.
-            release_session_fn: Async callable called once per routing session, after its last
-                call, to release resources associated to that session. E.g. generator's kv-cache.
             sample: Dataset sample shared by the group.
             group_id: Stable group id; siblings share it for advantage centering.
             group_size: Number of sibling rollouts.
@@ -303,8 +301,6 @@ class Rollouter(Configurable):
         # endpoint of one worker in the pool.
         call = asyncio.ensure_future(
             self._worker_actors.run_group.choose(
-                generate_fn=generate_fn,
-                release_session_fn=release_session_fn,
                 sample=sample,
                 group_id=group_id,
                 group_size=group_size,
@@ -379,6 +375,8 @@ class BaseRolloutWorker(Configurable, ABC):
     def __init__(self, config: Config) -> None:
         self.rubric: Rubric = config.rubric.build()
         self.advantage_estimator: AdvantageEstimator = config.advantage.build()
+        self._generate_fn: GenerateFn
+        self._release_session_fn: ReleaseSessionFn
         # Created in start_process_metrics, so setup isn't counted as lag.
         self._event_loop_lag: m.EventLoopLag
         self._thread_pool_lag: m.ThreadPoolLag
@@ -386,20 +384,32 @@ class BaseRolloutWorker(Configurable, ABC):
     async def setup_async(
         self,
         *,
+        generate_fn: GenerateFn,
+        release_session_fn: ReleaseSessionFn,
         tokenizer_config: HuggingFaceTokenizer.Config,
         renderer_config: RendererConfig,
         hf_assets_path: str,
         vision_processor_config: VisionProcessor.Config | None = None,
     ) -> None:
         """Called once in the worker process after it is spawned:
-        1. build the renderer,
-        2. freeze the setup objects,
-        3. start this process's metrics.
-        A subclass that overrides it calls `super().setup_async(...)` last, or ends with steps 2 and 3 itself.
+        1. keep the two generator functions,
+        2. build the renderer,
+        3. freeze the setup objects,
+        4. start this process's metrics.
+        A subclass that overrides it calls `super().setup_async(...)` last, or does steps 1, 3 and 4 itself.
 
-        ``vision_processor_config``: `Controller.Config.vision_processor`, for a renderer that
-        reads image files; None for text prompts.
+        Args:
+            generate_fn: Async callable that returns a Completion given a prompt.
+            release_session_fn: Async callable called once per routing session, after its last
+                call, to release resources associated to that session. E.g. generator's kv-cache.
+            tokenizer_config: The model's tokenizer.
+            renderer_config: Turns messages into prompt tokens and completions into messages.
+            hf_assets_path: The model's Hugging Face folder, for the tokenizer files.
+            vision_processor_config: `Controller.Config.vision_processor`, for a renderer that
+                reads image files; None for text prompts.
         """
+        self._generate_fn = generate_fn
+        self._release_session_fn = release_session_fn
         tokenizer = tokenizer_config.build(tokenizer_path=hf_assets_path)
         vision_processor = (
             vision_processor_config.build()
@@ -471,8 +481,6 @@ class BaseRolloutWorker(Configurable, ABC):
     async def run_group(
         self,
         *,
-        generate_fn: GenerateFn,
-        release_session_fn: ReleaseSessionFn,
         sample: object,
         group_id: int,
         group_size: int,
@@ -485,9 +493,6 @@ class BaseRolloutWorker(Configurable, ABC):
             return group
 
         Args:
-            generate_fn: Async callable that returns a Completion given a prompt.
-            release_session_fn: Async callable called once per routing session, after its last
-                call, to release resources associated to that session. E.g. generator's kv-cache.
             sample: Dataset sample shared by the group.
             group_id: Stable group id; siblings share it for advantage centering.
             group_size: Number of sibling rollouts.
@@ -598,8 +603,6 @@ class MessageEnvRolloutWorker(BaseRolloutWorker):
     async def run_group(
         self,
         *,
-        generate_fn: GenerateFn,
-        release_session_fn: ReleaseSessionFn,
         sample: object,
         group_id: int,
         group_size: int,
@@ -619,8 +622,6 @@ class MessageEnvRolloutWorker(BaseRolloutWorker):
                 tasks = [
                     task_group.create_task(
                         self._run_single_rollout(
-                            generate_fn=generate_fn,
-                            release_session_fn=release_session_fn,
                             env=env,
                             sampling=(
                                 sampling
@@ -645,8 +646,6 @@ class MessageEnvRolloutWorker(BaseRolloutWorker):
     async def _run_single_rollout(
         self,
         *,
-        generate_fn: GenerateFn,
-        release_session_fn: ReleaseSessionFn,
         env: TokenEnv,
         sampling: RequestSampling,
         group_id: int,
@@ -659,10 +658,6 @@ class MessageEnvRolloutWorker(BaseRolloutWorker):
         For custom logic, users can override this method.
 
         Args:
-            generate_fn: Async callable that runs one generation; keeps the worker
-                decoupled from the generator actor.
-            release_session_fn: Async callable this rollout calls once after its last turn,
-                with its `routing_session_id`.
             env: The env for this rollout; `run_group` closes it.
             sampling: Sampling config for every generate call.
             group_id: The GRPO group id.
@@ -687,7 +682,7 @@ class MessageEnvRolloutWorker(BaseRolloutWorker):
                 )
 
                 # generator call
-                completion = await generate_fn(
+                completion = await self._generate_fn(
                     prompt=env_step.next_prompt,
                     request_id=turn_rollout_id.to_string(),
                     group_id=group_id,
@@ -738,7 +733,7 @@ class MessageEnvRolloutWorker(BaseRolloutWorker):
             status = RolloutStatus.ERROR_INFRA
             errors = [error_entry(error)]
 
-        await release_session_fn(routing_session_id=routing_session_id)
+        await self._release_session_fn(routing_session_id=routing_session_id)
         rollout = Rollout(
             group_id=group_id,
             rollout_id=rollout_id,

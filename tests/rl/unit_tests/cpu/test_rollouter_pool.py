@@ -84,6 +84,8 @@ def test_rollout_worker_actor_inits_its_logger_and_builds_its_worker_at_setup(
         setup_async = RolloutWorkerActor.setup_async._method.__wrapped__
         await setup_async(
             actor,
+            generate_fn=None,
+            release_session_fn=None,
             tokenizer_config=_NO_OP_CONFIG,
             renderer_config=_NO_OP_CONFIG,
             hf_assets_path="",
@@ -148,15 +150,15 @@ def test_rollout_worker_reports_its_metrics() -> None:
         worker = _LoopBlockingWorker()
         freeze_count_before_setup = gc.get_freeze_count()
         await worker.setup_async(
+            generate_fn=None,
+            release_session_fn=None,
             tokenizer_config=_NO_OP_CONFIG,
             renderer_config=_NO_OP_CONFIG,
             hf_assets_path="",
         )
         # Setup moved the objects built so far out of garbage collection.
         assert gc.get_freeze_count() > freeze_count_before_setup
-        kwargs = dict(
-            generate_fn=None, release_session_fn=None, group_size=1, sampling=None
-        )
+        kwargs = dict(group_size=1, sampling=None)
         groups = [
             await worker.run_group(sample=0.0, group_id=0, **kwargs),
             await worker.run_group(sample=0.3, group_id=-1, **kwargs),
@@ -271,6 +273,8 @@ async def _setup(
     monkeypatch.setattr(provisioning, "this_host", lambda: host)
     await rollouter.setup_async(
         actor_system=MonarchActorSystem(MonarchActorSystem.Config()),
+        generate_fn="generate_fn",
+        release_session_fn="release_session_fn",
         tokenizer_config="tokenizer_config",
         renderer_config="renderer_config",
         hf_assets_path="hf_assets_path",
@@ -293,6 +297,8 @@ def test_setup_spawns_worker_pool_on_controller_host(monkeypatch) -> None:
 
         await rollouter.setup_async(
             actor_system=MonarchActorSystem(MonarchActorSystem.Config()),
+            generate_fn="generate_fn",
+            release_session_fn="release_session_fn",
             tokenizer_config="tokenizer_config",
             renderer_config="renderer_config",
             hf_assets_path="hf_assets_path",
@@ -310,6 +316,8 @@ def test_setup_spawns_worker_pool_on_controller_host(monkeypatch) -> None:
         }
         assert worker_mesh.actor_mesh.setup_async.calls == [
             {
+                "generate_fn": "generate_fn",
+                "release_session_fn": "release_session_fn",
                 "tokenizer_config": "tokenizer_config",
                 "renderer_config": "renderer_config",
                 "hf_assets_path": "hf_assets_path",
@@ -332,8 +340,6 @@ def test_rollout_group_dispatch_uses_choose(monkeypatch) -> None:
 
         dispatch = asyncio.create_task(
             rollouter.run_group_rollouts(
-                generate_fn="generate_fn",
-                release_session_fn="release_session_fn",
                 sample="sample",
                 group_id=1,
                 group_size=2,
@@ -343,8 +349,6 @@ def test_rollout_group_dispatch_uses_choose(monkeypatch) -> None:
         await actor_mesh.run_group.started.wait()
         assert actor_mesh.run_group.calls == [
             {
-                "generate_fn": "generate_fn",
-                "release_session_fn": "release_session_fn",
                 "sample": "sample",
                 "group_id": 1,
                 "group_size": 2,
@@ -366,8 +370,6 @@ async def _dispatch_then_cancel_caller(
     """Start one `run_group` call, then cancel its caller as `Controller.run` does at the end."""
     dispatch = asyncio.create_task(
         rollouter.run_group_rollouts(
-            generate_fn="generate_fn",
-            release_session_fn="release_session_fn",
             sample="sample",
             group_id=1,
             group_size=2,

@@ -596,7 +596,11 @@ def test_the_close_endpoint_reaches_each_worker_process(tmp_path):
             assert list(tmp_path.glob("closed-*")) == []
 
             await workers.setup_async.call(
-                tokenizer_config=None, renderer_config=None, hf_assets_path=""
+                generate_fn=None,
+                release_session_fn=None,
+                tokenizer_config=None,
+                renderer_config=None,
+                hf_assets_path="",
             )
             await workers.close.call()
             await system.stop_rollout_workers()

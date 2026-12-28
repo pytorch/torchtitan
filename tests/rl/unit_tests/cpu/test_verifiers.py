@@ -14,7 +14,7 @@ import logging
 import os
 from types import SimpleNamespace
 from typing import cast
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import numpy as np
 import pytest
@@ -237,7 +237,9 @@ def test_setup_async_builds_the_train_client_and_bypasses_the_proxy(
     worker = object.__new__(VerifiersRolloutWorker)
     worker._config = SimpleNamespace(renderer_multiplex=8)
     worker._generation_server = SimpleNamespace(
-        start=AsyncMock(), base_url="http://127.0.0.1:2/v1"
+        start=AsyncMock(),
+        set_generate_fn=Mock(),
+        base_url="http://127.0.0.1:2/v1",
     )
     worker._verifiers_env = SimpleNamespace(serving=serving_env)
     worker._serving = contextlib.AsyncExitStack()
@@ -246,9 +248,12 @@ def test_setup_async_builds_the_train_client_and_bypasses_the_proxy(
         reasoning_strength="low",
     )
     config = from_renderers(renderers_config)
+    generate_fn = AsyncMock()
 
     asyncio.run(
         worker.setup_async(
+            generate_fn=generate_fn,
+            release_session_fn=AsyncMock(),
             tokenizer_config=cast(HuggingFaceTokenizer.Config, None),
             renderer_config=config,
             hf_assets_path="muse-checkpoint",
@@ -259,7 +264,8 @@ def test_setup_async_builds_the_train_client_and_bypasses_the_proxy(
     worker.flush_process_metrics(group_id=0)
 
     sent = worker._train_client_config
-    # The worker's agents call its own generation server.
+    # The worker's agents call its own generation server, which calls `generate_fn`.
+    worker._generation_server.set_generate_fn.assert_called_once_with(generate_fn)
     assert sent.base_url == "http://127.0.0.1:2/v1"
     assert sent.renderer == renderers_config
     assert sent.renderer_model_name == "muse-checkpoint"
@@ -1508,9 +1514,9 @@ def _run_slot_minting(*traces):
 
 
 def _run_single_rollout(worker, *, release_session_fn=None) -> Rollout:
+    worker._release_session_fn = release_session_fn or AsyncMock()
     return asyncio.run(
         worker._run_single_rollout(
-            release_session_fn=release_session_fn or AsyncMock(),
             slot=object(),
             sampling=RequestSampling(stop_token_ids=[], num_topk_logprobs=0, seed=None),
             group_id=1,
@@ -2052,16 +2058,14 @@ def test_close_cancels_running_rollouts_then_stops_serving() -> None:
                 model_id="model",
                 start_session=lambda *, session_id, group_id, sampling: None,
                 end_session=AsyncMock(return_value=None),
-                set_generate_fn=lambda generate_fn: None,
                 close=close_generation_server,
             ),
         )
+        worker._release_session_fn = release_session_fn
         worker._serving = contextlib.AsyncExitStack()
         await worker._serving.enter_async_context(serving_env())
         group = asyncio.create_task(
             worker.run_group(
-                generate_fn=AsyncMock(),
-                release_session_fn=release_session_fn,
                 sample=VerifiersTaskSample(verifiers_task_data={"name": "task"}),
                 group_id=1,
                 group_size=1,
@@ -2099,17 +2103,12 @@ def test_a_rollout_that_raises_fails_its_group_after_its_siblings_stop() -> None
             stopped.append(rollout_id)
         raise AssertionError("the sibling should have been cancelled")
 
-    worker = _worker_with_env(
-        run_slot=None,
-        generation_server=SimpleNamespace(set_generate_fn=lambda fn: None),
-    )
+    worker = _worker_with_env(run_slot=None, generation_server=None)
     worker._run_single_rollout = run_single_rollout
 
     with pytest.raises(ExceptionGroup) as raised:
         asyncio.run(
             worker.run_group(
-                generate_fn=AsyncMock(),
-                release_session_fn=AsyncMock(),
                 sample=VerifiersTaskSample(verifiers_task_data={"name": "task"}),
                 group_id=1,
                 group_size=2,
