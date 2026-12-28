@@ -1,0 +1,10 @@
+# Makes this folder an installable Verifiers plugin. Verifiers finds a taskset by the name of an
+# installed package, and that name is `name` below:
+#   TasksetConfig(id="torchtitan-verifiers-dapo-math") -> import torchtitan_verifiers_dapo_math -> its `__all__`
+# Install it next to TitanRL's RL dependencies: pip install -e torchtitan/rl/examples/verifiers/dapo_math
+[project]
+name = "torchtitan-verifiers-dapo-math"
+version = "0.1.0"
+description = "TitanRL's DAPO Math example as a Verifiers taskset"
+requires-python = ">=3.11"
+dependencies = ["verifiers==0.5.0", "math-verify==0.9.0"]

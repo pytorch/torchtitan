@@ -1,0 +1,10 @@
+# Makes this folder an installable Verifiers plugin. Verifiers finds a taskset by the name of an
+# installed package, and that name is `name` below:
+#   TasksetConfig(id="torchtitan-verifiers-terminal-bench") -> import torchtitan_verifiers_terminal_bench -> its `__all__`
+# Install it next to TitanRL's RL dependencies: pip install -e torchtitan/rl/examples/verifiers/terminal_bench
+[project]
+name = "torchtitan-verifiers-terminal-bench"
+version = "0.1.0"
+description = "TitanRL's Terminal-Bench example as a Verifiers taskset and harness"
+requires-python = ">=3.11"
+dependencies = ["verifiers==0.5.0", "harbor==0.24.0"]

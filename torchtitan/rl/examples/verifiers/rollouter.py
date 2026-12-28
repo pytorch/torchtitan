@@ -18,7 +18,6 @@ from typing import Any, TYPE_CHECKING
 
 import numpy as np
 import verifiers.v1 as vf
-from verifiers.v1.configs.taskset import TasksetConfig as VerifiersTasksetConfig
 from verifiers.v1.dialects.chat import message_to_wire
 from verifiers.v1.env import RunSlot
 
@@ -30,7 +29,6 @@ from torchtitan.rl.examples.verifiers.generation_server import (
     GenerationServer,
     VerifiersGenerationMetadata,
 )
-from torchtitan.rl.examples.verifiers.worker_setup import register_local_taskset_alias
 from torchtitan.rl.observability import metrics as m
 from torchtitan.rl.rollout.rollouter import BaseRolloutWorker, log_failed_rollout
 from torchtitan.rl.rollout.rubric import RewardFn
@@ -124,11 +122,6 @@ class VerifiersRolloutWorker(BaseRolloutWorker):
         super().__init__(config)
         self._config = config
         self._generation_server: GenerationServer = config.generation_server.build()
-
-        # A taskset under a local alias id can be imported only after this process registers it.
-        taskset_module = _local_taskset_module(config.environment.taskset)
-        if taskset_module is not None:
-            register_local_taskset_alias(taskset_module)
 
         # Verifiers reads `VF_RUN_ID` at each call, not at import. All workers set the same id, so
         # they share one sandbox label and one creation limiter.
@@ -738,13 +731,6 @@ def _trainable_token_spans(mask: np.ndarray) -> list[tuple[int, int]]:
         np.diff(np.concatenate(([False], mask, [False])).astype(np.int8))
     )
     return list(zip(edges[0::2].tolist(), edges[1::2].tolist()))
-
-
-def _local_taskset_module(taskset: VerifiersTasksetConfig) -> str | None:
-    """Return the module backing a locally registered taskset alias."""
-    module = type(taskset).__module__
-    alias = module.replace(".", "_").lower()
-    return module if taskset.id == alias else None
 
 
 def verifiers_rollout_logs(

@@ -29,16 +29,17 @@ runs beside it (`ValidationConfig`).
 | --- | --- |
 | Recipes: model, parallelism, generator, training loop, and the Verifiers setup (datasets, harness, Docker runtime, timeouts) | `torchtitan_recipes/rl/verifiers_terminal_bench.py` |
 | Terminus-2 harness and the program it runs in the container, copied from Verifiers 0.3.1 to expose reasoning in the history and summarization | [`harness.py`](./harness.py), [`terminus_harness.py`](./terminus_harness.py) |
-| Harbor taskset, declared here so each rollout worker imports it | [`taskset.py`](./taskset.py) |
+| Harbor taskset; Verifiers imports it through `torchtitan_verifiers_terminal_bench/` | [`taskset.py`](./taskset.py) |
 | Offline TMax to Harbor task conversion | [`prepare_tmax.py`](./prepare_tmax.py) |
 | Bridge: task dataset, rollout worker, generation server, trace to turns | [Verifiers integration](../README.md) |
 | CPU tests | `tests/rl/unit_tests/cpu/test_verifiers_terminal_bench*.py` |
 
 ## Run
 
-Install the TorchTitan RL dependencies and this directory's `requirements.txt` in one
-Python 3.12 environment, and let the user run Docker on the controller host. Prepare the
-training tasks (see [Datasets](#datasets)), then:
+Install the TorchTitan RL dependencies and this example
+(`pip install -e torchtitan/rl/examples/verifiers/terminal_bench`) in one Python 3.12
+environment, and let the user run Docker on the controller host. Prepare the training tasks
+(see [Datasets](#datasets)), then:
 
 ```bash
 python -m torchtitan.rl.train \

@@ -25,7 +25,6 @@ from torchtitan.components.renderer import RenderersConfigAdapter
 from torchtitan.config import ConfigLoader
 from torchtitan.distributed.activation_remat import FullActivationRematConfig
 from torchtitan.rl.controller.controller import Controller
-from torchtitan.rl.examples.verifiers.rollouter import _local_taskset_module
 from torchtitan.rl.examples.verifiers.terminal_bench import taskset
 from torchtitan.rl.examples.verifiers.terminal_bench.harness import (
     TerminalBenchTerminusHarness,
@@ -36,7 +35,7 @@ from torchtitan_recipes.rl.verifiers_terminal_bench import (
 )
 from verifiers.v1.runtimes import ProgramResult
 from verifiers.v1.trace import Timing
-from verifiers.v1.utils.loaders import load_harness, resolve_env_config
+from verifiers.v1.utils.loaders import load_harness, load_taskset, resolve_env_config
 
 TRAIN_DATASET = "local/tmax@v1"
 EVAL_DATASET = "terminal-bench/terminal-bench-2-1"
@@ -256,7 +255,7 @@ def test_agent_runs_inside_docker_and_verifier_uses_same_taskset() -> None:
     assert environment.taskset == config.training_dataloader.dataset.verifiers_taskset
     assert config.training_dataloader.dataset.verifiers_taskset.dataset == TRAIN_DATASET
     assert config.validation_dataset.verifiers_taskset.dataset == EVAL_DATASET
-    assert _local_taskset_module(environment.taskset) == taskset.__name__
+    assert isinstance(load_taskset(environment.taskset), taskset.TerminalTaskset)
     worker_config = resolve_env_config(environment)
     assert worker_config.agent.harness == environment.agent.harness
     assert isinstance(
@@ -266,9 +265,8 @@ def test_agent_runs_inside_docker_and_verifier_uses_same_taskset() -> None:
 
 def test_a_fresh_worker_process_loads_the_terminal_bench_env() -> None:
     """A rollout worker is a spawned process: it gets its config pickled, then builds the
-    worker, which loads the env. The taskset id is a local alias that only this test's process
-    registered, so the worker must register it again before Verifiers imports the taskset.
-    """
+    worker, which loads the env. Verifiers imports the taskset and the harness by the name of the
+    installed example package."""
     worker_config = _rollouter_config(TRAIN_DATASET, EVAL_DATASET).worker
     worker = f"""
 import pickle
