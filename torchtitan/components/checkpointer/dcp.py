@@ -113,6 +113,8 @@ class CheckpointManager(BaseCheckpointManager):
 
     """
 
+    _COMPLETION_FILE = ".metadata"
+
     @dataclass(kw_only=True, slots=True)
     class Config(BaseCheckpointManager.Config):
         def __post_init__(self) -> None:
@@ -564,9 +566,6 @@ class CheckpointManager(BaseCheckpointManager):
         assert save_future is not None
         self.save_future = None
         save_future.result()
-
-    def _is_resumable_checkpoint(self, checkpoint_dir: str) -> bool:
-        return self._storage.isfile(filesystem.join(checkpoint_dir, ".metadata"))
 
     def _is_valid_checkpoint(self, checkpoint_dir: str) -> bool:
         return self._is_resumable_checkpoint(checkpoint_dir) or (
