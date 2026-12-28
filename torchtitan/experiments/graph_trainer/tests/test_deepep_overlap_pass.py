@@ -6,18 +6,23 @@
 
 """CPU tests for the DeepEP dispatch overlap scheduling pass.
 
-The graphs are built by hand with the registered ``deepep`` op targets; the pass
-only reorders nodes, so no op runs and no GPU or communication is needed.
+Synthetic FX graphs and symbolic traces use the registered DeepEP ops without
+executing communication.
 """
 
 import operator
+from types import SimpleNamespace
 
 import pytest
 import torch
 import torch.fx as fx
+from torch.fx.experimental.proxy_tensor import make_fx
 
 pytest.importorskip("deep_ep")
-import torchtitan.distributed.deepep.deepep  # noqa: F401  (registers the ops)
+from torchtitan.distributed.deepep import deepep
+from torchtitan.experiments.graph_trainer.deepep_backward_overlap_pass import (
+    deepep_backward_overlap_pass,
+)
 from torchtitan.experiments.graph_trainer.deepep_overlap_pass import (
     deepep_dispatch_overlap_pass,
 )
@@ -176,3 +181,46 @@ def test_backward_waits_are_ignored():
 
     assert ordered_nodes(gm) == before
     assert gm.meta["deepep_dispatch_overlap"] == []
+
+
+@pytest.mark.parametrize("do_expand", [False, True])
+@pytest.mark.parametrize("split", [False, True])
+def test_trace_training_layout_through_both_passes(monkeypatch, do_expand, split):
+    monkeypatch.setattr(deepep, "_buffer", SimpleNamespace(num_max_tokens_per_rank=8))
+
+    def step(x, indices, scores, weight, shared):
+        recv, _, picks, state = deepep.dispatch_tokens(
+            x,
+            indices,
+            scores,
+            2,
+            4,
+            num_tokens_per_rank=8,
+            remat_region_name="test.dispatch",
+            recompute=False,
+            cuda_graph_compatible=True,  # Grad-enabled training still uses exact counts.
+            do_expand=do_expand,
+            split_launch_wait=split,
+        )
+        routed = (recv @ weight) * picks.unsqueeze(1)
+        y = deepep.combine_tokens(routed, state) + x @ shared
+        return torch.autograd.grad(y.sum(), (x, scores, weight, shared))
+
+    gm = make_fx(step, tracing_mode="symbolic")(
+        torch.randn(8, 16, requires_grad=True),
+        torch.zeros(8, 2, dtype=torch.long),
+        torch.randn(8, 2, requires_grad=True),
+        torch.randn(16, 16, requires_grad=True),
+        torch.randn(16, 16, requires_grad=True),
+    )
+    deepep_dispatch_overlap_pass(gm)
+    deepep_backward_overlap_pass(gm)
+    gm.graph.lint()
+    targets = {n.target for n in gm.graph.nodes}
+    assert (torch.ops.aten.scatter_add_.default in targets) is not do_expand
+    forward = gm.meta["deepep_dispatch_overlap"]
+    assert len(forward) == int(split)
+    if split:
+        assert "aten.mm.default" in forward[0].filler_targets
+    (backward,) = gm.meta["deepep_backward_overlap"]
+    assert "aten.mm.default" in backward.filler_targets

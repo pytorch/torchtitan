@@ -815,7 +815,7 @@ class DeepEPTokenDispatcher(BaseEPTokenDispatcher):
     DeepEP v2 (>= 2.0.0) collapses the v1 high-throughput (HT) and low-latency (LL)
     paths into a single ``buffer.dispatch``/``combine``. Compact dispatch is gathered
     from its deduplicated output into expert-major order; expand dispatch already returns
-    the static expert-major layout. Combine is synchronized before returning its result.
+    the expert-major layout. Combine is synchronized before returning its result.
 
     Dispatch replay follows the ``ep_communication`` policy. A replay must receive
     rows in the forward's order, so ``init_buffer`` makes the buffer deterministic
@@ -825,11 +825,9 @@ class DeepEPTokenDispatcher(BaseEPTokenDispatcher):
 
     @dataclass(kw_only=True, slots=True)
     class Config(BaseEPTokenDispatcher.Config):
-        # Select the dispatch layout. False (default, also forced under autograd): compact,
-        # host-synced, backward-able path for training. True: static, no-host-sync expand
-        # layout so the MoE forward is CUDA-graph-capturable -- inference only (covers BOTH
-        # prefill and decode, since both run under no_grad), no backward. The deepep
-        # primitives gate on grad context, so a True spec falls back to compact in training.
+        # Return one row per local expert pick, with exact counts during training.
+        do_expand: bool = False
+        # Under no_grad only, use static expand regardless of the training layout.
         cuda_graph_compatible: bool = False
         # Hard per-rank input-token bound used to preallocate the communication buffer.
         # Runtime configuration must fill it before dispatcher construction.
@@ -850,6 +848,7 @@ class DeepEPTokenDispatcher(BaseEPTokenDispatcher):
             )
         self.num_max_tokens_per_rank = config.num_max_tokens_per_rank
         self.hidden_dim = config.hidden_dim
+        self.do_expand = config.do_expand
         self.cuda_graph_compatible = config.cuda_graph_compatible
         self._split_dispatch_launch_wait = False
 
@@ -921,6 +920,7 @@ class DeepEPTokenDispatcher(BaseEPTokenDispatcher):
             remat_region_name=self.remat_region_name("ep_communication.dispatch"),
             recompute=self._replays_communication(),
             cuda_graph_compatible=self.cuda_graph_compatible,
+            do_expand=self.do_expand,
             split_launch_wait=self._split_dispatch_launch_wait,
         )
 

@@ -100,11 +100,12 @@ def graph_trainer_deepseek_v3_debugmodel_hybridep() -> GraphTrainer.Config:
 
 def graph_trainer_deepseek_v3_debugmodel_deepep(
     *,
+    do_expand: bool = False,
     parallelism: ParallelismConfig | None = None,
 ) -> GraphTrainer.Config:
-    """Debug model on the DeepEP compact dispatcher.
+    """Debug model on the DeepEP dispatcher.
 
-    The compact dispatch waits on the host for the receive counts, so CUDA graphs
+    Both training layouts wait on the host for the receive counts, so CUDA graphs
     stay off. Enable ``config.compile.deepep_dispatch_overlap`` to split dispatch
     and schedule the shared experts between its launch and wait.
     """
@@ -125,6 +126,7 @@ def graph_trainer_deepseek_v3_debugmodel_deepep(
         [
             TokenDispatcherTransform(
                 dispatcher=DeepEPTokenDispatcher,
+                kwargs={"do_expand": do_expand},
                 # Each EP rank dispatches one CP x TP shard of a microbatch.
                 num_max_tokens_per_rank=(
                     config.training.num_tokens_per_microbatch_per_dp_rank

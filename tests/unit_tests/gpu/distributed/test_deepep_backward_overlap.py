@@ -56,13 +56,14 @@ class TestDeepEPBackwardOverlap(DTensorTestBase):
                 torch.backends.cudnn.flags(benchmark=False, deterministic=True),
                 torch.no_grad(),
             ):
-                self._check_split_combine()
+                for do_expand in (False, True):
+                    self._check_split_combine(do_expand=do_expand)
         finally:
             torch.backends.cuda.matmul.allow_tf32 = allow_tf32
             torch.utils.deterministic.fill_uninitialized_memory = fill_uninitialized
             torch.use_deterministic_algorithms(deterministic, warn_only=warn_only)
 
-    def _check_split_combine(self) -> None:
+    def _check_split_combine(self, *, do_expand: bool) -> None:
         device = torch.device("cuda", torch.cuda.current_device())
         generator = torch.Generator(device=device).manual_seed(42)
         num_experts = _NUM_LOCAL_EXPERTS * self.world_size
@@ -103,7 +104,7 @@ class TestDeepEPBackwardOverlap(DTensorTestBase):
             topk_weights = torch.full(
                 (num_tokens, _TOP_K), 0.5, device=device, dtype=torch.float32
             )
-            recv_x, _, _, counts, handle_id = torch.ops.deepep.dispatch(
+            recv_x, _, recv_scores, counts, handle_id = torch.ops.deepep.dispatch(
                 x,
                 topk_idx.contiguous(),
                 topk_weights,
@@ -111,6 +112,7 @@ class TestDeepEPBackwardOverlap(DTensorTestBase):
                 _NUM_LOCAL_EXPERTS,
                 num_tokens,
                 False,
+                do_expand,
             )
             expected_recv_tokens = num_tokens * self.world_size
             if iteration == 1:
@@ -120,15 +122,51 @@ class TestDeepEPBackwardOverlap(DTensorTestBase):
                     if self.rank == 1
                     else num_tokens - tokens_to_rank_one
                 )
+                if do_expand:
+                    # Both picks went to the same rank, producing two rows per token.
+                    expected_recv_tokens *= _TOP_K
             self.assertEqual(recv_x.shape[0], expected_recv_tokens)
+            if do_expand:
+                self.assertEqual(recv_scores.shape, (expected_recv_tokens,))
+                # Two identity experts weighted by 1/2 must round-trip each token.
+                # A one-hot upstream gradient also checks the original top-k slots.
+                with torch.enable_grad():
+                    tokens = x.detach().requires_grad_()
+                    weights = topk_weights.detach().requires_grad_()
+                    rows, sizes, picks, state = deepep.dispatch_tokens(
+                        tokens,
+                        topk_idx,
+                        weights,
+                        _NUM_LOCAL_EXPERTS,
+                        num_experts,
+                        num_tokens_per_rank=num_tokens,
+                        remat_region_name="test.dispatch",
+                        recompute=False,
+                        do_expand=True,
+                        split_launch_wait=True,
+                    )
+                    self.assertEqual(rows, recv_x)
+                    self.assertEqual(sizes, counts.to(device))
+                    self.assertEqual(picks, recv_scores)
+                    out = deepep.combine_tokens(
+                        rows * picks.to(rows.dtype)[:, None], state
+                    )
+                    dy = torch.zeros_like(x)
+                    dy[:, 0] = 1
+                    dx, ds = torch.autograd.grad(out, (tokens, weights), dy)
+                    self.assertEqual(out, x, rtol=0, atol=0)
+                    self.assertEqual(dx, dy, rtol=0, atol=0)
+                    self.assertEqual(
+                        ds, x[:, :1].float().expand_as(weights), rtol=0, atol=0
+                    )
+                    self.assertFalse(deepep._pending_dispatch_cache)
             self.assertTrue(bool((counts == 0).any()))
             grad_recv_x = torch.randn(
                 recv_x.shape, device=device, dtype=torch.bfloat16, generator=generator
             )
             grad_recv_x.add_(self.rank)
             score_gradient = torch.randn(
-                recv_x.shape[0],
-                _TOP_K,
+                recv_scores.shape,
                 device=device,
                 dtype=torch.bfloat16,
                 generator=generator,

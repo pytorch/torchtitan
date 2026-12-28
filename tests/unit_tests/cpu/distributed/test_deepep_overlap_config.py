@@ -18,6 +18,7 @@ from torchtitan.experiments.graph_trainer.configs import GraphTrainerCompileConf
 from torchtitan.models.common.moe.token_dispatcher import DeepEPTokenDispatcher
 
 
+@pytest.mark.parametrize("do_expand", [False, True])
 @pytest.mark.parametrize(
     "overlap,disable_passes",
     [
@@ -26,7 +27,9 @@ from torchtitan.models.common.moe.token_dispatcher import DeepEPTokenDispatcher
         (True, ["deepep_dispatch_overlap_pass"]),
     ],
 )
-def test_compile_config_controls_dispatch_split(monkeypatch, overlap, disable_passes):
+def test_compile_config_controls_dispatch_split(
+    monkeypatch, overlap, disable_passes, do_expand
+):
     backend_name = "torchtitan.distributed.deepep.deepep"
     backend = ModuleType(backend_name)
     x_TD = torch.zeros(4, 8)
@@ -38,7 +41,11 @@ def test_compile_config_controls_dispatch_split(monkeypatch, overlap, disable_pa
 
     dispatcher = DeepEPTokenDispatcher(
         DeepEPTokenDispatcher.Config(
-            num_experts=4, top_k=2, num_max_tokens_per_rank=4, hidden_dim=8
+            num_experts=4,
+            top_k=2,
+            num_max_tokens_per_rank=4,
+            hidden_dim=8,
+            do_expand=do_expand,
         )
     )
     model = torch.nn.Sequential(torch.nn.Sequential(dispatcher))
@@ -70,3 +77,4 @@ def test_compile_config_controls_dispatch_split(monkeypatch, overlap, disable_pa
         )
         dispatcher.dispatch(*inputs)
         assert dispatch_tokens.call_args.kwargs["split_launch_wait"] is overlap
+        assert dispatch_tokens.call_args.kwargs["do_expand"] is do_expand

@@ -11,25 +11,15 @@ DeepEP v2 (>= 2.0.0) collapses the v1 two-path design -- high-throughput (HT,
 ``buffer.dispatch``/``combine``) and low-latency (LL,
 ``buffer.low_latency_dispatch``/``combine``) -- into a SINGLE ``dispatch``/``combine``
 on ``deep_ep.EPBuffer`` (``ElasticBuffer`` before v2.5). There is one buffer, one
-dispatch/combine op pair (plus the split launch/wait dispatch and the backward ops), and one
-``DispatchState`` for both modes; only ``dispatch`` branches. The branch is chosen at
-runtime by the GRAD context, not by prefill-vs-decode: ``dispatch_tokens`` forces the
-compact path whenever ``torch.is_grad_enabled()`` (training), so the expand path is taken
-only by an inference forward (no grad) that also set ``cuda_graph_compatible=True`` -- which covers
-BOTH prefill and decode. Combine is handle-driven and mode-agnostic.
+dispatch/combine op pair and one DispatchState for both layouts.
 
-- training (``cuda_graph_compatible=False``, the default; also forced under autograd): ``do_expand=False`` +
-  ``do_cpu_sync=True`` -- a compact, deduplicated layout. ``_permute_tokens`` gathers it
-  into expert-major order using ``handle.num_recv_tokens_per_expert_list`` for the grouped
-  GEMM. Full autograd is provided by the custom ops below (dispatch backward is a combine,
-  combine backward is a dispatch). The total received count is data-dependent and needs a
-  host sync, so this path is NOT CUDA-graph-compatible.
-- inference -- BOTH prefill and decode (``cuda_graph_compatible=True``, under no_grad): ``do_expand=True`` +
-  ``do_cpu_sync=False`` -- the static "one-token-per-expert-slot" expanding layout,
-  routing-independent (correct even as gating changes between captured replays) and with no
-  host sync, so the MoE forward is CUDA-graph-capturable. Per-expert offsets come from the
-  device-side ``handle.psum_num_recv_tokens_per_expert`` (no CPU sync). Inference-only: the
-  expanding layout "must not be backward" per the DeepEP kernels.
+Training waits for exact receive counts. Compact dispatch (default) receives one
+row per token and gathers local expert picks in PyTorch. With do_expand=True,
+DeepEP returns one row per pick in expert order and reduces the rows in combine.
+Both support deferred dispatch and backward combine.
+
+Under no_grad, cuda_graph_compatible=True selects the static expand layout
+with device-side counts for CUDA graph capture. It never applies to training.
 
 Routing scores are applied in plain PyTorch, so autograd handles the score
 gradient, the custom ops stay pure communication, and combine works unchanged
@@ -113,9 +103,9 @@ _lib = torch.library.Library("deepep", "DEF")
 _lib.define(
     "dispatch(Tensor x, Tensor topk_idx, Tensor topk_weights, "
     "int num_experts, int num_local_experts, int num_tokens_per_rank, "
-    "bool cuda_graph_compatible) -> (Tensor, Tensor, Tensor, Tensor, Tensor)"
+    "bool cuda_graph_compatible, bool do_expand=False) -> (Tensor, Tensor, Tensor, Tensor, Tensor)"
 )
-# launch_dispatch/wait_dispatch split the compact training dispatch into the
+# launch_dispatch/wait_dispatch split the training dispatch into the
 # asynchronous launch (DeepEP v2.5 ``defer_epilogue``) and the host-synchronized
 # epilogue that materializes the received tokens. Work queued between the two ops
 # runs while the dispatch is in flight; ``dispatch_tokens`` queues nothing between
@@ -123,11 +113,11 @@ _lib.define(
 # takes the dispatch inputs so its outputs get the dispatch autograd edges.
 _lib.define(
     "launch_dispatch(Tensor x, Tensor topk_idx, Tensor topk_weights, "
-    "int num_experts, int num_tokens_per_rank) -> Tensor"
+    "int num_experts, int num_tokens_per_rank, bool do_expand=False) -> Tensor"
 )
 _lib.define(
     "wait_dispatch(Tensor x, Tensor topk_idx, Tensor topk_weights, Tensor pending_id, "
-    "int num_local_experts) -> (Tensor, Tensor, Tensor, Tensor, Tensor)"
+    "int num_local_experts, bool do_expand=False) -> (Tensor, Tensor, Tensor, Tensor, Tensor)"
 )
 # The dispatch backward (a combine of the gradients) and the combine backward (a
 # dispatch of the gradient over the cached layout) as ops, so a traced joint graph
@@ -204,7 +194,7 @@ def _resolve_dispatch_num_sms(buffer, num_experts: int, num_topk: int) -> int:
 
 def _dispatch_outputs(
     recv_x: torch.Tensor,
-    recv_topk_idx: torch.Tensor,
+    recv_topk_idx: torch.Tensor | None,
     recv_scores: torch.Tensor,
     handle,
     cuda_graph_compatible: bool,
@@ -218,33 +208,34 @@ def _dispatch_outputs(
 
     # Per-local-expert received-token counts for the grouped GEMM.
     if cuda_graph_compatible:
-        # Expand mode: no host sync allowed. Recover per-expert counts from the
-        # device-side inclusive prefix sum (expert_alignment defaults to 1, so this is
-        # a plain prefix sum). RoutedExperts.forward cumsums these into grouped-mm offs.
+        # Static inference cannot read counts on the host.
         psum = handle.psum_num_recv_tokens_per_expert
         num_recv_per_expert = torch.diff(psum, prepend=psum.new_zeros(1)).to(
             torch.int32
         )
-        # Expand layout is already expert-grouped; no gather needed -> empty placeholder
-        # (a torch.library op must return a Tensor, not None).
-        recv_topk_idx = recv_x.new_empty(0, dtype=torch.long)
     else:
-        # Compact mode: exact counts are a CPU list (available after the host sync).
         num_recv_per_expert = torch.tensor(
             handle.num_recv_tokens_per_expert_list, dtype=torch.int32, device="cpu"
         )
+    if recv_topk_idx is None:
+        # Expanded rows are already grouped. Keep the op output tuple stable.
+        recv_topk_idx = recv_x.new_empty(0, dtype=torch.long)
     return recv_x, recv_topk_idx, recv_scores, num_recv_per_expert, handle_id
 
 
 def _fake_dispatch_outputs(
-    x: torch.Tensor, topk_idx: torch.Tensor, num_local_experts: int
+    x: torch.Tensor, topk_idx: torch.Tensor, num_local_experts: int, do_expand: bool
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Fake compact dispatch outputs; the received row count is an unbacked size."""
+    """Fake training dispatch outputs; the received row count is an unbacked size."""
     num_recv = torch.library.get_ctx().new_dynamic_size()
     num_topk = topk_idx.shape[1]
     recv_x = x.new_empty((num_recv, x.shape[1]))
-    recv_topk_idx = topk_idx.new_empty((num_recv, num_topk))
-    recv_scores = x.new_empty((num_recv, num_topk), dtype=torch.float32)
+    if do_expand:
+        recv_topk_idx = x.new_empty(0, dtype=torch.long)
+        recv_scores = x.new_empty((num_recv,), dtype=torch.float32)
+    else:
+        recv_topk_idx = topk_idx.new_empty((num_recv, num_topk))
+        recv_scores = x.new_empty((num_recv, num_topk), dtype=torch.float32)
     num_recv_per_expert = torch.empty(
         num_local_experts, dtype=torch.int32, device="cpu"
     )
@@ -261,20 +252,9 @@ def _dispatch_op_impl(
     num_local_experts: int,
     num_tokens_per_rank: int,
     cuda_graph_compatible: bool,
+    do_expand: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Execute DeepEP v2 dispatch.
-
-    ``cuda_graph_compatible=False`` (training / any grad-enabled forward): the COMPACT (non-expand)
-    layout. ``recv_x`` is
-    DEDUPLICATED -- one row per unique received token -- while ``recv_topk_idx`` gives each
-    token's local-expert assignments (-1 for picks not on this rank). ``dispatch_tokens``
-    gathers this into expert-major order for the grouped GEMM (matching the v1 path). A host
-    sync gives exact per-expert counts, so it is NOT CUDA-graph-compatible.
-    ``cuda_graph_compatible=True`` (inference, both prefill and decode): the static ``do_expand`` layout, already
-    expert-grouped (tokens packed in ``[0:sum(counts)]``, tail unused) with no host sync, so
-    the forward is CUDA-graph-capturable; per-expert counts come from the device-side
-    ``psum_num_recv_tokens_per_expert``.
-    """
+    """Dispatch with exact training counts or static CUDA graph capacity."""
     del num_local_experts  # the counts come from the handle; the fake kernel needs it
     buffer = _buffer
     assert buffer is not None, "Buffer must be initialized before dispatch"
@@ -294,7 +274,7 @@ def _dispatch_op_impl(
         # to size recv_x. MoE physically pads x so C is identical across ranks.
         num_max_tokens_per_rank=num_tokens_per_rank,
         num_sms=num_sms,
-        do_expand=cuda_graph_compatible,
+        do_expand=cuda_graph_compatible or do_expand,
         do_cpu_sync=not cuda_graph_compatible,
     )
     return _dispatch_outputs(
@@ -311,12 +291,11 @@ def _dispatch_op_fake(
     num_local_experts: int,
     num_tokens_per_rank: int,
     cuda_graph_compatible: bool,
+    do_expand: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     if cuda_graph_compatible:
-        raise NotImplementedError(
-            "The expand dispatch layout (cuda_graph_compatible=True) has no fake kernel"
-        )
-    return _fake_dispatch_outputs(x, topk_idx, num_local_experts)
+        raise NotImplementedError("Static CUDA graph dispatch has no fake kernel")
+    return _fake_dispatch_outputs(x, topk_idx, num_local_experts, do_expand)
 
 
 def _finish_pending_dispatch(
@@ -339,8 +318,9 @@ def _launch_dispatch_op_impl(
     topk_weights: torch.Tensor,
     num_experts: int,
     num_tokens_per_rank: int,
+    do_expand: bool = False,
 ) -> torch.Tensor:
-    """Launch a compact dispatch and defer its epilogue to ``wait_dispatch``."""
+    """Launch a training dispatch and defer its epilogue to ``wait_dispatch``."""
     buffer = _buffer
     assert buffer is not None, "Buffer must be initialized before dispatch"
     try:
@@ -351,7 +331,7 @@ def _launch_dispatch_op_impl(
             num_experts=num_experts,
             num_max_tokens_per_rank=num_tokens_per_rank,
             num_sms=_resolve_dispatch_num_sms(buffer, num_experts, topk_idx.shape[1]),
-            do_expand=False,
+            do_expand=do_expand,
             do_cpu_sync=True,
             async_with_compute_stream=True,
             defer_epilogue=True,
@@ -380,6 +360,7 @@ def _launch_dispatch_op_fake(
     topk_weights: torch.Tensor,
     num_experts: int,
     num_tokens_per_rank: int,
+    do_expand: bool = False,
 ) -> torch.Tensor:
     return torch.empty(1, dtype=torch.int64, device="cpu")
 
@@ -391,11 +372,13 @@ def _wait_dispatch_op_impl(
     topk_weights: torch.Tensor,
     pending_id: torch.Tensor,
     num_local_experts: int,
+    do_expand: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Run the deferred epilogue of ``launch_dispatch`` on the current stream."""
     del num_local_experts  # the counts come from the handle; the fake kernel needs it
     event = _pending_dispatch_cache.pop(pending_id.item())
     recv_x, recv_topk_idx, recv_scores, handle = event.current_stream_wait()
+    assert handle.do_expand == do_expand, "Dispatch launch and wait layouts differ"
     return _dispatch_outputs(recv_x, recv_topk_idx, recv_scores, handle, False)
 
 
@@ -406,8 +389,9 @@ def _wait_dispatch_op_fake(
     topk_weights: torch.Tensor,
     pending_id: torch.Tensor,
     num_local_experts: int,
+    do_expand: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    return _fake_dispatch_outputs(x, topk_idx, num_local_experts)
+    return _fake_dispatch_outputs(x, topk_idx, num_local_experts, do_expand)
 
 
 @torch.library.impl(_lib, "dispatch_bwd", "CUDA")
@@ -577,8 +561,7 @@ def _dispatch_backward(
 ):
     """Backward for ``dispatch`` and ``wait_dispatch``; only x and the scores get grads.
 
-    Backward only runs on the compact (cuda_graph_compatible=False) path; the expand layout
-    is inference-only ("must not be backward"). recv_topk_idx is non-differentiable.
+    Both training layouts return gradients in the original token and top-k shapes.
     """
     if grad_recv_x is None:
         return (None,) * ctx.num_inputs
@@ -654,6 +637,7 @@ def _combine_bwd_op_impl(
         grad_combined,
         handle=handle,
         num_sms=handle.num_sms,
+        do_expand=handle.do_expand,
         do_cpu_sync=False,
     )
     return grad_x
@@ -745,6 +729,8 @@ def get_buffer(
         num_topk=num_topk,
         use_fp8_dispatch=use_fp8_dispatch,
         deterministic=deterministic,
+        # Expanded backward requires reducing local picks before sending.
+        allow_multiple_reduction=True,
         explicitly_destroy=True,
     )
     return _buffer
@@ -815,8 +801,7 @@ class DispatchState:
     handle_id: torch.Tensor  # CPU tensor used to retrieve the cached EPHandle
     num_recv_tokens: int
     num_tokens: int  # dispatch input row count, i.e. the combine output row count
-    cuda_graph_compatible: bool = False
-    # Compact path (cuda_graph_compatible=False): gather/scatter mapping for the grouped GEMM.
+    # Only compact dispatch needs a scatter back to deduplicated rows.
     permuted_indices: torch.Tensor | None = None
 
 
@@ -831,14 +816,12 @@ def dispatch_tokens(
     remat_region_name: str,
     recompute: bool,
     cuda_graph_compatible: bool = False,
+    do_expand: bool = False,
     split_launch_wait: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, DispatchState]:
     """Dispatch tokens to experts via DeepEP v2 ``EPBuffer``.
 
-    Returns tokens in expert-major order for the grouped-GEMM expert path. In compact mode
-    (``cuda_graph_compatible=False``) the deduplicated dispatch output is gathered by ``_permute_tokens``
-    (matching the v1 path for identical numerics); in expand mode (``cuda_graph_compatible=True``) the
-    static layout is already expert-grouped. Per-row routing scores are returned separately.
+    Both layouts return tokens and routing scores in expert-major order.
 
     Args:
         hidden_states: Input tokens [num_tokens, hidden_dim]
@@ -855,26 +838,16 @@ def dispatch_tokens(
         remat_region_name: Name for the dispatch communication region.
         recompute: Whether activation remat replays the dispatch communication during
             backward. Requires a deterministic buffer.
-        cuda_graph_compatible: If True, use the static, no-host-sync expand layout so the forward is
-            CUDA-graph-capturable (inference only -- both prefill and decode -- no backward);
-            note it is forced False whenever grad is enabled. If False, use the compact
-            layout with a host sync and full autograd (training).
-        split_launch_wait: Issue the compact dispatch as two ops, ``launch_dispatch``
-            (asynchronous, DeepEP v2.5 ``defer_epilogue``) followed directly by
-            ``wait_dispatch``. Eager execution gains nothing from the split; a traced
-            graph can schedule independent work between the two ops. Ignored by the
-            expand layout.
+        cuda_graph_compatible: Use static expand under no_grad for CUDA graphs.
+        do_expand: Receive one row per local expert pick instead of gathering
+            compact rows after dispatch. Training uses exact counts either way.
+        split_launch_wait: Defer the receive-count wait for overlap with
+            independent compute. Ignored during static CUDA graph inference.
 
     Returns:
         (routed_tokens [num_recv, hidden], tokens_per_expert [num_local_experts],
         routed_scores [num_recv], state)
     """
-    # The expand layout is inference-only ("must not be backward"), so gate it on a
-    # no-grad context. With a single model_config shared by trainer and generator, this
-    # auto-selects: the trainer (autograd enabled) takes the compact path, while the
-    # generator -- which runs the forward under torch.no_grad()/inference_mode -- takes
-    # the CUDA-graph-compatible expand path. A cuda_graph_compatible=True spec used in a grad context
-    # safely falls back to compact rather than hitting the no-backward kernel error.
     cuda_graph_compatible = cuda_graph_compatible and not torch.is_grad_enabled()
 
     buffer = _buffer
@@ -915,6 +888,7 @@ def dispatch_tokens(
             top_scores,
             num_experts,
             num_tokens_per_rank,
+            do_expand,
         )
         dispatch_result = remat.region(
             torch.ops.deepep.wait_dispatch,
@@ -926,6 +900,7 @@ def dispatch_tokens(
             top_scores,
             pending_id,
             num_local_experts,
+            do_expand,
         )
     else:
         dispatch_result = remat.region(
@@ -940,6 +915,7 @@ def dispatch_tokens(
             num_local_experts=num_local_experts,
             num_tokens_per_rank=num_tokens_per_rank,
             cuda_graph_compatible=cuda_graph_compatible,
+            do_expand=do_expand,
         )
     (
         recv_x,
@@ -960,30 +936,19 @@ def dispatch_tokens(
 
     num_tokens_per_expert = num_recv_per_expert.to(recv_x.device)
 
-    if cuda_graph_compatible:
-        # Expand layout is already expert-grouped; feed it straight to the grouped GEMM.
-        state = DispatchState(
-            handle_id=handle_id,
-            num_recv_tokens=recv_x.shape[0],
-            num_tokens=hidden_states.shape[0],
-            cuda_graph_compatible=True,
-        )
-        # Expand scores can have a trailing top-k axis; reduce to one score per row.
-        routed_scores = recv_scores.reshape(recv_x.shape[0], -1).sum(dim=-1)
-        return recv_x, num_tokens_per_expert, routed_scores, state
-
-    # Compact layout is deduplicated; gather into expert-major order (plain autograd, so the
-    # gather's gradient flows back through the dispatch custom op's combine-backward).
-    num_recv_tokens = recv_x.shape[0]
-    routed_input, permuted_scores, permuted_indices = _permute_tokens(
-        recv_x, recv_topk_idx, recv_scores
-    )
     state = DispatchState(
         handle_id=handle_id,
-        num_recv_tokens=num_recv_tokens,
+        num_recv_tokens=recv_x.shape[0],
         num_tokens=hidden_states.shape[0],
-        cuda_graph_compatible=False,
-        permuted_indices=permuted_indices,
+    )
+    if cuda_graph_compatible or do_expand:
+        # Older static inference layouts may include a trailing score axis.
+        if cuda_graph_compatible and recv_scores.ndim == 2:
+            recv_scores = recv_scores.sum(dim=-1)
+        return recv_x, num_tokens_per_expert, recv_scores, state
+
+    routed_input, permuted_scores, state.permuted_indices = _permute_tokens(
+        recv_x, recv_topk_idx, recv_scores
     )
     return routed_input, num_tokens_per_expert, permuted_scores, state
 
@@ -994,11 +959,8 @@ def combine_tokens(
 ) -> torch.Tensor:
     """Reduce weighted expert outputs back to tokens via DeepEP v2.
 
-    Compact (``cuda_graph_compatible=False``): scatter-add weighted
-    expert-major rows back to the deduplicated tokens (``_unpermute_tokens``),
-    then combine.
-    Expand (``cuda_graph_compatible=True``): combine weighted received
-    rows over the static layout (the handle drives the expand reduction).
+    Compact dispatch needs a scatter into deduplicated rows. For expand,
+    DeepEP reduces the rows using the original dispatch handle.
 
     The combine op waits for communication before returning the result.
 
@@ -1012,8 +974,7 @@ def combine_tokens(
     # Outer grad state decides whether the combine op frees the handle itself (no
     # backward) or leaves it for combine-backward. Evaluated here, before the op.
     will_backward = torch.is_grad_enabled()
-    if not state.cuda_graph_compatible:
-        assert state.permuted_indices is not None
+    if state.permuted_indices is not None:
         hidden_states = _unpermute_tokens(
             hidden_states, state.permuted_indices, state.num_recv_tokens
         )

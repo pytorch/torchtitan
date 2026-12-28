@@ -211,14 +211,24 @@ Current limitations:
 
 ### DeepEP Dispatch Overlap
 
-With the DeepEP token dispatcher, the compact training dispatch waits on the
+With the DeepEP token dispatcher, both training layouts wait on the
 host for the receive counts before the received tokens exist, and eager code
 queues nothing in between. With DeepEP v2.5 or newer and regional Inductor
 compilation, enable forward overlap with:
 
 ```python
+config = graph_trainer_deepseek_v3_debugmodel_deepep(do_expand=True)
 config.compile.deepep_dispatch_overlap = True
 ```
+
+Compact (default) receives one row per token and gathers local expert picks.
+For expand, pass `kwargs={"do_expand": True}` to the DeepEP
+`TokenDispatcherTransform`. DeepEP groups rows by expert and reduces them in
+combine. This can change rounding and the size of saved activations when
+several picks land on the same rank. Compare overlap on/off within each layout.
+Both layouts support backward overlap and use exact receive counts in training.
+Static CUDA graph inference still requires `cuda_graph_compatible=True` under
+`no_grad`.
 
 GraphTrainer automatically splits dispatch into `deepep.launch_dispatch` and
 `deepep.wait_dispatch` before tracing, then moves independent forward work
@@ -229,7 +239,7 @@ For tuning, compare the following configurations with the same model and inputs:
 
 | Configuration | Dispatch | Shared-expert scheduling |
 | --- | --- | --- |
-| `deepep_dispatch_overlap = False` | Original compact op | Unchanged |
+| `deepep_dispatch_overlap = False` | Unsplit dispatch | Unchanged |
 | `deepep_dispatch_overlap = True`, `disable_passes = ["deepep_dispatch_overlap_pass"]` | Split launch/wait | Unchanged |
 | `deepep_dispatch_overlap = True` | Split launch/wait | Between launch and wait |
 
