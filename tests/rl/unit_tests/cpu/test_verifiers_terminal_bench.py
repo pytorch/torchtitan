@@ -7,6 +7,7 @@
 """CPU checks for the Terminal-Bench Verifiers recipe."""
 
 import asyncio
+import itertools
 import pickle
 import subprocess
 import sys
@@ -34,7 +35,9 @@ from torchtitan.rl.examples.verifiers.terminal_bench.harness import (
 from torchtitan_recipes.rl.verifiers_terminal_bench import (
     _terminal_bench_rollouter_config,
 )
+from verifiers.v1.agent import resolve_rollout_timeouts
 from verifiers.v1.runtimes import ProgramResult
+from verifiers.v1.tasksets.harbor import taskset as harbor_taskset
 from verifiers.v1.trace import Timing
 from verifiers.v1.utils.loaders import load_harness, resolve_env_config
 
@@ -282,6 +285,40 @@ print(type(env.taskset).__name__, type(load_harness(env.config.agent.harness))._
     )
     assert result.returncode == 0, result.stderr[-2000:]
     assert result.stdout.split() == ["TerminalTaskset", "TerminalBenchTerminusHarness"]
+
+
+def test_each_task_is_graded_with_its_own_time_limit(tmp_path, monkeypatch) -> None:
+    """A task that declares a verifier timeout keeps it. One that declares none, like a TMax task,
+    gets Harbor's 600 s. The agent limit stays the recipe's for both."""
+    monkeypatch.setattr(harbor_taskset, "CACHE", tmp_path)
+    for dataset_dir in ("local_train_v1", "local_validation_v1"):
+        for name, verifier in (
+            ("declared", "[verifier]\ntimeout_sec = 900.0\n"),
+            ("none", ""),
+        ):
+            task_dir = tmp_path / dataset_dir / name
+            (task_dir / "tests").mkdir(parents=True)
+            (task_dir / "tests" / "test.sh").write_text("exit 0\n")
+            (task_dir / "instruction.md").write_text("Fix the parser.\n")
+            (task_dir / "task.toml").write_text(
+                f'[task]\nname = "test/{name}"\n'
+                f'[environment]\ndocker_image = "example/{name}:1"\n{verifier}'
+            )
+    config = _rollouter_config("local/train@v1", "local/validation@v1")
+    environment = config.worker.environment
+    task_type = taskset.TerminalTaskset.task_type()
+
+    for dataset in (config.training_dataloader.dataset, config.validation_dataset):
+        limits = {}
+        for sample in itertools.islice(dataset.build(), 2):
+            # A rollout worker rebuilds each task from the data the controller sends.
+            task = task_type(
+                data=task_type.data_type().model_validate(sample.verifiers_task_data),
+                config=environment.taskset.task,
+            )
+            timeouts = resolve_rollout_timeouts(environment.agent.timeout, task)
+            limits[task.data.name] = (timeouts.agent, timeouts.scoring)
+        assert limits == {"test/declared": (7200, 900.0), "test/none": (7200, 600.0)}
 
 
 def test_training_cannot_read_benchmark_as_training_data() -> None:
