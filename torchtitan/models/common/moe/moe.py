@@ -278,6 +278,93 @@ class RoutedExperts(Module):
         return out_TD
 
 
+@local_compile("router", is_batch_invariant=False, is_bitwise=False)
+def _routing_decision(
+    router: TokenChoiceTopKRouter,
+    gate_TE: torch.Tensor,
+    expert_bias_E: torch.Tensor | None,
+    padding_mask_T: torch.Tensor | None,
+    router_kwargs: dict[str, object],
+) -> torch.Tensor:
+    """Select each token's experts from the gate output.
+
+    The caller retains this region under activation checkpointing, so replay
+    reuses the selection. Selection has no gradient, so it scores the gate
+    output detached.
+
+    Args:
+        router: The router whose score function and selection to use.
+        gate_TE: Gate projection output ``(T, E)``.
+        expert_bias_E: Optional load-balancing bias ``(E,)``.
+        padding_mask_T: Optional boolean ``(T,)`` mask, true for padding.
+        router_kwargs: Extra selection arguments, such as DeepSeek V4's token IDs.
+
+    Returns:
+        Expert IDs ``(T, K)``.
+    """
+    scores_TE = router.score_func(gate_TE.detach())
+    return router._select_experts(
+        scores_TE, expert_bias_E, padding_mask_T=padding_mask_T, **router_kwargs
+    )
+
+
+@local_compile("router", is_batch_invariant=False, is_bitwise=False)
+def _routing_weights(
+    router: TokenChoiceTopKRouter,
+    gate_TE: torch.Tensor,
+    topk_expert_ids_TK: torch.Tensor,
+    padding_mask_T: torch.Tensor | None,
+    tokens_per_expert_E: torch.Tensor | None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor]:
+    """Weight the selected experts, build the routing maps, and count tokens.
+
+    Checkpoint replay recomputes this region from the gate output and the
+    retained expert IDs; the caller passes no count buffer then.
+
+    Args:
+        router: The router whose score function and normalization to use.
+        gate_TE: Gate projection output ``(T, E)``.
+        topk_expert_ids_TK: Expert IDs ``(T, K)`` from ``_routing_decision``.
+        padding_mask_T: Optional boolean ``(T,)`` mask, true for padding.
+        tokens_per_expert_E: Buffer that accumulates the non-padding token
+            counts per expert, or None to skip counting.
+
+    Returns:
+        Routing weights ``(T, K)``, the one-hot routing map ``(T, E)``, the
+        routing map without padding rows ``(T, E)`` for the load-balancing
+        statistics (None in eval, where nothing reads it), and the scores ``(T, E)``.
+    """
+    scores_TE = router.score_func(gate_TE)
+    # The expert bias is only used for routing. The gating value is
+    # still derived from the original scores.
+    topk_scores_TK = scores_TE.gather(dim=-1, index=topk_expert_ids_TK)
+    if router.route_norm:
+        denominator_T1 = (
+            topk_scores_TK.sum(dim=-1, keepdim=True) + router.route_norm_epsilon
+        )
+        topk_scores_TK = topk_scores_TK / denominator_T1
+    topk_scores_TK = topk_scores_TK * router.route_scale
+
+    # Under TP/SP the router outputs are sharded on the token dimension;
+    # scatter_ writes along the replicated expert dimension and therefore
+    # needs no redistribution.
+    routing_map_TE = torch.zeros_like(scores_TE, dtype=torch.bool).scatter_(
+        -1, topk_expert_ids_TK, True
+    )
+    masked_routing_map_TE = None
+    if router.training:
+        masked_routing_map_TE = (
+            routing_map_TE
+            if padding_mask_T is None
+            else routing_map_TE & ~padding_mask_T.unsqueeze(-1)
+        )
+    if tokens_per_expert_E is not None:
+        assert masked_routing_map_TE is not None, "tokens are counted in training"
+        with torch.no_grad():
+            tokens_per_expert_E.add_(masked_routing_map_TE.sum(dim=0))
+    return topk_scores_TK, routing_map_TE, masked_routing_map_TE, scores_TE
+
+
 class TokenChoiceTopKRouter(Module):
     """This class implements token-choice routing. In token-choice top-K routing, each token is
     routed to top K experts based on the router scores.
@@ -361,9 +448,8 @@ class TokenChoiceTopKRouter(Module):
         """
         # HiMidLoLinear returns FP32, so configured scoring runs in FP32.
         gate_TE = self.gate(x_TD)
-        # The scoring function reads the router gate projection output with bare ops.
+        # Both routing regions read the router gate projection output.
         remat.recompute_needs_tensor(gate_TE)
-        scores_TE = self.score_func(gate_TE)
 
         if padding_mask_T is not None:
             if padding_mask_T.dtype != torch.bool:
@@ -371,66 +457,47 @@ class TokenChoiceTopKRouter(Module):
                     "padding_mask_T must have dtype bool, "
                     f"got {padding_mask_T.dtype}."
                 )
-            if padding_mask_T.shape != scores_TE.shape[:-1]:
+            if padding_mask_T.shape != gate_TE.shape[:-1]:
                 raise ValueError(
                     "padding_mask_T must have shape matching the routing-map "
-                    f"token axis, got {tuple(padding_mask_T.shape)} for scores "
-                    f"{tuple(scores_TE.shape)}."
+                    f"token axis, got {tuple(padding_mask_T.shape)} for gate "
+                    f"output {tuple(gate_TE.shape)}."
                 )
 
         topk_expert_ids_TK = remat.region(
-            self._select_experts,
+            _routing_decision,
             "routing_decision",
             recompute=False,
-        )(
-            scores_TE,
-            expert_bias_E,
-            padding_mask_T=padding_mask_T,
-            **router_kwargs,
-        )
+        )(self, gate_TE, expert_bias_E, padding_mask_T, router_kwargs)
         remat.recompute_needs_tensor(topk_expert_ids_TK)
-        # The expert bias is only used for routing. The gating value is
-        # still derived from the original scores.
-        topk_scores_TK = scores_TE.gather(dim=-1, index=topk_expert_ids_TK)
-
-        if self.route_norm:
-            denominator_T1 = (
-                topk_scores_TK.sum(dim=-1, keepdim=True) + self.route_norm_epsilon
-            )
-            topk_scores_TK = topk_scores_TK / denominator_T1
-        topk_scores_TK = topk_scores_TK * self.route_scale
-
-        # Build a one-hot boolean routing map (T, E) marking the experts each
-        # token is routed to. Under TP/SP the router outputs are sharded on the
-        # token dimension; scatter_ writes along the replicated expert
-        # dimension and therefore needs no redistribution.
-        routing_map_TE = torch.zeros_like(scores_TE, dtype=torch.bool).scatter_(
-            -1,
+        (
+            topk_scores_TK,
+            routing_map_TE,
+            masked_routing_map_TE,
+            scores_TE,
+        ) = _routing_weights(
+            self,
+            gate_TE,
             topk_expert_ids_TK,
-            True,
+            padding_mask_T,
+            (
+                self.tokens_per_expert_E
+                if self.training and not remat.is_recomputing()
+                else None
+            ),
         )
-        # Keep the full routing map for dispatch, and build the masked view once
-        # for all load-balancing statistics. The auxiliary-loss gradient is
-        # injected into topk_scores_TK on backward; see ``AuxLoss.inject``.
-        if self.training:
-            masked_routing_map_TE = (
-                routing_map_TE
-                if padding_mask_T is None
-                else routing_map_TE & ~padding_mask_T.unsqueeze(-1)
+        # The auxiliary-loss gradient is injected into topk_scores_TK on
+        # backward; see ``AuxLoss.inject``.
+        if self.training and self.aux_loss is not None:
+            if aux_loss_denominator is None:
+                raise ValueError("An auxiliary-loss denominator is required.")
+            topk_scores_TK = self.aux_loss(
+                scores_TE,
+                masked_routing_map_TE,
+                carrier=topk_scores_TK,
+                padding_mask_T=padding_mask_T,
+                denominator=aux_loss_denominator,
             )
-            if not remat.is_recomputing():
-                with torch.no_grad():
-                    self.tokens_per_expert_E.add_(masked_routing_map_TE.sum(dim=0))
-            if self.aux_loss is not None:
-                if aux_loss_denominator is None:
-                    raise ValueError("An auxiliary-loss denominator is required.")
-                topk_scores_TK = self.aux_loss(
-                    scores_TE,
-                    masked_routing_map_TE,
-                    carrier=topk_scores_TK,
-                    padding_mask_T=padding_mask_T,
-                    denominator=aux_loss_denominator,
-                )
         return (
             topk_scores_TK,
             topk_expert_ids_TK,
