@@ -68,9 +68,10 @@ class Inkling2LMHead(Linear):
 # Guards specialize on len(blocks), the partial's dtype, the query's rank and
 # grad mode: Small's schedule compiles 26 graphs for training and 24 more for
 # no-grad evaluation (default limit 8).
+# Not batch-invariant: compiled output differs between grad and no_grad graphs.
 @local_compile(
     "inkling2_block_mix",
-    is_batch_invariant=True,
+    is_batch_invariant=False,
     is_bitwise=False,
     dynamic=True,
     recompile_limit=64,
