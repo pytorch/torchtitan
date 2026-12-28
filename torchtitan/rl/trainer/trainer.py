@@ -24,6 +24,7 @@ from torchtitan.observability import structured_logger as sl
 from torchtitan.observability.logging import init_logger
 from torchtitan.observability.metrics import compute_training_performance_metrics
 from torchtitan.rl.controller.metrics import combine_microbatch_metrics
+from torchtitan.rl.observability import metrics as m
 from torchtitan.rl.trainer.training_batch_builder import TrainingMicrobatch
 from torchtitan.rl.transport.model_state_dict import (
     ModelStateDictTransport,
@@ -66,6 +67,7 @@ class OptimizerStepOutput:
 
     policy_version: int
     metrics: dict[str, float]
+    per_rank_metrics: list[m.Metric]
 
 
 class Trainer(Configurable):
@@ -414,6 +416,42 @@ class Trainer(Configurable):
             f"policy_version={self.policy_version}"
         )
 
+        per_rank_metrics: list[m.Metric] = [
+            m.Metric(
+                "trainer/memory/max_active_gib",
+                m.Min(device_mem_stats.max_active_gib),
+            ),
+            m.Metric(
+                "trainer/memory/max_active_gib",
+                m.Max(device_mem_stats.max_active_gib),
+            ),
+            m.Metric(
+                "trainer/memory/max_reserved_gib",
+                m.Min(device_mem_stats.max_reserved_gib),
+            ),
+            m.Metric(
+                "trainer/memory/max_reserved_gib",
+                m.Max(device_mem_stats.max_reserved_gib),
+            ),
+        ]
+        # `get_peak_stats` reports -1 when the backend lacks allocator stats.
+        if device_mem_stats.num_alloc_retries >= 0:
+            retries = float(device_mem_stats.num_alloc_retries)
+            per_rank_metrics.extend(
+                [
+                    m.Metric("trainer/memory/num_alloc_retries", m.Max(retries)),
+                    m.Metric("trainer/memory/num_alloc_retries", m.Sum(retries)),
+                ]
+            )
+        if device_mem_stats.num_ooms >= 0:
+            ooms = float(device_mem_stats.num_ooms)
+            per_rank_metrics.extend(
+                [
+                    m.Metric("trainer/memory/num_ooms", m.Max(ooms)),
+                    m.Metric("trainer/memory/num_ooms", m.Sum(ooms)),
+                ]
+            )
+
         return OptimizerStepOutput(
             policy_version=self.policy_version,
             metrics={
@@ -444,6 +482,7 @@ class Trainer(Configurable):
                     else {}
                 ),
             },
+            per_rank_metrics=per_rank_metrics,
         )
 
     @sl.log_trace_span("push_model_state_dict")

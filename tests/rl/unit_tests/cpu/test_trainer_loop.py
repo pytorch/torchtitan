@@ -68,7 +68,9 @@ def _controller(
         nonlocal version
         version += 1
         events.append(f"optim {version}")
-        return _RankValues(SimpleNamespace(policy_version=version, metrics={}))
+        return _RankValues(
+            SimpleNamespace(policy_version=version, metrics={}, per_rank_metrics=[])
+        )
 
     async def push():
         events.append("push start")
