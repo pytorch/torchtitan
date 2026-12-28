@@ -24,7 +24,7 @@ logger = logging.getLogger(__name__)
 # reach the per-step budget or those batches fall back to eager) when
 # ``Config.max_num_batched_tokens`` is unset; when that field is set, its value
 # is used instead (and also drives the vLLM engine).
-_DEFAULT_MAX_NUM_BATCHED_TOKENS = 2048
+DEFAULT_MAX_NUM_BATCHED_TOKENS = 2048
 
 
 @dataclass(kw_only=True, slots=True)
@@ -80,7 +80,7 @@ class VLLMCudaGraphConfig:
         The cap is ``max_num_seqs`` for ``FULL_DECODE_ONLY`` (decode batch ==
         num_seqs). ``FULL`` also graphs prefill, whose per-step token count is
         bounded by ``max_num_batched_tokens`` (the configured value, else
-        ``_DEFAULT_MAX_NUM_BATCHED_TOKENS``), so the cap extends to it -- otherwise
+        ``DEFAULT_MAX_NUM_BATCHED_TOKENS``), so the cap extends to it -- otherwise
         prefill chunks larger than the cap fall back to eager. A step holds at most
         ``max_num_seqs`` requests of at most ``max_model_len`` tokens, so ``FULL`` also
         stops at ``max_num_seqs * max_model_len``. vLLM's capture splits a graph's
@@ -117,7 +117,7 @@ class VLLMCudaGraphConfig:
         if max_num_batched_tokens is not None:
             _max_cuda_graph_capture_size = max_num_batched_tokens
         else:
-            _max_cuda_graph_capture_size = _DEFAULT_MAX_NUM_BATCHED_TOKENS
+            _max_cuda_graph_capture_size = DEFAULT_MAX_NUM_BATCHED_TOKENS
         cap = max_num_seqs
         max_step_tokens = max_num_seqs * max_model_len
         if self.mode == "FULL":
