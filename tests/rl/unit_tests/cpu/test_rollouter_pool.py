@@ -260,7 +260,7 @@ def _rollouter_without_datasets() -> Rollouter:
         rollouts_per_thread=4,
         run_group_drain_timeout_s=30.0,
         worker_close_timeout_s=60.0,
-        colocate_workers_with=("trainer", "generators"),
+        colocate_workers_with=("trainer", "generator"),
         exclude_controller_node=True,
     )
     # 20 training rollouts in flight / 7 per worker -> 3 workers
@@ -511,8 +511,10 @@ def _make_host_meshes(
     ]
     all_names = tuple(dict.fromkeys([*trainer_hosts, *generator_hosts]))
     return provisioning.HostMeshes(
-        trainer=trainer_mesh,
-        generators=gen_meshes,
+        by_role={
+            "trainer": trainer_mesh,
+            **{f"generator_{i}": mesh for i, mesh in enumerate(gen_meshes)},
+        },
         gpus_per_node=8,
         all_hosts=_FakeSliceableHostMesh(all_names),
     )
@@ -525,7 +527,7 @@ def _make_host_meshes(
         (
             ("h0", "h1"),
             ("h2", "h3", "h4", "h5"),
-            ("trainer", "generators"),
+            ("trainer", "generator"),
             True,
             5,
             True,
@@ -536,7 +538,7 @@ def _make_host_meshes(
         (
             ("h0", "h1"),
             ("h2", "h3", "h4", "h5"),
-            ("trainer", "generators"),
+            ("trainer", "generator"),
             True,
             6,
             True,
@@ -546,7 +548,7 @@ def _make_host_meshes(
         (
             ("h0", "h1"),
             ("h2", "h3", "h4", "h5"),
-            ("trainer", "generators"),
+            ("trainer", "generator"),
             True,
             2,
             True,
@@ -556,7 +558,7 @@ def _make_host_meshes(
         (
             ("h0", "h1"),
             ("h2", "h3", "h4", "h5"),
-            ("trainer", "generators"),
+            ("trainer", "generator"),
             False,
             6,
             True,
@@ -567,7 +569,7 @@ def _make_host_meshes(
         (
             ("h0", "h1"),
             ("h2", "h3", "h4", "h5"),
-            ("trainer", "generators"),
+            ("trainer", "generator"),
             True,
             6,
             False,
@@ -579,7 +581,7 @@ def _make_host_meshes(
         (
             ("h0", "h1"),
             ("h2", "h3", "h4", "h5"),
-            ("generators",),
+            ("generator",),
             True,
             5,
             True,
@@ -598,10 +600,10 @@ def _make_host_meshes(
             True,
         ),
         # Packed 2-node job (trainer + g0 + controller on h0, g1..g2 on h1).
-        (("h0",), ("h0", "h1"), ("generators",), True, 5, True, ("h1",), True),
+        (("h0",), ("h0", "h1"), ("generator",), True, 5, True, ("h1",), True),
         (("h0",), ("h0", "h1"), ("trainer",), False, 5, True, ("h0",), False),
         # Single-node launcher job (e.g. 4+4 or 1+1 GPUs on h0): naturally runs on h0.
-        (("h0",), ("h0",), ("trainer", "generators"), True, 3, True, ("h0",), False),
+        (("h0",), ("h0",), ("trainer", "generator"), True, 3, True, ("h0",), False),
     ],
 )
 def test_rollout_worker_hosts(
@@ -662,7 +664,30 @@ def test_rollout_worker_hosts_raises_when_excluding_controller_leaves_no_host(
         )
 
 
-@pytest.mark.parametrize("bad_value", [(), "generators"])
+def test_rollout_worker_hosts_raises_for_roles_with_a_gap() -> None:
+    """Hosts: trainer h0 | judge h1 | generator h2. One mesh can't skip the judge's host."""
+    host_meshes = provisioning.HostMeshes(
+        by_role={
+            role: _FakeSliceableHostMesh((host,))
+            for role, host in (("trainer", "h0"), ("judge", "h1"), ("generator", "h2"))
+        },
+        gpus_per_node=8,
+        all_hosts=_FakeSliceableHostMesh(("h0", "h1", "h2")),
+    )
+
+    for roles, match in ((("trainer", "generator"), r"\[0, 2\]"), (("typo",), r"\[\]")):
+        with pytest.raises(ValueError, match=match):
+            asyncio.run(
+                provisioning.rollout_worker_hosts(
+                    host_meshes=host_meshes,
+                    colocate_with=roles,
+                    exclude_controller_node=False,
+                    num_workers=2,
+                )
+            )
+
+
+@pytest.mark.parametrize("bad_value", [(), "generator"])
 def test_invalid_colocate_workers_with_raises(bad_value) -> None:
     with pytest.raises(ValueError, match="colocate_workers_with"):
         Rollouter.Config(
@@ -702,7 +727,8 @@ class _HostProbeWorkerConfig:
 
 def test_rollout_workers_spread_across_hosts_as_one_mesh() -> None:
     """Real Monarch ProcessJob (4 simulated hosts): default config checks h0's boot id,
-    skips h0, and spawns one ProcMesh across h1..h3; exclude_controller_node=False uses h0..h3."""
+    skips h0, and spawns one ProcMesh across h1..h3; exclude_controller_node=False uses h0..h3.
+    """
 
     async def run() -> None:
         job = ProcessJob({"hosts": 4})
@@ -729,7 +755,7 @@ def test_rollout_workers_spread_across_hosts_as_one_mesh() -> None:
                 _HostProbeWorkerConfig(),
                 num_workers=5,
                 num_threads=1,
-                colocate_with=("trainer", "generators"),
+                colocate_with=("trainer", "generator"),
                 exclude_controller_node=True,
             )
             await workers.setup_async.call(
@@ -753,7 +779,7 @@ def test_rollout_workers_spread_across_hosts_as_one_mesh() -> None:
                 _HostProbeWorkerConfig(),
                 num_workers=4,
                 num_threads=1,
-                colocate_with=("trainer", "generators"),
+                colocate_with=("trainer", "generator"),
                 exclude_controller_node=False,
             )
             await workers_all.setup_async.call(

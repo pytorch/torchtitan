@@ -39,7 +39,7 @@ from torchtitan.rl.actors.monarch.training_batch_builder import (
 from torchtitan.rl.actors.system import ActorSystem, ServiceHandle, TrainerHandle
 from torchtitan.rl.generator.generator import Generator
 from torchtitan.rl.generator.parallelism import InferenceParallelismConfig
-from torchtitan.rl.rollout.rollouter import BaseRolloutWorker, RolloutWorkerHost
+from torchtitan.rl.rollout.rollouter import BaseRolloutWorker
 from torchtitan.rl.routing.inter_generator import InterGeneratorRouter
 from torchtitan.rl.trainer.trainer import Trainer
 from torchtitan.rl.transport.model_state_dict import (
@@ -189,7 +189,7 @@ class MonarchActorSystem(ActorSystem):
         *,
         num_workers: int,
         num_threads: int,
-        colocate_with: tuple[RolloutWorkerHost, ...],
+        colocate_with: tuple[str, ...],
         exclude_controller_node: bool,
     ) -> Any:
         hosts = await rollout_worker_hosts(

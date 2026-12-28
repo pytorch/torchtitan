@@ -13,7 +13,7 @@ import math
 from abc import ABC, abstractmethod
 from collections.abc import Iterable
 from dataclasses import dataclass, field, replace
-from typing import Any, get_args, Literal, TYPE_CHECKING
+from typing import Any, TYPE_CHECKING
 
 import numpy as np
 
@@ -50,8 +50,6 @@ if TYPE_CHECKING:
 
 
 logger = logging.getLogger(__name__)
-
-RolloutWorkerHost = Literal["trainer", "generators"]
 
 
 class Rollouter(Configurable):
@@ -132,12 +130,10 @@ class Rollouter(Configurable):
         `close` stops what it still runs, e.g. its episodes' sandboxes. Past the limit, the workers
         stop anyway, and what they still ran is left behind. Not tuned."""
 
-        colocate_workers_with: tuple[RolloutWorkerHost, ...] = (
-            "trainer",
-            "generators",
-        )
-        """Which services' nodes run the rollout workers: ``"trainer"``, ``"generators"``, or both.
-        Without a launcher every service runs on this node, so the workers do too."""
+        colocate_workers_with: tuple[str, ...] = ("trainer", "generator")
+        """Roles whose nodes run the rollout workers. A name also covers its numbered roles:
+        "generator" covers generator_0, generator_1, ... Without a launcher every role runs on
+        this node, so the workers do too."""
 
         exclude_controller_node: bool = True
         """Keep rollout workers off the controller's node when the job has more than one node."""
@@ -154,14 +150,12 @@ class Rollouter(Configurable):
                     f"{self.run_group_drain_timeout_s} and {self.worker_close_timeout_s}"
                 )
 
-            allowed = get_args(RolloutWorkerHost)
             if (
                 not isinstance(self.colocate_workers_with, tuple)
                 or not self.colocate_workers_with
-                or not set(self.colocate_workers_with) <= set(allowed)
             ):
                 raise ValueError(
-                    f"colocate_workers_with must be a tuple with at least one of {allowed}, "
+                    "colocate_workers_with must be a tuple with at least one role, "
                     f"got {self.colocate_workers_with!r}"
                 )
 

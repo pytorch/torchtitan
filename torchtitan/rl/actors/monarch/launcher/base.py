@@ -43,27 +43,25 @@ class Layout:
 
     gpus_per_node: int
     mesh_nodes: dict[str, int]
-    """Host mesh name -> node count."""
+    """Host mesh name -> node count, in the order the meshes take the job's hosts."""
     role_mesh: dict[str, str]
     """Role -> host mesh name; roles may share a mesh."""
 
     def host_meshes(self, job_hosts: HostMesh) -> HostMeshes:
-        """Cut the job's hosts into this layout's meshes in role order: the trainer's mesh
-        takes the first hosts, then each generator's mesh in generator order.
+        """Cut the job's hosts into this layout's meshes, in the order of ``mesh_nodes``.
 
         Example: 8 GPUs per node, a 32-GPU trainer and two 16-GPU generators::
 
             mesh_nodes  {"trainer": 4, "generator_0": 2, "generator_1": 2}
             job_hosts   h0 h1 h2 h3 | h4 h5       | h6 h7
-            meshes      trainer     | generator_0 | generator_1
+            by_role     trainer     | generator_0 | generator_1
 
         Example: the same node size, a 4-GPU trainer and three 4-GPU generators packed
         onto two nodes. Roles on one node share its mesh object, so they share its GPUs::
 
             mesh_nodes  {"node_0": 1, "node_1": 1}
             job_hosts   h0                   | h1
-            meshes      node_0               | node_1
-            roles       trainer, generator_0 | generator_1, generator_2
+            by_role     trainer, generator_0 | generator_1, generator_2
         """
         # `flatten` names the axis "hosts", whatever shape the launcher's mesh has.
         job_hosts = job_hosts.flatten("hosts")
@@ -76,25 +74,21 @@ class Layout:
                 f"but the job has {len(job_hosts)}."
             )
 
-        generator_roles = generator_role_names(len(self.role_mesh) - 1)
-        generator_mesh_names = [self.role_mesh[role] for role in generator_roles]
-
-        # ======== Cut the job's hosts: trainer first, then each generator ========
-        # `dict.fromkeys` keeps each mesh once so packed roles share one mesh object.
         meshes: dict[str, HostMesh] = {}
-        num_hosts = 0
-        for mesh_name in dict.fromkeys(
-            [self.role_mesh["trainer"], *generator_mesh_names]
-        ):
-            num_nodes = self.mesh_nodes[mesh_name]
-            meshes[mesh_name] = job_hosts.slice(
-                hosts=slice(num_hosts, num_hosts + num_nodes)
-            )
-            num_hosts += num_nodes
+        first_host = 0
+        for mesh_name, num_nodes in self.mesh_nodes.items():
+            end_host = first_host + num_nodes
+            meshes[mesh_name] = job_hosts.slice(hosts=slice(first_host, end_host))
+            first_host = end_host
 
         return HostMeshes(
-            trainer=meshes[self.role_mesh["trainer"]],
-            generators=[meshes[name] for name in generator_mesh_names],
+            # In host order, whatever the order of `role_mesh`: `HostMeshes.hosts_of` relies on it.
+            by_role={
+                role: meshes[name]
+                for name in self.mesh_nodes
+                for role, role_mesh_name in self.role_mesh.items()
+                if role_mesh_name == name
+            },
             gpus_per_node=self.gpus_per_node,
             all_hosts=job_hosts,
         )

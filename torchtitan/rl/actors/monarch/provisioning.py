@@ -14,7 +14,6 @@ import math
 import os
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
 
 import torch
 from monarch.actor import (
@@ -30,9 +29,6 @@ from torchtitan.rl._env import apply_env_defaults
 from torchtitan.rl.actors.monarch.actor import BootIdActor, read_boot_id
 from torchtitan.rl.generator.parallelism import InferenceParallelismConfig
 from torchtitan.tools.utils import get_visible_devices_env_var
-
-if TYPE_CHECKING:
-    from torchtitan.rl.rollout.rollouter import RolloutWorkerHost
 
 logger = logging.getLogger(__name__)
 
@@ -118,12 +114,37 @@ class PerHostProvisioner:
 
 @dataclass
 class HostMeshes:
-    trainer: HostMesh
-    generators: list[HostMesh]
+    by_role: dict[str, HostMesh]
+    """Role -> its hosts, e.g. {"trainer": ..., "generator_0": ..., "generator_1": ...}, in the
+    order of `all_hosts`. Roles that share hosts share one mesh object."""
+
     gpus_per_node: int
+
     all_hosts: HostMesh
-    """Every host of the job, each host once, as one mesh: the trainer's hosts first, the
-    generators' hosts last. If the controller runs on one of them, it is host 0."""
+    """Every host of the job, each host once, as one mesh. If the controller runs on one of
+    them, it is host 0."""
+
+    def hosts_of(self, roles: tuple[str, ...]) -> list[int]:
+        """Return the indices in `all_hosts` of the hosts that run any of `roles`.
+
+        A name also covers its numbered roles. Example: the trainer on h0..h1, generator_0 on h2,
+        generator_1 on h3:
+
+            ("trainer",)               -> [0, 1]
+            ("generator",)             -> [2, 3]
+            ("trainer", "generator")   -> [0, 1, 2, 3]
+        """
+        hosts: list[int] = []
+        # Keyed by id(mesh): roles that share hosts share one mesh object.
+        hosts_by_mesh: dict[int, range] = {}
+        num_hosts = 0
+        for role, mesh in self.by_role.items():
+            if id(mesh) not in hosts_by_mesh:
+                hosts_by_mesh[id(mesh)] = range(num_hosts, num_hosts + len(mesh))
+                num_hosts += len(mesh)
+            if any(role == name or role.startswith(f"{name}_") for name in roles):
+                hosts.extend(hosts_by_mesh[id(mesh)])
+        return sorted(set(hosts))
 
 
 def generator_role_names(num_generators: int) -> list[str]:
@@ -173,7 +194,7 @@ def _spawn_proc_mesh(
 
 
 def _check_gpus_per_host(
-    host_meshes: HostMeshes, trainer_world_size: int, per_generator_world_size: int
+    host_meshes: HostMeshes, role_world_sizes: dict[str, int]
 ) -> None:
     """Fail before spawning anything if the requested GPUs don't fit on the hosts.
 
@@ -194,15 +215,10 @@ def _check_gpus_per_host(
     It has to be the same object: two `this_host()` calls make two meshes, and each
     starts at GPU 0.
     """
-    trainer_roles = [("trainer", host_meshes.trainer, trainer_world_size)]
-    generator_roles = [
-        (f"generator{i}", host_mesh, per_generator_world_size)
-        for i, host_mesh in enumerate(host_meshes.generators)
-    ]
-    roles = trainer_roles + generator_roles
     # For each mesh object (by id), the GPUs per host each of its roles needs.
     role_gpus_by_mesh: dict[int, dict[str, int]] = {}
-    for role, host_mesh, role_world_size in roles:
+    for role, role_world_size in role_world_sizes.items():
+        host_mesh = host_meshes.by_role[role]
         nodes = len(host_mesh)
         if role_world_size % nodes != 0:
             raise ValueError(
@@ -251,16 +267,20 @@ def spawn_proc_mesh(
     )
 
     if host_meshes is not None:
-        trainer_host_mesh = host_meshes.trainer
-        generator_host_meshes = host_meshes.generators
         gpus_per_node = host_meshes.gpus_per_node
+        generator_roles = generator_role_names(num_generators)
+        role_world_sizes = {
+            "trainer": trainer_world_size,
+            **dict.fromkeys(generator_roles, per_generator_world_size),
+        }
+        if missing := role_world_sizes.keys() - host_meshes.by_role.keys():
+            raise ValueError(
+                f"No hosts for {sorted(missing)}; got hosts for {list(host_meshes.by_role)}"
+            )
 
-        assert len(generator_host_meshes) == num_generators, (
-            f"expected {num_generators} generator host mesh(es), "
-            f"got {len(generator_host_meshes)}"
-        )
-
-        _check_gpus_per_host(host_meshes, trainer_world_size, per_generator_world_size)
+        _check_gpus_per_host(host_meshes, role_world_sizes)
+        trainer_host_mesh = host_meshes.by_role["trainer"]
+        generator_host_meshes = [host_meshes.by_role[role] for role in generator_roles]
         # Roles on the same mesh share one provisioner, which hands out the next free GPUs:
         #   mesh A: trainer -> 0,1 | gen0 -> 2 | gen1 -> 3
         # Keyed by id(mesh) because a HostMesh can't be a dict key.
@@ -355,7 +375,7 @@ async def is_this_machine(host: HostMesh) -> bool:
 async def rollout_worker_hosts(
     *,
     host_meshes: HostMeshes | None,
-    colocate_with: tuple[RolloutWorkerHost, ...],
+    colocate_with: tuple[str, ...],
     exclude_controller_node: bool,
     num_workers: int,
 ) -> HostMesh:
@@ -365,10 +385,10 @@ async def rollout_worker_hosts(
     runs the controller::
 
         no launcher (`host_meshes` is None)                              -> this_host()
-        ("trainer", "generators"), exclude=True,  num_workers=5          -> h1..h5
-        ("trainer", "generators"), exclude=True,  num_workers=2          -> h4..h5
-        ("trainer", "generators"), exclude=False, num_workers=6          -> h0..h5
-        ("generators",),           exclude=True,  num_workers=5          -> h3..h5 (2 each = 6)
+        ("trainer", "generator"),  exclude=True,  num_workers=5          -> h1..h5
+        ("trainer", "generator"),  exclude=True,  num_workers=2          -> h4..h5
+        ("trainer", "generator"),  exclude=False, num_workers=6          -> h0..h5
+        ("generator",),            exclude=True,  num_workers=5          -> h3..h5 (2 each = 6)
         ("trainer",),              exclude=True,  num_workers=2          -> h1
         1-node job (h0 only),      exclude=True,  num_workers=2          -> h0
     """
@@ -379,16 +399,14 @@ async def rollout_worker_hosts(
     all_hosts = host_meshes.all_hosts.flatten("hosts")
     num_hosts = len(all_hosts)
 
-    # The trainer's hosts come first in `all_hosts`, the generators' last (`HostMeshes.all_hosts`).
-    # Packed roles smaller than a node share the trainer's 1-node mesh object at index 0.
-    generators_share_trainer_mesh = any(
-        gen_mesh is host_meshes.trainer for gen_mesh in host_meshes.generators
-    )
-    first_generator_host = (
-        0 if generators_share_trainer_mesh else len(host_meshes.trainer)
-    )
-    first_host = 0 if "trainer" in colocate_with else first_generator_host
-    end_host = num_hosts if "generators" in colocate_with else len(host_meshes.trainer)
+    hosts = host_meshes.hosts_of(colocate_with)
+    # One proc mesh needs one slice of `all_hosts`, so the hosts can't have a gap.
+    if not hosts or len(hosts) != hosts[-1] - hosts[0] + 1:
+        raise ValueError(
+            f"rollouter.colocate_workers_with={colocate_with} must name roles on neighboring "
+            f"hosts, got hosts {hosts}. The job's roles, in host order: {list(host_meshes.by_role)}"
+        )
+    first_host, end_host = hosts[0], hosts[-1] + 1
 
     # Fewer workers than hosts: one worker on each of the last hosts (also skips host 0's probe).
     first_host = max(first_host, end_host - num_workers)
@@ -405,7 +423,7 @@ async def rollout_worker_hosts(
             raise ValueError(
                 "rollouter.exclude_controller_node=True leaves no node for the rollout workers: "
                 f"rollouter.colocate_workers_with={colocate_with} names only the controller's "
-                "node. Include 'generators' in rollouter.colocate_workers_with or set "
+                "node. Include 'generator' in rollouter.colocate_workers_with or set "
                 "rollouter.exclude_controller_node=False."
             )
 
