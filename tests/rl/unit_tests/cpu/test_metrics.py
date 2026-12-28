@@ -35,7 +35,7 @@ from torchtitan.rl.rollout.types import RolloutTurnID
 
 class TestMean:
     def test_from_list_basic(self) -> None:
-        agg = m.MetricsProcessor._aggregate_metrics(
+        agg = m.MetricsProcessor.aggregate_metrics(
             [m.Metric("k", m.Mean.from_list([1.0, 2.0, 3.0]))]
         )
         assert agg == {"k/mean": 2.0}
@@ -43,7 +43,7 @@ class TestMean:
     def test_weighted_combine(self) -> None:
         # Two `Mean` records under the same key combine as
         # `(10 + 20) / (4 + 1) = 6.0`.
-        agg = m.MetricsProcessor._aggregate_metrics(
+        agg = m.MetricsProcessor.aggregate_metrics(
             [
                 m.Metric("k", m.Mean(10.0, count=4)),
                 m.Metric("k", m.Mean(20.0, count=1)),
@@ -52,47 +52,43 @@ class TestMean:
         assert agg == {"k/mean": 6.0}
 
     def test_empty_list_filtered(self) -> None:
-        agg = m.MetricsProcessor._aggregate_metrics(
+        agg = m.MetricsProcessor.aggregate_metrics(
             [m.Metric("k", m.Mean.from_list([]))]
         )
         assert agg == {}
 
     def test_single_value(self) -> None:
-        agg = m.MetricsProcessor._aggregate_metrics([m.Metric("k", m.Mean(5.0))])
+        agg = m.MetricsProcessor.aggregate_metrics([m.Metric("k", m.Mean(5.0))])
         assert agg == {"k/mean": 5.0}
 
 
 class TestMaxMin:
     def test_max_from_list(self) -> None:
-        agg = m.MetricsProcessor._aggregate_metrics(
+        agg = m.MetricsProcessor.aggregate_metrics(
             [m.Metric("k", m.Max.from_list([1.0, 5.0, 3.0]))]
         )
         assert agg == {"k/max": 5.0}
 
     def test_min_from_list(self) -> None:
-        agg = m.MetricsProcessor._aggregate_metrics(
+        agg = m.MetricsProcessor.aggregate_metrics(
             [m.Metric("k", m.Min.from_list([1.0, 5.0, 3.0]))]
         )
         assert agg == {"k/min": 1.0}
 
     def test_max_empty_filtered(self) -> None:
-        agg = m.MetricsProcessor._aggregate_metrics(
-            [m.Metric("k", m.Max.from_list([]))]
-        )
+        agg = m.MetricsProcessor.aggregate_metrics([m.Metric("k", m.Max.from_list([]))])
         assert agg == {}
 
     def test_min_empty_filtered(self) -> None:
-        agg = m.MetricsProcessor._aggregate_metrics(
-            [m.Metric("k", m.Min.from_list([]))]
-        )
+        agg = m.MetricsProcessor.aggregate_metrics([m.Metric("k", m.Min.from_list([]))])
         assert agg == {}
 
     def test_max_single(self) -> None:
-        agg = m.MetricsProcessor._aggregate_metrics([m.Metric("k", m.Max(7.0))])
+        agg = m.MetricsProcessor.aggregate_metrics([m.Metric("k", m.Max(7.0))])
         assert agg == {"k/max": 7.0}
 
     def test_max_combine(self) -> None:
-        agg = m.MetricsProcessor._aggregate_metrics(
+        agg = m.MetricsProcessor.aggregate_metrics(
             [m.Metric("k", m.Max(1.0)), m.Metric("k", m.Max(9.0))]
         )
         assert agg == {"k/max": 9.0}
@@ -100,7 +96,7 @@ class TestMaxMin:
     def test_max_empty_actor_first_does_not_erase(self) -> None:
         # Empty actor (NaN record) must not erase a real max regardless of
         # iteration order. Python's `max` over [nan, x] returns nan.
-        agg = m.MetricsProcessor._aggregate_metrics(
+        agg = m.MetricsProcessor.aggregate_metrics(
             [
                 m.Metric("k", m.Max.from_list([])),
                 m.Metric("k", m.Max.from_list([4.0])),
@@ -109,7 +105,7 @@ class TestMaxMin:
         assert agg == {"k/max": 4.0}
 
     def test_max_empty_actor_last_does_not_erase(self) -> None:
-        agg = m.MetricsProcessor._aggregate_metrics(
+        agg = m.MetricsProcessor.aggregate_metrics(
             [
                 m.Metric("k", m.Max.from_list([4.0])),
                 m.Metric("k", m.Max.from_list([])),
@@ -118,7 +114,7 @@ class TestMaxMin:
         assert agg == {"k/max": 4.0}
 
     def test_max_all_empty_returns_no_key(self) -> None:
-        agg = m.MetricsProcessor._aggregate_metrics(
+        agg = m.MetricsProcessor.aggregate_metrics(
             [
                 m.Metric("k", m.Max.from_list([])),
                 m.Metric("k", m.Max.from_list([])),
@@ -127,7 +123,7 @@ class TestMaxMin:
         assert agg == {}
 
     def test_min_empty_actor_first_does_not_erase(self) -> None:
-        agg = m.MetricsProcessor._aggregate_metrics(
+        agg = m.MetricsProcessor.aggregate_metrics(
             [
                 m.Metric("k", m.Min.from_list([])),
                 m.Metric("k", m.Min.from_list([4.0])),
@@ -136,7 +132,7 @@ class TestMaxMin:
         assert agg == {"k/min": 4.0}
 
     def test_min_empty_actor_last_does_not_erase(self) -> None:
-        agg = m.MetricsProcessor._aggregate_metrics(
+        agg = m.MetricsProcessor.aggregate_metrics(
             [
                 m.Metric("k", m.Min.from_list([4.0])),
                 m.Metric("k", m.Min.from_list([])),
@@ -147,14 +143,14 @@ class TestMaxMin:
 
 class TestStd:
     def test_single_value_zero(self) -> None:
-        agg = m.MetricsProcessor._aggregate_metrics([m.Metric("k", m.Std(5.0))])
+        agg = m.MetricsProcessor.aggregate_metrics([m.Metric("k", m.Std(5.0))])
         assert agg["k/std"] == pytest.approx(0.0, abs=1e-9)
 
     def test_from_list_matches_population_std(self) -> None:
         values = [1.0, 2.0, 3.0, 4.0]
         # Population std (ddof=0) of [1,2,3,4] = sqrt(1.25)
         expected = math.sqrt(1.25)
-        agg = m.MetricsProcessor._aggregate_metrics(
+        agg = m.MetricsProcessor.aggregate_metrics(
             [m.Metric("k", m.Std.from_list(values))]
         )
         assert agg["k/std"] == pytest.approx(expected, abs=1e-7)
@@ -164,24 +160,22 @@ class TestStd:
         # equals `Std.from_list([1,2,3,4])` within FP tolerance.
         a = m.Std.from_list([1.0, 2.0])
         b = m.Std.from_list([3.0, 4.0])
-        combined = m.MetricsProcessor._aggregate_metrics(
+        combined = m.MetricsProcessor.aggregate_metrics(
             [m.Metric("k", a), m.Metric("k", b)]
         )
-        full = m.MetricsProcessor._aggregate_metrics(
+        full = m.MetricsProcessor.aggregate_metrics(
             [m.Metric("k", m.Std.from_list([1.0, 2.0, 3.0, 4.0]))]
         )
         assert combined["k/std"] == pytest.approx(full["k/std"], abs=1e-9)
 
     def test_empty_filtered(self) -> None:
-        agg = m.MetricsProcessor._aggregate_metrics(
-            [m.Metric("k", m.Std.from_list([]))]
-        )
+        agg = m.MetricsProcessor.aggregate_metrics([m.Metric("k", m.Std.from_list([]))])
         assert agg == {}
 
 
 class TestSummaryStats:
     def test_five_keys_emitted(self) -> None:
-        agg = m.MetricsProcessor._aggregate_metrics(
+        agg = m.MetricsProcessor.aggregate_metrics(
             [m.Metric("k", m.SummaryStats.from_list([1.0, 2.0, 3.0, 4.0]))]
         )
         assert set(agg) == {
@@ -201,7 +195,7 @@ class TestSummaryStats:
         # `SummaryStats.from_list([])` becomes a zero-count record. The
         # aggregator filters NaN keys (mean/min/max/std) but keeps
         # `_sum=0` since it isn't NaN.
-        agg = m.MetricsProcessor._aggregate_metrics(
+        agg = m.MetricsProcessor.aggregate_metrics(
             [m.Metric("k", m.SummaryStats.from_list([]))]
         )
         assert agg == {"k/_sum": 0.0}
@@ -209,7 +203,7 @@ class TestSummaryStats:
     def test_combine_two_records(self) -> None:
         a = m.SummaryStats.from_list([1.0, 2.0])
         b = m.SummaryStats.from_list([3.0, 4.0])
-        combined = m.MetricsProcessor._aggregate_metrics(
+        combined = m.MetricsProcessor.aggregate_metrics(
             [m.Metric("k", a), m.Metric("k", b)]
         )
         assert combined["k/_sum"] == 10.0
@@ -220,13 +214,13 @@ class TestSummaryStats:
 
 class TestSum:
     def test_from_list(self) -> None:
-        agg = m.MetricsProcessor._aggregate_metrics(
+        agg = m.MetricsProcessor.aggregate_metrics(
             [m.Metric("k", m.Sum.from_list([1.0, 2.0, 3.0]))]
         )
         assert agg == {"k/sum": 6.0}
 
     def test_combine(self) -> None:
-        agg = m.MetricsProcessor._aggregate_metrics(
+        agg = m.MetricsProcessor.aggregate_metrics(
             [m.Metric("k", m.Sum(2.0)), m.Metric("k", m.Sum(3.0))]
         )
         assert agg == {"k/sum": 5.0}
@@ -234,7 +228,7 @@ class TestSum:
     def test_does_not_collide_with_summary_stats_sum(self) -> None:
         # `Sum` emits `key/sum`; `SummaryStats` emits `key/_sum`. Both
         # can appear in the same step under the same metric key.
-        agg = m.MetricsProcessor._aggregate_metrics(
+        agg = m.MetricsProcessor.aggregate_metrics(
             [m.Metric("k", m.Sum(5.0)), m.Metric("k", m.SummaryStats(5.0))]
         )
         assert agg["k/sum"] == 5.0
@@ -246,8 +240,8 @@ class TestStdPreAggregated:
         # Std(value, count, sum_squares) of [1, 2, 3, 4] == Std.from_list.
         a = m.Std(10.0, count=4, sum_squares=30.0)
         b = m.Std.from_list([1.0, 2.0, 3.0, 4.0])
-        agg_a = m.MetricsProcessor._aggregate_metrics([m.Metric("k", a)])
-        agg_b = m.MetricsProcessor._aggregate_metrics([m.Metric("k", b)])
+        agg_a = m.MetricsProcessor.aggregate_metrics([m.Metric("k", a)])
+        agg_b = m.MetricsProcessor.aggregate_metrics([m.Metric("k", b)])
         assert agg_a["k/std"] == pytest.approx(agg_b["k/std"], abs=1e-9)
 
     def test_combine_pre_aggregated_with_from_list(self) -> None:
@@ -255,10 +249,10 @@ class TestStdPreAggregated:
         # Std.from_list([3, 4]) equals Std.from_list([1, 2, 3, 4]) within FP.
         a = m.Std(3.0, count=2, sum_squares=5.0)
         b = m.Std.from_list([3.0, 4.0])
-        combined = m.MetricsProcessor._aggregate_metrics(
+        combined = m.MetricsProcessor.aggregate_metrics(
             [m.Metric("k", a), m.Metric("k", b)]
         )
-        full = m.MetricsProcessor._aggregate_metrics(
+        full = m.MetricsProcessor.aggregate_metrics(
             [m.Metric("k", m.Std.from_list([1.0, 2.0, 3.0, 4.0]))]
         )
         assert combined["k/std"] == pytest.approx(full["k/std"], abs=1e-9)
@@ -272,11 +266,11 @@ class TestStdPreAggregated:
 
 class TestNoReduce:
     def test_pass_through(self) -> None:
-        agg = m.MetricsProcessor._aggregate_metrics([m.Metric("loss", m.NoReduce(0.5))])
+        agg = m.MetricsProcessor.aggregate_metrics([m.Metric("loss", m.NoReduce(0.5))])
         assert agg == {"loss": 0.5}
 
     def test_from_list_single(self) -> None:
-        agg = m.MetricsProcessor._aggregate_metrics(
+        agg = m.MetricsProcessor.aggregate_metrics(
             [m.Metric("k", m.NoReduce.from_list([3.0]))]
         )
         assert agg == {"k": 3.0}
@@ -291,7 +285,7 @@ class TestNoReduce:
 
     def test_two_entries_same_key_raises(self) -> None:
         with pytest.raises(ValueError):
-            m.MetricsProcessor._aggregate_metrics(
+            m.MetricsProcessor.aggregate_metrics(
                 [m.Metric("k", m.NoReduce(1.0)), m.Metric("k", m.NoReduce(2.0))]
             )
 
@@ -314,8 +308,8 @@ class TestAggregatorWarnOnce:
 
         records = [m.Metric("k", m.Max.from_list([]))]
         with caplog.at_level(logging.WARNING):
-            out1 = m.MetricsProcessor._aggregate_metrics(records)
-            out2 = m.MetricsProcessor._aggregate_metrics(records)
+            out1 = m.MetricsProcessor.aggregate_metrics(records)
+            out2 = m.MetricsProcessor.aggregate_metrics(records)
 
         warnings = [r for r in caplog.records if "Dropping NaN" in r.getMessage()]
         assert len(warnings) == 1
@@ -326,7 +320,7 @@ class TestAggregator:
     def test_groups_by_key_and_reduction(self) -> None:
         # Two reductions under the same key with distinct suffixes
         # both appear.
-        agg = m.MetricsProcessor._aggregate_metrics(
+        agg = m.MetricsProcessor.aggregate_metrics(
             [
                 m.Metric("len", m.Mean.from_list([1.0, 2.0, 3.0])),
                 m.Metric("len", m.Max.from_list([1.0, 2.0, 3.0])),
@@ -335,7 +329,7 @@ class TestAggregator:
         assert agg == {"len/mean": 2.0, "len/max": 3.0}
 
     def test_nan_filtered(self) -> None:
-        agg = m.MetricsProcessor._aggregate_metrics(
+        agg = m.MetricsProcessor.aggregate_metrics(
             [
                 m.Metric("a", m.Max.from_list([])),  # NaN — filtered
                 m.Metric("b", m.Mean(2.0)),
@@ -345,7 +339,7 @@ class TestAggregator:
 
     def test_duplicate_no_reduce_raises(self) -> None:
         with pytest.raises(ValueError):
-            m.MetricsProcessor._aggregate_metrics(
+            m.MetricsProcessor.aggregate_metrics(
                 [
                     m.Metric("loss", m.NoReduce(1.0)),
                     m.Metric("loss", m.NoReduce(2.0)),
@@ -353,12 +347,12 @@ class TestAggregator:
             )
 
     def test_empty(self) -> None:
-        assert m.MetricsProcessor._aggregate_metrics([]) == {}
+        assert m.MetricsProcessor.aggregate_metrics([]) == {}
 
     def test_mean_and_summary_stats_no_collision(self) -> None:
         # `Mean(v)` writes `len/mean`; `SummaryStats(v)` writes `len/_mean`.
         # Both can appear in the same step.
-        agg = m.MetricsProcessor._aggregate_metrics(
+        agg = m.MetricsProcessor.aggregate_metrics(
             [m.Metric("len", m.Mean(2.0)), m.Metric("len", m.SummaryStats(2.0))]
         )
         assert "len/mean" in agg
@@ -384,9 +378,9 @@ class TestFold:
         ]
         folded = m.fold(records)
         assert len(folded) == 6
-        assert m.MetricsProcessor._aggregate_metrics(
+        assert m.MetricsProcessor.aggregate_metrics(
             folded
-        ) == m.MetricsProcessor._aggregate_metrics(records)
+        ) == m.MetricsProcessor.aggregate_metrics(records)
 
     def test_compute_rollout_metrics_folds_generator_metrics(self) -> None:
         def turn(turn_id: int, ttft_ms: float) -> RolloutTurn:
@@ -419,7 +413,7 @@ class TestFold:
         ]
         # 2 rollouts x 2 turns x (Mean, Max) folded into one Mean and one Max
         assert len(generator_metrics) == 2
-        assert m.MetricsProcessor._aggregate_metrics(generator_metrics) == {
+        assert m.MetricsProcessor.aggregate_metrics(generator_metrics) == {
             "generator/ttft_ms/mean": 2.5,
             "generator/ttft_ms/max": 4.0,
         }
@@ -441,7 +435,7 @@ def test_compute_rollout_metrics_records_a_rate_per_status() -> None:
         )
         for rollout_id, status in enumerate(statuses)
     ]
-    metrics = m.MetricsProcessor._aggregate_metrics(
+    metrics = m.MetricsProcessor.aggregate_metrics(
         compute_rollout_metrics("rollout", rollouts)
     )
     # The mean of the 2 scored rollouts only.
@@ -481,7 +475,7 @@ def test_compute_rollout_metrics_counts_each_error_type() -> None:
             logs=errors("SandboxError"),
         ),
     ]
-    metrics = m.MetricsProcessor._aggregate_metrics(
+    metrics = m.MetricsProcessor.aggregate_metrics(
         compute_rollout_metrics("validation", rollouts)
     )
     assert {key: value for key, value in metrics.items() if "/errors/" in key} == {

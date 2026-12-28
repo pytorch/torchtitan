@@ -172,8 +172,8 @@ def test_rollout_worker_reports_its_metrics() -> None:
         # Give the frozen objects back to the collector, for the tests that run after this one.
         gc.unfreeze()
     assert validation.metrics == []
-    first_metrics = m.MetricsProcessor._aggregate_metrics(first_training.metrics)
-    second_metrics = m.MetricsProcessor._aggregate_metrics(second_training.metrics)
+    first_metrics = m.MetricsProcessor.aggregate_metrics(first_training.metrics)
+    second_metrics = m.MetricsProcessor.aggregate_metrics(second_training.metrics)
     lag_mean = next(
         metric.value
         for metric in second_training.metrics

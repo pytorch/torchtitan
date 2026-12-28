@@ -33,7 +33,7 @@ class MetricValue(Protocol):
     """Value object that holds a metric partial value and defines how it
     should be reduced later.
 
-    MetricsProcessor._aggregate_metrics groups `Metric` records by (key, type(MetricValue))
+    MetricsProcessor.aggregate_metrics groups `Metric` records by (key, type(MetricValue))
     and calls reduce on each group; the resulting output_suffix becomes
     "<key>/<output_suffix>" in the flat dict sent to backends.
 
@@ -45,7 +45,7 @@ class MetricValue(Protocol):
             Metric("reward", Mean(6.0, count=2)),          # total=6, count=2
             Metric("reward", Max.from_list([1.0, 4.0])),
         ]
-        # in MetricsProcessor._aggregate_metrics(metrics)
+        # in MetricsProcessor.aggregate_metrics(metrics)
         # {"reward/mean": 2.5, "reward/max": 4.0}
     """
 

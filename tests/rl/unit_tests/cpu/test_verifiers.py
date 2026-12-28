@@ -839,7 +839,7 @@ def test_generation_server_forwards_token_request() -> None:
         assert generation_metadata.max_policy_version == 9
         # Both generations folded into one Mean and one Max
         assert len(generation_metadata.metrics) == 2
-        assert m.MetricsProcessor._aggregate_metrics(generation_metadata.metrics) == {
+        assert m.MetricsProcessor.aggregate_metrics(generation_metadata.metrics) == {
             "generator/queue_time_ms/mean": 0.5,
             "generator/queue_time_ms/max": 1.0,
         }

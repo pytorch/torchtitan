@@ -111,7 +111,7 @@ class MetricsProcessor(Configurable):
             )
 
     @classmethod
-    def _aggregate_metrics(cls, metrics: Iterable[Metric]) -> dict[str, float]:
+    def aggregate_metrics(cls, metrics: Iterable[Metric]) -> dict[str, float]:
         """Reduces a list of `Metric` records into a single float per metric key.
 
         Args:
@@ -127,7 +127,7 @@ class MetricsProcessor(Configurable):
                 Metric("reward", Max.from_list([0.0, 1.0])),
                 Metric("reward", Max(3)),
             ]
-            MetricsProcessor._aggregate_metrics(records)
+            MetricsProcessor.aggregate_metrics(records)
             # {"reward/mean": 3.0, "reward/max": 3.0}
         """
         grouped_metrics: dict[tuple[str, type], list[MetricValue]] = defaultdict(list)
@@ -182,7 +182,7 @@ class MetricsProcessor(Configurable):
             )
         """
         # aggregate metrics
-        reduced_metrics = self._aggregate_metrics(metrics)
+        reduced_metrics = self.aggregate_metrics(metrics)
 
         # Log to console
         if is_validation:
