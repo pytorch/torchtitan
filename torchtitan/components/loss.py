@@ -50,7 +50,7 @@ class Loss(Function[LossResult], Generic[LossInputT], ABC):
         ...
 
 
-@local_compile("loss", batch_invariant=False)
+@local_compile("loss", is_batch_invariant=False, is_bitwise=False)
 def cross_entropy_loss(
     pred: torch.Tensor,
     labels: torch.Tensor,
@@ -89,7 +89,7 @@ def cross_entropy_loss(
     )
 
 
-@local_compile("loss", batch_invariant=False)
+@local_compile("loss", is_batch_invariant=False, is_bitwise=False)
 def cross_entropy_and_logsumexp(
     pred: torch.Tensor,
     labels: torch.Tensor,
@@ -119,7 +119,11 @@ def cross_entropy_and_logsumexp(
     logits = pred.float()
     valid = labels != IGNORE_INDEX
     lse = torch.logsumexp(logits, dim=-1)
-    target = logits.gather(-1, torch.where(valid, labels, 0).unsqueeze(-1)).squeeze(-1)
+
+    # Equivalent to logits.gather(-1, labels.unsqueeze(-1)).squeeze(-1) on valid
+    # rows (0 where ignored), but cheaper under torch.compile: gather's backward
+    # allocates a [T, V] fp32 buffer, while nll_loss's backward fuses into logsumexp's.
+    target = -F.nll_loss(logits, labels, ignore_index=IGNORE_INDEX, reduction="none")
     return torch.where(valid, lse - target, 0).sum(), torch.where(valid, lse, 0)
 
 
@@ -411,7 +415,7 @@ class CrossEntropyLoss(Loss[torch.Tensor]):
         return loss, metrics
 
 
-@local_compile("loss", batch_invariant=False)
+@local_compile("loss", is_batch_invariant=False, is_bitwise=False)
 def mse_loss(pred: torch.Tensor, labels: torch.Tensor) -> torch.Tensor:
     """MSE loss with sum reduction for Transformer models training."""
     return torch.nn.functional.mse_loss(
@@ -505,7 +509,7 @@ class _VocabParallelEntropy(torch.autograd.Function):
         return torch.log(sumexp) - weighted_sum / sumexp
 
 
-@local_compile("loss", batch_invariant=False)
+@local_compile("loss", is_batch_invariant=False, is_bitwise=False)
 def compute_logprobs(
     logits: torch.Tensor,
     labels: torch.Tensor,

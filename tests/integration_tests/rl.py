@@ -78,7 +78,7 @@ def build_rl_test_list() -> list[IntegrationTestDefinition]:
             #          step-2 checkpoint and train through step 4.
             # This covers (1) trainer DCP checkpoint resharding (DP->TP),
             # (2) trainer->generator resharding with ModelStateDictTransport
-            # (run 1) and TorchStore (run 2), and (3) the multi-generator vs
+            # (both runs), and (3) the multi-generator vs
             # single-generator paths. The second run errors if resume is
             # broken. lr_scheduler.total_steps is pinned so the LR is identical
             # across save/load.

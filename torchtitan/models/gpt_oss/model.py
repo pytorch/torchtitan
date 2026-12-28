@@ -31,16 +31,18 @@ from torchtitan.models.common.attention.cp_attention import UlyssesInnerAttentio
 from torchtitan.models.common.decoder import Decoder, TransformerBlock
 from torchtitan.models.common.linear import Linear
 from torchtitan.models.common.moe import MoE
+from torchtitan.models.common.norm import residual_sum_and_norm
 from torchtitan.models.common.rope import RoPE
 
 from .state_dict_adapter import GptOssStateDictAdapter
 
 
-# No pointwise autotuning: it picks a kernel config by timing, and configs can round
-# differently, so numerics could change from run to run.
+# Compiled, sink_scale stays in fp32 until the output is rounded, so lse.grad is more precise than in eager.
+# No pointwise autotuning: it picks a kernel config by timing, and configs can round differently.
 @local_compile(
     "gpt_oss_attention_sink",
-    batch_invariant=True,
+    is_batch_invariant=True,
+    is_bitwise=False,
     options={"triton.autotune_pointwise": False},
 )
 def apply_attention_sink_rescale(
@@ -49,8 +51,7 @@ def apply_attention_sink_rescale(
     """Rescale attention output by the learned per-head sink term."""
     sinks = sinks.view(*([1] * (lse.ndim - 1)), -1)
     sink_scale = torch.sigmoid(lse - sinks).unsqueeze(-1)
-    # Multiply in fp32 and round once. Rounding sink_scale to bf16 first costs ~3e-2 on lse.grad.
-    return (out * sink_scale).to(out.dtype)
+    return out * sink_scale.to(out.dtype)
 
 
 class GptOssAttention(Attention):
@@ -202,9 +203,9 @@ class GptOssTransformerBlock(TransformerBlock):
         attn_out = self.attention(self.attention_norm(x), attention_metadata, positions)
         # The residual add reads the attention output with bare ops.
         remat.recompute_needs_tensor(attn_out)
-        x = x + attn_out
+        x, ffn_input = residual_sum_and_norm(x, attn_out, self.ffn_norm)
         moe_out = self.feed_forward(
-            self.ffn_norm(x),
+            ffn_input,
             padding_mask_T=padding_mask,
             aux_loss_denominator=aux_loss_denominator,
         )
@@ -241,9 +242,11 @@ class GptOssModel(Decoder):
                 regions=[
                     "loss",
                     "fused_binary_activation",
-                    "gpt_oss_attention_sink",
                     "rope",
                     "fp32_to_bf16_split",
+                    "score_scale",
+                    "residual_sum_and_norm",
+                    "gpt_oss_attention_sink",
                 ]
             )
         )

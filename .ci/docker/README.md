@@ -27,6 +27,6 @@ It also uses the same directory structure as PyTorch.
 CI publishes the RL variant to the existing CUDA ECR repository with an
 `rl-<docker-hash>` tag so it does not replace the standard CUDA image.
 The RL unit and integration test workflows install torch, torchvision, and vLLM
-together from the CUDA nightly index, then install TorchStore without dependencies.
+together from the CUDA nightly index, then install batch-invariant ops without dependencies.
 The optional Verifiers example is installed only by RL unit tests, last, with the
 installed nightlies as constraints, so Verifiers moves only its own pins (e.g. MCP 2.x).

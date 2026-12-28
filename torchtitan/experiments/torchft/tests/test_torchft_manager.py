@@ -85,3 +85,12 @@ def test_timeout_is_passed_to_manager(torchft_doubles):
     build_manager(timeout_ms=30000)
 
     assert torchft_doubles.Manager.call_args.kwargs["timeout"] == timedelta(seconds=30)
+
+
+@pytest.mark.parametrize("init_sync", [None, True, False])
+def test_init_sync_is_passed_to_manager(torchft_doubles, init_sync):
+    """None builds with the default, which keeps TorchFT's step-0 state sync."""
+    build_manager(**({} if init_sync is None else {"init_sync": init_sync}))
+
+    expected = True if init_sync is None else init_sync
+    assert torchft_doubles.Manager.call_args.kwargs["init_sync"] is expected

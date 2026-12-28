@@ -143,6 +143,9 @@ from torchtitan.rl.trainer.training_batch_builder import (
     TrainingBatchBuilder,
 )
 from torchtitan.rl.transport.model_state_dict import ModelStateDictTransport
+from torchtitan.rl.transport.model_state_dict_delta_transport import (
+    ModelStateDictDeltaTransport,
+)
 from torchtitan.tools.garbage_collector import GarbageCollector
 from torchtitan.tools.utils import flash_attention_accepts_num_splits
 
@@ -175,6 +178,11 @@ class ValidationConfig:
     temperature: float = 1.0
     """Sampling temperature of validation rollouts."""
 
+    top_p: float | None = None
+    """Nucleus sampling threshold for validation rollouts; None keeps `generator.sampling.top_p`.
+    `top_k` is always `generator.sampling.top_k`. Unlike training, top_p < 1 needs no top_k here:
+    validation requests return no top-k rows."""
+
     num_samples_per_prompt: int = 1
     """Rollouts per validation prompt. With n > 1, `validation_reward/best_of_{n}` logs the mean
     of each prompt's best reward."""
@@ -205,6 +213,10 @@ class ValidationConfig:
         if self.temperature < 0:
             raise ValueError(
                 f"validation temperature must be non-negative, got {self.temperature}"
+            )
+        if self.top_p is not None and not 0.0 < self.top_p <= 1.0:
+            raise ValueError(
+                f"validation top_p must be None or in (0, 1], got {self.top_p}"
             )
         if self.num_samples_per_prompt < 1:
             raise ValueError(
@@ -405,14 +417,12 @@ class Controller(Configurable):
         workers on processes, selected by config type, e.g.
         ``MonarchActorSystem.Config()`` (default)."""
 
-        model_state_dict_transport: ModelStateDictTransport.Config | None = field(
+        model_state_dict_transport: ModelStateDictTransport.Config = field(
             default_factory=ModelStateDictTransport.Config
         )
         """Moves the model state dict from the trainer into the generators with
-        one-sided ``torch.distributed._transport`` reads, or None to move it through
-        TorchStore. Requires ``generator.model_state_dict_load_mode="cpu_prefetch"``;
-        ``gpu_fetch`` needs None. TODO: drop None (and TorchStore) once this covers
-        ``gpu_fetch``. See ``torchtitan/rl/transport/MODEL_STATE_DICT_TRANSPORT.md``."""
+        one-sided ``torch.distributed._transport`` reads. See
+        ``torchtitan/rl/transport/MODEL_STATE_DICT_TRANSPORT.md``."""
 
         # TODO: rename it to metrics_processor
         metrics: m.MetricsProcessor.Config = field(
@@ -480,17 +490,14 @@ class Controller(Configurable):
                     f"rollouter.rollouts_per_worker ({rollouts_per_worker}). Please raise "
                     "rollouter.rollouts_per_worker or lower async_loop.num_samples_per_prompt."
                 )
-            # TODO: support "gpu_fetch" by reading into generator GPU memory
-            # (https://github.com/pytorch/torchtitan/issues/6070).
             if (
-                self.model_state_dict_transport is not None
+                isinstance(
+                    self.model_state_dict_transport, ModelStateDictDeltaTransport.Config
+                )
                 and self.generator.model_state_dict_load_mode != "cpu_prefetch"
             ):
                 raise ValueError(
-                    "model_state_dict_transport requires "
-                    'generator.model_state_dict_load_mode="cpu_prefetch"; set '
-                    "model_state_dict_transport=None to use TorchStore with "
-                    f'"{self.generator.model_state_dict_load_mode}"'
+                    'Delta weight sync requires model_state_dict_load_mode="cpu_prefetch".'
                 )
             if (
                 self.trainer.dist_moe_runtime is not None
@@ -645,34 +652,19 @@ class Controller(Configurable):
             return None
 
         @property
-        def max_num_seqs_per_generator_dp_rank(self) -> int:
-            """2x each generator DP rank's even share of the training rollouts in flight,
-            rounded up to a power of two, clamped to [token budget / 64, token budget]. The token
-            budget is ``generator.max_num_batched_tokens``, or 2048 when unset.
+        def avg_num_seqs_per_generator_dp_rank(self) -> int:
+            """Each generator DP rank's even share of the training rollouts in flight,
+            rounded up. Each generator sets its engine's ``max_num_seqs`` from it
+            (``Generator.Config.resolve_max_num_seqs``).
 
-            Example (token budget unset):
-                1536 rollouts in flight, 8 generator DP ranks -> 2 x 192 = 384 -> 512
-                64 rollouts in flight, 3 generator DP ranks   -> 2 x 22 = 44   -> 64
-                16 rollouts in flight, 2 generator DP ranks   -> 2 x 8 = 16    -> 32
+            Example: 1536 rollouts in flight, 8 generator DP ranks -> 192
             """
-            # TODO: add a generator.max_num_seqs override when a recipe needs a smaller value.
             num_generator_dp_ranks = (
                 self.num_generators * self.generator.parallelism.data_parallel_degree
             )
-            even_share = math.ceil(
+            return math.ceil(
                 self.async_loop.max_rollouts_in_flight / num_generator_dp_ranks
             )
-            # 2x is headroom
-            max_num_seqs = 2 * even_share
-            max_num_batched_tokens = self.generator.max_num_batched_tokens or 2048
-            # TODO(https://github.com/Dao-AILab/flash-attention/issues/3117): drop once fixed. vLLM's memory
-            # profile splits a power-of-two budget evenly over max_num_seqs; FA2 writes out of bounds past 64 each.
-            max_num_seqs = 2 ** math.ceil(
-                math.log2(max(max_num_seqs, max_num_batched_tokens / 64))
-            )
-            # vLLM requires max_num_seqs <= max_num_batched_tokens, which defaults to 2048 for
-            # the engine torchtitan builds.
-            return min(max_num_seqs, max_num_batched_tokens)
 
     def __init__(self, config: Config):
         self.config = config
@@ -873,9 +865,6 @@ class Controller(Configurable):
             trainer_parallelism.data_parallel_replicate_degree * dp_shard
         )
 
-        max_num_seqs = config.max_num_seqs_per_generator_dp_rank
-        logger.info("max_num_seqs=%d per generator DP rank", max_num_seqs)
-
         # The generators' Mooncake Store master runs on this (the controller's)
         # host until this process exits.
         mooncake_master_address = (
@@ -904,7 +893,7 @@ class Controller(Configurable):
                 generator_config=config.generator,
                 precision=config.precision,
                 model_path=config.hf_assets_path,
-                max_num_seqs=max_num_seqs,
+                avg_num_seqs_per_dp_rank=config.avg_num_seqs_per_generator_dp_rank,
                 # Clients such as Verifiers' renderers ask for k + 2 top logprobs and keep at
                 # most k per token, dropping candidates tied at the k-th logprob.
                 max_num_topk_logprobs=(
@@ -948,15 +937,10 @@ class Controller(Configurable):
                 vision_processor_config=config.vision_processor,
             )
 
-        if config.model_state_dict_transport is not None:
-            with sl.log_trace_span("model_state_dict_transport_init"):
-                await actor_system.initialize_model_state_dict_transport(
-                    config.model_state_dict_transport
-                )
-        else:
-            # Initialize TorchStore, which carries the model state dict from the trainer to the generators.
-            with sl.log_trace_span("torchstore_init"):
-                await actor_system.initialize_torchstore()
+        with sl.log_trace_span("model_state_dict_transport_init"):
+            await actor_system.initialize_model_state_dict_transport(
+                config.model_state_dict_transport
+            )
 
         # Resume: __init__ ran CheckpointManager.load(); read back the restored
         # policy version and rollouter state.
@@ -1102,7 +1086,12 @@ class Controller(Configurable):
         samples = await asyncio.to_thread(self._rollouter.get_validation_samples, steps)
         # Validation rollouts are never trained, so skip the top-k transport.
         sampling = replace(
-            self._sampling, temperature=validation.temperature, num_topk_logprobs=0
+            self._sampling,
+            temperature=validation.temperature,
+            top_p=(
+                self._sampling.top_p if validation.top_p is None else validation.top_p
+            ),
+            num_topk_logprobs=0,
         )
 
         rollout_groups, validation_metrics = await self._collect_validation_rollouts(
@@ -1548,34 +1537,33 @@ class Controller(Configurable):
                 ):
                     # TODO: each rank's first read is never hidden (~0.5 GB/s per rank, 4 ranks over TCP).
                     # Sending the RDMAMicrobatches during the previous optim_step would hide it.
-                    try:
-                        # Send each DP rank only its column of the grid.
-                        fwd_bwd_results = await asyncio.gather(
-                            *(
-                                trainer_at_dp_rank.forward_backward.call(
-                                    [
-                                        [row[dp_rank] for row in group]
-                                        for group in packed.microbatch_groups
-                                    ],
-                                    packed.global_loss_token_counts,
-                                    packed.global_routing_token_counts,
-                                )
-                                for dp_rank, trainer_at_dp_rank in enumerate(
-                                    self.trainer.by_dp_rank
-                                )
+                    # Send each DP rank only its column of the grid.
+                    fwd_bwd_results = await asyncio.gather(
+                        *(
+                            trainer_at_dp_rank.forward_backward.call(
+                                [
+                                    [row[dp_rank] for row in group]
+                                    for group in packed.microbatch_groups
+                                ],
+                                packed.global_loss_token_counts,
+                                packed.global_routing_token_counts,
+                            )
+                            for dp_rank, trainer_at_dp_rank in enumerate(
+                                self.trainer.by_dp_rank
                             )
                         )
-                        # Under PP, only trainer ranks holding the last stage
-                        # compute the loss; the others return None.
-                        fwd_bwd_metrics = next(
-                            rank_metrics
-                            for rank_metrics in fwd_bwd_results[0].values()
-                            if rank_metrics is not None
-                        )
-                    finally:
-                        # With RDMA, every rank has read its column (or the step failed).
-                        # Not awaited: it would wait behind an in-flight add_group.
-                        self.training_batch_builder.maybe_release_oldest_batch.broadcast()
+                    )
+                    # Under PP, only trainer ranks holding the last stage
+                    # compute the loss; the others return None.
+                    fwd_bwd_metrics = next(
+                        rank_metrics
+                        for rank_metrics in fwd_bwd_results[0].values()
+                        if rank_metrics is not None
+                    )
+                    # Every rank has read its column. A failed step skips this (other ranks' reads may
+                    # still be in flight) and ends the run.
+                    # Not awaited: it would wait behind an in-flight add_group.
+                    self.training_batch_builder.maybe_release_oldest_batch.broadcast()
 
                     if not math.isfinite(fwd_bwd_metrics["loss/mean"]):
                         logger.error("Loss is NaN/Inf; training diverged")
@@ -1611,8 +1599,8 @@ class Controller(Configurable):
                 # Finish the push before forward/backward N+1: forward/backward blocks the trainer's event loop,
                 # so a push still running then would reply after it and start the pull late.
                 # TODO: to hide the push, reply from the push's worker thread (or run forward_backward on a thread),
-                # and order optimizer N+1 after the stage on the device, not with a host wait (TorchStore's put still
-                # needs one). Worth it once timing/step/blocking_trainer_push_model_state_dict grows: today 0.12 s
+                # and order optimizer N+1 after the stage on the device, not with a host wait.
+                # Worth it once timing/step/blocking_trainer_push_model_state_dict grows: today 0.12 s
                 # vs a 45 s forward/backward (Qwen3.5-27B, 2 GB300 hosts).
                 with (
                     sl.log_trace_span("blocking_trainer_push_model_state_dict"),

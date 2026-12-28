@@ -12,6 +12,7 @@ import torch
 from torch._inductor.graph import GraphLowering
 
 from torchtitan.distributed.local_compile import LocalCompileConfig
+from torchtitan.models.common.attention import linear_attention
 from torchtitan.models.common.attention.gdn import (
     _split_grouped_in_proj,
     _split_in_proj,
@@ -89,3 +90,27 @@ def test_split_in_proj_compiles_per_grad_mode(split_region, split_sizes) -> None
             ), backward_kernels
         assert all(torch.equal(o, e) for o, e in zip(outputs, expected))
         assert torch.equal(projected_TC.grad, reference_TC.grad)
+
+
+@pytest.mark.parametrize(
+    ("deterministic", "batch_invariant", "expected"),
+    [
+        (False, False, "auto"),
+        (True, False, "fused"),
+        (False, True, "fused"),
+    ],
+)
+def test_chunk_kernel_options_backend(
+    monkeypatch, deterministic, batch_invariant, expected
+) -> None:
+    """Deterministic and batch-invariant modes force fused; otherwise Attention Gym picks."""
+    q_1THK = torch.empty(1, 16, 4, 128, device="cuda", dtype=torch.bfloat16)
+    monkeypatch.setattr(
+        linear_attention, "is_in_batch_invariant_mode", lambda: batch_invariant
+    )
+    was_deterministic = torch.are_deterministic_algorithms_enabled()
+    torch.use_deterministic_algorithms(deterministic)
+    try:
+        assert linear_attention.chunk_kernel_options(q_1THK) == {"backend": expected}
+    finally:
+        torch.use_deterministic_algorithms(was_deterministic)
