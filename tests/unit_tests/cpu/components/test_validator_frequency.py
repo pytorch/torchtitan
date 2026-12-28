@@ -41,6 +41,22 @@ class TestValidatorFrequency(unittest.TestCase):
         self.assertTrue(validator.should_validate(3))
         self.assertFalse(validator.should_validate(4))
 
+    def test_should_validate_from_start_step(self):
+        # MLPerf's DeepSeek-V3 reference validates every step from step 43.
+        validator = BaseValidator(config=BaseValidator.Config(freq=1, start_step=43))
+
+        self.assertEqual(
+            [step for step in range(1, 46) if validator.should_validate(step)],
+            [43, 44, 45],
+        )
+        validator = BaseValidator(config=BaseValidator.Config(freq=5, start_step=7))
+        self.assertEqual(
+            [step for step in range(1, 21) if validator.should_validate(step)],
+            [7, 10, 15, 20],
+        )
+        with self.assertRaisesRegex(ValueError, "start_step must be positive"):
+            BaseValidator.Config(start_step=0)
+
 
 if __name__ == "__main__":
     unittest.main()
