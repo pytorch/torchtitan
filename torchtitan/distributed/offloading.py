@@ -106,7 +106,7 @@ def _bind_memory_to_numa_node(numa_node: int) -> None:
     libc = ctypes.CDLL(None, use_errno=True)
 
     policy = ctypes.c_int(_MPOL_DEFAULT)
-    libc.syscall(
+    failed = libc.syscall(
         ctypes.c_long(get_mempolicy),
         ctypes.byref(policy),
         None,
@@ -114,6 +114,14 @@ def _bind_memory_to_numa_node(numa_node: int) -> None:
         None,
         ctypes.c_ulong(0),
     )
+    if failed:
+        # Without the current policy, a bind could replace the one the launcher set.
+        logger.warning(
+            "Host memory is not bound to NUMA node %d: can't read the current memory policy: %s",
+            numa_node,
+            os.strerror(ctypes.get_errno()),
+        )
+        return
     if policy.value != _MPOL_DEFAULT:
         logger.info(
             "Keeping the NUMA memory policy that is already set (mode %d)", policy.value
