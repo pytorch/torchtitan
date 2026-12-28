@@ -177,6 +177,7 @@ def _chunk_gdn_gradients(
             cu_seqlens=cu_seqlens,
             scale=inputs[0].shape[-1] ** -0.5,
             impl="fused",
+            kernel_options=chunk_kernel_options(normalized_q_BTHK),
         )
         grad_q, grad_k, grad_v, grad_g, grad_beta = torch.autograd.grad(
             output_BTHV, inputs, grad_output
@@ -248,7 +249,8 @@ def _split_grouped_in_proj(
 # picks a source per element; combo_kernels launches the remaining copies as one kernel.
 @local_compile(
     "gdn_split_in_proj",
-    batch_invariant=True,
+    is_batch_invariant=True,
+    is_bitwise=True,
     options={
         "max_pointwise_cat_inputs": 0,
         "max_complex_pointwise_cat_inputs": 0,
@@ -264,7 +266,10 @@ def _split_in_proj_with_grad(
 # No backward (generator, no_grad): the q|k|v cat and the a, b, gate copies run as one
 # combo kernel. Per-input cat copies would add launches, which dominate at decode sizes.
 @local_compile(
-    "gdn_split_in_proj", batch_invariant=True, options={"combo_kernels": True}
+    "gdn_split_in_proj",
+    is_batch_invariant=True,
+    is_bitwise=True,
+    options={"combo_kernels": True},
 )
 def _split_in_proj_no_grad(
     projected_TC: torch.Tensor, split_sizes: list[int], value_head_dim: int
@@ -492,8 +497,14 @@ class InnerGDN(InnerAttention):
             routing=routing,
         )
 
+    # combo_kernels packs the independent decay-gate and beta-sigmoid kernels into one launch.
     @staticmethod
-    @local_compile("gdn_gate", batch_invariant=True)
+    @local_compile(
+        "gdn_gate",
+        is_batch_invariant=True,
+        is_bitwise=False,
+        options={"combo_kernels": True},
+    )
     def _compute_gdn_gates(
         a_TH: torch.Tensor,
         b_TH: torch.Tensor,

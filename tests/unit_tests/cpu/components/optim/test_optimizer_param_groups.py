@@ -20,6 +20,7 @@ from torchtitan.components.optim import (
     LRSchedulersContainer,
     OptimizersContainer,
 )
+from torchtitan.distributed.storage_sharding import FullyShardConfig
 from torchtitan.models.common import HiMidLoLinear, Sigmoid
 from torchtitan.models.common.decoder import TransformerBlock
 from torchtitan.models.common.moe import (
@@ -108,6 +109,7 @@ class FakeParallelismContext:
 
     def __init__(self, *, loss_mesh=None):
         self.loss_mesh = loss_mesh
+        self.storage_sharding = FullyShardConfig()
 
     def get_optional_mesh(self, name):
         return self.loss_mesh if name == "loss" else None
@@ -164,7 +166,7 @@ class TestOptimizerConfig(unittest.TestCase):
         """Catches bf16 or CPU-offloaded moments silently using a non-fused
         kernel, which lacks mixed-precision support and passes over the moments
         several times, an out-of-range offload fraction, and CPU-offloaded moments
-        on an accelerator other than CUDA."""
+        on an accelerator other than CUDA or ROCm."""
         for moment_kwargs in (
             {"moment_dtype": "bfloat16"},
             {"moment_cpu_offload_fraction": 0.5},
@@ -176,26 +178,23 @@ class TestOptimizerConfig(unittest.TestCase):
             with self.subTest(fraction=fraction):
                 with self.assertRaisesRegex(ValueError, "must be in \\[0, 1\\]"):
                     AdamW.Config(pattern=r".*", moment_cpu_offload_fraction=fraction)
-        cuda = torch.device("cuda")
-        for name, accelerator, hip in (
-            ("rocm", cuda, "6.0"),
-            ("xpu", torch.device("xpu"), None),
+        with patch.object(
+            torch.accelerator, "current_accelerator", return_value=torch.device("xpu")
         ):
+            with self.assertRaisesRegex(ValueError, "require CUDA or ROCm"):
+                AdamW.Config(pattern=r".*", moment_cpu_offload_fraction=1.0)
+            AdamW.Config(pattern=r".*", moment_cpu_offload_fraction=0.0)
+        # ROCm reports the "cuda" accelerator type.
+        cuda = torch.device("cuda")
+        for name, hip in (("cuda", None), ("rocm", "6.0")):
             with (
                 self.subTest(name),
                 patch.object(
-                    torch.accelerator, "current_accelerator", return_value=accelerator
+                    torch.accelerator, "current_accelerator", return_value=cuda
                 ),
                 patch.object(torch.version, "hip", hip),
             ):
-                with self.assertRaisesRegex(ValueError, "require CUDA"):
-                    AdamW.Config(pattern=r".*", moment_cpu_offload_fraction=1.0)
-                AdamW.Config(pattern=r".*", moment_cpu_offload_fraction=0.0)
-        with (
-            patch.object(torch.accelerator, "current_accelerator", return_value=cuda),
-            patch.object(torch.version, "hip", None),
-        ):
-            AdamW.Config(pattern=r".*", moment_cpu_offload_fraction=1.0)
+                AdamW.Config(pattern=r".*", moment_cpu_offload_fraction=1.0)
 
     def test_catch_all_optimizer(self):
         """A catch-all optimizer selects every trainable parameter."""
@@ -686,7 +685,8 @@ class TestDCPWithParamGroups(unittest.TestCase):
 
         target_group = target.optimizers[0].param_groups[0]
         self.assertIsInstance(target_group["lr"], float)
-        self.assertAlmostEqual(target_group["lr"], 5e-4)
+        # The target's configured lr wins over the checkpoint's 5e-4.
+        self.assertAlmostEqual(target_group["lr"], 1e-3)
         self.assertFalse(target_group["capturable"])
         self.assertTrue(captured_target.optimizers[0].param_groups[0]["capturable"])
         self.assertIsInstance(
@@ -898,6 +898,90 @@ class TestLRSchedulerWithMixedOptimizers(unittest.TestCase):
                 self.assertAlmostEqual(base_lr, 5e-4, places=6)
             else:
                 self.assertAlmostEqual(base_lr, 1e-3, places=6)
+
+    def test_resume_with_changed_config_uses_config_hyperparameters(self):
+        """A resumed run uses its own config's hyperparameters from the first step.
+
+        Guards against the checkpoint's lr being used for the first resumed
+        step and its weight_decay/betas/eps for the whole run. With accelerator
+        graphs, lr must also stay a tensor, or graphs captured after the resume
+        would freeze it.
+        """
+        lr_config = LRSchedulersContainer.Config(warmup_steps=2, decay_type="linear")
+
+        def build(lr, weight_decay, betas, eps, enable_accelerator_graph):
+            model = SimpleModel()
+            optimizers = OptimizersContainer.Config(
+                optimizers=[
+                    Adam.Config(pattern=r"output\.", lr=lr / 2),
+                    AdamW.Config(
+                        pattern=r".*",
+                        lr=lr,
+                        weight_decay=weight_decay,
+                        betas=betas,
+                        eps=eps,
+                    ),
+                ],
+            ).build(
+                model_parts=[model], enable_accelerator_graph=enable_accelerator_graph
+            )
+            schedulers = lr_config.build(optimizers=optimizers, training_steps=10)
+            return model, optimizers, schedulers
+
+        for enable_accelerator_graph in (False, True):
+            with self.subTest(enable_accelerator_graph=enable_accelerator_graph):
+                model, optimizers, schedulers = build(
+                    1e-3, 0.1, (0.9, 0.95), 1e-8, enable_accelerator_graph
+                )
+                for _ in range(4):
+                    model(torch.randint(0, 32, (2, 4))).sum().backward()
+                    optimizers.step()
+                    schedulers.step()
+                    optimizers.zero_grad()
+
+                with TemporaryDirectory() as checkpoint_dir:
+                    dcp.save(
+                        {"optimizer": optimizers, "lr_scheduler": schedulers},
+                        checkpoint_id=checkpoint_dir,
+                        no_dist=True,
+                    )
+                    _, resumed, resumed_schedulers = build(
+                        5e-3, 0.0, (0.8, 0.99), 1e-6, enable_accelerator_graph
+                    )
+                    with self.assertLogs(
+                        "torchtitan.components.optim.utils", level="WARNING"
+                    ) as logs:
+                        dcp.load(
+                            {"optimizer": resumed, "lr_scheduler": resumed_schedulers},
+                            checkpoint_id=checkpoint_dir,
+                            no_dist=True,
+                        )
+
+                log = "\n".join(logs.output)
+                self.assertIn("initial_lr: 0.0005 -> 0.0025", log)
+                self.assertIn("weight_decay: 0.1 -> 0.0", log)
+
+                # After 4 of 10 steps with 2 warmup steps, linear decay is at 0.75.
+                adam, adamw = resumed.optimizers
+                for group, expected_lr in (
+                    (adam.param_groups[0], 2.5e-3 * 0.75),
+                    (adamw.param_groups[0], 5e-3 * 0.75),
+                ):
+                    self.assertEqual(
+                        isinstance(group["lr"], torch.Tensor), enable_accelerator_graph
+                    )
+                    self.assertAlmostEqual(float(group["lr"]), expected_lr)
+                adamw_group = adamw.param_groups[0]
+                self.assertEqual(adamw_group["weight_decay"], 0.0)
+                self.assertEqual(tuple(adamw_group["betas"]), (0.8, 0.99))
+                self.assertEqual(adamw_group["eps"], 1e-6)
+                # Per-param state still comes from the checkpoint.
+                saved_state = optimizers.state_dict()
+                for key, value in resumed.state_dict().items():
+                    if isinstance(value, torch.Tensor):
+                        torch.testing.assert_close(
+                            value, saved_state[key], rtol=0, atol=0
+                        )
 
     def test_first_capturable_step_uses_stable_tensor_lr(self):
         model = torch.nn.Linear(2, 2)

@@ -327,7 +327,8 @@ class GQAttention(Attention):
 
     @local_compile(
         "qkv_norm_rope",
-        batch_invariant=False,
+        is_batch_invariant=False,
+        is_bitwise=False,
         options={
             # Round the normed q/k to bf16 before RoPE, as eager does. Without it ~31% of
             # q elements differ from eager.

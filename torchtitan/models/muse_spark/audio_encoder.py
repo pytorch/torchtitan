@@ -7,7 +7,9 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import NamedTuple
 
+import spmd_types as spmd
 import torch
 import torch.nn.functional as F
 import torch_remat as remat
@@ -56,6 +58,44 @@ class _AudioPatchifier(Module):
         return self.norm(value_PD)
 
 
+class _PackedConvIndices(NamedTuple):
+    """Scatter/gather indices for padding each packed segment with zeros.
+
+    Example:
+        lengths [2, 3], pad 2 -> padded rows [0 0 a a 0 0 b b b]
+        dst_indices [2, 3, 6, 7, 8], src_indices [0, 1, 4, 5, 6], padded_length 9
+    """
+
+    padded_length: int
+    dst_indices: torch.Tensor
+    src_indices: torch.Tensor
+
+
+def _build_packed_conv_indices(
+    segment_lengths_N: torch.Tensor,
+    total_length: int,
+    pad: int,
+) -> _PackedConvIndices:
+    """Build scatter/gather indices that insert ``pad`` zero rows before each segment."""
+    num_segments = segment_lengths_N.shape[0]
+    device = segment_lengths_N.device
+    with spmd.no_typecheck():
+        seg_ids_L = torch.repeat_interleave(
+            torch.arange(num_segments, device=device, dtype=torch.long),
+            segment_lengths_N,
+            output_size=total_length,
+        )
+        dst_L = (
+            torch.arange(total_length, device=device, dtype=torch.long)
+            + (seg_ids_L + 1) * pad
+        )
+        src_L = dst_L - pad
+    if spmd.is_type_checking():
+        spmd.assert_type_like(dst_L, segment_lengths_N)
+        spmd.assert_type_like(src_L, segment_lengths_N)
+    return _PackedConvIndices(total_length + num_segments * pad, dst_L, src_L)
+
+
 class _DepthwiseCausalConv(Module):
     @dataclass(kw_only=True, slots=True)
     class Config(Module.Config):
@@ -70,12 +110,21 @@ class _DepthwiseCausalConv(Module):
     def forward(
         self,
         value_LD: torch.Tensor,
+        *,
+        packed_conv_indices: _PackedConvIndices | None = None,
     ) -> torch.Tensor:
-        conv_input_DL = F.pad(
-            value_LD.transpose(0, 1),
-            (self.kernel_size - 1, 0),
-        )
-        return self.conv(conv_input_DL).transpose(0, 1)
+        if packed_conv_indices is None:
+            conv_input_DL = F.pad(
+                value_LD.transpose(0, 1),
+                (self.kernel_size - 1, 0),
+            )
+            return self.conv(conv_input_DL).transpose(0, 1)
+
+        padded_PD = value_LD.new_zeros(
+            (packed_conv_indices.padded_length, value_LD.shape[1])
+        ).index_copy(0, packed_conv_indices.dst_indices, value_LD)
+        out_PD = self.conv(padded_PD.transpose(0, 1)).transpose(0, 1)
+        return out_PD.index_select(0, packed_conv_indices.src_indices)
 
 
 class _AudioBlock(Module):
@@ -93,9 +142,14 @@ class _AudioBlock(Module):
         self.linear1 = config.linear1.build()
         self.linear2 = config.linear2.build()
 
-    def forward(self, value_LD: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self,
+        value_LD: torch.Tensor,
+        *,
+        packed_conv_indices: _PackedConvIndices | None = None,
+    ) -> torch.Tensor:
         residual_LD = value_LD
-        value_LD = self.conv(value_LD)
+        value_LD = self.conv(value_LD, packed_conv_indices=packed_conv_indices)
         hidden_LF = self.linear1(self.norm(value_LD))
         remat.recompute_needs_tensor(hidden_LF)
         value_LD = self.linear2(F.gelu(hidden_LF))
@@ -110,16 +164,38 @@ class _AudioStage(Module):
         block1: _AudioBlock.Config
         block2: _AudioBlock.Config
 
+        def __post_init__(self) -> None:
+            # Both blocks' convs share one set of packed indices, built from one pad.
+            if self.block2.conv.kernel_size != self.block1.conv.kernel_size:
+                raise ValueError(
+                    "audio stage blocks must share a conv kernel_size, got "
+                    f"{self.block1.conv.kernel_size} and {self.block2.conv.kernel_size}"
+                )
+
     def __init__(self, config: Config) -> None:
         super().__init__()
         self.patchifier: _AudioPatchifier = config.patchifier.build()
         self.block1: _AudioBlock = config.block1.build()
         self.block2: _AudioBlock = config.block2.build()
+        self.conv_pad = config.block1.conv.kernel_size - 1
 
-    def forward(self, value_LC: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self,
+        value_LC: torch.Tensor,
+        *,
+        patch_lengths_N: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """`patch_lengths_N` counts each waveform's rows after this stage's patchifier."""
         value_PD = self.patchifier(value_LC)
-        value_PD = self.block1(value_PD)
-        return self.block2(value_PD)
+        if patch_lengths_N is None:
+            value_PD = self.block1(value_PD)
+            return self.block2(value_PD)
+
+        packed_conv_indices = _build_packed_conv_indices(
+            patch_lengths_N, value_PD.shape[0], self.conv_pad
+        )
+        value_PD = self.block1(value_PD, packed_conv_indices=packed_conv_indices)
+        return self.block2(value_PD, packed_conv_indices=packed_conv_indices)
 
 
 class MuseSparkAudioEncoder(Module):
@@ -183,9 +259,17 @@ class MuseSparkAudioEncoder(Module):
         self.o_proj = config.o_proj.build()
         self.dual_norm = config.dual_norm.build()
 
-    def _encode(self, value_LC: torch.Tensor) -> torch.Tensor:
+    def _encode(
+        self,
+        value_LC: torch.Tensor,
+        *,
+        waveform_lengths_N: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        patch_lengths_N = waveform_lengths_N
         for layer in self.layers.values():
-            value_LC = layer(value_LC)
+            if patch_lengths_N is not None:
+                patch_lengths_N = patch_lengths_N // layer.patchifier.patch_size
+            value_LC = layer(value_LC, patch_lengths_N=patch_lengths_N)
         return self.dual_norm(self.o_proj(self.norm(value_LC)))
 
     def forward(
@@ -194,18 +278,16 @@ class MuseSparkAudioEncoder(Module):
         *,
         waveform_padded_lengths_N: torch.Tensor,
     ) -> torch.Tensor:
-        """Encode patch-aligned waveform segments and concatenate their outputs.
+        """Encode packed, patch-aligned waveforms; return their tokens in waveform order.
 
-        ``waveform_padded_lengths_N`` gives each segment's padded sample count.
-        Segments are encoded independently so causal convolutions cannot cross
-        waveform boundaries. The returned tensor contains all output tokens in
-        waveform order with shape ``(sum(length / patch_size), output_size)``.
+        Example (2 stages with patch_size 2, so 4 samples per token)::
+
+            waveform_padded_lengths_N = [8, 12]   # 2 waveforms, 20 packed samples
+            -> [5, output_size]                   # 2 + 3 tokens
+
+        Each causal conv pads every waveform with its own ``kernel_size - 1`` zero
+        rows (``_PackedConvIndices``), so no conv reads across two waveforms.
         """
-        waveforms = waveforms_SC.split(waveform_padded_lengths_N.tolist())
-
-        # TODO: If we need to squeeze performance on audio encoder,
-        # process packed waveforms in one encoder pass using
-        # attn_gym.linear.causal_conv1d with per-waveform cu_seqlens.
-        # The Qwen3.5 wrapper cannot be reused directly because it hardcodes
-        # activation="silu" and omits bias.
-        return torch.cat([self._encode(value_LC) for value_LC in waveforms])
+        if waveform_padded_lengths_N.shape[0] == 1:
+            return self._encode(waveforms_SC)
+        return self._encode(waveforms_SC, waveform_lengths_N=waveform_padded_lengths_N)

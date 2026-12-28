@@ -40,27 +40,11 @@ def kimi_k3_debugmodel_mm() -> Trainer.Config:
     config = kimi_k3_debugmodel(
         attn_backend="flex", parallelism=ParallelismConfig(expert_parallel_degree=2)
     )
-    # AdamW TP baseline; kimi_k3_debugmodel_mm_muon covers the default optimizer.
-    config.optim.optimizer = OptimizersContainer.Config(
-        optimizers=[AdamW.Config(pattern=r".*", lr=8e-4)]
-    )
     _set_spmd_typechecking(config, typechecking=True)
     config.parallelism.data_parallel_shard_degree = 2
     config.parallelism.tensor_parallel_degree = 2
     config.parallelism.enable_sequence_parallel = True
     set_rank_conditional_image_presence(config)
-    return config
-
-
-def kimi_k3_debugmodel_mm_muon() -> Trainer.Config:
-    """Per-head DistMuon with FSDP and EP."""
-    from torchtitan_recipes.tests.models.kimi_k3 import kimi_k3_debugmodel
-
-    config = kimi_k3_debugmodel(
-        attn_backend="flex", parallelism=ParallelismConfig(expert_parallel_degree=2)
-    )
-    _set_spmd_typechecking(config, typechecking=True)
-    config.parallelism.data_parallel_shard_degree = 2
     return config
 
 
@@ -215,8 +199,37 @@ def deepseek_v3_debugmodel_dist_moe_mxfp8_fsdp2_ep2_vmm() -> Trainer.Config:
     return config
 
 
-def qwen38_flash_next_debugmodel_mm_checkpoint_save() -> Trainer.Config:
-    config = qwen38_flash_next_debugmodel_mm()
+def qwen38_flash_next_debugmodel_dist_moe_fsdp2_ep2() -> Trainer.Config:
+    """Replay Flash-Next as one accelerator graph with row-sharded PLE and Dist-MoE.
+
+    Each run captures forward/backward at its third step and replays it after,
+    so capture fails on any host synchronization and replay on any
+    batch-dependent shape. Metadata that is not a registered pytree fails graph
+    input validation.
+    """
+    from torchtitan.config.transform import apply_transforms
+    from torchtitan.config.transform.dist_moe import DistMoeTransform
+    from torchtitan.distributed.activation_remat import FullActivationRematConfig
+    from torchtitan.models.common.dist_moe.runtime import DistMoeRuntime
+
+    config = qwen38_flash_next_debugmodel(
+        parallelism=ParallelismConfig(
+            data_parallel_shard_degree=2, expert_parallel_degree=2
+        )
+    )
+    config.training.disable_accelerator_graphs = False
+    config.activation_remat = FullActivationRematConfig()
+    config.dist_moe_runtime = DistMoeRuntime.Config(
+        activation_slot_capacity_factor=1.0, scratch_capacity_factor=4.0
+    )
+    # TODO: enable SPMD typechecking once Dist-MoE's autograd functions are
+    # registered with it; qwen3_8_flash_next_fsdp typechecks the model with
+    # the default dispatcher.
+    return apply_transforms(config, [DistMoeTransform()])
+
+
+def qwen38_flash_next_debugmodel_dist_moe_fsdp2_ep2_checkpoint_save() -> Trainer.Config:
+    config = qwen38_flash_next_debugmodel_dist_moe_fsdp2_ep2()
     return replace(
         config,
         training=replace(config.training, steps=5),
@@ -229,43 +242,14 @@ def qwen38_flash_next_debugmodel_mm_checkpoint_save() -> Trainer.Config:
     )
 
 
-def qwen38_flash_next_debugmodel_mm_checkpoint_load() -> Trainer.Config:
-    config = qwen38_flash_next_debugmodel_mm_checkpoint_save()
+def qwen38_flash_next_debugmodel_dist_moe_fsdp2_ep2_checkpoint_load() -> Trainer.Config:
+    config = qwen38_flash_next_debugmodel_dist_moe_fsdp2_ep2_checkpoint_save()
     assert config.checkpointer is not None
     return replace(
         config,
         training=replace(config.training, steps=10),
         checkpointer=replace(config.checkpointer, load_step=5),
     )
-
-
-def qwen38_flash_next_debugmodel_dist_moe_fsdp2_ep2() -> Trainer.Config:
-    """Replay Flash-Next as one accelerator graph with row-sharded PLE and Dist-MoE.
-
-    Step 3 captures forward/backward and step 4 replays it, so capture fails
-    on any host synchronization and replay on any batch-dependent shape.
-    Metadata that is not a registered pytree fails graph input validation.
-    """
-    from torchtitan.config.transform import apply_transforms
-    from torchtitan.config.transform.dist_moe import DistMoeTransform
-    from torchtitan.distributed.activation_remat import FullActivationRematConfig
-    from torchtitan.models.common.dist_moe.runtime import DistMoeRuntime
-
-    config = qwen38_flash_next_debugmodel(
-        parallelism=ParallelismConfig(
-            data_parallel_shard_degree=2, expert_parallel_degree=2
-        )
-    )
-    config.training.steps = 4
-    config.training.disable_accelerator_graphs = False
-    config.activation_remat = FullActivationRematConfig()
-    config.dist_moe_runtime = DistMoeRuntime.Config(
-        activation_slot_capacity_factor=1.0, scratch_capacity_factor=4.0
-    )
-    # TODO: enable SPMD typechecking once Dist-MoE's autograd functions are
-    # registered with it; qwen3_8_flash_next_fsdp typechecks the model with
-    # the default dispatcher.
-    return apply_transforms(config, [DistMoeTransform()])
 
 
 def gpt_oss_debugmodel_fsdp4_pp2_ep4_sac() -> Trainer.Config:
@@ -290,17 +274,10 @@ def build_b200_tests_list() -> list[IntegrationTestDefinition]:
     return [
         IntegrationTestDefinition(
             configs=[kimi_k3_debugmodel_mm],
-            test_descr="Kimi K3 multimodal SPMD-typed FSDP, TP and EP",
+            test_descr="Kimi K3 multimodal SPMD-typed FSDP, TP and EP numerics",
             test_name="kimi_k3_mm",
             ngpu=4,
-        ),
-        IntegrationTestDefinition(
-            configs=[kimi_k3_debugmodel_mm_muon],
-            test_descr="Kimi K3 multimodal per-head DistMuon FSDP+EP numerics",
-            test_name="kimi_k3_mm_muon",
-            ngpu=2,
             golden_numerics_path="tests/assets/losses/real_pg/kimi_k3_b200.txt",
-            loss_compare_seed_config=kimi_k3_debugmodel_mm,
         ),
         IntegrationTestDefinition(
             configs=[kimi_k3_debugmodel_fsdp2_tp2_ep2_pp2_vpp4],
@@ -355,20 +332,17 @@ def build_b200_tests_list() -> list[IntegrationTestDefinition]:
             use_real_pg=True,
         ),
         IntegrationTestDefinition(
-            configs=[qwen38_flash_next_debugmodel_dist_moe_fsdp2_ep2],
+            configs=[
+                qwen38_flash_next_debugmodel_dist_moe_fsdp2_ep2_checkpoint_save,
+                qwen38_flash_next_debugmodel_dist_moe_fsdp2_ep2_checkpoint_load,
+            ],
             test_descr=(
                 "Qwen3.8-Flash-Next accelerator graph with FSDP, row-sharded PLE, "
-                "sparse attention and Dist-MoE"
+                "sparse attention, Dist-MoE and checkpoint resume"
             ),
             test_name="qwen3_8_flash_next_dist_moe_fsdp_ep_accelerator_graph",
             ngpu=2,
             use_real_pg=True,
-            # TODO: add a B200 golden (checked bitwise against the same config
-            # run eagerly) so replay reusing stale state also fails. Blocked:
-            # the B200 lane stops at its pytest step on main
-            # (test_eager_dist_moe_recipe_supports_accelerator_graphs_with_pipeline_parallelism
-            # in tests/unit_tests/cpu/models/common/test_dist_moe.py), so no
-            # integration test runs to produce the golden.
         ),
         IntegrationTestDefinition(
             configs=[deepseek_v3_debugmodel_dist_moe_mxfp8_fsdp2_ep2_pp2],
@@ -378,16 +352,16 @@ def build_b200_tests_list() -> list[IntegrationTestDefinition]:
             use_real_pg=True,
         ),
         IntegrationTestDefinition(
-            configs=[
-                qwen38_flash_next_debugmodel_mm_checkpoint_save,
-                qwen38_flash_next_debugmodel_mm_checkpoint_load,
-            ],
+            configs=[qwen38_flash_next_debugmodel_mm],
             test_descr=(
-                "Qwen3.8-Flash-Next FSDP, EP, image fusion, PLE, sparse attention "
-                "and checkpoint resume"
+                "Qwen3.8-Flash-Next FSDP, EP, image fusion, PLE and sparse attention "
+                "numerics"
             ),
             test_name="qwen3_8_flash_next_fsdp",
             ngpu=2,
             use_real_pg=True,
+            golden_numerics_path=(
+                "tests/assets/losses/real_pg/qwen3_8_flash_next_b200.txt"
+            ),
         ),
     ]
