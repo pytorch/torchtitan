@@ -215,6 +215,11 @@ def set_determinism(
             # no options) so the regional-inductor scoop configs are preserved.
             FlexInnerAttention.inductor_configs["max_autotune"] = False
             FlexInnerAttention.inductor_configs["coordinate_descent_tuning"] = False
+            # With FMA contraction on, which multiply-adds become FMAs can depend on
+            # the kernel config, and PyTorch has changed whether deterministic mode
+            # contracts (pytorch#208459 and its revert in 56d9698c3). Set it explicitly
+            # so deterministic flex results depend on neither.
+            FlexInnerAttention.inductor_configs["triton.enable_fp_fusion"] = False
     if debug_config.detect_anomaly:
         logger.warning(
             "Anomaly detection enabled. This incurs significant overhead "

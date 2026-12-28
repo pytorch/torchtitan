@@ -15,15 +15,13 @@ import logging
 import os
 import time
 from array import array
-from collections import deque
-from collections.abc import Callable, Iterable
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
 import numpy as np
 import torch
 import torch.distributed as dist
-import triton
 from sglang.srt.layers.sampler import SGLANG_RETURN_ORIGINAL_LOGPROB
 from sglang.srt.managers.io_struct import (
     AbortReq,
@@ -39,12 +37,17 @@ from sglang.srt.managers.scheduler import (
     is_war_barrier_enabled,
     Scheduler,
 )
+from sglang.srt.managers.scheduler_components.inflight_steps import InflightStep
+from sglang.srt.managers.scheduler_components.request_list import (
+    IndexedReqList,
+    ListKind,
+    move,
+)
 from sglang.srt.model_executor.model_runner import ModelRunner
-from sglang.srt.runtime_context import get_parallel, publish, SpawnRanks
+from sglang.srt.runtime_context import get_parallel, get_schedule, publish, SpawnRanks
 from sglang.srt.sampling.sampling_mask import SamplingMaskChunk
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.server_args import PortArgs, ServerArgs
-from sglang.srt.utils.common import next_power_of_2
 
 from torchtitan.components.checkpointer import CheckpointManager
 from torchtitan.components.data.multimodal.vision_processor import VisionProcessor
@@ -89,6 +92,7 @@ _TORCHTITAN_SERVER_ARGS = frozenset(
         "skip_tokenizer_init",
         "dtype",
         "mamba_track_interval",
+        "hybrid_cache_checkpoints_level",
         "tp_size",
         "attn_dp_size",
         "mem_fraction_static",
@@ -144,11 +148,9 @@ class SGLangEngine(GenerationEngine):
           faster.
         - ``"breakable"``: ``"decode"``, plus SGLang's breakable graphs for prefill
           batches, which run attention eagerly between graph segments, at a CPU cost
-          per layer in every prefill step. Linear attention (GDN, KDA) models need
-          this mode for prefill graphs, since ``"full"`` raises for them.
+          per layer in every prefill step.
         - ``"full"`` (default): full graphs for decode and prefill batches, attention
-          included, with a request slot per running request. Raises for linear
-          attention models, whose full prefill graphs SGLang fails to capture.
+          included, with a request slot per running request.
 
         Without prefill graphs, prefill is bound by the eager model's CPU overhead.
         """
@@ -274,17 +276,6 @@ class SGLangEngine(GenerationEngine):
                 "SGLangEngine does not support SGLang's hierarchical cache "
                 "(enable_hierarchical_cache) for KDA models yet"
             )
-        has_linear_attention = any(
-            isinstance(layer.attention, LinearAttention.Config)
-            for layer in model.layers
-        )
-        if has_linear_attention and config.cuda_graph == "full":
-            # TODO(https://github.com/sgl-project/sglang/issues/48593): SGLang's
-            # hybrid linear attention backend fails to capture full prefill graphs.
-            raise ValueError(
-                "SGLang cannot capture full prefill CUDA graphs of linear attention "
-                "(GDN, KDA) models: set SGLangEngine.Config.cuda_graph to 'breakable'"
-            )
         validate_ep_token_dispatchers(
             model,
             parallelism=parallelism,
@@ -314,11 +305,6 @@ class SGLangEngine(GenerationEngine):
                 f"and tensor_parallel_degree {parallelism.tensor_parallel_degree}"
             )
 
-        # TODO(https://github.com/sgl-project/sglang/issues/48460): importing SGLang
-        # replaces triton.next_power_of_2 with a host-only function, process-wide,
-        # which Triton kernels cannot call (e.g. Dist-MoE's routing kernels); make it
-        # callable in kernels again.
-        triton.next_power_of_2 = triton.constexpr_function(next_power_of_2)
         if debug.seed is not None:
             # TODO(https://github.com/sgl-project/sglang/issues/48474): SGLang's
             # deterministic mode (needed for seeded sampling, see _build_server_args)
@@ -398,7 +384,10 @@ class SGLangEngine(GenerationEngine):
         self._awaiting_prefill: dict[
             tuple[int, str | None, tuple[int, ...]], tuple[Req, list[Req]]
         ] = {}
-        if not self._scheduler.enable_overlap:
+        # The held followers: out of SGLang's waiting queue, which never schedules
+        # from this list.
+        self._held = IndexedReqList(ListKind.WAITING)
+        if not get_schedule().launches_before_result:
             raise ValueError("SGLangEngine needs SGLang's overlap scheduler")
         self._init_event_loop()
         # Exclude the ~1.5M objects SGLang's modules and the build created from garbage
@@ -471,6 +460,11 @@ class SGLangEngine(GenerationEngine):
             # with SGLang's default of 256). KDA needs a multiple of 64: its decode
             # snapshots assume an empty replay state.
             mamba_track_interval=max(64, page_size),
+            # Checkpoint at every prefill chunk and decode snapshot, inserted as the
+            # request runs: SGLang's default (2) defers the insert to the request's
+            # end, so a held follower would find none of its leader's prompt cached
+            # (see add_requests).
+            hybrid_cache_checkpoints_level=3,
             disable_cuda_graph=self.config.cuda_graph == "none",
             # The wrapper loads its weights when SGLang builds it.
             skip_server_warmup=True,
@@ -539,7 +533,6 @@ class SGLangEngine(GenerationEngine):
         scheduler = self._scheduler
         scheduler._war_barrier_enabled = is_war_barrier_enabled()
         scheduler.enable_skip_finishing_decode = True
-        scheduler.result_queue = deque()
         # The schedule stream must differ from the forward stream to overlap them.
         if (
             scheduler.schedule_stream.cuda_stream
@@ -661,9 +654,12 @@ class SGLangEngine(GenerationEngine):
         admitted = {request.rid for request in sglang_requests}
         # SGLang queues a request that fails validation (e.g. a prompt too long) as
         # aborted, to report at its next schedule; take it back out.
-        invalid = self._scheduler.waiting_queue.take(
-            lambda req: req.rid in admitted and isinstance(req.to_finish, FINISH_ABORT)
-        )
+        invalid = [
+            req
+            for req in self._scheduler.waiting_queue
+            if req.rid in admitted and isinstance(req.to_finish, FINISH_ABORT)
+        ]
+        move(invalid, IndexedReqList(ListKind.WAITING))
         rejected.extend((req.rid, ValueError(req.to_finish.message)) for req in invalid)
         arrival_times = {
             request.request_id: request.arrival_time for request in requests
@@ -686,7 +682,10 @@ class SGLangEngine(GenerationEngine):
                 held.add(req.rid)
             else:
                 self._awaiting_prefill[key] = (req, [])
-        self._scheduler.waiting_queue.take(lambda req: req.rid in held)
+        move(
+            [req for req in self._scheduler.waiting_queue if req.rid in held],
+            self._held,
+        )
         for finished, abort_message in self._output_collector.take():
             if finished.request_id in admitted:
                 assert (
@@ -773,15 +772,15 @@ class SGLangEngine(GenerationEngine):
                 if leader.output_ids or leader.finished():
                     del self._awaiting_prefill[key]
                     released.extend(followers)
-            # join() keeps the followers' wait queue entry times, which SGLang uses to
+            # move() keeps the followers' wait queue entry times, which SGLang uses to
             # order requests of equal priority, so they keep their place in line.
-            scheduler.waiting_queue.join(released)
+            move(released, scheduler.waiting_queue)
         finished, self._finished = self._finished, []
         finished.extend(request for request, _ in self._output_collector.take())
         return finished
 
     def load_model_state_dict(
-        self, fetch: Callable[[dict[str, torch.Tensor]], Iterable[str]]
+        self, fetch: Callable[[dict[str, torch.Tensor]], None]
     ) -> None:
         """Fetch the model state dict into the model's weights one FSDP group at a time,
         and reset the KV cache when configured."""
@@ -1100,8 +1099,8 @@ def _overlap_event_loop_iteration(scheduler: Scheduler) -> None:
     scheduler.increment_scheduler_iterations()
 
     def pop_and_process() -> None:
-        batch, result = scheduler.result_queue.popleft()
-        scheduler.process_batch_result(batch, result)
+        step = scheduler.inflight_steps.popleft()
+        scheduler.process_batch_result(step.batch, step.result)
 
     process_last_batch_early = scheduler.should_process_last_batch_early(
         scheduler.last_batch
@@ -1119,9 +1118,8 @@ def _overlap_event_loop_iteration(scheduler: Scheduler) -> None:
     if batch:
         batch_result = scheduler.run_batch(batch)
         scheduler._apply_war_barrier()
-        scheduler.result_queue.append((batch.copy(), batch_result))
+        scheduler.inflight_steps.push(InflightStep(batch.copy(), batch_result))
     else:
-        batch_result = None
         scheduler._sched_idled = True
 
     if scheduler.last_batch:
@@ -1130,5 +1128,4 @@ def _overlap_event_loop_iteration(scheduler: Scheduler) -> None:
     elif batch is None:
         scheduler.on_idle()
 
-    scheduler.launch_batch_sample_if_needed(batch_result, batch)
     scheduler.last_batch = batch

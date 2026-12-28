@@ -22,9 +22,13 @@ from vllm.v1.attention.backend import (
     AttentionMetadataBuilder,
     MultipleOf,
 )
+from vllm.v1.core.single_type_kv_cache_manager import (
+    CircularBufferManager,
+    FullAttentionManager,
+)
 from vllm.v1.kv_cache_interface import (
-    CircularBufferSpec,
-    FullAttentionSpec,
+    AttentionSpec,
+    KVCacheLayerConfig,
     KVCacheSpec,
     MLAAttentionSpec,
 )
@@ -85,8 +89,15 @@ class QSAPagedMetadataBuilder(AttentionMetadataBuilder[QSAPagedMetadata]):
 
     def __init__(self, kv_cache_spec, layer_names, vllm_config, device):
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
-        self.max_num_pages = kv_cache_spec.max_num_blocks_per_req(
-            vllm_config, vllm_config.model_config.max_model_len
+        # A builder's layers share one cache group: the first layer's manager sizes all.
+        cache = vllm_config.compilation_config.static_forward_context[layer_names[0]]
+        manager_config = cache.get_kv_cache_config(vllm_config).manager_config
+        self.max_num_pages = manager_config.manager_cls.max_num_blocks_per_req(
+            manager_config,
+            kv_cache_spec.block_size,
+            kv_cache_spec.dcp_sharded,
+            vllm_config,
+            vllm_config.model_config.max_model_len,
         )
 
     def build(self, common_prefix_len, common_attn_metadata, fast_build=False):
@@ -165,12 +176,14 @@ class PagedCache(Module, AttentionLayerBase):
     def get_attn_backend(self):
         return QSAPagedBackend
 
-    def get_kv_cache_spec(self, vllm_config):
-        return FullAttentionSpec(
-            block_size=vllm_config.cache_config.block_size,
-            num_kv_heads=self.num_kv_heads,
-            head_size=self.head_dim,
-            dtype=self.dtype,
+    def get_kv_cache_config(self, vllm_config) -> KVCacheLayerConfig:
+        return FullAttentionManager.layer_config(
+            AttentionSpec(
+                block_size=vllm_config.cache_config.block_size,
+                num_kv_heads=self.num_kv_heads,
+                head_size=self.head_dim,
+                dtype=self.dtype,
+            )
         )
 
     def metadata(self) -> QSAPagedMetadata | None:
@@ -223,26 +236,30 @@ class _QSACandidateCache(PagedCache):
         super().__init__(**kwargs)
         self.compress_ratio = compress_ratio
 
-    def get_kv_cache_spec(self, vllm_config):
-        return MLAAttentionSpec(
-            block_size=vllm_config.cache_config.block_size,
-            num_kv_heads=self.num_kv_heads,
-            head_size=self.head_dim,
-            dtype=self.dtype,
-            tokens_per_state=self.compress_ratio,
+    def get_kv_cache_config(self, vllm_config) -> KVCacheLayerConfig:
+        return FullAttentionManager.layer_config(
+            MLAAttentionSpec(
+                block_size=vllm_config.cache_config.block_size,
+                num_kv_heads=self.num_kv_heads,
+                head_size=self.head_dim,
+                dtype=self.dtype,
+                tokens_per_state=self.compress_ratio,
+            )
         )
 
 
 class _QSARawKeyRing(PagedCache):
     """One key-only state ring per request, with at least 16 slots, managed by vLLM."""
 
-    def get_kv_cache_spec(self, vllm_config):
-        return CircularBufferSpec(
-            block_size=16,
-            num_kv_heads=self.num_kv_heads,
-            head_size=self.head_dim,
-            head_size_v=0,
-            dtype=self.dtype,
+    def get_kv_cache_config(self, vllm_config) -> KVCacheLayerConfig:
+        return CircularBufferManager.layer_config(
+            AttentionSpec(
+                block_size=16,
+                num_kv_heads=self.num_kv_heads,
+                head_size=self.head_dim,
+                head_size_v=0,
+                dtype=self.dtype,
+            )
         )
 
 

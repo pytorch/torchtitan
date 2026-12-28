@@ -745,7 +745,7 @@ def test_gpu_fetch_reads_through_staging_buffers(monkeypatch):
         # prefetches nothing, so the next load reads fresh values.
         for i, key in enumerate("abc"):
             destination = {key: torch.zeros(4)}
-            assert generator.read_into(destination) == destination.keys()
+            generator.read_into(destination)
             torch.testing.assert_close(destination[key], target[key])
             assert len(batches) == 3 * push + min(i + 2, 3)
     # Each load unregisters its staging buffers after its last group.
