@@ -21,12 +21,13 @@ from torchtitan.models.common.attention import (
     AttentionMetadataMap,
     FlexAttentionMetadata,
 )
+from torchtitan.models.common.attn_gym import causal_conv1d, require_attn_gym
 from torchtitan.models.common.decoder import Decoder, TransformerBlock
 from torchtitan.models.common.flops import active_parameter_flops_per_token
 from torchtitan.models.common.linear import Linear
 from torchtitan.models.common.moe import MoE, register_moe_load_balancing_hook
 from torchtitan.models.common.nn_modules import RMSNorm
-from .attention import Inkling2Attention, short_convolution
+from .attention import Inkling2Attention, short_conv_offsets, short_convolution
 from .state_dict_adapter import Inkling2StateDictAdapter
 
 # T = tokens, D = hidden width, B = residual blocks, Q = learned queries,
@@ -152,6 +153,7 @@ class Inkling2Block(TransformerBlock):
                 raise ValueError("block_size and conv_kernel_size must be positive")
 
     def __init__(self, config: Config):
+        require_attn_gym(causal_conv1d)
         super().__init__()
         self.attention = config.attention.build()
         self.attention_norm = config.attention_norm.build()
@@ -189,6 +191,7 @@ class Inkling2Block(TransformerBlock):
         x_TD: torch.Tensor,
         *blocks: torch.Tensor,
         positions_T: torch.Tensor,
+        conv_cu_seqlens: torch.Tensor,
         attention_metadata: AttentionMetadataMap,
         messages_TQD: torch.Tensor | None = None,
         padding_mask: torch.Tensor | None = None,
@@ -230,9 +233,16 @@ class Inkling2Block(TransformerBlock):
             k_TD = v_TD = q_TD
         attention_mask = attention_metadata[type(self.attention.inner_attention)]
         assert isinstance(attention_mask, FlexAttentionMetadata)
-        attn_TD = self.attention(q_TD, k_TD, v_TD, positions_T, attention_mask)
+        attn_TD = self.attention(
+            q_TD,
+            k_TD,
+            v_TD,
+            positions_T,
+            attention_mask,
+            conv_cu_seqlens=conv_cu_seqlens,
+        )
         partial_TD = short_convolution(
-            attn_TD, self.attention_conv, positions_T
+            attn_TD, self.attention_conv, cu_seqlens=conv_cu_seqlens
         ).float()
         if self.is_boundary:
             # Reusing the FP32 snapshot also accumulates its mix gradients in FP32.
@@ -253,7 +263,7 @@ class Inkling2Block(TransformerBlock):
             padding_mask_T=padding_mask,
             aux_loss_denominator=aux_loss_denominator,
         )
-        mlp_TD = short_convolution(mlp_TD, self.ffn_conv, positions_T)
+        mlp_TD = short_convolution(mlp_TD, self.ffn_conv, cu_seqlens=conv_cu_seqlens)
         return (partial_TD + mlp_TD.float()).to(x_TD.dtype), *blocks
 
 
@@ -305,6 +315,7 @@ class Inkling2(Decoder):
         self,
         h_TD: torch.Tensor,
         positions_T: torch.Tensor,
+        conv_cu_seqlens: torch.Tensor,
         padding_mask: torch.Tensor | None,
         denominator: torch.Tensor | None,
         attention_metadata: AttentionMetadataMap,
@@ -315,6 +326,7 @@ class Inkling2(Decoder):
                 h_TD,
                 *blocks,
                 positions_T=positions_T,
+                conv_cu_seqlens=conv_cu_seqlens,
                 attention_metadata=attention_metadata,
                 padding_mask=padding_mask,
                 aux_loss_denominator=denominator,
@@ -336,10 +348,15 @@ class Inkling2(Decoder):
             )
         if attention_metadata is None:
             raise ValueError("Inkling 2 requires packed-document attention metadata.")
+        # Shared by every layer visit.
+        conv_cu_seqlens = short_conv_offsets(
+            positions, padding_mask, self.config.max_context_length
+        )
         h_TD = self.embed_norm(h)
         h_TD, blocks = self._run_layers(
             h_TD,
             positions,
+            conv_cu_seqlens,
             padding_mask,
             None if aux_loss_denominators is None else aux_loss_denominators[0],
             attention_metadata,
@@ -455,12 +472,14 @@ class Inkling2Mini(Inkling2):
         self,
         h_TD: torch.Tensor,
         positions_T: torch.Tensor,
+        conv_cu_seqlens: torch.Tensor,
         padding_mask: torch.Tensor | None,
         denominator: torch.Tensor | None,
         attention_metadata: AttentionMetadataMap,
     ) -> tuple[torch.Tensor, list[torch.Tensor]]:
         loop = self.loop
         kwargs = {
+            "conv_cu_seqlens": conv_cu_seqlens,
             "padding_mask": padding_mask,
             "aux_loss_denominator": denominator,
             "attention_metadata": attention_metadata,
