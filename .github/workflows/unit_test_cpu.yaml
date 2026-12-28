@@ -61,5 +61,17 @@ jobs:
         )
         ')"
         export MUSE_GLIMMER_TOKENIZER
+        MUSE_GLIMMER1_5_TOKENIZER="$(python -c '
+        from huggingface_hub import snapshot_download
+
+        print(
+            snapshot_download(
+                "meta-models/Muse-Glimmer-1.5-30B",
+                cache_dir="/tmp/hf-tokenizer-cache",
+                allow_patterns=["chat_template.jinja"],
+            )
+        )
+        ')"
+        export MUSE_GLIMMER1_5_TOKENIZER
 
         pytest tests/unit_tests/cpu --cov=. --cov-report=xml:/tmp/coverage.xml --durations=20 -vv -rs

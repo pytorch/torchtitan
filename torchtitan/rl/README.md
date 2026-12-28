@@ -69,7 +69,7 @@ optimization, checkpointing, profiling, GC, SDC replay, and CUDA graphs.
 The distributed layer builds on two core components:
 
 - **[Monarch](https://github.com/meta-pytorch/monarch) as the controller:** orchestrates trainers and generators on separate GPU meshes with asynchronous communication.
-- **[`ModelStateDictTransport`](transport/MODEL_STATE_DICT_TRANSPORT.md) for model state dict transfer:** generators read the trainer's model state dict with one-sided RDMA reads over `torch.distributed._transport` (NIXL or Mooncake). `model_state_dict_transport=None` uses [TorchStore](https://github.com/meta-pytorch/torchstore) instead.
+- **[`ModelStateDictTransport`](transport/MODEL_STATE_DICT_TRANSPORT.md) for model state dict transfer:** generators read the trainer's model state dict with one-sided RDMA reads over `torch.distributed._transport`.
 
 ### Package organization
 
@@ -115,9 +115,9 @@ The package is organized by responsibility and dependency boundary:
   actually customized.
 
 Dependencies flow from domain components to standalone services, then to
-actor adapters and the controller. Rollout domain components must not
-depend on Monarch or TorchStore, standalone services must not depend on
-Monarch, and core TorchTitan must not acquire RL-only optional dependencies.
+actor adapters and the controller. Rollout domain components and standalone
+services must not depend on Monarch, and core TorchTitan must not acquire
+RL-only optional dependencies.
 
 ## Write an experiment
 
@@ -228,8 +228,8 @@ scripts/install_rl_env.sh
 ```
 
 The script installs the core and RL requirements (Monarch, OpenTelemetry, ...),
-PyTorch and torchvision CUDA nightlies, a vLLM release, TorchStore and
-batch-invariant ops (git main, without dependencies so they cannot replace the
+PyTorch and torchvision CUDA nightlies, a vLLM release, batch-invariant ops
+(git main, without dependencies so it cannot replace the
 nightly torch), Mooncake and NIXL for `ModelStateDictTransport` (NIXL also for RDMA microbatches), and the Flash
 Attention build for the local GPU: FA4 on Blackwell (SM100+), FA3 on Hopper
 (SM90). TorchTitan uses the FA2 implementation bundled with PyTorch on older
