@@ -50,9 +50,9 @@ def cuda_streams(monkeypatch):
 def cached_handle(monkeypatch, cuda_streams):
     monkeypatch.setattr(deepep, "_handle_cache", {})
     monkeypatch.setattr(deepep, "_pending_dispatch_bwd_cache", {})
-    handle_id = deepep._get_next_handle_id()
+    key, handle_id = deepep._get_next_handle_id()
     handle = object()
-    deepep._handle_cache[handle_id.item()] = handle
+    deepep._handle_cache[key] = handle
     return handle_id, handle
 
 
@@ -274,3 +274,46 @@ def test_fake_wait_reuses_original_token_symbol_without_new_dynamic_sizes():
     assert grad_x.shape[1] == 16
     assert grad_scores.shape[1] == 2
     assert set(shape_env.var_to_range) == symbols_before
+
+
+def test_handle_keys_are_independent_and_exact(monkeypatch):
+    # A Python float intermediary would lose adjacent integer keys here.
+    monkeypatch.setattr(deepep, "_handle_counter", 2**53)
+    key_a, token_a = deepep._get_next_handle_id()
+    key_b, token_b = deepep._get_next_handle_id()
+
+    assert (key_a, key_b) == (2**53 + 1, 2**53 + 2)
+    for key, token in ((key_a, token_a), (key_b, token_b)):
+        assert token.device.type == "cpu"
+        assert token.dtype == torch.int64
+        assert token.shape == (1,)
+        assert token.item() == key
+    assert token_a.data_ptr() != token_b.data_ptr()
+
+
+def test_two_pending_combines_can_wait_out_of_order(monkeypatch, cached_handle):
+    handle_id, _ = cached_handle
+    x = torch.ones(4, 8)
+    observed = []
+
+    def combine(x, **kwargs):
+        def wait():
+            observed.append(x)
+            return x, None
+
+        return SimpleNamespace(current_stream_wait=wait)
+
+    monkeypatch.setattr(deepep, "_buffer", SimpleNamespace(combine=combine))
+    first = deepep._launch_dispatch_bwd_op_impl(x, None, handle_id)
+    second = deepep._launch_dispatch_bwd_op_impl(x + 1, None, handle_id)
+    assert first.item() != second.item()
+    assert len(deepep._pending_dispatch_bwd_cache) == 2
+    for token, value in ((second, x + 1), (first, x)):
+        actual, _ = deepep._wait_dispatch_bwd_op_impl(x, token, 4, 2, x.dtype)
+        torch.testing.assert_close(actual, value, rtol=0, atol=0)
+    assert not deepep._pending_dispatch_bwd_cache
+    with pytest.raises(KeyError):
+        deepep._wait_dispatch_bwd_op_impl(x, first, 4, 2, x.dtype)
+    del first, second
+    gc.collect()
+    assert len(observed) == 2

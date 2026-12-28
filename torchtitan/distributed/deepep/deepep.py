@@ -71,11 +71,12 @@ _pending_dispatch_cache: dict = {}
 _pending_dispatch_bwd_cache: dict = {}
 
 
-def _get_next_handle_id() -> torch.Tensor:
-    """Generate a unique handle_id tensor on CPU to avoid a GPU-CPU sync."""
+def _get_next_handle_id() -> tuple[int, torch.Tensor]:
+    """Keep the CPU key for registration and pass a fresh tensor through the graph."""
     global _handle_counter
     _handle_counter += 1
-    return torch.tensor([_handle_counter], dtype=torch.int64, device="cpu")
+    key = _handle_counter
+    return key, torch.full((1,), key, dtype=torch.int64, device="cpu")
 
 
 # ============================================================================
@@ -200,8 +201,7 @@ def _dispatch_outputs(
     cuda_graph_compatible: bool,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Cache the handle and build the op outputs shared by the dispatch ops."""
-    handle_id = _get_next_handle_id()
-    handle_key = handle_id.item()
+    handle_key, handle_id = _get_next_handle_id()
     _handle_cache[handle_key] = handle
     # weakref.finalize(obj, fn) calls fn() once obj is garbage-collected.
     weakref.finalize(handle_id, lambda: _handle_cache.pop(handle_key, None))
@@ -340,8 +340,7 @@ def _launch_dispatch_op_impl(
         raise RuntimeError(
             "Split dispatch requires DeepEP v2.5 or newer (defer_epilogue)"
         ) from e
-    pending_id = _get_next_handle_id()
-    pending_key = int(pending_id.item())
+    pending_key, pending_id = _get_next_handle_id()
     _pending_dispatch_cache[pending_key] = event
     weakref.finalize(
         pending_id,
@@ -489,8 +488,7 @@ def _launch_dispatch_bwd_op_impl(
         raise RuntimeError(
             "Split dispatch backward requires DeepEP v2.5 or newer (defer_epilogue)"
         ) from e
-    pending_id = _get_next_handle_id()
-    pending_key = int(pending_id.item())
+    pending_key, pending_id = _get_next_handle_id()
     _pending_dispatch_bwd_cache[pending_key] = event
     weakref.finalize(
         pending_id,
