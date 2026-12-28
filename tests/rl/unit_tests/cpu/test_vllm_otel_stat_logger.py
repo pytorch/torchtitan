@@ -17,6 +17,14 @@ from torchtitan.rl.generator.vllm.stat_logger import (
     StatLoggerContext,
     VllmOtelStatLogger,
 )
+from vllm.v1.engine import FinishReason
+from vllm.v1.metrics.stats import (
+    FinishedRequestStats,
+    IterationStats,
+    PrefixCacheStats,
+    PromptTokenStats,
+    SchedulerStats,
+)
 
 
 def _vllm_config(*, tp_size=1, dp_rank=0, model="test-model"):
@@ -124,6 +132,33 @@ def test_extra_resource_attributes_support_arrays_and_overrides(
     assert attributes["model_name"] == "overridden-model"
 
 
+def _vllm_step_stats() -> tuple[SchedulerStats, IterationStats]:
+    """One engine step's stats in vLLM's own classes: a field vLLM moves or renames fails the test."""
+    scheduler = SchedulerStats(
+        kv_cache_usage=0.5,
+        num_running_reqs=4,
+        num_waiting_reqs=2,
+        num_preempted_reqs=1,
+        prefix_cache_stats=PrefixCacheStats(queries=10, hits=7),
+    )
+    iteration = IterationStats()
+    iteration.num_generation_tokens = 12
+    iteration.prompt_token_stats = PromptTokenStats(
+        computed=70, local_cache_hit=30, cached_tokens=30, total=100
+    )
+    iteration.time_to_first_tokens_iter = [0.012]
+    iteration.inter_token_latencies_iter = [0.01, 0.02]
+    iteration.finished_requests = [
+        FinishedRequestStats(
+            finish_reason=FinishReason.STOP,
+            decode_time=0.03,
+            queued_time=0.005,
+            e2e_latency=0.05,
+        )
+    ]
+    return scheduler, iteration
+
+
 def test_extract_step_stats_both_none():
     step = _extract_step_stats(None, None)
 
@@ -139,22 +174,7 @@ def test_extract_step_stats_both_none():
 
 
 def test_extract_step_stats_populated_converts_seconds_to_ms():
-    scheduler = SimpleNamespace(
-        kv_cache_usage=0.5,
-        num_running_reqs=4,
-        num_waiting_reqs=2,
-        prefix_cache_stats=SimpleNamespace(queries=10, hits=7),
-    )
-    iteration = SimpleNamespace(
-        num_generation_tokens=12,
-        prompt_token_stats=SimpleNamespace(total=100, cached_tokens=30),
-        num_preempted_reqs=1,
-        time_to_first_tokens_iter=[0.012],
-        inter_token_latencies_iter=[0.01, 0.02],
-        finished_requests=[
-            SimpleNamespace(decode_time=0.03, queued_time=0.005, e2e_latency=0.05)
-        ],
-    )
+    scheduler, iteration = _vllm_step_stats()
 
     step = _extract_step_stats(scheduler, iteration)
 
@@ -176,7 +196,7 @@ def test_extract_step_stats_populated_converts_seconds_to_ms():
 
 
 def test_extract_step_stats_prefix_cache_none():
-    scheduler = SimpleNamespace(
+    scheduler = SchedulerStats(
         kv_cache_usage=0.1,
         num_running_reqs=1,
         num_waiting_reqs=0,
@@ -323,22 +343,7 @@ def test_jsonl_export_writes_recorded_metrics(
             output_dir=str(tmp_path),
         ),
     )
-    scheduler = SimpleNamespace(
-        kv_cache_usage=0.5,
-        num_running_reqs=4,
-        num_waiting_reqs=2,
-        prefix_cache_stats=SimpleNamespace(queries=10, hits=7),
-    )
-    iteration = SimpleNamespace(
-        num_generation_tokens=12,
-        prompt_token_stats=SimpleNamespace(total=100, cached_tokens=30),
-        num_preempted_reqs=1,
-        time_to_first_tokens_iter=[0.012],
-        inter_token_latencies_iter=[0.01, 0.02],
-        finished_requests=[
-            SimpleNamespace(decode_time=0.03, queued_time=0.005, e2e_latency=0.05)
-        ],
-    )
+    scheduler, iteration = _vllm_step_stats()
 
     log.record(scheduler, iteration)
     meter_providers[0].force_flush(timeout_millis=1000)
