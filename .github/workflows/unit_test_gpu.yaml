@@ -5,10 +5,7 @@ on:
     branches: [ main ]
     paths-ignore:
       - 'torchtitan/experiments/**'
-      # RL-only files, docs and Markdown: no test in tests/unit_tests/gpu reads them.
-      # TODO: also ignore `torchtitan/rl/**`. Today test_local_compile_bitwise.py reads every
-      # torchtitan source file for `is_bitwise=True`; that check has to run in the CPU unit tests
-      # first. It would skip 7 more of main's 57 commits of 2026-12-08..14.
+      - 'torchtitan/rl/**'
       - 'tests/rl/**'
       - 'torchtitan_recipes/rl/**'
       - 'torchtitan_recipes/tests/rl/**'
@@ -24,7 +21,7 @@ on:
     types: [opened, synchronize, reopened, ready_for_review]
     paths-ignore:
       - 'torchtitan/experiments/**'
-      # The same list as `push` above.
+      - 'torchtitan/rl/**'
       - 'tests/rl/**'
       - 'torchtitan_recipes/rl/**'
       - 'torchtitan_recipes/tests/rl/**'

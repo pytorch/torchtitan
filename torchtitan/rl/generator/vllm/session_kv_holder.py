@@ -34,8 +34,8 @@ class VLLMSessionKVHolder(Configurable):
         turn 2 prefill done  ->  hold the blocks turn 3 would hit, drop turn 1's hold
         rollout ends         ->  release: the blocks go back to vLLM's free queue, still cached
 
-    It holds at prefill, not at the turn's end: in vLLM's hybrid "align" mode the prompt-end GDN
-    state leaves the request when decode starts.
+    It holds at prefill, not at the turn's end: with prefix caching, vLLM frees a hybrid model's
+    prompt-end GDN state from the request when decode starts.
 
     When memory runs short, it releases whole idle sessions, idle longest first:
     - after each step, while fewer than ``floor`` blocks are free: the next step needs room, and the
@@ -95,7 +95,7 @@ class VLLMSessionKVHolder(Configurable):
         self._block_pool = kv_cache_manager.block_pool
         self._num_kv_cache_groups = kv_cache_manager.num_kv_cache_groups
         self.free_floor_blocks = kv_cache_manager.watermark_blocks + sum(
-            cdiv(scheduler.max_num_scheduled_tokens, group.kv_cache_spec.block_size)
+            cdiv(scheduler.max_num_scheduled_tokens, group.block_size)
             for group in kv_cache_manager.kv_cache_config.kv_cache_groups
         )
         # Requests in vLLM: internal request id -> (request, session, group, prefill seen).

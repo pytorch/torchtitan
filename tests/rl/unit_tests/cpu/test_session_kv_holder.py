@@ -4,8 +4,8 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-"""VLLMSessionKVHolder on vLLM's real KV cache manager: 1 attention group + 3 Mamba "align"
-groups, 16-token blocks standing in for Qwen3.5's 1,152."""
+"""VLLMSessionKVHolder on vLLM's real KV cache manager: 1 attention group + 3 Mamba groups
+with prefix caching, 16-token blocks standing in for Qwen3.5's 1,152."""
 
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -18,10 +18,11 @@ from vllm.sampling_params import SamplingParams
 from vllm.utils.hashing import sha256
 from vllm.v1.core.kv_cache_manager import KVCacheManager
 from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, MambaManager
 from vllm.v1.kv_cache_interface import (
-    FullAttentionSpec,
+    AttentionSpec,
     KVCacheConfig,
-    KVCacheGroupSpec,
+    KVCacheGroup,
     MambaSpec,
 )
 from vllm.v1.request import Request, RequestStatus
@@ -32,18 +33,22 @@ BLOCK = 16
 @pytest.fixture
 def manager() -> KVCacheManager:
     init_none_hash(sha256)
-    attention = FullAttentionSpec(
-        block_size=BLOCK, num_kv_heads=1, head_size=8, dtype=torch.float16
+    attention = FullAttentionManager.layer_config(
+        AttentionSpec(
+            block_size=BLOCK, num_kv_heads=1, head_size=8, dtype=torch.float16
+        )
     )
-    gdn = MambaSpec(
-        block_size=BLOCK,
-        shapes=((4, 8),),
-        dtypes=(torch.float16,),
-        page_size_padded=attention.page_size_bytes,
-        mamba_cache_mode="align",
+    gdn = MambaManager.layer_config(
+        MambaSpec(
+            block_size=BLOCK,
+            shapes=((4, 8),),
+            dtypes=(torch.float16,),
+            page_size_padded=attention.spec.page_size_bytes,
+        ),
+        enable_prefix_caching=True,
     )
-    groups = [KVCacheGroupSpec(["attn"], attention)] + [
-        KVCacheGroupSpec([f"gdn{i}"], gdn) for i in range(3)
+    groups = [KVCacheGroup.from_layers({"attn": attention})] + [
+        KVCacheGroup.from_layers({f"gdn{i}": gdn}) for i in range(3)
     ]
     config = KVCacheConfig(
         num_blocks=80,
