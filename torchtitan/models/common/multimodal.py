@@ -103,6 +103,25 @@ class MultimodalModel(Decoder):
         ]
         return [*encoder_containers, *super()._remat_block_container_fqns()]
 
+    def storage_sharding_prefetch_order(self) -> list[torch.nn.Module]:
+        """Put the encoders between the embedding and the first decoder layer.
+
+        Explicit prefetching unshards each encoder when its predecessor runs, so
+        every encoder in the order must run on every forward. A model that skips
+        an encoder on some forward overrides this to drop it.
+        """
+        order = super().storage_sharding_prefetch_order()
+        if self.tok_embeddings is None:
+            # Encoders run inside _prepare_multimodal_embeds, which only runs
+            # when the model has an embedding.
+            return order
+        encoders = [
+            encoder
+            for encoder_fqn in self.multimodal_encoder_fqns
+            if (encoder := getattr(self, encoder_fqn)) is not None
+        ]
+        return [order[0], *encoders, *order[1:]]
+
     def _apply_fsdp(
         self,
         *,
@@ -137,7 +156,6 @@ class MultimodalModel(Decoder):
                     pp_enabled=parallelism_context.pp_enabled,
                     cpu_offload=parallelism.storage_sharding.enable_cpu_offloading,
                     dp_mesh_dims=dp_mesh_dims,
-                    unshard_in_current_stream=parallelism.storage_sharding.unshard_in_current_stream,
                 )
         super()._apply_fsdp(
             parallelism_context=parallelism_context,

@@ -226,6 +226,23 @@ class Decoder(BaseModel):
     # inputs (bool kwargs cause 'has no attribute requires_grad' errors).
     _skip_lm_head: bool = False
 
+    def storage_sharding_prefetch_order(self) -> list[torch.nn.Module]:
+        """Modules that explicit prefetching visits, in forward order, each
+        standing for its sharding unit.
+
+        With explicit prefetching, each unit prefetches the next one in forward
+        and the previous one in backward. Models that run encoders before the
+        layers extend the order with them.
+        """
+        order: list[torch.nn.Module] = list(self.layers.values())
+        if self.tok_embeddings is not None:
+            order.insert(0, self.tok_embeddings)
+        # decoder_storage_sharding_units puts norm and lm_head in one unit, their
+        # own or, with tied weights, the embedding's. So lm_head stands for both.
+        if self.norm is not None and self.lm_head is not None:
+            order.append(self.lm_head)
+        return order
+
     def _apply_fsdp(
         self,
         *,

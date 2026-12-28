@@ -99,8 +99,8 @@ class StorageShardingConfig(ABC):
     Supported for decoders whose FSDP units run in the order
     ``tok_embeddings -> layers -> norm/lm_head``, which is the chain the
     explicit prefetching follows; models with MTP layers extend the chain
-    with the MTP pass. Raises for models with multimodal encoders, and for
-    Flux.
+    with the MTP pass, and multimodal models put their encoders between the
+    embedding and the layers. Raises for Flux.
     """
 
     def __post_init__(self) -> None:
@@ -184,25 +184,6 @@ class StorageShardingConfig(ABC):
         ``edp_mesh`` is the mesh ``apply_to_decoder`` sharded the routed experts
         over (``resolve_sparse_fsdp_mesh``), ``None`` without expert parallelism,
         for configs whose grads don't carry the meshes they're split over."""
-
-    @staticmethod
-    def _decoder_prefetch_order(model: Decoder) -> list[torch.nn.Module]:
-        """Return the embedding, each transformer block and the output projection,
-        in forward order, each standing for its sharding unit.
-
-        With explicit prefetching, each unit prefetches the next one in forward and
-        the previous one in backward.
-        """
-        order: list[torch.nn.Module] = list(model.layers.values())
-        if not order:
-            return []
-        if model.tok_embeddings is not None:
-            order.insert(0, model.tok_embeddings)
-        # decoder_storage_sharding_units puts norm and lm_head in one unit, their
-        # own or, with tied weights, the embedding's. So lm_head stands for both.
-        if model.norm is not None and model.lm_head is not None:
-            order.append(model.lm_head)
-        return order
 
     @staticmethod
     def _expert_param_layouts(
