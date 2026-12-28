@@ -11,10 +11,12 @@ import pytest
 
 from torchtitan.components.checkpointer.dcp import CheckpointManager
 from torchtitan.components.validator import Validator
-from torchtitan.config import DebugConfig, PrecisionConfig, TrainingConfig
+from torchtitan.config import CommConfig, DebugConfig, PrecisionConfig, TrainingConfig
 from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.config.validation import validate_model_training_config
+from torchtitan.distributed.process_group_options import ProcessGroupOptions
 from torchtitan.distributed.storage_sharding import FlexShardConfig, FullyShardConfig
+from torchtitan.experiments.graph_trainer.configs import GraphTrainerCompileConfig
 from torchtitan.experiments.graph_trainer.trainer import GraphTrainer
 from torchtitan.models.common.linear import Linear
 from torchtitan.models.common.moe.token_dispatcher import HybridEPTokenDispatcher
@@ -87,6 +89,33 @@ def test_per_group_accelerator_graph_config_restrictions() -> None:
         training=TrainingConfig(accelerator_graph_per_microbatch_group=True),
         parallelism=ParallelismConfig(pipeline_parallel_degree=2),
     )
+
+
+def test_comm_config_restrictions() -> None:
+    # Under the fake backends, the options would make DeviceMesh create real
+    # NCCL groups in a fake world, which fails during mesh building.
+    with pytest.raises(ValueError, match="comm.backend='default'"):
+        CommConfig(
+            process_group_options={"dp_shard": ProcessGroupOptions()}, backend="fake"
+        )
+    model = llama3_debugmodel(attn_backend="flex").model
+    comm = CommConfig(process_group_options={"dp_shard": ProcessGroupOptions()})
+    # An axis override would drop the world group's CPU gloo backend.
+    with pytest.raises(ValueError, match="not supported with parallelism.storage"):
+        TrainingEngine.Config(
+            comm=comm,
+            parallelism=ParallelismConfig(
+                storage_sharding=FullyShardConfig(enable_cpu_offloading=True)
+            ),
+            debug=DebugConfig(distinct_seed_mesh_axes=("dp_shard",)),
+        )
+    # The pass moves FSDP all-gathers onto a new group with default options.
+    with pytest.raises(ValueError, match="compile.enable_fsdp_ag_rs_overlap"):
+        GraphTrainer.Config(
+            model=model,
+            comm=comm,
+            compile=GraphTrainerCompileConfig(enable_fsdp_ag_rs_overlap=True),
+        )
 
 
 def test_lazy_preprocessing_config_restrictions() -> None:

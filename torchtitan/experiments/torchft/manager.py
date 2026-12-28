@@ -82,6 +82,26 @@ class TorchFTManager(Configurable):
         min_replica_size: int = 1
         """The minimum number of FT replica for each step."""
 
+        max_retries: int | None = 10
+        """
+        With a per-step quorum, once a replica group has failed max_retries
+        commit votes in a row, TorchFT's Manager raises on its next failed
+        vote, so a group that cannot commit exits instead of retrying the step
+        forever. None retries without a bound. The default matches
+        TorchFTOptim.MAX_CONSECUTIVE_NON_FINITE_STEPS. Not applied with
+        semi_sync_method, whose training continues past a failed sync.
+        """
+
+        init_sync: bool = True
+        """
+        Passed to torchft.Manager(init_sync=...). True: at TorchFT's step 0
+        the replica groups load the train state of one source group. False
+        skips that transfer, so every replica group must start from identical
+        weights: the same checkpoint, or the same debug.seed (the default None
+        draws a different seed in each group). Groups that fall behind later
+        still heal. Every replica group must use the same value.
+        """
+
         semi_sync_method: str | None = None
         """
         The algorithm to use for semi-sync training. Currently, only "local_sgd" and "diloco" from
@@ -101,6 +121,14 @@ class TorchFTManager(Configurable):
         manages the quorum through its own synchronization hooks and always
         requires a synchronous quorum.
         """
+
+        def __post_init__(self) -> None:
+            Configurable.Config.__post_init__(self)
+            if self.max_retries is not None and self.max_retries < 0:
+                raise ValueError(
+                    "fault_tolerance.max_retries must be None or at least 0, "
+                    f"not {self.max_retries}."
+                )
 
     def __init__(
         self,
@@ -127,6 +155,8 @@ class TorchFTManager(Configurable):
         self._manager = torchft.Manager(
             pg=pg,
             min_replica_size=config.min_replica_size,
+            max_retries=config.max_retries if self.use_async_quorum else None,
+            init_sync=config.init_sync,
             load_state_dict=None,
             state_dict=None,
             use_async_quorum=config.use_async_quorum and self.use_async_quorum,
