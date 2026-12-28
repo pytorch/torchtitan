@@ -152,7 +152,8 @@ class Attention(GQAttention):
     # Same options as GQAttention._prepare_query_key_value, which this overrides.
     @local_compile(
         "qkv_norm_rope",
-        batch_invariant=False,
+        is_batch_invariant=False,
+        is_bitwise=False,
         options={
             "emulate_precision_casts": True,
             "triton.autotune_pointwise": False,
@@ -179,8 +180,10 @@ class Attention(GQAttention):
             assert self.q_norm is not None and self.k_norm is not None
             xq = self.q_norm(xq)
             if torch.compiler.is_compiling():
-                # emulate_precision_casts rounds scale_query_by to bf16 before the multiply;
-                # eager keeps it in fp32. Multiply in fp32 here so both give the same q.
+                # TODO(https://github.com/pytorch/pytorch/pull/208858): use the plain multiply
+                # once emulate_precision_casts keeps Python-float scalars in fp32.
+                # Today it rounds scale_query_by to bf16 before the multiply, while eager keeps
+                # it in fp32. Multiply in fp32 here so both give the same q.
                 xq = (xq.float() * self.scale_query_by).to(xq.dtype)
             else:
                 # Eager keeps the plain multiply: 1 kernel; the fp32 form launches 3.
