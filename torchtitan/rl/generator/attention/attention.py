@@ -83,7 +83,7 @@ def paged_varlen_attention_out(
     enable_gqa: bool,
     return_lse: bool,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
-    """Causal varlen attention of new query tokens over a paged KV cache, written into ``out``.
+    """Varlen attention of new query tokens over a paged KV cache, written into ``out``.
 
     Args:
         out: ``(num_tokens, num_heads, value_head_dim)`` output buffer.

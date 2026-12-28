@@ -238,13 +238,15 @@ class TorchTitanVarlenInnerAttentionImpl(FlashAttentionImpl):
 
         assert self.dcp_world_size == 1, "DCP not supported yet."
 
+        if isinstance(attn_metadata.causal, torch.Tensor):
+            raise NotImplementedError("Per-request causal flags are not supported.")
         if not attn_metadata.causal:
-            raise RuntimeError("Non-causal attention not supported yet.")
-
-        # vLLM assigns sliding_window_size = None to (-1, -1) w/ optional causal flag
-        # but varlen only encode with sliding window. so we need to convert vllm (-1, -1) to (-1, 0)
-        # for proper full causal attention instead of bidirectional
-        if self.sliding_window == (-1, -1):
+            left = self.sliding_window[0]
+            sliding_window_size = (left, left)
+        elif self.sliding_window == (-1, -1):
+            # vLLM assigns sliding_window_size = None to (-1, -1) w/ optional causal flag
+            # but varlen only encode with sliding window. so we need to convert vllm (-1, -1) to (-1, 0)
+            # for proper full causal attention instead of bidirectional
             sliding_window_size = (-1, 0)
         else:
             # by default vLLM sets attention type = DECODER, which will set (W-1, 0)
@@ -383,7 +385,8 @@ class VLLMInnerAttention(InnerAttention):
         value_head_dim: int | None = None
         scale: float | None = None
         sliding_window_size: int | None = None
-        """Causal sliding-window size (``None`` => full attention)."""
+        """Sliding-window size (``None`` => full attention); causal or bidirectional
+        per the attention metadata."""
 
         @property
         def is_full_attention(self) -> bool:
