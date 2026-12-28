@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import socket
 from dataclasses import dataclass
 
 import aiohttp
@@ -132,6 +133,22 @@ class SearchR1Env(MessageEnv):
 
         timeout_s: float = 60.0
         """Per-request timeout for a retrieval call, in seconds."""
+
+        async def check_worker_host(self) -> None:
+            """Verify the retrieval server at ``search_url`` responds from this worker host."""
+            payload = {"queries": ["healthcheck"], "topk": 1, "return_scores": False}
+            timeout = aiohttp.ClientTimeout(total=self.timeout_s)
+            try:
+                async with aiohttp.ClientSession(timeout=timeout) as session:
+                    async with session.post(self.search_url, json=payload) as resp:
+                        resp.raise_for_status()
+            except Exception as exc:
+                raise RuntimeError(
+                    f"SearchR1 retrieval server at {self.search_url!r} is unreachable from "
+                    f"host {socket.gethostname()}: {exc}. Start the retriever on a host "
+                    "reachable by every rollout worker node and set "
+                    "`message_env.search_url` to its address."
+                ) from exc
 
     def __init__(self, config: Config, *, env_input: SearchR1Sample) -> None:
         self._question = env_input.question
