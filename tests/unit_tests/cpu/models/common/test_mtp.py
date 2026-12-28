@@ -24,6 +24,7 @@ from torchtitan.config import PrecisionConfig
 from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.distributed.local_compile import LocalCompileConfig
 from torchtitan.distributed.parallelism_context import ParallelismContext
+from torchtitan.distributed.storage_sharding import FullyShardConfig
 from torchtitan.models.base.module import Module
 from torchtitan.models.common.decoder_sharding import replicated_state_sharding_config
 from torchtitan.models.common.linear import Linear
@@ -105,11 +106,13 @@ class TestMTPFSDPGathers(DTensorTestBase):
         name_fn=lambda loss_config: type(loss_config).__qualname__.split(".")[0],
     )
     # True sets up explicit prefetching, as EP > 1 also does.
-    @parametrize("fsdp_unshard_in_current_stream", (False, True))
-    def test_gathers(self, loss_config, fsdp_unshard_in_current_stream):
+    @parametrize("unshard_in_current_stream", (False, True))
+    def test_gathers(self, loss_config, unshard_in_current_stream):
         torch.set_num_threads(1)
         parallelism = ParallelismConfig(
-            fsdp_unshard_in_current_stream=fsdp_unshard_in_current_stream
+            storage_sharding=FullyShardConfig(
+                unshard_in_current_stream=unshard_in_current_stream
+            )
         )
 
         # wrap fsdp reshard and all-gather to records events
@@ -137,6 +140,7 @@ class TestMTPFSDPGathers(DTensorTestBase):
             ep=1,
             world_size=self.world_size,
             enable_sequence_parallel=False,
+            storage_sharding=parallelism.storage_sharding,
         )
         with (
             mock.patch("torchtitan.distributed.parallelism_context.device_type", "cpu"),
@@ -204,7 +208,8 @@ class TestMTPFSDPGathers(DTensorTestBase):
                 """Return each microbatch's forward and backward FSDP events."""
                 microbatch_events = []
                 for microbatch in range(num_microbatches):
-                    # Same calls as the engine's fsdp_defer_gradient_reduction.
+                    # Same calls as the engine makes with
+                    # storage_sharding.defer_gradient_reduction.
                     final = microbatch == num_microbatches - 1
                     model.set_is_last_backward(final)
                     model.set_reshard_after_backward(final)

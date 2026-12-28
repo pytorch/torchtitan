@@ -55,7 +55,7 @@ own environment on top of the RL environment, without replacing PyTorch:
 ```bash
 uv venv --python 3.12 .venv-sglang && source .venv-sglang/bin/activate
 # The RL environment: the PyTorch nightly and a vLLM release (batch-invariant mode
-# uses vLLM's batch-invariant bmm), TorchStore and FlashAttention; then SGLang at the
+# uses vLLM's batch-invariant bmm) and FlashAttention; then SGLang at the
 # verified commit, keeping the RL environment's PyTorch.
 scripts/install_rl_env.sh --sglang
 ```
@@ -96,12 +96,10 @@ and prefill in separate batches; `"decode"` captures full graphs for decode
 batches. The default, `"full"`, also captures prefill batches as SGLang's full
 prefill CUDA graphs, one per token-count bucket, with a request slot per running
 request. Without them, prefill is bound by the eager model's CPU overhead (about
-7x the GPU time of a 16K-token prefill chunk of Qwen3-0.6B at TP 2). SGLang's
-linear attention backend fails to capture full prefill graphs, so linear
-attention models (GDN, KDA) raise with `"full"` and need `"breakable"`: SGLang's
-breakable prefill graphs, where the model runs in graph segments, with attention
-eager in between, at a CPU cost per layer in every prefill step. Capture adds
-about 30 s to startup; `"decode"` skips it.
+7x the GPU time of a 16K-token prefill chunk of Qwen3-0.6B at TP 2).
+`"breakable"` captures SGLang's breakable prefill graphs instead, where the model
+runs in graph segments, with attention eager in between, at a CPU cost per layer
+in every prefill step. Capture adds about 30 s to startup; `"decode"` skips it.
 
 Attention kernels compile on first use for each kernel variant, so the first
 prefill batches of a run can take a few seconds.
@@ -177,7 +175,10 @@ keep advancing the request's own slot.
 
 A request with a cached prompt reuses the state at the prompt's last 64-token
 boundary, and a session's next turn resumes from the previous turn's last
-snapshot, at most 63 tokens before its end.
+snapshot, at most 63 tokens before its end. With FA4 on SM100/SM103 outside
+batch-invariant mode, the KV cache uses 128-token pages (so FA4 decodes on its
+SwapAB kernel) and SGLang needs the snapshot interval to be a page multiple:
+there, every 64 above is 128.
 
 In batch-invariant mode, a KDA state is the state after the last complete
 64-token chunk plus Attention Gym's replay state of the unfinished chunk, as in
@@ -327,8 +328,8 @@ SGLangEngine.Config(
   clears GPU and host memory, not the Store, so unsalted requests would read KV
   of earlier weights. SGLang never deletes Store keys; Mooncake evicts them when
   the Store is full.
-- With 1-token pages (see `_build_server_args`), the Store holds one object per
-  token, K and V, and TP rank.
+- The Store holds one object per KV page (see `kv_page_size`: 128 tokens with FA4
+  on SM100/SM103, 16 in batch-invariant mode, otherwise 1), K and V, and TP rank.
 
 Checked on H100, TP 2:
 

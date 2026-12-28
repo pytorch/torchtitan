@@ -60,8 +60,10 @@ class _RecordingRuntime:
         self.commands: list[tuple[list[str], dict[str, str]]] = []
         self.files: dict[str, bytes] = {}
 
-    async def prepare_uv_script(self, source: str, env: dict[str, str]) -> list[str]:
-        self.source = source
+    async def prepare_uv_script(
+        self, source: str, env: dict[str, str], *, activate: bool = True
+    ) -> list[str]:
+        self.source, self.activate = source, activate
         return ["terminus_harness"]
 
     async def run(self, argv: list[str], env: dict[str, str]) -> ProgramResult:
@@ -79,7 +81,9 @@ def _run_terminus_program(
     recording stand-in for Harbor's ``Terminus2``.
 
     Returns the program's argv, the keyword arguments it passes to ``Terminus2``
-    (``kwargs``), the agent it built (``terminus``), and the calls it makes on the
+    (``kwargs``), the agent it built (``terminus``), the environment the agent runs
+    its commands in (``environment``), whether the inputs file still existed when the
+    agent's shell started (``inputs_file_at_setup``), and the calls it makes on the
     agent, in order (``calls``).
     """
     harbor_terminus = pytest.importorskip("harbor.agents.terminus_2")
@@ -104,12 +108,13 @@ def _run_terminus_program(
         )
     )
     assert runtime.source.count('"harbor==0.22.0"') == 1
-    # Run the program on a local copy of the prompts file the harness wrote.
-    [(prompts_path, prompts)] = runtime.files.items()
-    local_prompts = tmp_path / "prompts.json"
-    local_prompts.write_bytes(prompts)
+    assert runtime.activate is False
+    # Run the program on a local copy of the inputs file the harness wrote.
+    [(inputs_path, inputs)] = runtime.files.items()
+    local_inputs = tmp_path / "inputs.json"
+    local_inputs.write_bytes(inputs)
     [(program_argv, _)] = runtime.commands
-    argv = [arg.replace(prompts_path, str(local_prompts)) for arg in program_argv]
+    argv = [arg.replace(inputs_path, str(local_inputs)) for arg in program_argv]
 
     recorded = SimpleNamespace(argv=program_argv, kwargs={}, calls=[])
 
@@ -130,6 +135,8 @@ def _run_terminus_program(
             self._session = RecordingSession()
 
         async def setup(self, environment: object) -> None:
+            recorded.environment = environment
+            recorded.inputs_file_at_setup = local_inputs.exists()
             recorded.calls.append(("setup",))
 
         async def run(self, instruction: str, *args: object) -> None:
@@ -159,11 +166,13 @@ def test_harness_options_reach_terminus2(tmp_path, monkeypatch) -> None:
 
 def test_prompts_reach_terminus2_outside_its_argv(tmp_path, monkeypatch) -> None:
     """The program runs next to the agent's commands, so an agent's ``pkill -f
-    parser`` must not match it."""
+    parser`` (a word from the task) or ``pkill -f api`` must not match it."""
     recorded = _run_terminus_program(
         tmp_path, monkeypatch, system_prompt="Answer in JSON."
     )
-    assert not any("parser" in arg or "JSON" in arg for arg in recorded.argv)
+    assert recorded.argv == ["terminus_harness", "/tmp/vf-terminus-2-trace.inputs.json"]
+    # The inputs file holds the API key: the program deletes it before the agent's shell starts.
+    assert not recorded.inputs_file_at_setup
     assert recorded.calls[-1] == ("run", "Fix the parser in /app.")
     history = asyncio.run(
         recorded.terminus._llm.call(message_history=[{"role": "user", "content": "hi"}])
@@ -179,6 +188,16 @@ def test_agent_shell_runs_inside_the_login_shell(tmp_path, monkeypatch) -> None:
         ("send_keys", ["clear", "Enter"], 0.0),
         ("run", "Fix the parser in /app."),
     ]
+
+
+def test_agent_command_output_that_is_not_utf8_does_not_crash(
+    tmp_path, monkeypatch
+) -> None:
+    """Command output can contain bytes that aren't UTF-8 (``tmux capture-pane`` passes
+    some through); they must not crash the program and end the rollout."""
+    environment = _run_terminus_program(tmp_path, monkeypatch).environment
+    result = asyncio.run(environment.exec("printf 'ok \\377\\n'"))
+    assert result.stdout == "ok \ufffd\n"
 
 
 def test_tmux_server_outlives_launch_until_cleanup() -> None:
@@ -208,9 +227,9 @@ def test_tmux_server_outlives_launch_until_cleanup() -> None:
     assert "tmux kill-server" in argv[-1]
     assert env == {"TMUX_TMPDIR": "/tmp/vf-terminus-2-trace"}
     assert program_env["TMUX_TMPDIR"] == env["TMUX_TMPDIR"]
-    # The prompts file cleanup removes is the one launch wrote.
-    assert '"$TMUX_TMPDIR.prompts.json"' in argv[-1]
-    assert list(runtime.files) == ["/tmp/vf-terminus-2-trace.prompts.json"]
+    # The inputs file cleanup removes is the one launch wrote.
+    assert '"$TMUX_TMPDIR.inputs.json"' in argv[-1]
+    assert list(runtime.files) == ["/tmp/vf-terminus-2-trace.inputs.json"]
 
 
 def test_cleanup_skips_a_rollout_whose_setup_failed() -> None:

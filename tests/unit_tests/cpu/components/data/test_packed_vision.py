@@ -285,7 +285,7 @@ class TestPackedVision(unittest.TestCase):
         )
 
     def test_kimi_temporal_pool_and_spatial_merge_are_packed(self) -> None:
-        hidden_TD = torch.arange(12, dtype=torch.float32).view(12, 1)
+        hidden_TD = torch.arange(12, dtype=torch.float32).view(12, 1).requires_grad_()
 
         merged_MK = _tpool_patch_merger(
             hidden_TD,
@@ -294,7 +294,33 @@ class TestPackedVision(unittest.TestCase):
         )
 
         expected_MK = torch.tensor([[0.0, 1.0, 2.0, 3.0], [6.0, 7.0, 8.0, 9.0]])
-        torch.testing.assert_close(merged_MK, expected_MK)
+        torch.testing.assert_close(merged_MK, expected_MK, rtol=0, atol=0)
+
+        grad_MK = torch.tensor([[1.0, 2.0, 3.0, 4.0], [6.0, 8.0, 10.0, 12.0]])
+        merged_MK.backward(grad_MK)
+        expected_grad_TD = torch.tensor(
+            [1.0, 2.0, 3.0, 4.0, 3.0, 4.0, 5.0, 6.0, 3.0, 4.0, 5.0, 6.0]
+        ).view_as(hidden_TD)
+        torch.testing.assert_close(hidden_TD.grad, expected_grad_TD, rtol=0, atol=0)
+
+    def test_kimi_single_frame_merge_order_and_gradients(self) -> None:
+        hidden_TD = torch.arange(32, dtype=torch.float32).view(16, 2).requires_grad_()
+
+        merged_MK = _tpool_patch_merger(
+            hidden_TD,
+            grids=[[1, 2, 4], [1, 2, 4]],
+            merge_kernel_size=(2, 2),
+        )
+
+        patch_order = [0, 1, 4, 5, 2, 3, 6, 7, 8, 9, 12, 13, 10, 11, 14, 15]
+        expected_MK = hidden_TD.detach()[patch_order].reshape(4, 8)
+        torch.testing.assert_close(merged_MK, expected_MK, rtol=0, atol=0)
+
+        grad_MK = torch.arange(1, 33, dtype=torch.float32).view(4, 8)
+        merged_MK.backward(grad_MK)
+        expected_grad_TD = torch.empty_like(hidden_TD)
+        expected_grad_TD[patch_order] = grad_MK.view_as(hidden_TD)
+        torch.testing.assert_close(hidden_TD.grad, expected_grad_TD, rtol=0, atol=0)
 
     def test_scatter_vision_embeds_uses_packed_layout(self) -> None:
         inputs_TD = torch.zeros(5, 2)

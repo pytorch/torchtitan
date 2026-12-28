@@ -112,7 +112,6 @@ if [[ "${VALIDATION_SUITE}" == rl* ]]; then
     --extra-index-url "${PYTORCH_INDEX_URL}" \
     --index-strategy unsafe-best-match "vllm==${VLLM_VERSION}"
   python -m pip install --no-deps \
-    "git+https://github.com/meta-pytorch/torchstore.git@main" \
     "git+https://github.com/thinking-machines-lab/batch_invariant_ops.git@main"
   # Match RL CI's Attention Gym kernels instead of the optional tilelang path.
   python -m pip uninstall -y tilelang
@@ -203,7 +202,6 @@ if os.environ["VALIDATION_SUITE"].startswith("rl"):
 
     import batch_invariant_ops
     import monarch
-    import torchstore
     import vllm
     from packaging.version import Version
 
@@ -211,7 +209,7 @@ if os.environ["VALIDATION_SUITE"].startswith("rl"):
 
     assert Version(version("vllm")) == Version(os.environ["VLLM_VERSION"])
     assert "site-packages" in torchtitan_recipes.__file__
-    for name in ("vllm", "torchmonarch", "torchstore", "batch_invariant_ops"):
+    for name in ("vllm", "torchmonarch", "batch_invariant_ops"):
         print(f"{name}={version(name)}")
 else:
     import torchao
