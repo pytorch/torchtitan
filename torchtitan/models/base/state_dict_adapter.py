@@ -11,7 +11,7 @@ import logging
 import os
 import re
 from abc import ABC, abstractmethod
-from typing import Any, NamedTuple
+from typing import Any
 
 import torch
 from torch.distributed.checkpoint import HuggingFaceStorageReader
@@ -137,12 +137,6 @@ class BaseStateDictAdapter(ABC):
         pass
 
 
-class _FusedLinearSpecs(NamedTuple):
-    dense_ffn_prefixes: tuple[str, ...]
-    qkv_specs: tuple[tuple[str, int, int], ...]
-    gdn_specs: tuple[tuple[str, list[int], int], ...]
-
-
 class StateDictAdapter(BaseStateDictAdapter):
     """State dict adapter base class which provides convenient default behavior to build fqn_to_index_mapping"""
 
@@ -152,6 +146,7 @@ class StateDictAdapter(BaseStateDictAdapter):
         hf_assets_path: str | None,
     ):
         self.model_config = model_config
+        self._fused_linear_cache: dict[type, tuple[tuple[str, Any], ...]] = {}
         self.hf_assets_path = hf_assets_path
         # HF load calls to_hf on the destination state dict before from_hf.
         # Remember each native QKV (and GDN in_proj) layout so the rebuilt tensor
@@ -379,52 +374,14 @@ class StateDictAdapter(BaseStateDictAdapter):
             fused = fused.redistribute(mesh, placements)
         state_dict[fused_key] = fused
 
-    @functools.cached_property
-    def _fused_linear_specs(self) -> _FusedLinearSpecs:
-        from torchtitan.models.common.attention import QKVLinear
-        from torchtitan.models.common.attention.gdn import GDN
-        from torchtitan.models.common.feed_forward import DenseFeedForward
-
-        dense_ffn_prefixes = tuple(
-            f"{fqn}." if fqn else ""
-            for fqn, _config, _parent, _ in self.model_config.traverse(
-                DenseFeedForward.Config
+    def _prefixed_configs(self, cls: type) -> tuple[tuple[str, Any], ...]:
+        """Cache each traversal per adapter for callers converting one key at a time."""
+        if cls not in self._fused_linear_cache:
+            self._fused_linear_cache[cls] = tuple(
+                (f"{fqn}." if fqn else "", config)
+                for fqn, config, _, _ in self.model_config.traverse(cls)
             )
-        )
-        qkv_specs = tuple(
-            (
-                f"{fqn}." if fqn else "",
-                config.head_dim,
-                config.n_heads // config.n_kv_heads,
-            )
-            for fqn, config, _parent, _ in self.model_config.traverse(QKVLinear.Config)
-        )
-        gdn_specs = tuple(
-            (
-                f"{fqn}." if fqn else "",
-                list(config.in_proj_split_sizes),
-                config.n_key_heads,
-            )
-            for fqn, config, _parent, _ in self.model_config.traverse(GDN.Config)
-        )
-        return _FusedLinearSpecs(
-            dense_ffn_prefixes=dense_ffn_prefixes,
-            qkv_specs=qkv_specs,
-            gdn_specs=gdn_specs,
-        )
-
-    @functools.cached_property
-    def _routed_expert_prefixes(self) -> tuple[str, ...]:
-        from torchtitan.models.common.dist_moe import DistMoeRoutedExperts
-        from torchtitan.models.common.moe import RoutedExperts
-
-        return tuple(
-            f"{fqn}." if fqn else ""
-            for fqn, _config, _parent, _ in (
-                *self.model_config.traverse(RoutedExperts.Config),
-                *self.model_config.traverse(DistMoeRoutedExperts.Config),
-            )
-        )
+        return self._fused_linear_cache[cls]
 
     def _native_fused_linears_to_hf(
         self,
@@ -442,9 +399,14 @@ class StateDictAdapter(BaseStateDictAdapter):
             split_routed_experts: Split routed W13 weights into logical W1/W3
                 tensors for HF schemas that store experts independently.
         """
+        from torchtitan.models.common.attention import QKVLinear
+        from torchtitan.models.common.attention.gdn import GDN
+        from torchtitan.models.common.dist_moe import DistMoeRoutedExperts
+        from torchtitan.models.common.feed_forward import DenseFeedForward
+        from torchtitan.models.common.moe import RoutedExperts
+
         result = dict(state_dict)
-        specs = self._fused_linear_specs
-        for prefix in specs.dense_ffn_prefixes:
+        for prefix, _ in self._prefixed_configs(DenseFeedForward.Config):
             for name in ("weight", "bias"):
                 self._split_stacked_linear(
                     result,
@@ -456,23 +418,26 @@ class StateDictAdapter(BaseStateDictAdapter):
                     dim=0,
                 )
 
-        for prefix, head_dim, heads_per_kv in specs.qkv_specs:
+        for prefix, config in self._prefixed_configs(QKVLinear.Config):
             self._split_qkv_linear(
                 result,
                 prefix=prefix,
-                head_dim=head_dim,
-                heads_per_kv=heads_per_kv,
+                head_dim=config.head_dim,
+                heads_per_kv=config.n_heads // config.n_kv_heads,
             )
 
-        for prefix, split_sizes, _n_key_heads in specs.gdn_specs:
+        for prefix, config in self._prefixed_configs(GDN.Config):
             self._split_gdn_in_proj(
                 result,
                 prefix=prefix,
-                split_sizes=split_sizes,
+                split_sizes=config.in_proj_split_sizes,
             )
 
         if split_routed_experts:
-            for prefix in self._routed_expert_prefixes:
+            for prefix, _ in (
+                *self._prefixed_configs(RoutedExperts.Config),
+                *self._prefixed_configs(DistMoeRoutedExperts.Config),
+            ):
                 self._split_stacked_linear(
                     result,
                     fused_key=f"{prefix}w13.weight",
@@ -498,9 +463,14 @@ class StateDictAdapter(BaseStateDictAdapter):
             fuse_routed_experts: Fuse logical routed W1/W3 tensors into W13 for
                 HF schemas that store experts independently.
         """
+        from torchtitan.models.common.attention import QKVLinear
+        from torchtitan.models.common.attention.gdn import GDN
+        from torchtitan.models.common.dist_moe import DistMoeRoutedExperts
+        from torchtitan.models.common.feed_forward import DenseFeedForward
+        from torchtitan.models.common.moe import RoutedExperts
+
         result = dict(state_dict)
-        specs = self._fused_linear_specs
-        for prefix in specs.dense_ffn_prefixes:
+        for prefix, _ in self._prefixed_configs(DenseFeedForward.Config):
             for name in ("weight", "bias"):
                 self._stack_logical_linears(
                     result,
@@ -512,23 +482,26 @@ class StateDictAdapter(BaseStateDictAdapter):
                     dim=0,
                 )
 
-        for prefix, head_dim, heads_per_kv in specs.qkv_specs:
+        for prefix, config in self._prefixed_configs(QKVLinear.Config):
             self._merge_qkv_linear(
                 result,
                 prefix=prefix,
-                head_dim=head_dim,
-                heads_per_kv=heads_per_kv,
+                head_dim=config.head_dim,
+                heads_per_kv=config.n_heads // config.n_kv_heads,
             )
 
-        for prefix, _split_sizes, n_key_heads in specs.gdn_specs:
+        for prefix, config in self._prefixed_configs(GDN.Config):
             self._merge_gdn_in_proj(
                 result,
                 prefix=prefix,
-                n_key_heads=n_key_heads,
+                n_key_heads=config.n_key_heads,
             )
 
         if fuse_routed_experts:
-            for prefix in self._routed_expert_prefixes:
+            for prefix, _ in (
+                *self._prefixed_configs(RoutedExperts.Config),
+                *self._prefixed_configs(DistMoeRoutedExperts.Config),
+            ):
                 self._stack_logical_linears(
                     result,
                     fused_key=f"{prefix}w13.weight",
