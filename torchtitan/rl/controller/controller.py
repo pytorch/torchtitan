@@ -1044,16 +1044,20 @@ class Controller(Configurable):
             m.Metric("validation/group_failures", m.Sum(float(num_failed_groups)))
         )
         if num_samples_per_prompt > 1:
-            # Equals pass@n when rewards are 0/1. A prompt with no scored rollout is left out.
-            best_rewards = []
-            for group in rollout_groups:
-                rewards = [
-                    rollout.reward
-                    for rollout in group.rollouts
-                    if rollout.reward is not None
-                ]
-                if rewards:
-                    best_rewards.append(max(rewards))
+            # Equals pass@n when rewards are 0/1. Failed groups and prompts with no scored
+            # rollout contribute 0.0 so the denominator stays fixed at len(samples).
+            best_rewards = [
+                max(
+                    (
+                        rollout.reward
+                        for rollout in group.rollouts
+                        if rollout.reward is not None
+                    ),
+                    default=0.0,
+                )
+                for group in rollout_groups
+            ]
+            best_rewards.extend([0.0] * num_failed_groups)
             metrics.append(
                 m.Metric(
                     f"validation_reward/best_of_{num_samples_per_prompt}",
