@@ -119,7 +119,11 @@ def cross_entropy_and_logsumexp(
     logits = pred.float()
     valid = labels != IGNORE_INDEX
     lse = torch.logsumexp(logits, dim=-1)
-    target = logits.gather(-1, torch.where(valid, labels, 0).unsqueeze(-1)).squeeze(-1)
+
+    # Equivalent to logits.gather(-1, labels.unsqueeze(-1)).squeeze(-1) on valid
+    # rows (0 where ignored), but cheaper under torch.compile: gather's backward
+    # allocates a [T, V] fp32 buffer, while nll_loss's backward fuses into logsumexp's.
+    target = -F.nll_loss(logits, labels, ignore_index=IGNORE_INDEX, reduction="none")
     return torch.where(valid, lse - target, 0).sum(), torch.where(valid, lse, 0)
 
 

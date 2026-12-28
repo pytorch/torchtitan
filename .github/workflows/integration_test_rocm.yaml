@@ -12,6 +12,17 @@ on:
       - ciflow/rocm/*
     paths-ignore:
       - 'torchtitan/experiments/**'
+      - 'torchtitan/rl/**'
+      - 'tests/rl/**'
+      - 'torchtitan_recipes/rl/**'
+      - 'torchtitan_recipes/tests/rl/**'
+      - 'tests/integration_tests/rl.py'
+      - 'scripts/rl/**'
+      - 'scripts/install_rl_env.sh'
+      - 'tests/assets/losses/rl_grpo_cuda.txt'
+      - '.github/workflows/*_rl*.yaml'
+      - 'docs/**'
+      - '**.md'
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref == 'refs/heads/main' && github.run_number || github.ref }}

@@ -89,12 +89,14 @@ def _extract_step_stats(
     kv_cache_usage: float | None = None
     num_running: int | None = None
     num_waiting: int | None = None
+    num_preempted = 0
     prefix_queries = 0
     prefix_hits = 0
     if scheduler_stats is not None:
         kv_cache_usage = scheduler_stats.kv_cache_usage
         num_running = scheduler_stats.num_running_reqs
         num_waiting = scheduler_stats.num_waiting_reqs
+        num_preempted = scheduler_stats.num_preempted_reqs
         prefix = scheduler_stats.prefix_cache_stats
         if prefix is not None:
             prefix_queries = prefix.queries
@@ -103,7 +105,6 @@ def _extract_step_stats(
     gen_tokens = 0
     prompt_tokens = 0
     cached_prompt_tokens = 0
-    num_preempted = 0
     ttft_ms: list[float] = []
     itl_ms: list[float] = []
     finished: list[_FinishedRequestStats] = []
@@ -111,7 +112,6 @@ def _extract_step_stats(
         gen_tokens = iteration_stats.num_generation_tokens
         prompt_tokens = iteration_stats.prompt_token_stats.total
         cached_prompt_tokens = iteration_stats.prompt_token_stats.cached_tokens
-        num_preempted = iteration_stats.num_preempted_reqs
         ttft_ms = [t * 1000 for t in iteration_stats.time_to_first_tokens_iter]
         itl_ms = [t * 1000 for t in iteration_stats.inter_token_latencies_iter]
         finished = [
