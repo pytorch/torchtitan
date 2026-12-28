@@ -101,6 +101,33 @@ class AllToAllDispatchMetadata(LocalDispatchMetadata):
     output_splits: list[int]
 
 
+def count_tokens_per_expert(
+    topk_expert_ids_TK: torch.Tensor,
+    num_experts: int,
+    *,
+    padding_mask_T: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Count routed tokens per expert from ``topk_expert_ids_TK`` via scatter-add.
+
+    Example:
+        topk_expert_ids_TK = [[0, 2], [2, 1]], num_experts = 4 -> [1, 1, 2, 0]
+        padding_mask_T = [False, True] -> [1, 0, 1, 0]
+    """
+    flat_ids = topk_expert_ids_TK.reshape(-1)
+    if padding_mask_T is None:
+        weights = torch.ones_like(flat_ids, dtype=torch.int64)
+    else:
+        weights = (
+            (~padding_mask_T)
+            .unsqueeze(-1)
+            .expand_as(topk_expert_ids_TK)
+            .reshape(-1)
+            .to(torch.int64)
+        )
+    counts = topk_expert_ids_TK.new_zeros((num_experts,), dtype=torch.int64)
+    return counts.scatter_add_(0, flat_ids, weights)
+
+
 class LocalTokenDispatcher(Module):
     """Token dispatcher for EP=1. Handles local token reordering only.
 
@@ -147,7 +174,6 @@ class LocalTokenDispatcher(Module):
         x_TD: torch.Tensor,
         topk_scores_TK: torch.Tensor,
         topk_expert_ids_TK: torch.Tensor,
-        routing_map_TE: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor, LocalDispatchMetadata]:
         """Reorder tokens by expert for local computation.
 
@@ -155,7 +181,6 @@ class LocalTokenDispatcher(Module):
             x_TD: ``(T, D)`` all input tokens
             topk_scores_TK: ``(T, K)`` routing scores
             topk_expert_ids_TK: ``(T, K)`` expert indices per token
-            routing_map_TE: ``(T, E)`` bool, true where a token routes to an expert
 
         Returns:
             routed_input_RD: ``[R = sum(num_local_tokens_per_expert_E), input_dim(D)]``.
@@ -163,7 +188,9 @@ class LocalTokenDispatcher(Module):
             num_local_tokens_per_expert_E: ``(E,)`` token counts per expert
             metadata: LocalDispatchMetadata for combine()
         """
-        num_local_tokens_per_expert_E = routing_map_TE.sum(dim=0)
+        num_local_tokens_per_expert_E = count_tokens_per_expert(
+            topk_expert_ids_TK, self.num_experts
+        )
         # R = N (no EP all-to-all)
         routed_input_RD, row_of_route_N = self._local_reorder(x_TD, topk_expert_ids_TK)
         metadata = LocalDispatchMetadata(
@@ -224,7 +251,6 @@ class BaseEPTokenDispatcher(LocalTokenDispatcher, ABC):
         x_TD: torch.Tensor,
         topk_scores_TK: torch.Tensor,
         topk_expert_ids_TK: torch.Tensor,
-        routing_map_TE: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor, object]:
         """Dispatch physically padded local tokens.
 
@@ -381,7 +407,6 @@ class AllToAllTokenDispatcher(BaseEPTokenDispatcher):
         x_TD: torch.Tensor,
         topk_scores_TK: torch.Tensor,
         topk_expert_ids_TK: torch.Tensor,
-        routing_map_TE: torch.Tensor,
     ) -> tuple[
         torch.Tensor, torch.Tensor, AllToAllDispatchMetadata | LocalDispatchMetadata
     ]:
@@ -397,7 +422,6 @@ class AllToAllTokenDispatcher(BaseEPTokenDispatcher):
             x_TD: ``(T, D)`` local token shard
             topk_scores_TK: ``(T, K)`` routing scores
             topk_expert_ids_TK: ``(T, K)`` expert indices
-            routing_map_TE: ``(T, E)`` bool routing map for this local token shard
 
         Returns:
             routed_input_RD: ``[R = sum(num_tokens_per_local_expert_e), input_dim(D)]``.
@@ -412,10 +436,11 @@ class AllToAllTokenDispatcher(BaseEPTokenDispatcher):
                 x_TD,
                 topk_scores_TK,
                 topk_expert_ids_TK,
-                routing_map_TE,
             )
 
-        num_local_tokens_per_expert_E = routing_map_TE.sum(dim=0)
+        num_local_tokens_per_expert_E = count_tokens_per_expert(
+            topk_expert_ids_TK, self.num_experts
+        )
         (
             routed_input_RD,
             num_global_tokens_per_local_expert_e,
@@ -696,14 +721,12 @@ class TorchAOTokenDispatcher(AllToAllTokenDispatcher):
         x_TD,
         topk_scores_TK,
         topk_expert_ids_TK,
-        routing_map_TE,
     ):
         if _ep_process_group() is not None:
             return super().dispatch(
                 x_TD,
                 topk_scores_TK,
                 topk_expert_ids_TK,
-                routing_map_TE,
             )
 
         # EP=1: no all-to-all. Locally reorder tokens to expert-sorted order,
@@ -711,7 +734,9 @@ class TorchAOTokenDispatcher(AllToAllTokenDispatcher):
         # token groups aligned to pad_multiple. With ep_size=1,
         # num_local_tokens_per_expert_E is already the
         # full per-expert count.
-        num_local_tokens_per_expert_E = routing_map_TE.sum(dim=0)
+        num_local_tokens_per_expert_E = count_tokens_per_expert(
+            topk_expert_ids_TK, self.num_experts
+        )
         routed_input_ND, row_of_route_N = self._local_reorder(x_TD, topk_expert_ids_TK)
 
         input_shape = routed_input_ND.shape
@@ -890,12 +915,8 @@ class DeepEPTokenDispatcher(BaseEPTokenDispatcher):
         x_TD: torch.Tensor,
         topk_scores_TK: torch.Tensor,
         topk_expert_ids_TK: torch.Tensor,
-        routing_map_TE: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor, EPDispatchMetadata]:
         """Dispatch through the preallocated ElasticBuffer."""
-        # Ignore input routing_map_TE. DeepEP returns the number
-        # of global routed tokens for every local expert using other inputs.
-        del routing_map_TE
         ep_group = _ep_process_group()
         assert ep_group is not None, (
             "the EP process group must be set before dispatch. "
@@ -1031,12 +1052,8 @@ class HybridEPTokenDispatcher(BaseEPTokenDispatcher):
         x_TD: torch.Tensor,
         topk_scores_TK: torch.Tensor,
         topk_expert_ids_TK: torch.Tensor,
-        routing_map_TE: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor, EPDispatchMetadata]:
         """Dispatch through the preallocated HybridEP buffer."""
-        # Ignore input routing_map_TE. HybridEP returns the
-        # number of global routed tokens for every local expert using other inputs.
-        del routing_map_TE
         ep_group = _ep_process_group()
         assert ep_group is not None, (
             "the EP process group must be set before dispatch. "

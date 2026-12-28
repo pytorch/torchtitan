@@ -155,7 +155,6 @@ def routed_experts_sharding_config() -> ShardingConfig:
             "x_TD": experts_input_layout,
             "topk_scores_TK": experts_input_layout,
             "topk_expert_ids_TK": experts_input_layout,
-            "routing_map_TE": experts_input_layout,
         },
         output_shardings=experts_input_layout,
         local_spmd=True,

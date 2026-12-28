@@ -173,7 +173,7 @@ def test_fused_router_training_matches_stock_router_bitwise(num_experts, top_k, 
             results = []
             for router in (stock, fused):
                 router.gate.logits_TE = logits_TE.clone().requires_grad_(True)
-                scores_TK, expert_ids_TK, routing_map_TE = router(
+                scores_TK, expert_ids_TK = router(
                     torch.empty(num_tokens, 16, device="cuda"),
                     expert_bias_E,
                     padding_mask_T=padding_mask_T,
@@ -184,7 +184,6 @@ def test_fused_router_training_matches_stock_router_bitwise(num_experts, top_k, 
                     (
                         scores_TK.detach(),
                         expert_ids_TK,
-                        routing_map_TE,
                         router.gate.logits_TE.grad,
                         router.tokens_per_expert_E.clone(),
                     )

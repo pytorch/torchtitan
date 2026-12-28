@@ -81,7 +81,6 @@ class TestFusedSwiGLUNumerics(unittest.TestCase):
         routing = (
             torch.ones(num_tokens, 1, device=_DEVICE),
             torch.zeros(num_tokens, 1, device=_DEVICE, dtype=torch.long),
-            torch.ones(num_tokens, 1, device=_DEVICE, dtype=torch.bool),
         )
         for config, extra_args in (
             (dense, ()),
