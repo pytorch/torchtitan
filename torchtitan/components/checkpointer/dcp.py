@@ -35,7 +35,6 @@ from torchtitan.tools.garbage_collector import GarbageCollector
 
 from .base import (
     BaseCheckpointManager,
-    DCP_COMPLETION_FILE,
     EMA,
     export_state_dict,
     FilesystemCheckpointStorage,
@@ -113,6 +112,8 @@ class CheckpointManager(BaseCheckpointManager):
             with config.folder
 
     """
+
+    _COMPLETION_FILE = ".metadata"
 
     @dataclass(kw_only=True, slots=True)
     class Config(BaseCheckpointManager.Config):
@@ -565,11 +566,6 @@ class CheckpointManager(BaseCheckpointManager):
         assert save_future is not None
         self.save_future = None
         save_future.result()
-
-    def _is_resumable_checkpoint(self, checkpoint_dir: str) -> bool:
-        return self._storage.isfile(
-            filesystem.join(checkpoint_dir, DCP_COMPLETION_FILE)
-        )
 
     def _is_valid_checkpoint(self, checkpoint_dir: str) -> bool:
         return self._is_resumable_checkpoint(checkpoint_dir) or (

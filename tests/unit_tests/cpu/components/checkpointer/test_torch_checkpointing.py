@@ -380,8 +380,9 @@ class TorchCheckpointingManagerTest(unittest.TestCase):
 
                 # A folder that also holds the reader's own checkpoint is refused too.
                 reader.save(curr_step=1)
-                with self.assertRaisesRegex(ValueError, expected_error):
-                    reader.load()
+                for step in (-1, 1):
+                    with self.assertRaisesRegex(ValueError, expected_error):
+                        reader.load(step=step)
                 reader.close()
 
                 self.assertEqual(

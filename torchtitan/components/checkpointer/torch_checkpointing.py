@@ -283,6 +283,13 @@ class TorchCheckpointingManager(BaseCheckpointManager):
     ``checkpointer.folder``.
     """
 
+    # TODO: On a flat (non-HNS) GCS bucket the commit rename copies each
+    # object and is not atomic, so a preempted commit can leave a step-N that
+    # has metadata.pkl but not all of its shards, and a load accepts it. Fixed
+    # once torch_checkpointing's fsspec backend moves metadata.pkl last:
+    # https://github.com/meta-pytorch/torch_checkpointing/issues/17
+    _COMPLETION_FILE = TORCH_CHECKPOINTING_METADATA_FILE_NAME
+
     @dataclass(kw_only=True, slots=True)
     class Config(BaseCheckpointManager.Config):
         def __post_init__(self) -> None:
@@ -548,22 +555,6 @@ class TorchCheckpointingManager(BaseCheckpointManager):
             self._prewarmed = True
 
         return True
-
-    def _is_resumable_checkpoint(self, checkpoint_dir: str) -> bool:
-        """Whether automatic loading may select ``checkpoint_dir``.
-
-        Unlike ``_is_valid_checkpoint``, this excludes final Hugging Face exports.
-        Hugging Face checkpoint loading has not landed in torch_checkpointing yet,
-        so automatic loading cannot select those exports.
-        """
-        # TODO: On a flat (non-HNS) GCS bucket the commit rename copies each
-        # object and is not atomic, so a preempted commit can leave a step-N that
-        # has metadata.pkl but not all of its shards, and this accepts it. Fixed
-        # once torch_checkpointing's fsspec backend moves metadata.pkl last:
-        # https://github.com/meta-pytorch/torch_checkpointing/issues/17
-        return self._storage.isfile(
-            filesystem.join(checkpoint_dir, TORCH_CHECKPOINTING_METADATA_FILE_NAME)
-        )
 
     def _is_hf_checkpoint(self, checkpoint_dir: str, item_key: str) -> bool:
         return any(

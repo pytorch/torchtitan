@@ -17,7 +17,7 @@ from collections.abc import Callable
 from concurrent.futures import Future
 from dataclasses import dataclass, field
 from enum import StrEnum
-from typing import Any, cast, Literal, Protocol, runtime_checkable
+from typing import Any, cast, ClassVar, Literal, Protocol, runtime_checkable
 
 import torch
 import torch.distributed as dist
@@ -42,24 +42,6 @@ LR_SCHEDULER = "lr_scheduler"
 DATALOADER = "dataloader"
 TRAIN_STATE = "train_state"
 EMA = "ema"
-
-# The file DCP writes last; it marks a CheckpointManager step-N complete.
-DCP_COMPLETION_FILE = ".metadata"
-
-
-def _completion_file_to_manager() -> dict[str, str]:
-    """Map each checkpoint manager's completion filename to its class name.
-
-    Imports ``torch_checkpointing`` lazily so DCP-only runs keep zero import cost.
-    """
-    from torch_checkpointing.metadata_serialization import (
-        METADATA_FILE_NAME as TORCH_CHECKPOINTING_METADATA_FILE_NAME,
-    )
-
-    return {
-        DCP_COMPLETION_FILE: "CheckpointManager",
-        TORCH_CHECKPOINTING_METADATA_FILE_NAME: "TorchCheckpointingManager",
-    }
 
 
 class ParamCheckpointType(StrEnum):
@@ -306,6 +288,11 @@ class BaseCheckpointManager(Configurable, ABC):
     inherited ``Config`` unchanged would build this abstract base instead.
     """
 
+    _COMPLETION_FILE: ClassVar[str]
+    """The file a manager writes last in ``step-N``; it marks the checkpoint complete."""
+
+    _MANAGER_BY_COMPLETION_FILE: ClassVar["dict[str, type[BaseCheckpointManager]]"] = {}
+
     load_only: bool
     interval: int
     enable_first_step_checkpoint: bool
@@ -331,6 +318,14 @@ class BaseCheckpointManager(Configurable, ABC):
     _fresh_start_model_view: ModelWrapper | None = None
 
     _STEP_DIR_PATTERN = r"step-(0|[1-9]\d*)"
+
+    def __init_subclass__(cls, **kwargs: Any) -> None:
+        super().__init_subclass__(**kwargs)
+        # Only the class that sets the file registers: TorchFT's manager inherits DCP's.
+        if "_COMPLETION_FILE" in cls.__dict__:
+            BaseCheckpointManager._MANAGER_BY_COMPLETION_FILE[
+                cls._COMPLETION_FILE
+            ] = cls
 
     @staticmethod
     def _validate_extra_state_keys(extra_states: dict[str, Any]) -> None:
@@ -431,33 +426,10 @@ class BaseCheckpointManager(Configurable, ABC):
             has_checkpoint_folder = self._storage.isdir(self.folder)
             load_step = -1
             if has_checkpoint_folder:
-                # Refuse a folder holding another manager's step-N checkpoints so
-                # this manager cannot start fresh and purge them on its first save.
-                completion_map = _completion_file_to_manager()
-                other_checkpoints = []
-                for dirname in sorted(self._storage.listdir(self.folder)):
-                    if self._parse_step(dirname) is None:
-                        continue
-
-                    checkpoint_dir = filesystem.join(self.folder, dirname)
-                    completion_file = self._other_manager_completion_file(
-                        checkpoint_dir
-                    )
-                    if completion_file is not None:
-                        other_checkpoints.append(
-                            f"{dirname} ({completion_file}: "
-                            f"{completion_map[completion_file]})"
-                        )
-
-                if other_checkpoints:
-                    raise ValueError(
-                        f"checkpointer.folder {self.folder} holds checkpoints that "
-                        f"{type(self).__name__} can't read: {', '.join(other_checkpoints)}. "
-                        "Use the manager that wrote them, use a new checkpointer.folder, or "
-                        f"move those step-N folders out of {self.folder}."
-                    )
-
-                load_step = self._find_load_step() if step == -1 else step
+                # Scan even for an explicit step: another manager's step-N raises there, and
+                # the next save would delete it.
+                latest_step = self._find_load_step()
+                load_step = latest_step if step == -1 else step
 
             if step != -1 and not has_checkpoint_folder:
                 raise FileNotFoundError(
@@ -522,14 +494,12 @@ class BaseCheckpointManager(Configurable, ABC):
             # directories above; automatic selection already filtered on this.
             for checkpoint_id, from_hf, _ in loads:
                 if not from_hf and not self._is_resumable_checkpoint(checkpoint_id):
-                    completion_file = self._other_manager_completion_file(checkpoint_id)
-                    if completion_file is not None:
-                        writer = _completion_file_to_manager()[completion_file]
+                    writer = self._find_other_writer(checkpoint_id)
+                    if writer is not None:
                         raise ValueError(
-                            f"Checkpoint {checkpoint_id} holds {completion_file}, so "
-                            f"{writer} wrote it, "
-                            f"and {type(self).__name__} can't read it. Load it with "
-                            f"{writer}."
+                            f"Checkpoint {checkpoint_id} holds {writer._COMPLETION_FILE}, "
+                            f"so {writer.__name__} wrote it, and {type(self).__name__} "
+                            f"can't read it. Load it with {writer.__name__}."
                         )
                     raise ValueError(
                         f"Checkpoint {checkpoint_id} is not a complete checkpoint: "
@@ -735,10 +705,12 @@ class BaseCheckpointManager(Configurable, ABC):
         and exports left by older TorchTitan versions.
         """
 
-    @abstractmethod
     def _is_resumable_checkpoint(self, checkpoint_dir: str) -> bool:
         """Whether ``checkpoint_dir`` is a completed checkpoint in this manager's
         native format, which every non-Hugging Face load requires."""
+        return self._storage.isfile(
+            filesystem.join(checkpoint_dir, self._COMPLETION_FILE)
+        )
 
     def _find_load_step(self, folder: str = "", max_step: int | None = None) -> int:
         """The highest step in ``folder`` that can actually be loaded.
@@ -749,6 +721,9 @@ class BaseCheckpointManager(Configurable, ABC):
 
         Returns:
             The step number, or -1 when the folder holds no loadable checkpointer.
+
+        Raises:
+            ValueError: If another checkpoint manager wrote a ``step-N`` in ``folder``.
 
         Note:
             This is not remote friendly: it issues one listdir plus a metadata
@@ -761,29 +736,51 @@ class BaseCheckpointManager(Configurable, ABC):
             return -1
 
         resumable_steps = []
-        for dirname in self._storage.listdir(folder):
+        other_checkpoints = []
+        for dirname in sorted(self._storage.listdir(folder)):
             step = self._parse_step(dirname)
             if step is None:
                 continue
             if max_step is not None and step > max_step:
                 continue
-            if self._is_resumable_checkpoint(filesystem.join(folder, dirname)):
+
+            checkpoint_dir = filesystem.join(folder, dirname)
+            if self._is_resumable_checkpoint(checkpoint_dir):
                 resumable_steps.append(step)
+                continue
+
+            writer = self._find_other_writer(checkpoint_dir)
+            if writer is not None:
+                other_checkpoints.append(
+                    f"{dirname} ({writer._COMPLETION_FILE}: {writer.__name__})"
+                )
+
+        if other_checkpoints:
+            raise ValueError(
+                f"checkpointer.folder {folder} holds checkpoints that "
+                f"{type(self).__name__} can't read: {', '.join(other_checkpoints)}. "
+                "Use the manager that wrote them, use a new checkpointer.folder, or "
+                f"move those step-N folders out of {folder}."
+            )
         return max(resumable_steps) if resumable_steps else -1
 
-    def _other_manager_completion_file(self, checkpoint_dir: str) -> str | None:
-        """The completion file another manager wrote in ``checkpoint_dir``, if any.
+    def _find_other_writer(
+        self, checkpoint_dir: str
+    ) -> "type[BaseCheckpointManager] | None":
+        """The other manager that completed ``checkpoint_dir``, if any.
 
-        step-2/.metadata, seen by TorchCheckpointingManager  -> ".metadata"
-        step-2/.metadata, seen by CheckpointManager          -> None (its own)
-        step-3/ with neither file (an unfinished save)       -> None
+        step-2/.metadata, seen by TorchCheckpointingManager  -> CheckpointManager
+        step-3/ with no completion file (unfinished save)    -> None
         """
-        if self._is_resumable_checkpoint(checkpoint_dir):
-            return None
+        # Importing the module registers TorchCheckpointingManager. The package itself
+        # imports only the DCP manager.
+        from . import torch_checkpointing  # noqa: F401
 
-        for completion_file in _completion_file_to_manager():
-            if self._storage.isfile(filesystem.join(checkpoint_dir, completion_file)):
-                return completion_file
+        for completion_file, manager in self._MANAGER_BY_COMPLETION_FILE.items():
+            if completion_file != self._COMPLETION_FILE and self._storage.isfile(
+                filesystem.join(checkpoint_dir, completion_file)
+            ):
+                return manager
         return None
 
     def _purge_stale_checkpoints(
