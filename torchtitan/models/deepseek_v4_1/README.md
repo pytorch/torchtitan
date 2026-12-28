@@ -55,14 +55,33 @@ follows the V4.1 report (Sections 2.5 and 4.2.2):
 
 | Parameters | Optimizer |
 | --- | --- |
-| Linear weights; query projections split by head | DistMuon, update RMS 0.18 |
+| Linear weights, including the ViT and its projector; query projections (and ViT key projections) split by head | DistMuon, update RMS 0.18 |
 | Norm weights | AdamW, weight decay 0.1 |
 | Biases and scaling factors | AdamW, no weight decay |
-| Token embedding, Engram tables (5x learning rate), LM head | AdamW, no weight decay |
+| Token and image marker embeddings, Engram tables (5x learning rate), LM head | AdamW, no weight decay |
 
-The report updates the token embedding, Engram tables and LM head with
-Sinkhorn-balanced momentum, which TorchTitan does not implement. DistMuon
-requires `tensor_parallel_degree=1` and `pipeline_parallel_degree=1`.
+The report updates the token and image marker embeddings, Engram tables and
+LM head with Sinkhorn-balanced momentum, which TorchTitan does not implement.
+DistMuon requires `tensor_parallel_degree=1` and `pipeline_parallel_degree=1`.
+
+## Images
+
+The `debugmodel_mm` and `deepseek_v4_1_flash_mm` flavors build
+`DeepSeekV41MultimodalModel`: the backbone plus DeepSeek ViT, its padded 3x3
+unshuffle aligner, and three image marker embeddings. `deepseek_v4_1_flash`
+stays text-only.
+
+```text
+flattened patches -> ViT with two-axis RoPE -> 3x3 unshuffle -> aligner
+                                                                |
+packed tokens -> token embeddings + image markers + visual tokens -> backbone
+```
+
+Inputs are `pixel_values`, `grid_thw` with time=1, and `token_types`: -1 text,
+0 image start, 1 aligned visual token, 2 row newline, 3 image end. Image
+positions get no Engram update and route with their own expert biases, which
+an optimizer hook balances from image-token counts. A rank without images runs
+the encoder on a dummy image so FSDP still reduces the encoder's gradients.
 
 ## Validation
 
