@@ -57,7 +57,7 @@ def test_qwen3_5_builds_from_hf_config_without_flavor_match() -> None:
         hf_config=_qwen3_5_397b_hf(),
     )
     assert len(model.layers) == 4
-    assert model.vision_encoder is None
+    assert type(model) is qwen3_5.Qwen35Model.Config
     assert len({type(layer.attention) for layer in model.layers[:3]}) == 1
     assert type(model.layers[3].attention) is not type(model.layers[0].attention)
     moe = model.layers[3].feed_forward
@@ -71,6 +71,32 @@ def test_qwen3_5_builds_from_hf_config_without_flavor_match() -> None:
         == moe.routed_experts.token_dispatcher.num_experts
         == 128
     )
+
+
+def test_qwen3_5_reads_normalized_layer_types() -> None:
+    from transformers import Qwen3_5MoeTextConfig
+
+    hf = Qwen3_5MoeTextConfig(
+        num_hidden_layers=4,
+        full_attention_interval=2,
+        rope_parameters={
+            "rope_type": "default",
+            "rope_theta": 10_000_000,
+            "partial_rotary_factor": 0.25,
+            "mrope_section": [11, 11, 10],
+        },
+    )
+    model = qwen3_5.build_model_config(
+        "from-hf",
+        parallelism=ParallelismConfig(),
+        seq_len=8192,
+        attn_backend="flex",
+        hf_config=hf,
+    )
+    layers = model.layers
+    assert type(layers[0].attention) is not type(layers[1].attention)
+    assert type(layers[0].attention) is type(layers[2].attention)
+    assert type(layers[1].attention) is type(layers[3].attention)
 
 
 def test_qwen3_5_preserves_vision_encoder_from_hf_config() -> None:

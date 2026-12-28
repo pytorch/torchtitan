@@ -1520,12 +1520,21 @@ def _build_from_hf_config(
     rope_type = rope_params.get("rope_type", "default")
     if rope_type != "default":
         raise ValueError(f"Unsupported rope_type {rope_type!r}")
-    full_attention_interval = text.full_attention_interval
+    full_attention_interval = getattr(text, "full_attention_interval", None)
     layer_types = getattr(text, "layer_types", None)
+    if full_attention_interval is None and layer_types is not None:
+        # Transformers can expand the interval into layer_types and discard it.
+        # A short prefix may end before the first full-attention layer.
+        full_attention_interval = next(
+            (i for i, kind in enumerate(layer_types, 1) if kind == "full_attention"),
+            n_layers + 1,
+        )
+    if type(full_attention_interval) is not int or full_attention_interval < 1:
+        raise ValueError(f"Invalid full_attention_interval {full_attention_interval!r}")
     if layer_types is not None:
         expected_types = [
-            "full_attention" if (i + 1) % full_attention_interval == 0 else "linear_attention"
-            for i in range(n_layers)
+            "full_attention" if i % full_attention_interval == 0 else "linear_attention"
+            for i in range(1, n_layers + 1)
         ]
         if list(layer_types) != expected_types:
             raise ValueError(
