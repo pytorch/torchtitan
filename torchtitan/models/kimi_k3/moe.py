@@ -71,6 +71,7 @@ class KimiLatentMoE(MoE):
             routed_x_TD,
             self.expert_bias_E,
             padding_mask_T=routed_padding_mask_T,
+            return_routing_map=self.routed_experts.needs_routing_map,
             **router_kwargs,
         )
 
@@ -81,7 +82,7 @@ class KimiLatentMoE(MoE):
             routed_down_TD,
             weights_TK,
             expert_ids_TK,
-            routing_map_TE,
+            routing_map_TE=routing_map_TE,
             padding_mask_T=routed_padding_mask_T,
         )
         # routed_norm reads the routed experts' combined output with bare ops.

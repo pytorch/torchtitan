@@ -258,7 +258,7 @@ class TestDistMoeNumerics(DTensorTestBase):
                 stock_x_TD,
                 stock_scores_TK,
                 topk_expert_ids_TK,
-                routing_map_TE,
+                routing_map_TE=routing_map_TE,
             )
         stock_out_TD.backward(grad_out_TD)
 
@@ -317,7 +317,7 @@ class TestDistMoeNumerics(DTensorTestBase):
                 annex_x_TD,
                 annex_scores_TK,
                 topk_expert_ids_TK,
-                routing_map_TE,
+                routing_map_TE=routing_map_TE,
             )
             annex_out_TD.backward(grad_out_TD)
         finally:
@@ -458,7 +458,7 @@ class TestDistMoeNumerics(DTensorTestBase):
                 activation_fn=FusedSwiGLU.Config(),
             )
             with torch.no_grad(), set_current_spmd_mesh(mesh):
-                return stock(x_TD, *routing)
+                return stock(x_TD, routing[0], routing[1], routing_map_TE=routing[2])
 
         error = _relative_error(eager_TD, stock_out(w13_E2FD, w2_EDF))
         assert error < _MXFP8_REL_TOL, error

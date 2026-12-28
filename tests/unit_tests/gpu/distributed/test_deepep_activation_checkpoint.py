@@ -106,7 +106,7 @@ class _EPBlock(Module):
             x_TD,
             scores_TK,
             expert_ids_TK,
-            routing_map_TE,
+            routing_map_TE=routing_map_TE,
         )
         # The loss is a bare consumer of the routed-expert output.
         remat.recompute_needs_tensor(out_TD)

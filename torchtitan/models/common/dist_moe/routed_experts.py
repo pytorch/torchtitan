@@ -65,6 +65,8 @@ class DistMoeRoutedExperts(Module):
     combine.
     """
 
+    needs_routing_map: bool = False
+
     @dataclass(kw_only=True, slots=True)
     class Config(Module.Config):
         """Configure BF16-specific Dist-MoE execution.
@@ -177,8 +179,8 @@ class DistMoeRoutedExperts(Module):
         x_TD: torch.Tensor,
         topk_scores_TK: torch.Tensor,
         topk_expert_ids_TK: torch.Tensor,
-        routing_map_TE: torch.Tensor,
         *,
+        routing_map_TE: torch.Tensor | None = None,
         padding_mask_T: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Run distributed dispatch, expert computation, and combine.
@@ -187,7 +189,8 @@ class DistMoeRoutedExperts(Module):
             x_TD: Local input tokens with model dimension ``D``.
             topk_scores_TK: Selected routing weights for ``K`` experts.
             topk_expert_ids_TK: Selected global expert IDs.
-            routing_map_TE: Unused; Dist-MoE dispatches from ``topk_expert_ids_TK``.
+            routing_map_TE: Optional and unused; Dist-MoE dispatches from
+                ``topk_expert_ids_TK`` and sets ``needs_routing_map = False``.
             padding_mask_T: Optional bool ``(T,)``, true for rows the caller
                 padded. Their routes get expert ID ``-1`` and score ``0``, which
                 Dist-MoE never dispatches, and their output rows are zero.

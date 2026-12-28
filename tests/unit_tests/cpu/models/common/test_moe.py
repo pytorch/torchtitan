@@ -47,6 +47,8 @@ from torchtitan.models.muse_spark.moe import MuseSparkMoE
 
 
 class _PassthroughRoutedExperts(nn.Module):
+    needs_routing_map: bool = True
+
     def __init__(self):
         super().__init__()
         self.routing_map_TE = None
@@ -56,8 +58,8 @@ class _PassthroughRoutedExperts(nn.Module):
         x_TD,
         topk_scores_TK,
         topk_expert_ids_TK,
-        routing_map_TE,
         *,
+        routing_map_TE=None,
         padding_mask_T=None,
     ):
         self.routing_map_TE = routing_map_TE
@@ -65,11 +67,15 @@ class _PassthroughRoutedExperts(nn.Module):
 
 
 class _RecordingRoutedExperts:
+    needs_routing_map: bool = True
+
     def __init__(self) -> None:
         self.routing_map_TE: torch.Tensor | None = None
         self.kwargs: dict | None = None
 
-    def __call__(self, x_TD, scores_TK, expert_ids_TK, routing_map_TE, **kwargs):
+    def __call__(
+        self, x_TD, scores_TK, expert_ids_TK, *, routing_map_TE=None, **kwargs
+    ):
         self.routing_map_TE = routing_map_TE
         self.kwargs = kwargs
         return x_TD
@@ -128,6 +134,8 @@ class _CapturingAuxLoss(nn.Module):
 
 
 class _IdentityDispatcher(nn.Module):
+    needs_routing_map: bool = True
+
     def dispatch(
         self,
         x_TD,
@@ -237,7 +245,7 @@ class TestMoE(unittest.TestCase):
             x_TD,
             torch.ones(2, 1),
             torch.zeros(2, 1, dtype=torch.int64),
-            torch.tensor([[True, False], [True, False]]),
+            routing_map_TE=torch.tensor([[True, False], [True, False]]),
         )
         expected_TD = F.rms_norm(
             x_TD + 1,
@@ -723,6 +731,50 @@ class TestMoE(unittest.TestCase):
                 grouped_linear.sharding_config.state_shardings["weight"],
                 dense_param_placement(tp=spmd.R),
             )
+
+    def test_router_skips_routing_map_in_eval_when_not_requested(self):
+        router = TokenChoiceTopKRouter.Config(
+            gate=HiMidLoLinear.Config(in_features=8, out_features=16, bias=False),
+            num_experts=16,
+            top_k=4,
+            score_func=Softmax.Config(dim=-1),
+            route_norm=True,
+        ).build()
+        x_TD = torch.randn(5, 8)
+        padding_mask_T = torch.tensor([False, True, False, False, True])
+
+        router.eval()
+        for mask in (None, padding_mask_T):
+            scores_full, ids_full, routing_map_full = router(
+                x_TD, padding_mask_T=mask, return_routing_map=True
+            )
+            scores_skip, ids_skip, routing_map_skip = router(
+                x_TD, padding_mask_T=mask, return_routing_map=False
+            )
+            self.assertIsNotNone(routing_map_full)
+            self.assertIsNone(routing_map_skip)
+            self.assertTrue(torch.equal(scores_skip, scores_full))
+            self.assertTrue(torch.equal(ids_skip, ids_full))
+
+        # Training still builds routing_map_TE for load-balance counters.
+        router.train()
+        _, _, routing_map_train = router(x_TD, return_routing_map=False)
+        self.assertIsNotNone(routing_map_train)
+        self.assertEqual(int(router.tokens_per_expert_E.sum().item()), 5 * 4)
+
+    def test_moe_eval_skips_routing_map_when_experts_do_not_need_it(self):
+        moe = self._build_moe()
+        x_TD = torch.randn(5, 4)
+
+        moe.eval()
+        moe.routed_experts.needs_routing_map = False
+        out_skip = moe(x_TD)
+        self.assertIsNone(moe.routed_experts.routing_map_TE)
+
+        moe.routed_experts.needs_routing_map = True
+        out_full = moe(x_TD)
+        self.assertIsNotNone(moe.routed_experts.routing_map_TE)
+        self.assertTrue(torch.equal(out_skip, out_full))
 
 
 if __name__ == "__main__":
