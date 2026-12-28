@@ -35,7 +35,7 @@ from torchtitan.models.common.config_utils import (
     decoder_vocab_size,
     DEFAULT_DEBUG_MODEL_SEQ_LEN,
 )
-from torchtitan.models.common.mtp import MTPLossWrapper
+from torchtitan.models.common.mtp import MTPGradientClipper, MTPLossWrapper
 from torchtitan.models.deepseek_v4 import build_model_config, DeepSeekV4Model
 from torchtitan.observability.metrics import MetricsProcessor
 from torchtitan.trainer import Trainer
@@ -403,6 +403,8 @@ def deepseek_v4_mtp_debugmodel(
                 decay_type="linear",
                 min_lr_factor=0.0,
             ),
+            # Required with pipeline parallelism; the default clipper without it.
+            gradient_clipper=MTPGradientClipper.Config(),
         ),
         training=TrainingConfig(
             num_tokens_per_microbatch_per_dp_rank=8 * model_config.max_context_length,

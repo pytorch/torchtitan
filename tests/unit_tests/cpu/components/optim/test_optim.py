@@ -32,8 +32,9 @@ class _TestGradientClipper(GradientClipper):
     class Config(GradientClipper.Config):
         grad_norm: float = 2.0
 
-    def __init__(self, config: Config) -> None:
-        super().__init__(config)
+    def __init__(self, config: Config, *, model_parts) -> None:
+        super().__init__(config, model_parts=model_parts)
+        self.model_parts = model_parts
         self.calls = []
 
     def clip_grad_norm_(
@@ -54,7 +55,7 @@ def test_default_gradient_clipper_uses_distributed_clip_grad_norm() -> None:
     parallelism_context.ep_enabled = False
     gradient_clipper_config = Optim.Config().gradient_clipper
     assert isinstance(gradient_clipper_config, GradientClipper.Config)
-    gradient_clipper = gradient_clipper_config.build()
+    gradient_clipper = gradient_clipper_config.build(model_parts=[])
     expected_grad_norm = torch.tensor(2.0)
 
     with patch(
@@ -135,7 +136,7 @@ def test_optim_builds_owned_components(enable_accelerator_graph: bool) -> None:
         training_steps=10,
     )
     config.ema.build.assert_called_once_with(model_parts=[model])
-    gradient_clipper_config.build.assert_called_once_with()
+    gradient_clipper_config.build.assert_called_once_with(model_parts=[model])
     assert optim.gradient_clipper is gradient_clipper
     assert optim._is_first_step_call
     if enable_accelerator_graph:
@@ -190,7 +191,7 @@ def test_optim_accelerator_graph_falls_back_for_unsupported_device(
         parallelism_context=parallelism_context,
         enable_accelerator_graph=False,
     )
-    gradient_clipper_config.build.assert_called_once_with()
+    gradient_clipper_config.build.assert_called_once_with(model_parts=[model])
     wrap.assert_not_called()
     assert optim._run_update == optim._update
     assert "Optim graph capture is disabled" in caplog.text
@@ -219,6 +220,7 @@ def test_optim_builds_configured_grad_clip() -> None:
     )
 
     assert isinstance(optim.gradient_clipper, _TestGradientClipper)
+    assert optim.gradient_clipper.model_parts == [model]
     assert optim.gradient_clipper.config.grad_norm == 3.0
 
 
@@ -227,7 +229,9 @@ def test_optim_update_uses_configured_grad_clip() -> None:
     parallelism_context = MagicMock()
     parallelism_context.pp_enabled = False
     parallelism_context.get_optional_mesh.return_value = None
-    gradient_clipper = _TestGradientClipper(_TestGradientClipper.Config())
+    gradient_clipper = _TestGradientClipper(
+        _TestGradientClipper.Config(), model_parts=[]
+    )
     optim = object.__new__(Optim)
     optim.config = SimpleNamespace(max_norm=1.0)
     optim.parallelism_context = parallelism_context

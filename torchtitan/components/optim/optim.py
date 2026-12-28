@@ -29,13 +29,21 @@ logger = logging.getLogger(__name__)
 
 
 class GradientClipper(Configurable):
-    """Default optimizer-owned gradient clipping implementation."""
+    """Default optimizer-owned gradient clipping implementation.
+
+    Args:
+        config: Clipper configuration.
+        model_parts: Initialized, sharded model parts owned by the optimizer.
+            Subclasses may read model-owned replica state from them; the
+            default clipping arithmetic does not use them.
+    """
 
     @dataclass(kw_only=True, slots=True)
     class Config(Configurable.Config):
         pass
 
-    def __init__(self, config: Config) -> None:
+    def __init__(self, config: Config, *, model_parts: list[nn.Module]) -> None:
+        del model_parts
         self.config = config
 
     def clip_grad_norm_(
@@ -143,7 +151,7 @@ class Optim(Configurable):
             if config.ema is not None
             else None
         )
-        self.gradient_clipper = config.gradient_clipper.build()
+        self.gradient_clipper = config.gradient_clipper.build(model_parts=model_parts)
 
         self._run_update = self._update
         if enable_accelerator_graph:

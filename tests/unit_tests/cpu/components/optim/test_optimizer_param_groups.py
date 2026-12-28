@@ -12,7 +12,6 @@ from unittest.mock import patch
 import torch
 import torch.distributed.checkpoint as dcp
 import torch.nn as nn
-
 from torchtitan.components.optim import (
     Adam,
     AdamW,
@@ -20,6 +19,8 @@ from torchtitan.components.optim import (
     LRSchedulersContainer,
     OptimizersContainer,
 )
+
+from torchtitan.components.optim.utils import _load_into_live_state
 from torchtitan.distributed.storage_sharding import FullyShardConfig
 from torchtitan.models.common import HiMidLoLinear, Sigmoid
 from torchtitan.models.common.decoder import TransformerBlock
@@ -1048,6 +1049,21 @@ class TestLRSchedulerWithMixedOptimizers(unittest.TestCase):
 
         with self.assertRaisesRegex(ValueError, "SGD does not support"):
             config.build(model_parts=[model], enable_accelerator_graph=True)
+
+
+class TestLoadIntoLiveState(unittest.TestCase):
+    def test_copies_distinct_tensors_and_keeps_aliases(self):
+        """Loaded state is copied into this optimizer's own tensors, unless it
+        already aliases them, as the CPU view of an offloaded moment does."""
+        live = {"exp_avg": torch.zeros(3), "step": torch.tensor(0.0)}
+        loaded = {"exp_avg": torch.ones(3), "step": torch.tensor(5.0)}
+        result = _load_into_live_state(live, loaded)
+        self.assertIs(result["exp_avg"], live["exp_avg"])
+        torch.testing.assert_close(live["exp_avg"], torch.ones(3))
+
+        alias = live["exp_avg"].view(3)
+        result = _load_into_live_state(live, {"exp_avg": alias})
+        self.assertIs(result["exp_avg"], alias, "an alias needs no copy")
 
 
 if __name__ == "__main__":

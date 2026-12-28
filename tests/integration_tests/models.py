@@ -113,14 +113,24 @@ def llama3_debugmodel_fsdp2_tp2_pp2() -> Trainer.Config:
     return config
 
 
-def deepseek_v3_debugmodel_mtp_fsdp4_ep2() -> Trainer.Config:
+def deepseek_v3_debugmodel_mtp_pp2_fsdp2_ep2() -> Trainer.Config:
+    """MTP with real PP2 x FSDP2 x EP2 collectives.
+
+    Interleaved1F1B gives each PP rank two stages, so the canonical
+    tok_embeddings (stage 0) and its MTP replica (stage 3) are on different
+    PP ranks and exchange gradient shards.
+    """
     config = deepseek_v3_debugmodel_mtp(
         attn_backend="flex",
         seq_len=2048,
-        parallelism=ParallelismConfig(expert_parallel_degree=2),
+        parallelism=ParallelismConfig(
+            pipeline_parallel_degree=2,
+            pipeline_parallel_schedule="Interleaved1F1B",
+            expert_parallel_degree=2,
+        ),
     )
     _set_spmd_typechecking(config, typechecking=False)
-    config.parallelism.data_parallel_shard_degree = 4
+    config.parallelism.data_parallel_shard_degree = 2
     config.training.disable_accelerator_graphs = True
     return config
 
@@ -679,10 +689,11 @@ def build_model_tests_list() -> list[IntegrationTestDefinition]:
         ),
         # Integration Test Cases for DeepSeek V3
         IntegrationTestDefinition(
-            configs=[deepseek_v3_debugmodel_mtp_fsdp4_ep2],
-            test_descr="DeepSeek V3 MTP FSDP+EP",
-            test_name="deepseek_v3_mtp_fsdp+ep",
+            configs=[deepseek_v3_debugmodel_mtp_pp2_fsdp2_ep2],
+            test_descr="DeepSeek V3 MTP PP+FSDP+EP",
+            test_name="deepseek_v3_mtp_pp+fsdp+ep",
             ngpu=4,
+            use_real_pg=True,
         ),
         IntegrationTestDefinition(
             configs=[deepseek_v3_debugmodel_mtp_tp2_cp2],

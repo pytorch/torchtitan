@@ -5,7 +5,6 @@
 # LICENSE file in the root directory of this source tree.
 
 from dataclasses import dataclass, field
-from typing import cast
 
 import spmd_types as spmd
 import torch
@@ -111,19 +110,18 @@ class DeepSeekV3Model(MTPDecoder):
 
     def _forward_layers(
         self,
-        tokens: torch.Tensor,
+        h: torch.Tensor,
         positions: torch.Tensor | None,
         attention_metadata: AttentionMetadataMap | None,
         *,
         padding_mask: torch.Tensor | None,
         aux_loss_denominators: torch.Tensor | None,
     ) -> torch.Tensor:
-        """Embed ``tokens`` and run the main decoder layers.
+        """Run the main decoder layers on ``h``.
 
-        Returns the hidden state before the final norm. On a later PP stage,
-        ``tokens`` is already the previous stage's hidden state.
+        ``h`` is the token embedding, or on a later PP stage the previous
+        stage's hidden state. Returns the hidden state before the final norm.
         """
-        h = self.tok_embeddings(tokens) if self.tok_embeddings is not None else tokens
         with spmd.no_typecheck():
             main_aux_loss_denominator = (
                 None if aux_loss_denominators is None else aux_loss_denominators[0]
@@ -145,17 +143,27 @@ class DeepSeekV3Model(MTPDecoder):
 
     def forward(
         self,
-        tokens: torch.Tensor | tuple[torch.Tensor, ...],
+        tokens: torch.Tensor,
         positions: torch.Tensor | None = None,
         attention_metadata: AttentionMetadataMap | None = None,
         mtp_input_valid_masks: tuple[torch.Tensor, ...] | None = None,
         *,
         padding_mask: torch.Tensor | None = None,
         aux_loss_denominators: torch.Tensor | None = None,
+        mtp_input_tokens: tuple[torch.Tensor, ...] | None = None,
     ):
+        """Run the decoder and, with MTP layers, every MTP depth.
+
+        ``tokens`` holds the token IDs, or on a later PP stage the previous
+        stage's hidden state. With MTP layers, ``mtp_input_tokens`` holds one
+        prepared token tensor per MTP depth (see
+        ``MTPDecoder.preprocess_inputs``).
+        """
         if not self.mtp_layers:
             h = self._forward_layers(
-                cast(torch.Tensor, tokens),
+                self.tok_embeddings(tokens)
+                if self.tok_embeddings is not None
+                else tokens,
                 positions,
                 attention_metadata,
                 padding_mask=padding_mask,
@@ -167,10 +175,10 @@ class DeepSeekV3Model(MTPDecoder):
             return self.lm_head(h)
         if self.tok_embeddings is None:
             raise ValueError("MTP decoder forward requires token embeddings.")
-        if not isinstance(tokens, tuple) or len(tokens) != len(self.mtp_layers) + 1:
+        h = self.tok_embeddings(tokens) if self._embeds_input_tokens() else tokens
+        if mtp_input_tokens is None or len(mtp_input_tokens) != len(self.mtp_layers):
             raise ValueError(
-                "MTP decoder requires one main token tensor and one prepared "
-                "token tensor per MTP layer."
+                "MTP decoder requires one prepared token tensor per MTP layer."
             )
         if mtp_input_valid_masks is None or len(mtp_input_valid_masks) != len(
             self.mtp_layers
@@ -182,11 +190,9 @@ class DeepSeekV3Model(MTPDecoder):
         ):
             raise ValueError("Expected one aux-loss denominator per MTP objective.")
 
-        main_tokens, *mtp_input_tokens = tokens
-
         # MTP consumes the last decoder-layer output, before the final norm.
         h = self._forward_layers(
-            main_tokens,
+            h,
             positions,
             attention_metadata,
             padding_mask=padding_mask,
