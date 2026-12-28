@@ -70,7 +70,9 @@ class AttentionResidual(Function[torch.Tensor]):
         pass
 
     # N grows across attention-residual blocks, so keep one shape-polymorphic graph.
-    @local_compile("attention_residual", batch_invariant=True, dynamic=True)
+    @local_compile(
+        "attention_residual", is_batch_invariant=True, is_bitwise=False, dynamic=True
+    )
     def __call__(
         self,
         partial_block_TD: torch.Tensor | None,
@@ -241,6 +243,7 @@ class KimiK3Model(Decoder):
                     "attention_residual",
                     "attn_output_gate",
                     "mla_kv",
+                    "score_scale",
                     "indexer_teacher",
                     "sparse_indexer_scores",
                     "indexer_loss",

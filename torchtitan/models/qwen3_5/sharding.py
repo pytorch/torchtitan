@@ -45,16 +45,6 @@ def transformer_block_sharding_config(*, enable_sp: bool) -> ShardingConfig:
     )
 
 
-def decoder_norm_sharding_config(*, enable_sp: bool) -> ShardingConfig:
-    """Pre-attention norm: Replicate weight, residual-layout activations."""
-    activation_layout = residual_activation_placement(enable_sp=enable_sp)
-    return ShardingConfig(
-        state_shardings={"weight": dense_param_placement(tp=spmd.R)},
-        input_shardings={"input": activation_layout},
-        output_shardings=activation_layout,
-    )
-
-
 def attention_sharding_config(*, enable_sp: bool) -> ShardingConfig:
     """Full-attention boundary: ``x_TD`` in and out in the residual layout."""
     layout = residual_activation_placement(enable_sp=enable_sp)

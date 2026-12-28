@@ -50,11 +50,6 @@ class VLLMPLELayer(PLELayer):
             raise ValueError(
                 "Flash-Next PLE request history requires enable_prefix_caching=False"
             )
-        if vllm_config.cache_config.mamba_cache_mode != "none":
-            raise ValueError(
-                "Flash-Next PLE request history follows its GDN state slot, which "
-                "requires mamba_cache_mode='none'"
-            )
         if vllm_config.speculative_config is not None:
             raise ValueError("Flash-Next PLE does not support speculative decoding")
         model_dtype = vllm_config.model_config.dtype
@@ -169,15 +164,15 @@ class VLLMPLELayer(PLELayer):
         id_state_BI[id_states_T, id_slots_T] = ids_T
         return output_TC
 
-    @local_compile("ple_gate", batch_invariant=False)
+    @local_compile("ple_gate", is_batch_invariant=False, is_bitwise=False)
     def _decode_score(self, key_TC, x_TC):
         return self.gate_score(key_TC, x_TC)
 
-    @local_compile("ple_gate", batch_invariant=False)
+    @local_compile("ple_gate", is_batch_invariant=False, is_bitwise=False)
     def _decode_gate(self, score_TS, value_TD):
         return self.gate_apply(score_TS, value_TD)
 
-    @inference_local_compile(batch_invariant=True)
+    @inference_local_compile(is_batch_invariant=True, is_bitwise=False)
     def _decode_hashes(
         self,
         input_ids_T,
@@ -240,7 +235,8 @@ class VLLMPLELayer(PLELayer):
 
     @local_compile(
         "ple_conv",
-        batch_invariant=True,
+        is_batch_invariant=True,
+        is_bitwise=False,
         options={"triton.prefer_nd_tiling": True, "coordinate_descent_tuning": True},
     )
     def _decode_conv(
@@ -313,7 +309,7 @@ def _gather_owned_rows(
     return embedding_TNE[: hashes_TN.shape[0]]
 
 
-@inference_local_compile(batch_invariant=True)
+@inference_local_compile(is_batch_invariant=True, is_bitwise=False)
 def _owned_rows(
     hashes_QN: torch.Tensor,
     weight_RE: torch.Tensor,

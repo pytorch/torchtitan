@@ -38,7 +38,7 @@ from torchtitan_recipes.tests.models.deepseek_v3 import (
     deepseek_v3_debugmodel_mtp,
 )
 from torchtitan_recipes.tests.models.gpt_oss import gpt_oss_debugmodel_flex
-from torchtitan_recipes.tests.models.inkling2 import inkling2_small_debug
+from torchtitan_recipes.tests.models.inkling2 import inkling2_mini_debug
 from torchtitan_recipes.tests.models.llama3 import llama3_debugmodel
 from torchtitan_recipes.tests.models.multimodal import (
     set_rank_conditional_image_presence,
@@ -630,8 +630,8 @@ def muse_spark_debugmodel_mm_fsdp2_tp2_cp2_ep4() -> Trainer.Config:
     return config
 
 
-def inkling2_small_debug_fsdp2_ep2() -> Trainer.Config:
-    config = inkling2_small_debug(
+def inkling2_mini_debug_fsdp2_ep2() -> Trainer.Config:
+    config = inkling2_mini_debug(
         parallelism=ParallelismConfig(
             data_parallel_shard_degree=2, expert_parallel_degree=2
         )
@@ -674,6 +674,7 @@ def build_model_tests_list() -> list[IntegrationTestDefinition]:
             test_name="llama3_fsdp+tp+pp",
             ngpu=8,
             golden_numerics_path="tests/assets/losses/real_pg/{gpu_arch}/llama3_pp.txt",
+            loss_compare_seed_config=llama3_debugmodel_fsdp2_tp2_pp2,
             use_real_pg=True,
         ),
         # Integration Test Cases for DeepSeek V3
@@ -698,6 +699,7 @@ def build_model_tests_list() -> list[IntegrationTestDefinition]:
             golden_numerics_path=(
                 "tests/assets/losses/{execution_mode}/{gpu_arch}/deepseek_v3.txt"
             ),
+            loss_compare_seed_config=deepseek_v3_debugmodel_fsdp8_ep8,
         ),
         IntegrationTestDefinition(
             configs=[deepseek_v3_debugmodel_fsdp2_cp2_pp2_ep4],
@@ -793,6 +795,7 @@ def build_model_tests_list() -> list[IntegrationTestDefinition]:
             golden_numerics_path=(
                 "tests/assets/losses/{execution_mode}/{gpu_arch}/gpt_oss.txt"
             ),
+            loss_compare_seed_config=gpt_oss_debugmodel_flex_fsdp4_tp2_ep4,
         ),
         IntegrationTestDefinition(
             configs=[gpt_oss_debugmodel_flex_fsdp2_cp2_pp2_ep4_sac],
@@ -804,9 +807,9 @@ def build_model_tests_list() -> list[IntegrationTestDefinition]:
             use_real_pg=True,
         ),
         IntegrationTestDefinition(
-            configs=[inkling2_small_debug_fsdp2_ep2],
-            test_descr="Inkling 2 Small FSDP+EP",
-            test_name="inkling2_small_fsdp+ep",
+            configs=[inkling2_mini_debug_fsdp2_ep2],
+            test_descr="Inkling 2 Mini recurrent layers with FSDP+EP",
+            test_name="inkling2_mini_fsdp+ep",
             ngpu=2,
             use_real_pg=True,
         ),
@@ -834,6 +837,7 @@ def build_model_tests_list() -> list[IntegrationTestDefinition]:
             golden_numerics_path=(
                 "tests/assets/losses/{execution_mode}/{gpu_arch}/muse_glimmer.txt"
             ),
+            loss_compare_seed_config=muse_glimmer_debugmodel_fsdp8,
         ),
         IntegrationTestDefinition(
             configs=[muse_glimmer_debugmodel_mm_fsdp2_tp2],
