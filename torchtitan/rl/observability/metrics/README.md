@@ -159,7 +159,24 @@ for custom exporters.
 
 ## vLLM engine metrics
 
-`VllmOtelStatLogger` exports engine-level rollout metrics through
+`MetricsStatLogger` is always registered on TP rank 0 of every vLLM DP replica
+and flushes engine-window metrics to `MetricsProcessor` once per training step
+(covering wall-clock traffic since the previous flush, including validation
+rollouts sharing the generators; SGLang currently emits no `generator/engine/*`
+keys):
+
+- Sums across all DP leaders: `generator/engine/steps/sum`,
+  `generator/engine/num_preemptions/sum`, `generator/engine/prompt_tokens/sum`,
+  `generator/engine/generation_tokens/sum`,
+  `generator/engine/cached_prompt_tokens/sum`,
+  `generator/engine/prefix_cache_hits/sum`, and
+  `generator/engine/prefix_cache_queries/sum`.
+- Per-engine-replica means (pooled over engine steps across DP leaders) and
+  maxima: `generator/engine/kv_cache_usage/{mean,max}`,
+  `generator/engine/num_running_reqs/{mean,max}`, and
+  `generator/engine/num_waiting_reqs/{mean,max}`.
+
+`VllmOtelStatLogger` additionally exports engine-level rollout metrics through
 [OpenTelemetry](https://opentelemetry.io/). The logger is disabled by default
 and is only registered when `generator.engine.stat_logger` contains a
 `VllmOtelStatLogger.Config`. Once enabled, `OTEL_METRICS_EXPORTER` must select

@@ -63,9 +63,11 @@ from torchtitan.rl.generator.vllm.registry import (
 )
 from torchtitan.rl.generator.vllm.session_kv_holder import VLLMSessionKVHolder
 from torchtitan.rl.generator.vllm.stat_logger import (
+    MetricsStatLogger,
     StatLoggerContext,
     VllmOtelStatLogger,
 )
+from torchtitan.rl.observability import metrics as m
 from torchtitan.rl.transport.model_state_dict import TensorShard
 from torchtitan.tools.utils import device_type
 
@@ -322,6 +324,7 @@ class VLLMEngine(GenerationEngine):
             generator_name=generator_name,
         )
         tp_degree = parallelism.tensor_parallel_degree
+        self._metrics_stat_loggers: list[MetricsStatLogger] = []
         stat_loggers = None
         if rank % tp_degree == 0:
             stat_loggers = self._build_stat_loggers(
@@ -499,16 +502,25 @@ class VLLMEngine(GenerationEngine):
         add_extra_vllm_engine_args(engine_kwargs, self.config.extra_engine_args)
         return EngineArgs(**engine_kwargs)
 
-    def _build_stat_loggers(self, context: StatLoggerContext) -> list | None:
-        """Build the vLLM stat logger factories, or None without ``config.stat_logger``."""
+    def _build_stat_loggers(self, context: StatLoggerContext) -> list:
+        """Build vLLM stat logger factories: MetricsStatLogger plus optional OTel."""
+
+        def build_metrics_stat_logger(vllm_config, engine_index):
+            del vllm_config, engine_index
+            metrics_logger = MetricsStatLogger()
+            self._metrics_stat_loggers.append(metrics_logger)
+            return metrics_logger
+
+        factories = [build_metrics_stat_logger]
         stat_logger_config = self.config.stat_logger
         if stat_logger_config is None:
             logger.info(
-                "VllmOtelStatLogger inactive because stat_logger=None. To record vLLM "
-                "metrics, set VLLMEngine.Config.stat_logger to VllmOtelStatLogger.Config() "
-                "and set OTEL_METRICS_EXPORTER=jsonl or otlp"
+                "VllmOtelStatLogger inactive because stat_logger=None. To export "
+                "vLLM metrics to OTel, set VLLMEngine.Config.stat_logger to "
+                "VllmOtelStatLogger.Config() and set OTEL_METRICS_EXPORTER "
+                "to jsonl or otlp"
             )
-            return None
+            return factories
 
         def build_stat_logger(vllm_config, engine_index):
             return stat_logger_config.build(
@@ -517,7 +529,8 @@ class VLLMEngine(GenerationEngine):
                 context=context,
             )
 
-        return [build_stat_logger]
+        factories.append(build_stat_logger)
+        return factories
 
     @property
     def data_parallel_size(self) -> int:
@@ -709,6 +722,14 @@ class VLLMEngine(GenerationEngine):
             return
         if self._session_kv_holder is not None:
             self._session_kv_holder.release(session_ids, group_ids)
+
+    def flush_metrics(self) -> list[m.Metric]:
+        """Return and reset accumulated per-step vLLM metrics on DP leader ranks."""
+        return [
+            metric
+            for stat_logger in self._metrics_stat_loggers
+            for metric in stat_logger.flush_metrics()
+        ]
 
     def log_stats(self, step: int) -> None:
         if self._session_kv_holder is not None:
