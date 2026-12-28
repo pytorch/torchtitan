@@ -17,7 +17,7 @@ from torch import nn
 from torchtitan.config import PrecisionConfig
 from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.distributed.activation_remat import ActivationRematConfig
-from torchtitan.distributed.local_compile import LocalCompileConfig
+from torchtitan.distributed.local_compile import local_compile, LocalCompileConfig
 from torchtitan.distributed.parallelism_context import ParallelismContext
 from torchtitan.models.common.attention import (
     Attention,
@@ -37,6 +37,14 @@ from torchtitan.models.common.rope import RoPE
 from .state_dict_adapter import GptOssStateDictAdapter
 
 
+# Compiled, sink_scale stays in fp32 until the output is rounded, so lse.grad is more precise than in eager.
+# No pointwise autotuning: it picks a kernel config by timing, and configs can round differently.
+@local_compile(
+    "gpt_oss_attention_sink",
+    is_batch_invariant=True,
+    is_bitwise=False,
+    options={"triton.autotune_pointwise": False},
+)
 def apply_attention_sink_rescale(
     out: torch.Tensor, lse: torch.Tensor, sinks: torch.Tensor
 ) -> torch.Tensor:
@@ -238,6 +246,7 @@ class GptOssModel(Decoder):
                     "fp32_to_bf16_split",
                     "score_scale",
                     "residual_sum_and_norm",
+                    "gpt_oss_attention_sink",
                 ]
             )
         )
