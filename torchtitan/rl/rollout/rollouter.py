@@ -382,6 +382,7 @@ class BaseRolloutWorker(Configurable, ABC):
         # Created in start_process_metrics, so setup isn't counted as lag.
         self._event_loop_lag: m.EventLoopLag
         self._thread_pool_lag: m.ThreadPoolLag
+        self._garbage_collection_time: m.GarbageCollectionTime
 
     async def setup_async(
         self,
@@ -419,17 +420,19 @@ class BaseRolloutWorker(Configurable, ABC):
         self.start_process_metrics()
 
     def start_process_metrics(self) -> None:
-        """Start measuring this process's event-loop lag and thread-pool lag."""
+        """Start measuring this process's event-loop lag, thread-pool lag and garbage collection time."""
         self._event_loop_lag = m.EventLoopLag("rollout_worker")
         self._thread_pool_lag = m.ThreadPoolLag("rollout_worker")
+        self._garbage_collection_time = m.GarbageCollectionTime("rollout_worker")
 
     def flush_process_metrics(self, group_id: int) -> list[m.Metric]:
-        """Return this process's lag since the previous training group and its RAM (now and peak),
-        then reset the lag trackers.
+        """Return this process's lag and garbage collection time since the previous training group
+        and its RAM (now and peak), then reset the lag and collection trackers.
 
             training group (group_id >= 0)    gets the metrics
             validation group (group_id < 0)   gets none: the controller never reads its metrics.
-                                              Its lag counts in the next training group.
+                                              Its lag and collection time count in the next
+                                              training group.
         """
         if group_id < 0:
             return []
@@ -447,6 +450,8 @@ class BaseRolloutWorker(Configurable, ABC):
             *self._event_loop_lag.flush(),
             # How late the thread pool starts a call: the longest delay, and ms late per second
             *self._thread_pool_lag.flush(),
+            # The longest garbage collection, and ms of collection per second
+            *self._garbage_collection_time.flush(),
             m.Metric("rollout_worker/ram_gib", m.Max(kib["VmRSS"] / 2**20)),
             m.Metric("rollout_worker/peak_ram_gib", m.Max(kib["VmHWM"] / 2**20)),
         ]
