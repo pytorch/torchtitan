@@ -36,6 +36,7 @@ import torch.nn.functional as F
 from safetensors.torch import save_file
 from torch.nn.attention.flex_attention import BlockMask, create_mask
 from torchtitan.config.parallelism import ParallelismConfig
+from torchtitan.models.common.attention import create_varlen_metadata_for_document
 from torchtitan.models.inkling2 import attention, build_model_config, MODEL_FLAVORS
 from torchtitan.models.inkling2.state_dict_adapter import Inkling2StateDictAdapter
 from torchtitan.tools.utils import set_default_dtype
@@ -280,15 +281,20 @@ def _check_packed_attention_parity(*, full: bool) -> dict[str, float | str]:
     inputs = [torch.randn(sum(lengths), width, requires_grad=True) for _ in range(3)]
     ref_inputs = [t.detach().clone().requires_grad_() for t in inputs]
     metadata = c.inner_attention.build_attention_metadata(positions)
+    cu_seqlens = create_varlen_metadata_for_document(positions).cu_seq_q
     # CPU Inductor doesn't return LSE: run public Flex without the outer compile.
     with torch.no_grad(), patch.object(
         attention,
         "_compiled_projected_flex_attention",
         attention._projected_flex_attention,
     ):
-        flex_output = native(*inputs, positions, metadata)
+        flex_output = native(
+            *inputs, positions, metadata, conv_cu_seqlens=cu_seqlens, loop_pass=0
+        )
     with use_eager_reference_attention():
-        y = native(*inputs, positions, metadata)
+        y = native(
+            *inputs, positions, metadata, conv_cu_seqlens=cu_seqlens, loop_pass=0
+        )
     expected = []
     for q, k, v in zip(*(t.split(lengths) for t in ref_inputs), strict=True):
         pos = torch.arange(len(q))

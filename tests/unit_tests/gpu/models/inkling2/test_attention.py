@@ -11,10 +11,11 @@ from scripts.checkpoint_conversion.numerical_tests_inkling2 import (
     eager_relative_attention,
 )
 from torchtitan.models.common.attention import (
+    create_varlen_metadata_for_document,
     FlexInnerAttention,
     SlidingWindowFlexInnerAttention,
 )
-from torchtitan.models.inkling2.attention import relative_attention
+from torchtitan.models.inkling2.attention import relative_attention, short_convolution
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 
@@ -64,4 +65,39 @@ def test_fp32_compiled_relative_attention_output_and_gradients(full: bool) -> No
     torch.testing.assert_close(
         torch.autograd.grad(actual, inputs, probe),
         torch.autograd.grad(expected, inputs, probe),
+    )
+
+
+@pytest.mark.skipif(
+    torch.version.hip is not None, reason="Attention Gym short conv requires NVIDIA"
+)
+def test_attn_gym_short_convolution_matches_pytorch_windows() -> None:
+    torch.manual_seed(2026)
+    # Documents shorter than, equal to and longer than the taps, then padding,
+    # with spare document slots so the offsets repeat their terminal T.
+    lengths = (1, 4, 300, 5)
+    positions = torch.cat([torch.arange(n, device="cuda") for n in lengths])
+    padding_mask = torch.zeros_like(positions, dtype=torch.bool)
+    padding_mask[-lengths[-1] :] = True
+    cu_seqlens = create_varlen_metadata_for_document(
+        positions,
+        padding_mask=padding_mask,
+        max_num_documents=8,
+        max_context_length=positions.numel(),
+    ).cu_seq_q
+    x = torch.randn(
+        positions.numel(), 256, device="cuda", dtype=torch.bfloat16, requires_grad=True
+    )
+    weight = torch.randn(256, 1, 4, device="cuda", requires_grad=True)
+    actual = short_convolution(x, weight, positions, cu_seqlens=cu_seqlens)
+    # The PyTorch window path, which other devices run, is the reference.
+    ref_x, ref_weight = (t.detach().cpu().requires_grad_() for t in (x, weight))
+    expected = short_convolution(
+        ref_x, ref_weight, positions.cpu(), cu_seqlens=cu_seqlens.cpu()
+    )
+    torch.testing.assert_close(actual.cpu(), expected)
+    probe = torch.randn_like(expected)
+    torch.testing.assert_close(
+        [g.cpu() for g in torch.autograd.grad(actual, (x, weight), probe.cuda())],
+        list(torch.autograd.grad(expected, (ref_x, ref_weight), probe)),
     )

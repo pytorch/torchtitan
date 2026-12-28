@@ -38,6 +38,7 @@ import os
 import shutil
 import tempfile
 import unittest
+from functools import partial
 
 os.environ["VLLM_WORKER_MULTIPROC_METHOD"] = "spawn"
 
@@ -46,6 +47,7 @@ import pytest
 import torch
 import torch.distributed as dist
 import torch.distributed.checkpoint as dcp
+from torch import nn
 from torch.distributed.checkpoint.state_dict import (
     set_model_state_dict,
     StateDictOptions,
@@ -65,13 +67,18 @@ from torchtitan.distributed.batch_invariant import (
     set_batch_invariance,
 )
 from torchtitan.distributed.spmd_types import spmd_mesh_group
+from torchtitan.models.base.module import Module
 from torchtitan.models.common.attention import FlexInnerAttention
+from torchtitan.models.common.config_utils import decoder_vocab_size
+from torchtitan.models.inkling2.attention import Inkling2Attention
 from torchtitan.observability.logging import init_logger
 from torchtitan.rl.controller.controller import Controller
+from torchtitan.rl.generator.vllm.engine import add_extra_vllm_engine_args
 from torchtitan.rl.generator.vllm.registry import (
     register_to_vllm,
     TORCHTITAN_CONFIG_FORMAT,
     TORCHTITAN_WORKER_CLS,
+    vllm_attention_backend,
     VLLM_MODEL_NAME,
 )
 from torchtitan.tools import utils
@@ -82,6 +89,7 @@ from torchtitan_recipes.rl.alphabet_sort import (
 )
 from torchtitan_recipes.tests.rl.alphabet_sort import (
     rl_grpo_gpt_oss_debug_varlen_batch_invariant,
+    rl_grpo_inkling2_mini_debug,
     rl_grpo_kimi_k3_debug_varlen_batch_invariant,
     rl_grpo_qwen3_5_debug_varlen_batch_invariant,
     rl_grpo_qwen3_moe_debug_varlen_batch_invariant,
@@ -217,19 +225,15 @@ def build_inference_engine(config: Controller.Config) -> LLMEngine:
     """Create a vLLM LLMEngine with torchtitan model from the RL config."""
     gen_config = config.generator
 
-    attention_backend = gen_config.model.first_full_attention.inner_attention
-    use_flex = isinstance(attention_backend, FlexInnerAttention.Config)
-
     # Mirror the production Generator so the test exercises the same
-    # batch-invariant path.
-    if use_flex:
+    # batch-invariant path. None: the model's layers pass their own backends.
+    backend_enum = vllm_attention_backend(gen_config.model)
+    if backend_enum is AttentionBackendEnum.FLEX_ATTENTION:
         os.environ["VLLM_ATTENTION_BACKEND"] = "FLEX_ATTENTION"
-        backend_enum = AttentionBackendEnum.FLEX_ATTENTION
-    else:
+    elif backend_enum is AttentionBackendEnum.CUSTOM:
         os.environ["VLLM_ATTENTION_BACKEND"] = "CUSTOM"
         if gen_config.debug.batch_invariant:
             set_batch_invariance(True)
-        backend_enum = AttentionBackendEnum.CUSTOM
     if gen_config.debug.batch_invariant:
         from torchtitan.rl.generator.vllm.batch_invariance import (
             force_trainer_logprobs_for_batch_invariance,
@@ -260,7 +264,7 @@ def build_inference_engine(config: Controller.Config) -> LLMEngine:
         # As VLLMEngine: logprobs of the distribution vLLM samples from (after temperature
         # and top-k/top-p). Unlike VLLMEngine, allow any number of them per request.
         logprobs_mode="processed_logprobs",
-        max_logprobs=gen_config.model.vocab_size,
+        max_logprobs=decoder_vocab_size(gen_config.model),
     )
 
     engine_kwargs["max_model_len"] = gen_config.model.max_context_length
@@ -278,6 +282,9 @@ def build_inference_engine(config: Controller.Config) -> LLMEngine:
         engine_kwargs["compilation_config"] = vllm_compilation_config
     if gen_config.debug.seed is not None:
         engine_kwargs["seed"] = gen_config.debug.seed
+    if gen_config.max_num_batched_tokens is not None:
+        engine_kwargs["max_num_batched_tokens"] = gen_config.max_num_batched_tokens
+    add_extra_vllm_engine_args(engine_kwargs, gen_config.engine.extra_engine_args)
 
     return LLMEngine.from_engine_args(EngineArgs(**engine_kwargs))
 
@@ -1147,6 +1154,80 @@ class TestBitwiseParityGptOssVarlen(BitwiseParityTestBase):
     config_fn = staticmethod(rl_grpo_gpt_oss_debug_varlen_batch_invariant)
     attn_backend = "varlen"
     sync_weights_from_trainer = True
+
+
+def _has_fa4_on_sm100() -> bool:
+    """What the Inkling 2 generator's paged FA4 attention needs."""
+    if torch.version.hip is not None or torch.cuda.get_device_capability()[0] != 10:
+        return False
+    try:
+        import flash_attn.cute.interface  # noqa: F401
+    except ImportError:
+        return False
+    return True
+
+
+def _inkling2_mini_debug_dense_init() -> Controller.Config:
+    """Debug Mini with its zero-initialized weights drawn at random.
+
+    Zero block-mix and message queries make every snapshot mix uniform, and zero
+    full-attention K/V convolution weights hide the static taps; random values make
+    each cached path change the logits.
+    """
+    config = rl_grpo_inkling2_mini_debug(seq_len=1024)
+    for model in (config.trainer.model, config.generator.model):
+        for _, module_config, _, _ in model.traverse(Module.Config, recurse=True):
+            for name, init in (module_config.param_init or {}).items():
+                if init is nn.init.zeros_:
+                    module_config.param_init[name] = partial(nn.init.normal_, std=0.1)
+            if isinstance(module_config, Inkling2Attention.Config):
+                # A relative bias comparable to the scores.
+                module_config.param_init["rel_proj"] = partial(nn.init.normal_, std=0.5)
+    # Prefill the prompts in chunks, over decodes of other requests.
+    config.generator.max_num_batched_tokens = 64
+    return config
+
+
+@unittest.skipUnless(
+    torch.cuda.is_available() and _has_fa4_on_sm100(),
+    "Inkling 2 generation runs FA4 on SM100",
+)
+class TestInkling2TrainerGeneratorAgreement(BitwiseParityTestBase):
+    """Inkling 2 debug Mini: the generator runs FA4 and the trainer FlexAttention,
+    so trainer and generator prefill agree to rounding, and generator decode and
+    prefill agree bitwise. Prompts are longer than every window and relative-bias
+    extent and are prefilled in chunks, covering the paged sliding and full caches,
+    each layer visit's convolution state, and Mini's per-pass caches.
+    """
+
+    __test__ = True
+    config_fn = staticmethod(_inkling2_mini_debug_dense_init)
+    attn_backend = "flex"
+    sync_weights_from_trainer = True
+    PROMPT_LENGTH = 150
+    MAX_GEN_TOKENS = 40
+    # Random-init logprobs are near -log(2020) = -7.6; FA4 vs Flex and the
+    # generator's eager vs the trainer's compiled ops differ in bf16 rounding.
+    LOGPROB_ATOL = 2e-2
+
+    def test_batch_invariance(self):
+        self.skipTest("The Inkling 2 recipe does not run in batch-invariant mode")
+
+    def test_trainer_vs_vllm_prefill(self):
+        """Trainer prefill == vLLM prefill (prompt-only), to rounding."""
+        with type(self).parallelism_context.activate_spmd(), torch.no_grad():
+            trainer_lps = compute_trainer_prefill_logprobs(
+                self.model, self.prompt_ids, self.device, attn_backend="flex"
+            )
+        vllm_lps = vllm_prefill(self.engine, self.prompt_ids)
+        if dist.get_rank() == 0:
+            for i in range(len(self.prompt_ids)):
+                a = torch.as_tensor(trainer_lps[i], dtype=torch.float32).cpu()
+                b = torch.as_tensor(vllm_lps[i], dtype=torch.float32).cpu()
+                self.assertEqual(len(a), len(b), f"seq {i}: length mismatch")
+                max_delta = (a - b).abs().max().item()
+                print(f"  seq {i}: trainer vs vLLM prefill max_delta={max_delta:.2e}")
+                self.assertLess(max_delta, self.LOGPROB_ATOL, f"seq {i}")
 
 
 if __name__ == "__main__":

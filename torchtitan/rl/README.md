@@ -44,6 +44,7 @@ Geometry3K (`rl_grpo_qwen3_5_0_8b_geometry3k`) and Muse Spark 816B-A42B on SLAKE
 | Qwen 3 | ✅ Supported |
 | Qwen 3.5/3.6/3.8 | ✅ Supported (text and image) |
 | GPT-OSS | ✅ Supported |
+| Inkling 2 | ✅ Supported (SM100 FA4; no TP or prefix caching) |
 | DeepSeek V3 | ✅ Supported (SM90+) |
 | DeepSeek V4 | Support coming soon |
 | FLUX | Not supported |

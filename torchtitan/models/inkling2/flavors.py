@@ -13,10 +13,6 @@ from torch import nn
 
 from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.models.common import Linear, Sigmoid, SiTUGLU, VocabParallelEmbedding
-from torchtitan.models.common.attention import (
-    FlexInnerAttention,
-    SlidingWindowFlexInnerAttention,
-)
 from torchtitan.models.common.decoder_sharding import (
     lm_head_sharding_config,
     norm_sharding_config,
@@ -34,7 +30,12 @@ from torchtitan.models.common.moe.sharding import (
 )
 from torchtitan.models.common.moe.token_dispatcher import AllToAllTokenDispatcher
 
-from .attention import Inkling2Attention
+from .attention import (
+    Inkling2Attention,
+    Inkling2FlexAttention,
+    Inkling2ShortConvolution,
+    Inkling2SlidingWindowFlexAttention,
+)
 from .model import (
     Inkling2,
     Inkling2Block,
@@ -155,12 +156,14 @@ def _attention(shape: _Shape, *, full: bool) -> Inkling2Attention.Config:
         rel_extent=shape.rel_extent if full else shape.sliding_window,
         log_scaling_n_floor=shape.log_scaling_n_floor,
         inner_attention=(
-            FlexInnerAttention.Config()
+            Inkling2FlexAttention.Config()
             if full
-            else SlidingWindowFlexInnerAttention.Config(
+            else Inkling2SlidingWindowFlexAttention.Config(
                 sliding_window_size=shape.sliding_window
             )
         ),
+        k_short_conv=Inkling2ShortConvolution.Config(),
+        v_short_conv=Inkling2ShortConvolution.Config(),
         wq=_linear(dim, q_width),
         wk=_linear(dim, kv_width),
         wv=_linear(dim, kv_width),
@@ -240,6 +243,8 @@ def _block(shape: _Shape, *, index: int, enable_ep: bool) -> Inkling2Block.Confi
         block_size=shape.block_size,
         conv_kernel_size=_CONV_KERNEL,
         message_gate=message_gate,
+        attention_short_conv=Inkling2ShortConvolution.Config(),
+        ffn_short_conv=Inkling2ShortConvolution.Config(),
         attention=_attention(shape, full=(index + 1) % shape.full_attention_every == 0),
         attention_norm=_norm(shape.dim),
         ffn_norm=_norm(shape.dim),

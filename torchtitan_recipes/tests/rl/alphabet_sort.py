@@ -42,6 +42,7 @@ from torchtitan.models.deepseek_v3 import (
     build_model_config as build_deepseek_v3_model_config,
 )
 from torchtitan.models.gpt_oss import build_model_config as build_gpt_oss_model_config
+from torchtitan.models.inkling2 import build_model_config as build_inkling2_model_config
 from torchtitan.models.kimi_k3 import build_model_config as build_kimi_k3_model_config
 from torchtitan.models.qwen3 import build_model_config
 
@@ -931,6 +932,80 @@ def rl_grpo_deepseek_v3_debug_varlen(*, seq_len: int = 2048) -> Controller.Confi
     )
 
 
+def rl_grpo_inkling2_mini_debug(*, seq_len: int = 2048) -> Controller.Config:
+    """Inkling 2 Mini debug model (random init, recurrent core) on one GPU each for
+    the trainer and the generator."""
+    num_samples_per_prompt = 4
+    trainer_parallelism = ParallelismConfig(data_parallel_shard_degree=1)
+    generator_parallelism = InferenceParallelismConfig()
+    trainer_model, generator_model = build_rl_model_configs(
+        build_inkling2_model_config,
+        "debug-mini",
+        seq_len=seq_len,
+        trainer_parallelism=trainer_parallelism,
+        generator_parallelism=generator_parallelism,
+        # TODO: bf16 logits. LMHeadFP32OutputTransform can't convert Inkling2LMHead,
+        # which soft-caps its logits; it needs a HiMidLoLinear-based variant with the cap.
+        fp32_lm_head=False,
+    )
+    return Controller.Config(
+        hf_assets_path="tests/assets/tokenizer",
+        async_loop=AsyncLoopConfig(
+            num_training_steps=3,
+            num_prompts_per_train_step=4,
+            num_samples_per_prompt=num_samples_per_prompt,
+            validation=ValidationConfig(steps=20),
+            training_batch_builder=TrainingBatchBuilder.Config(
+                training_sample_builder=TrainingSampleBuilder.Config(
+                    drop_zero_std_reward_groups=False,
+                ),
+            ),
+        ),
+        rollouter=_alphabet_sort_rollouter_config(max_rollout_tokens=seq_len),
+        renderer=from_renderers(Qwen3RendererConfig(enable_thinking=False)),
+        metrics=MetricsProcessor.Config(loggers=[WandBLogger.Config()]),
+        trainer=Trainer.Config(
+            model=trainer_model,
+            optim=Optim.Config(
+                optimizer=OptimizersContainer.Config(
+                    optimizers=[AdamW.Config(pattern=r".*", lr=2e-6)]
+                ),
+                lr_scheduler=LRSchedulersContainer.Config(
+                    warmup_steps=2,
+                    decay_type="linear",
+                ),
+            ),
+            training=TrainingConfig(
+                disable_accelerator_graphs=True,
+                preprocess_microbatch_groups_lazily=True,
+                num_tokens_per_microbatch_per_dp_rank=2 * seq_len,
+            ),
+            parallelism=trainer_parallelism,
+            checkpointer=None,
+            loss=ChunkedLossWrapper.Config(
+                num_chunks=8,
+                loss_fn=GRPOLoss.Config(
+                    global_vocab_size=decoder_vocab_size(trainer_model)
+                ),
+            ),
+        ),
+        generator=Generator.Config(
+            model=generator_model,
+            # Inkling 2 generation keeps one convolution state per request, which
+            # cached prefixes would not restore.
+            engine=VLLMEngine.Config(
+                extra_engine_args={"enable_prefix_caching": False},
+            ),
+            parallelism=generator_parallelism,
+            checkpointer=None,
+            sampling=SamplingConfig(
+                temperature=0.8,
+                max_tokens=50,
+            ),
+        ),
+    )
+
+
 def _configure_ci(
     config: Controller.Config,
     *,
@@ -1219,7 +1294,7 @@ def rl_grpo_qwen3_8_flash_next_debug() -> Controller.Config:
     """Random-init Flash-Next on four GPUs: FSDP2 trainer and TP2/EP2 generator.
 
     Exercises FSDP weight publication, trainable PLE and indexer
-    synchronization, compressed QSA caches, and cached PLE in decode graphs.
+    synchronization, compressed QSA caches, and cached PLE in decode and mixed graphs.
     The Dist-MoE scratch factors are the topology maxima, 1.0 for the trainer's
     EP=1 and 2.0 for the generator's EP=2, because a rank that receives more rows
     than the plan holds faults instead of raising. Requires SM100+ and the
@@ -1260,7 +1335,6 @@ def rl_grpo_qwen3_8_flash_next_debug() -> Controller.Config:
     config.generator.dist_moe_runtime = DistMoeRuntime.Config(
         scratch_capacity_factor=2.0, inference=True
     )
-    config.generator.engine.cuda_graph.mode = "FULL_DECODE_ONLY"
     config.generator.engine.extra_engine_args = {"enable_prefix_caching": False}
     config.generator.max_num_batched_tokens = 1024
     config.override = OverrideConfig(
