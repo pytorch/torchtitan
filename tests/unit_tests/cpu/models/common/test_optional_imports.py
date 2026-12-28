@@ -195,7 +195,7 @@ class OtherKernel(torch.autograd.Function):
     pass
 
 attn_gym._ShortConv = Kernel
-attn_gym._ConfiguredShortConv = (
+attn_gym._L2Norm = (
     OtherKernel if sys.argv[1] == "True" else attn_gym._MissingKernel
 )
 register = Mock()
@@ -382,7 +382,6 @@ class OtherKernel(torch.autograd.Function):
 
 short_conv = ModuleType("attn_gym.linear.short_conv.cute")
 short_conv._ShortConv = Kernel
-short_conv._ConfiguredShortConv = OtherKernel
 linear = ModuleType("attn_gym.linear")
 linear.KernelOptions = object()
 available = {
@@ -401,7 +400,7 @@ def load_module(name):
 facade.import_module = load_module
 facade._BACKEND_ERRORS.clear()
 facade._BACKEND_KERNELS.clear()
-for name in ("_ShortConv", "_ConfiguredShortConv", "_L2Norm", "KernelOptions", "_ChunkKDA"):
+for name in ("_ShortConv", "_L2Norm", "KernelOptions", "_ChunkKDA"):
     facade.__dict__.pop(name, None)
 register = Mock()
 spmd.register_local_autograd_function = register
@@ -409,7 +408,6 @@ spmd.register_local_autograd_function = register
 importlib.reload(linear_attention)
 
 assert register.call_args_list.count(call(Kernel)) == 1
-assert register.call_args_list.count(call(OtherKernel)) == 1
 assert call(facade._MissingKernel) not in register.call_args_list
 assert linear_attention._ShortConv is Kernel
 assert facade.is_missing_kernel(linear_attention._L2Norm)
