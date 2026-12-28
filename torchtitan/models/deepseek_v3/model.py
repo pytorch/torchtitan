@@ -22,6 +22,7 @@ from torchtitan.models.common.decoder import TransformerBlock
 from torchtitan.models.common.moe import MoE
 from torchtitan.models.common.mtp import MTPDecoder
 from torchtitan.models.common.norm import residual_sum_and_norm
+from torchtitan.observability import tensor_logger
 
 from .attention import DeepSeekMLAAttention
 from .mtp import DeepSeekV3MTPBlock
@@ -124,6 +125,8 @@ class DeepSeekV3Model(MTPDecoder):
         ``tokens`` is already the previous stage's hidden state.
         """
         h = self.tok_embeddings(tokens) if self.tok_embeddings is not None else tokens
+        if self.tok_embeddings is not None:
+            tensor_logger.log_fwd(self.tok_embeddings, output=h)
         with spmd.no_typecheck():
             main_aux_loss_denominator = (
                 None if aux_loss_denominators is None else aux_loss_denominators[0]
@@ -141,6 +144,7 @@ class DeepSeekV3Model(MTPDecoder):
                 padding_mask=padding_mask,
                 aux_loss_denominator=main_aux_loss_denominator,
             )
+            tensor_logger.log_fwd_bwd(layer, output=h)
         return h
 
     def forward(

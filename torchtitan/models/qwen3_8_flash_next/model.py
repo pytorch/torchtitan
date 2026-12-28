@@ -37,6 +37,7 @@ from torchtitan.models.common.multimodal import MultimodalModel, replicate_to_re
 from torchtitan.models.common.nn_modules import Identity
 from torchtitan.models.qwen3_5.model import Qwen35Model, Qwen35MultimodalModel
 from torchtitan.models.qwen3_5.vision_encoder import Qwen35VisionEncoder
+from torchtitan.observability import tensor_logger
 
 from .attention import QSAAttention, QSAIndexMetadata
 from .embedding import NGramTable, PLELayer
@@ -375,7 +376,9 @@ class Qwen38FlashNextModel(Qwen35Model):
             x_TC = tokens
         else:
             # Embed in the global context so the output records its DP shard.
-            x_TC = self.tok_embeddings(tokens).repeat(1, self.num_streams)
+            h_TD = self.tok_embeddings(tokens)
+            tensor_logger.log_fwd(self.tok_embeddings, output=h_TD)
+            x_TC = h_TD.repeat(1, self.num_streams)
         return self._forward_streams(
             x_TC,
             positions,
@@ -423,6 +426,7 @@ class Qwen38FlashNextModel(Qwen35Model):
                 padding_mask_T=padding_mask,
                 aux_loss_denominator=denominator,
             )
+            tensor_logger.log_fwd_bwd(layer, output=x_TC)
         # The vocab-sharded lm_head, or the chunked loss, needs TP-Replicate input.
         x_TD = maybe_gather_tp_input(
             self.norm, self.norm(self.hyper_connection_mixer(x_TC))

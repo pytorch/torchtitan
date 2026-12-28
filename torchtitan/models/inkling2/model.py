@@ -26,6 +26,7 @@ from torchtitan.models.common.flops import active_parameter_flops_per_token
 from torchtitan.models.common.linear import Linear
 from torchtitan.models.common.moe import MoE, register_moe_load_balancing_hook
 from torchtitan.models.common.nn_modules import RMSNorm
+from torchtitan.observability import tensor_logger
 from .attention import Inkling2Attention, short_convolution
 from .state_dict_adapter import Inkling2StateDictAdapter
 
@@ -319,6 +320,7 @@ class Inkling2(Decoder):
                 padding_mask=padding_mask,
                 aux_loss_denominator=denominator,
             )
+            tensor_logger.log_fwd_bwd(layer, output=h_TD)
         return h_TD, blocks
 
     def forward_embeddings(

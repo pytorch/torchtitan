@@ -43,6 +43,7 @@ from torchtitan.models.common.multimodal import (
 )
 from torchtitan.models.common.vision_encoder_sharding import multimodal_input_sharding
 from torchtitan.models.deepseek_v3.model import DeepSeekV3Model
+from torchtitan.observability import tensor_logger
 
 from .state_dict_adapter import KimiK25StateDictAdapter
 from .vision_encoder import KimiK25VisionEncoder
@@ -197,6 +198,7 @@ class KimiK25Model(MultimodalModel, KimiK2Model):
         yet supported (see the TODO below).
         """
         inputs_embeds = self.tok_embeddings(tokens)
+        tensor_logger.log_fwd(self.tok_embeddings, output=inputs_embeds)
         # The vision scatter writes arbitrary positions, so every TP rank needs
         # the full sequence. Without SP this is a type change to Replicate, so
         # the vision rows' gradient is all-reduced once, by the encoder output's

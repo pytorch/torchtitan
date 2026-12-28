@@ -43,6 +43,7 @@ from torchtitan.models.common.multimodal import (
 )
 from torchtitan.models.common.nn_modules import RMSNorm
 from torchtitan.models.common.vision_encoder_sharding import multimodal_input_sharding
+from torchtitan.observability import tensor_logger
 
 # Registers the DSA indexer local-compile regions (from deepseek_v4/compressor.py).
 # Kimi K3.1 shares KimiK3Model.Config, whose defaults list them, while Kimi K3 never builds DSA.
@@ -270,6 +271,8 @@ class KimiK3Model(Decoder):
         h_TD = (
             self.tok_embeddings(tokens) if self.tok_embeddings is not None else tokens
         )
+        if self.tok_embeddings is not None:
+            tensor_logger.log_fwd(self.tok_embeddings, output=h_TD)
         return self.forward_embeddings(
             h_TD,
             positions,
@@ -315,6 +318,7 @@ class KimiK3Model(Decoder):
                 padding_mask=padding_mask,
                 aux_loss_denominator=aux_loss_denominator,
             )
+            tensor_logger.log_fwd_bwd(block, output=h_TD)
 
         if self.output_res_proj is None:
             return h_TD, block_residual_TND
@@ -428,6 +432,7 @@ class KimiK3MultimodalModel(KimiK3Model, MultimodalModel):
         vision_bank_indices_T: torch.Tensor | None = None,
     ) -> torch.Tensor:
         embeddings_TD = self.tok_embeddings(tokens)
+        tensor_logger.log_fwd(self.tok_embeddings, output=embeddings_TD)
         # The vision scatter writes arbitrary positions, so every TP rank
         # needs the full sequence.
         embeddings_TD = maybe_gather_tp_input(self.tok_embeddings, embeddings_TD)

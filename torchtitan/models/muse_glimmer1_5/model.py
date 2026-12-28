@@ -497,6 +497,7 @@ class MuseGlimmer15MultimodalModel(MuseGlimmerMultimodalModel):
         # is already hidden states, so injection is skipped there.
         if self.tok_embeddings is not None:
             h_TD = self.tok_embeddings(tokens)
+            tensor_logger.log_fwd(self.tok_embeddings, output=h_TD)
             with spmd_local_context("dp"):
                 h_TD = self._prepare_multimodal_embeds(
                     h_TD,

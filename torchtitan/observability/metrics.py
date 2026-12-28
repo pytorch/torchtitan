@@ -12,6 +12,7 @@ import sys
 import time
 from abc import ABC, abstractmethod
 from collections import namedtuple
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, ClassVar
@@ -156,6 +157,7 @@ class _PendingLog:
     # Python values and host copies of tensors, read at flush.
     values: dict[str, Any]
     trace_scalars: dict[str, Any]
+    read_tensor_stats: Callable[[], dict[str, float]] | None = None
 
 
 def _read(value: Any) -> Any:
@@ -589,6 +591,7 @@ class MetricsProcessor(Configurable):
         *,
         num_flops: float | torch.Tensor,
         trace_scalars: dict[str, torch.Tensor] | None = None,
+        read_tensor_stats: Callable[[], dict[str, float]] | None = None,
     ) -> None:
         """Queue training metrics of ``step``; the next ``flush()`` emits them.
 
@@ -628,6 +631,7 @@ class MetricsProcessor(Configurable):
             window_start=self._window_start,
             # Recorded after the copies on the same stream.
             window_end=_record_time(),
+            read_tensor_stats=read_tensor_stats,
         )
         self.step_last_log = step
 
@@ -688,6 +692,8 @@ class MetricsProcessor(Configurable):
             metrics["mfu(%)"] = mfu
 
         metrics.update(values)
+        if pending.read_tensor_stats is not None:
+            metrics.update(pending.read_tensor_stats())
 
         for metric_logger in self.loggers:
             metric_logger.log(metrics, pending.step)

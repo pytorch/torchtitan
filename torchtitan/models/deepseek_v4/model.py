@@ -20,6 +20,7 @@ from torchtitan.models.common.attention import AttentionMetadataMap
 from torchtitan.models.common.decoder import TransformerBlock
 from torchtitan.models.common.moe import MoE
 from torchtitan.models.common.mtp import MTPDecoder
+from torchtitan.observability import tensor_logger
 
 from .mhc import HcHead, HcPost, HcPre
 from .state_dict_adapter import DeepSeekV4StateDictAdapter
@@ -264,7 +265,9 @@ class DeepSeekV4Model(MTPDecoder):
         if self.tok_embeddings is not None:
             if input_ids_T is None:
                 input_ids_T = tokens.detach().long()
-            h_TMD = self.tok_embeddings(tokens).unsqueeze(1).repeat(1, self.hc_mult, 1)
+            h = self.tok_embeddings(tokens)
+            tensor_logger.log_fwd(self.tok_embeddings, output=h)
+            h_TMD = h.unsqueeze(1).repeat(1, self.hc_mult, 1)
         else:
             h_TMD = tokens
 
@@ -281,6 +284,7 @@ class DeepSeekV4Model(MTPDecoder):
                 padding_mask=padding_mask,
                 aux_loss_denominator=main_aux_loss_denominator,
             )
+            tensor_logger.log_fwd_bwd(layer, output=h_TMD)
         return h_TMD
 
     def forward(

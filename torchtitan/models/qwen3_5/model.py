@@ -54,6 +54,7 @@ from torchtitan.models.common.multimodal import (
 )
 from torchtitan.models.common.norm import residual_sum_and_norm
 from torchtitan.models.common.vision_encoder_sharding import multimodal_input_sharding
+from torchtitan.observability import tensor_logger
 
 from .rope import MRoPE
 from .state_dict_adapter import Qwen35StateDictAdapter
@@ -575,6 +576,7 @@ class Qwen35MultimodalModel(Qwen35Model, MultimodalModel):
             ``(num_tokens, dim)`` embeddings with vision tokens scattered in.
         """
         inputs_embeds = self.tok_embeddings(tokens)
+        tensor_logger.log_fwd(self.tok_embeddings, output=inputs_embeds)
         # The vision scatter writes arbitrary positions, so every TP rank needs
         # the full sequence.
         inputs_embeds = maybe_gather_tp_input(self.tok_embeddings, inputs_embeds)
