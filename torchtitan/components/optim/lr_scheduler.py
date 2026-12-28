@@ -82,6 +82,19 @@ class LRSchedulersContainer(Stateful, Configurable):
         Steps for lr scheduler warmup, normally 1/5 of training.steps.
         """
 
+        warmup_start_factor: float | None = None
+        """
+        LR multiplier of the first warmup step, following Megatron's
+        ``lr_warmup_init`` convention: step ``s`` of warmup uses
+        ``warmup_start_factor + (1 - warmup_start_factor) * s / warmup_steps``
+        and the peak is reached on the first step after warmup. ``None`` keeps
+        TorchTitan's ``(s + 1) / warmup_steps``, which reaches the peak on the
+        last warmup step; no factor reproduces it, since the peak lands one step
+        later. With ``0.0`` the first optimizer step changes no
+        parameters, weight decay included, but still advances the AdamW moments
+        and bias-correction step count.
+        """
+
         total_steps: int | None = None
         """
         Total steps for LR schedule calculation. If None, defaults to training.steps.
@@ -121,6 +134,16 @@ class LRSchedulersContainer(Stateful, Configurable):
                     "lr_scheduler.warmup_steps must be non-negative, "
                     f"got {self.warmup_steps}"
                 )
+            if self.warmup_start_factor is not None:
+                if not 0.0 <= self.warmup_start_factor <= 1.0:
+                    raise ValueError(
+                        "lr_scheduler.warmup_start_factor must be in [0, 1], "
+                        f"got {self.warmup_start_factor}"
+                    )
+                if self.warmup_steps == 0:
+                    raise ValueError(
+                        "lr_scheduler.warmup_start_factor requires positive warmup_steps"
+                    )
             if self.total_steps is not None and self.total_steps < 1:
                 raise ValueError(
                     f"lr_scheduler.total_steps must be positive, got {self.total_steps}"
@@ -180,6 +203,7 @@ class LRSchedulersContainer(Stateful, Configurable):
         stable_steps = total_steps + 1 - warmup_steps - decay_steps
         lr_decay_type = config.decay_type
         min_lr_factor = config.min_lr_factor
+        warmup_start_factor = config.warmup_start_factor
 
         def linear_warmup_stable_decay(
             current_step: int,
@@ -210,12 +234,17 @@ class LRSchedulersContainer(Stateful, Configurable):
             current_step = min(current_step, warmup_stable_steps + decay_steps - 1)
             if current_step < warmup_steps:
                 # linear warmup
-                # 0-indexed step, hence + 1 adjustments
-                current_step += 1
                 assert (
                     warmup_steps != 0
                 ), "warmup_steps must not be zero to reach this branch"
-                curr_adjustment = float(current_step / warmup_steps)
+                if warmup_start_factor is None:
+                    # 0-indexed step, hence + 1 adjustments
+                    curr_adjustment = float((current_step + 1) / warmup_steps)
+                else:
+                    curr_adjustment = (
+                        warmup_start_factor
+                        + (1.0 - warmup_start_factor) * current_step / warmup_steps
+                    )
             elif current_step < warmup_stable_steps:
                 curr_adjustment = 1.0
             else:
@@ -248,7 +277,6 @@ class LRSchedulersContainer(Stateful, Configurable):
         assert (
             len(optimizers) > 0
         ), "Must have at least one optimizer to create LRScheduler"
-
         self.schedulers = [
             _HostLambdaLR(optimizer, lr_lambda) for optimizer in optimizers
         ]

@@ -4,6 +4,7 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
+import contextlib
 import unittest
 from dataclasses import dataclass
 from tempfile import TemporaryDirectory
@@ -1049,6 +1050,43 @@ class TestLRSchedulerWithMixedOptimizers(unittest.TestCase):
 
         with self.assertRaisesRegex(ValueError, "SGD does not support"):
             config.build(model_parts=[model], enable_accelerator_graph=True)
+
+    def test_accelerator_graph_rejects_single_tensor_adam(self):
+        """Capturable single-tensor Adam writes NaN wherever the second moment
+        is zero once the LR is zero (warmup start, decay floor, or lr=0), so
+        optimizer graphs reject it, including when foreach=None resolves to it
+        (as on CPU parameters)."""
+        # The last field is what torch's default resolution returns for
+        # foreach when fused and foreach are both None (None: not consulted).
+        cases = [
+            (dict(fused=False, foreach=None), None, True),
+            (dict(fused=False, foreach=False), None, True),
+            (dict(fused=False, foreach=True), None, False),
+            (dict(fused=True), None, False),
+            (dict(fused=None, foreach=None), True, False),
+            (dict(fused=None, foreach=None), False, True),
+        ]
+        for kwargs, resolved_foreach, rejected in cases:
+            with (
+                self.subTest(**kwargs, resolved_foreach=resolved_foreach),
+                patch(
+                    "torchtitan.components.optim.optimizer._default_to_fused_or_foreach",
+                    return_value=(False, resolved_foreach),
+                ) as resolver,
+            ):
+                config = OptimizersContainer.Config(
+                    optimizers=[AdamW.Config(pattern=r".*", lr=1e-3, **kwargs)]
+                )
+                with (
+                    self.assertRaisesRegex(ValueError, "fused or foreach")
+                    if rejected
+                    else contextlib.nullcontext()
+                ):
+                    config.build(
+                        model_parts=[torch.nn.Linear(2, 2)],
+                        enable_accelerator_graph=True,
+                    )
+                self.assertEqual(resolver.called, resolved_foreach is not None)
 
 
 class TestLoadIntoLiveState(unittest.TestCase):

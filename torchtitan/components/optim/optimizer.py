@@ -20,6 +20,7 @@ from torch import Tensor
 from torch.distributed.checkpoint.stateful import Stateful
 from torch.distributed.device_mesh import DeviceMesh
 from torch.optim import Optimizer
+from torch.optim.optimizer import _default_to_fused_or_foreach
 
 from torchtitan.components.checkpointer.utils import canonical_fqn
 from torchtitan.config import Configurable
@@ -449,6 +450,27 @@ class OptimizersContainer(Optimizer, Stateful, Configurable):
                             "accelerator graph capture."
                         )
                     for group in optimizer.param_groups:
+                        if (
+                            isinstance(optimizer, torch.optim.Adam)
+                            and not group["fused"]
+                        ):
+                            foreach = group["foreach"]
+                            if foreach is None and group["fused"] is None:
+                                # Adam's own default when neither is set.
+                                # TODO: use a public resolver once torch has one.
+                                _, foreach = _default_to_fused_or_foreach(
+                                    group["params"], group["differentiable"]
+                                )
+                            if not foreach:
+                                # Capturable single-tensor Adam divides sqrt(v)
+                                # by a tensor LR: any zero LR (warmup start,
+                                # decay floor, lr=0) gives 0 / (-0) = NaN
+                                # wherever the second moment is zero.
+                                raise ValueError(
+                                    "Optimizer graphs need the fused or foreach "
+                                    "Adam/AdamW implementation; set fused=True "
+                                    "(AdamW also accepts foreach=True)."
+                                )
                         group["initial_lr"] = group["lr"]
                         group["capturable"] = True
                         group["lr"] = torch.tensor(
