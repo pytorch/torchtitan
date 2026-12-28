@@ -287,16 +287,22 @@ Interleaved1F1B with PP2, FSDP2, and EP2.
 
 `MTPDecoder.preprocess_inputs()` returns the main tokens as the input, the
 per-depth tokens as the `mtp_input_tokens` model kwarg (Section 3.5), and an
-aligned tuple of main and per-depth labels. `DeepSeekV3Model.forward()` returns a prediction tuple with
-the same ordering. Predictions are logits on the ordinary path and hidden
-states when `_skip_lm_head=True` for `ChunkedLossWrapper`.
+aligned tuple of main and per-depth labels. `DeepSeekV3Model.forward()`, on the
+final PP stage or without PP, projects the main and per-depth hidden states
+with one `lm_head` call and returns the logits stacked along rows in the label
+order, `[(1 + num_mtp_layers) * T, V]`: row block 0 is the main prediction,
+block `depth` MTP depth `depth`. The logits are not split, since a split would
+make autograd concatenate the per-prediction logits gradients in backward.
+With `_skip_lm_head=True` for `ChunkedLossWrapper` it returns the tuple of
+hidden states instead.
 
 ### 4.2 Main Loss
 
-The main model loss uses the original labels at tuple index zero:
+The main model loss scores row block zero against the original labels at
+tuple index zero:
 
 ```python
-main_loss = cross_entropy(pred[0], labels[0])
+main_loss = cross_entropy(pred[:T], labels[0])
 ```
 
 This keeps the main training objective aligned with the normal decoder path.
@@ -304,11 +310,16 @@ This keeps the main training objective aligned with the normal decoder path.
 ### 4.3 MTP Auxiliary Loss
 
 Input preprocessing stores the shifted labels for MTP depth `depth` at the
-matching tuple index. The loss consumes the already aligned pair:
+matching tuple index. The loss consumes the already aligned row block:
 
 ```python
-mtp_loss = cross_entropy(pred[depth], labels[depth])
+mtp_loss = cross_entropy(pred[depth * T : (depth + 1) * T], labels[depth])
 ```
+
+`MTPLossWrapper` computes every objective in one call of its inner loss:
+`CrossEntropyLoss` given a labels tuple scores all rows with one cross entropy
+and returns one loss per row block, each divided by its own target count, so
+one cross-entropy backward writes the gradient of every prediction.
 
 `IGNORE_INDEX` masks labels that are outside the current sequence range, cross
 a packed document boundary, land on padding, or are excluded by the dataset's
@@ -335,10 +346,10 @@ independent from MoE routing.
 
 `ChunkedLossWrapper` accepts either one prediction/labels tensor pair or aligned
 prediction and labels tuples. For each chunk it applies the shared LM head to
-every prediction, preserves the tensor-or-tuple structure when calling the
-inner loss, and routes one accumulated hidden-state gradient back to each model
-output. `MTPLossWrapper` receives the aligned tuples and combines the main and weighted
-auxiliary objectives.
+all predictions in one call, passes the logits stacked along rows with the
+labels tuple to the inner loss, and routes one accumulated hidden-state
+gradient back to each model output. `MTPLossWrapper` combines the main and
+weighted auxiliary objectives as in Section 4.3.
 
 ## TODO
 

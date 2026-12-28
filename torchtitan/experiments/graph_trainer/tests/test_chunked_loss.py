@@ -55,10 +55,12 @@ class _WeightedTwoOutputLoss(Loss[tuple[torch.Tensor, ...]]):
         **loss_inputs,
     ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
         del loss_inputs
-        assert isinstance(pred, tuple) and isinstance(labels, tuple)
+        # ChunkedLossWrapper stacks the per-output logits along rows.
+        assert isinstance(pred, torch.Tensor) and isinstance(labels, tuple)
+        main_pred, auxiliary_pred = pred.split(labels[0].shape[0])
         loss = self._loss_fn(
-            pred[0], labels[0]
-        ) + self.auxiliary_weight * self._loss_fn(pred[1], labels[1])
+            main_pred, labels[0]
+        ) + self.auxiliary_weight * self._loss_fn(auxiliary_pred, labels[1])
         if global_loss_token_counts is not None:
             loss = loss / global_loss_token_counts
         return loss, {}

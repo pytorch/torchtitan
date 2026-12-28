@@ -56,22 +56,23 @@ class TestDeepSeekV3MTPRemat(unittest.TestCase):
 
         def forward_backward(model):
             model.zero_grad(set_to_none=True)
-            outputs = model(
+            # Main and MTP logits stacked along rows.
+            logits = model(
                 tokens_T,
                 positions_T,
                 attention_metadata,
                 mtp_input_valid_masks=tuple(valid for _, valid in shifted),
                 mtp_input_tokens=tuple(tokens for tokens, _ in shifted),
             )
-            sum(output.float().logsumexp(-1).mean() for output in outputs).backward()
+            logits.float().logsumexp(-1).mean().backward()
             grads = {
                 name: parameter.grad.clone()
                 for name, parameter in model.named_parameters()
                 if parameter.grad is not None
             }
-            return [output.detach() for output in outputs], grads
+            return logits.detach(), grads
 
-        expected_outputs, expected_grads = forward_backward(baseline)
+        expected_logits, expected_grads = forward_backward(baseline)
         self.assertTrue(any(name.startswith("mtp_layers.") for name in expected_grads))
 
         for policy in (FullActivationRematConfig(), DefaultActivationRematConfig()):
@@ -83,9 +84,8 @@ class TestDeepSeekV3MTPRemat(unittest.TestCase):
                 self.assertTrue(
                     all("forward" in vars(block) for block in model.mtp_layers)
                 )
-                outputs, grads = forward_backward(model)
-                for output, expected in zip(outputs, expected_outputs, strict=True):
-                    torch.testing.assert_close(output, expected, rtol=0, atol=0)
+                logits, grads = forward_backward(model)
+                torch.testing.assert_close(logits, expected_logits, rtol=0, atol=0)
                 self.assertEqual(grads.keys(), expected_grads.keys())
                 for name, grad in grads.items():
                     torch.testing.assert_close(

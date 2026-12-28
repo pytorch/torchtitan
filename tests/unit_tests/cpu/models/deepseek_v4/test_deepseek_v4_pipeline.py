@@ -160,12 +160,12 @@ def test_mtp_stages_match_unsplit_model():
         mtp_input_tokens=(shifted_tokens,),
         **kwargs,
     )
-    assert len(actual) == len(expected) == 2
-    for actual_output, expected_output in zip(actual, expected, strict=True):
-        torch.testing.assert_close(actual_output, expected_output, rtol=0, atol=0)
+    # Main and MTP logits stacked along rows.
+    assert actual.shape == expected.shape == (2 * num_tokens, model_config.vocab_size)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
-    sum(output.square().mean() for output in expected).backward()
-    sum(output.square().mean() for output in actual).backward()
+    expected.square().mean().backward()
+    actual.square().mean().backward()
     expected_grads = {name: p.grad for name, p in model.named_parameters()}
     for stage in (first_stage, final_stage):
         for name, parameter in stage.named_parameters():
