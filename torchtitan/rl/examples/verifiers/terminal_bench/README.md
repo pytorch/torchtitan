@@ -29,7 +29,7 @@ runs beside it (`ValidationConfig`).
 | --- | --- |
 | Recipes: model, parallelism, generator, training loop, and the Verifiers setup (datasets, harness, Docker runtime, timeouts) | `torchtitan_recipes/rl/verifiers_terminal_bench.py` |
 | Terminus-2 harness and the program it runs in the container, copied from Verifiers 0.3.1 to expose reasoning in the history and summarization | [`harness.py`](./harness.py), [`terminus_harness.py`](./terminus_harness.py) |
-| Harbor taskset, declared here so each rollout worker imports it | [`taskset.py`](./taskset.py) |
+| Harbor taskset with a grading limit for every task, declared here so each rollout worker imports it | [`taskset.py`](./taskset.py) |
 | Offline TMax to Harbor task conversion | [`prepare_tmax.py`](./prepare_tmax.py) |
 | Bridge: task dataset, rollout worker, generation server, trace to turns | [Verifiers integration](../README.md) |
 | CPU tests | `tests/rl/unit_tests/cpu/test_verifiers_terminal_bench*.py` |
@@ -82,7 +82,13 @@ python -m torchtitan.rl.examples.verifiers.terminal_bench.prepare_tmax \
 - Each task must declare a pullable `[environment].docker_image`. Verifiers does not
   build Dockerfiles, and a single Dockerfile-only task makes the dataset fail to load.
   `prepare_tmax.py` writes each TMax task's published image.
-- The tasks' own timeouts are ignored; the timeouts in the recipe file apply.
+- Time limits:
+  - Setup: 600 s, from the recipe.
+  - Agent: 7,200 s, from the recipe. The task's own agent limit is ignored. In training, many
+    rollouts share the generators, so each model call waits longer than under `harbor run`.
+    With the task's own limit, many agents would be stopped before they finish. So an agent
+    gets more time here, and validation scores are not comparable to `harbor run` scores.
+  - Grading: `[verifier] timeout_sec` in the task's task.toml, or Harbor's default, 600 s.
 - The validation id has no `@ref`, so it uses whichever revision is in the cache. Pin a
   ref for numbers you want to compare; Terminal-Bench 2.0 and 2.1 are not
   interchangeable.
