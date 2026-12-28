@@ -360,4 +360,3 @@ weighted auxiliary objectives as in Section 4.3.
 - MTP with pipeline parallelism and CPU offloading: the embedding replicas
   exchange their gradients on the device.
 - GraphPP stage ownership for the MTP layers and the embedding replica.
-- Fake process groups: static stage metadata describes one final-stage output.

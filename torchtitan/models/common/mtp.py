@@ -157,6 +157,11 @@ class MTPDecoder(Decoder):
     class Config(Decoder.Config):
         mtp_layers: list[TransformerBlock.Config] = field(default_factory=list)
 
+        @property
+        def num_predictions(self) -> int:
+            """The next token plus one further token per MTP layer."""
+            return 1 + len(self.mtp_layers)
+
         def build_flops_estimator(
             self,
             model: Module,
@@ -216,9 +221,6 @@ class MTPDecoder(Decoder):
         there.
 
         Raises:
-            NotImplementedError: If the PP process group is fake. Static stage
-                metadata describes one output tensor, while the final MTP
-                stage returns one per objective.
             ValueError: If an explicit split does not hold ``tok_embeddings``
                 on exactly the first and last stages, ``layers.0`` on the
                 first, or every MTP layer and output module only on the last.
@@ -234,10 +236,6 @@ class MTPDecoder(Decoder):
         parallelism_context: ParallelismContext = kwargs["parallelism_context"]
         parallelism: ParallelismConfig = kwargs["parallelism"]
         pp_mesh = parallelism_context.get_mesh("pp")
-        if dist.get_backend(pp_mesh.get_group()) == "fake":
-            raise NotImplementedError(
-                "MTP with pipeline parallelism requires a real PP process group."
-            )
 
         mtp_fqns = [f"mtp_layers.{depth}" for depth in range(len(self.mtp_layers))]
         module_fqns = parallelism.pipeline_parallel_module_fqns_per_model_part

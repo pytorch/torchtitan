@@ -11,6 +11,8 @@ from unittest import mock
 import torch
 from torch.distributed.fsdp import FSDPModule
 from torch.distributed.fsdp._fully_shard import _fsdp_param_group
+from torch.distributed.pipelining import PipelineStage
+from torch.distributed.pipelining.schedules import PipelineScheduleMulti
 from torch.testing._internal.common_utils import (
     instantiate_parametrized_tests,
     parametrize,
@@ -451,6 +453,20 @@ class TestMTPPipeline(DTensorTestBase):
             counts = torch.tensor(
                 [num_microbatches * _SEQ_LEN, num_microbatches * (_SEQ_LEN - 1)]
             )
+            # Every stage declares its boundaries, so the real PP group never
+            # runs dynamic metadata inference on uninitialized receive buffers;
+            # the final stage returns the stacked logits of both objectives.
+            stages = (
+                schedule_runner._stages
+                if isinstance(schedule_runner, PipelineScheduleMulti)
+                else [schedule_runner._stage]
+            )
+            for stage in stages:
+                if stage.is_last:
+                    self.assertEqual(
+                        [meta.shape for meta in stage._user_meta.outputs],
+                        [torch.Size([2 * _SEQ_LEN, vocab_size])],
+                    )
             reference_loss_fn = loss_config.build()
             for tokens, shifted, valid, labels in microbatches:
                 predictions = reference(
@@ -460,23 +476,28 @@ class TestMTPPipeline(DTensorTestBase):
                     mtp_input_tokens=(shifted,),
                 )
                 reference_loss_fn(predictions, labels, counts)[0].backward()
-            schedule_runner.step(
-                arg_mbs=[(mb[0],) for mb in microbatches] if has_first else None,
-                kwarg_mbs=[
-                    {
-                        "positions": positions,
-                        "mtp_input_valid_masks": (mb[2],),
-                        "mtp_input_tokens": (mb[1],),
-                    }
-                    for mb in microbatches
-                ],
-                target_mbs=[mb[3] for mb in microbatches] if has_last else None,
-                losses=[] if has_last else None,
-                loss_kwarg_mbs=[
-                    {"global_loss_token_counts": counts} for _ in microbatches
-                ],
-                return_outputs=False,
-            )
+            with mock.patch.object(
+                PipelineStage,
+                "_forward_metadata_inference",
+                side_effect=AssertionError("dynamic metadata inference ran"),
+            ):
+                schedule_runner.step(
+                    arg_mbs=[(mb[0],) for mb in microbatches] if has_first else None,
+                    kwarg_mbs=[
+                        {
+                            "positions": positions,
+                            "mtp_input_valid_masks": (mb[2],),
+                            "mtp_input_tokens": (mb[1],),
+                        }
+                        for mb in microbatches
+                    ],
+                    target_mbs=[mb[3] for mb in microbatches] if has_last else None,
+                    losses=[] if has_last else None,
+                    loss_kwarg_mbs=[
+                        {"global_loss_token_counts": counts} for _ in microbatches
+                    ],
+                    return_outputs=False,
+                )
 
             # 4. Clip: the logical embedding counts once in the norm.
             clipper = MTPGradientClipper.Config().build(model_parts=model_parts)

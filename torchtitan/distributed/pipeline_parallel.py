@@ -114,19 +114,20 @@ def pipeline_llm(
     for i, stage_ms in enumerate(module_names_per_stage):
         logger.debug(f"Stage {i}: {stage_ms}")
 
+    # Decoder stage boundaries are known before step 1, so decoder pipelines
+    # always declare them. Without them, PyTorch infers the metadata by running
+    # every stage once on uninitialized receive buffers, and data-dependent
+    # layers see garbage: a learned MoE router then sends every token to the
+    # same experts, which can exceed a capacity-bounded dispatch. Other models
+    # keep that dynamic inference, which a fake process group cannot run.
     stage_io = None
-    if torch.distributed.get_backend(pp_mesh.get_group("pp")) == "fake":
-        if not isinstance(model_config, Decoder.Config):
-            raise ValueError(
-                "Pipeline Parallel on a fake process group requires a Decoder "
-                f"model config, got {type(model_config).__qualname__}."
-            )
+    if isinstance(model_config, Decoder.Config):
         unsupported = _unsupported_static_split(module_names_per_stage)
         if unsupported is not None:
             raise ValueError(
-                "Pipeline Parallel on a fake process group requires static stage "
+                "Pipeline Parallel for decoder models requires static stage "
                 f"metadata, but {unsupported}. Split stage boundaries between "
-                "decoder blocks or use a real pipeline process group."
+                "decoder blocks."
             )
         stage_io = build_decoder_stage_io(
             parallelism_context=parallelism_context,
@@ -135,6 +136,11 @@ def pipeline_llm(
             precision=precision,
             model_config=model_config,
             lm_head_in_loss=isinstance(loss_fn, ChunkedLossWrapper),
+        )
+    elif torch.distributed.get_backend(pp_mesh.get_group("pp")) == "fake":
+        raise ValueError(
+            "Pipeline Parallel on a fake process group requires a Decoder "
+            f"model config, got {type(model_config).__qualname__}."
         )
 
     get_mesh_cb = _build_get_mesh_callback(parallelism_context)
@@ -885,30 +891,40 @@ def _get_pp_rank_to_stage_indices_mapping(
 
 @dataclasses.dataclass(frozen=True)
 class DecoderStageIO:
-    """Example tensors describing decoder pipeline boundaries."""
+    """Example tensors describing decoder pipeline boundaries.
+
+    Attributes:
+        decoder_input: Token IDs the first stage receives.
+        hidden: Hidden state exchanged between stages.
+        decoder_outputs: Outputs of the last stage, one per forward output.
+    """
 
     decoder_input: torch.Tensor
     hidden: torch.Tensor
-    decoder_output: torch.Tensor
+    decoder_outputs: tuple[torch.Tensor, ...]
 
 
 def _unsupported_static_split(
     module_names_per_stage: list[list[str]],
 ) -> str | None:
-    """Return why one hidden-state description cannot represent this split."""
+    """Return why one hidden-state description cannot represent this split.
+
+    A stage may not end at ``norm``: the root norm's output can differ from the
+    hidden state in dtype (a model with an FP32 residual stream casts it) and,
+    under sequence parallelism, in tokens (it is gathered across TP).
+    """
     for stage_idx in range(len(module_names_per_stage) - 1):
         before = module_names_per_stage[stage_idx]
         after = module_names_per_stage[stage_idx + 1]
         output_module = before[-1] if before else ""
         input_module = after[0] if after else ""
+        if output_module == "norm":
+            return f"stage {stage_idx} ends at norm; keep norm with lm_head"
         if not (
-            output_module in {"tok_embeddings", "norm"}
-            or output_module.startswith("layers.")
+            output_module == "tok_embeddings" or output_module.startswith("layers.")
         ):
             return f"stage {stage_idx} does not produce decoder hidden states"
-        if not (
-            input_module in {"norm", "lm_head"} or input_module.startswith("layers.")
-        ):
+        if not (input_module == "norm" or input_module.startswith("layers.")):
             return f"stage {stage_idx + 1} does not consume decoder hidden states"
     return None
 
@@ -922,7 +938,31 @@ def build_decoder_stage_io(
     model_config: Decoder.Config,
     lm_head_in_loss: bool,
 ) -> DecoderStageIO:
-    """Build static metadata for tensors crossing decoder stage boundaries."""
+    """Build static metadata for tensors crossing decoder stage boundaries.
+
+    The hidden state has ``model_config.pipeline_hidden_shape`` per token, in
+    ``model_config.pipeline_hidden_dtype(param_dtype)``. The last stage
+    returns ``model_config.num_predictions`` objectives: their logits stacked
+    along rows in one tensor, or with ``lm_head_in_loss`` one hidden state per
+    objective.
+
+    Args:
+        parallelism_context: Mesh sizes that shard the microbatch tokens.
+        parallelism: Parallelism config (sequence parallelism).
+        training: Training config with the per-microbatch token count.
+        precision: Precision config whose ``param_dtype`` is the activation dtype.
+        model_config: Decoder config describing the hidden and vocab sizes.
+        lm_head_in_loss: Whether the loss applies ``lm_head``, so the last
+            stage returns hidden states instead of logits.
+
+    Returns:
+        Meta tensors describing the first-stage input, the hidden state and
+        the last-stage outputs.
+
+    Raises:
+        ValueError: If CP or TP with sequence parallelism does not divide the
+            microbatch token count.
+    """
     cp_shards = parallelism_context.cp
     num_tokens, cp_remainder = divmod(
         training.num_tokens_per_microbatch_per_dp_rank, cp_shards
@@ -947,9 +987,17 @@ def build_decoder_stage_io(
     def example(*shape: int, dtype: torch.dtype = dtype) -> torch.Tensor:
         return torch.empty(shape, dtype=dtype, device="meta")
 
-    hidden = example(hidden_tokens, model_config.dim).requires_grad_()
+    hidden = example(
+        hidden_tokens,
+        *model_config.pipeline_hidden_shape,
+        dtype=model_config.pipeline_hidden_dtype(dtype),
+    )
+    num_predictions = model_config.num_predictions
     if lm_head_in_loss:
-        decoder_output = example(num_tokens, model_config.dim)
+        decoder_outputs = tuple(
+            example(num_tokens, model_config.dim).requires_grad_()
+            for _ in range(num_predictions)
+        )
     else:
         local_vocab_size = model_config.vocab_size
         if parallelism_context.tp_enabled:
@@ -958,12 +1006,14 @@ def build_decoder_stage_io(
                 model_config.vocab_size, parallelism_context.tp
             )
             local_vocab_size += tp_rank < remainder
-        decoder_output = example(num_tokens, local_vocab_size)
+        decoder_outputs = (
+            example(num_predictions * num_tokens, local_vocab_size).requires_grad_(),
+        )
 
     return DecoderStageIO(
         decoder_input=example(num_tokens, dtype=torch.int64),
-        hidden=hidden,
-        decoder_output=decoder_output.requires_grad_(),
+        hidden=hidden.requires_grad_(),
+        decoder_outputs=decoder_outputs,
     )
 
 
@@ -978,11 +1028,13 @@ def _static_stage_metadata(
     hidden_grad = stage_io.hidden.detach()
     return {
         "input_args": (stage_io.decoder_input if is_first else stage_io.hidden,),
-        "output_args": (stage_io.decoder_output if is_last else stage_io.hidden,),
+        "output_args": stage_io.decoder_outputs if is_last else (stage_io.hidden,),
         # A tuple containing None is explicit no-gradient metadata. Bare None
         # means unknown metadata and would re-enable dynamic inference.
         "input_grads": (None,) if is_first else (hidden_grad,),
-        "output_grads": (None,) if is_last else (hidden_grad,),
+        "output_grads": (
+            (None,) * len(stage_io.decoder_outputs) if is_last else (hidden_grad,)
+        ),
     }
 
 
@@ -1018,8 +1070,9 @@ def _pipeline_module_split(
                                - "norm" for the final normalization layer
                                - "lm_head" for the output projection layer
         get_mesh: Callback used to reconstruct DTensor inputs after PP receives.
-        stage_io: Static tensors describing decoder stage boundaries. Fake PP
-            requires these because it cannot exchange metadata dynamically.
+        stage_io: Static tensors describing decoder stage boundaries. Without
+            them, ``PipelineStage`` infers the metadata dynamically, which a
+            fake process group cannot do.
 
     Returns:
         Tuple of (stages, models) where stages are PipelineStage objects and models are the

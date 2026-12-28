@@ -115,7 +115,7 @@ def _build_attn_res_stage_metadata(
             else carriers(len(layout.delta_to_send(stage_index - 1)))
         )
         outputs = (
-            (stage_io.decoder_output,)
+            stage_io.decoder_outputs
             if stage_index == last
             else carriers(len(layout.delta_to_send(stage_index)))
         )
@@ -189,9 +189,9 @@ def pipeline_kimi_k3(model: BaseModel, *, attn_res_cache: bool = True, **kwargs)
         cache=attn_res_cache,
     )
 
-    # Core infers stage metadata on real process groups by running one serial
-    # forward and backward through every stage before step 1. At full K3 scale
-    # that pass hit the NCCL timeout, so K3 always declares its boundaries.
+    # Core's static decoder metadata describes one hidden state per boundary;
+    # K3 boundaries also carry the attention-residual block stack, so K3
+    # declares its own, built on core's.
     parallelism_context = kwargs["parallelism_context"]
     if (
         parallelism_context.tp_enabled

@@ -124,19 +124,6 @@ class DeepSeekV4Model(MTPDecoder):
 
     pipeline_last_stage_module_fqns = ("hc_head",)
 
-    def pipeline(self, **kwargs):
-        """Partition the decoder into pipeline stages."""
-        pp_mesh = kwargs["parallelism_context"].get_mesh("pp")
-        if torch.distributed.get_backend(pp_mesh.get_group("pp")) == "fake":
-            # TODO: the static stage metadata built for fake process groups
-            # describes a [T, dim] hidden state, but V4 stages exchange
-            # [T, hc_mult, dim].
-            raise ValueError(
-                "DeepSeek V4 does not support pipeline parallelism on a fake "
-                "process group."
-            )
-        return super().pipeline(**kwargs)
-
     @classmethod
     def _register_optimizer_hooks(
         cls, optimizers, model_parts, parallelism_context
@@ -175,6 +162,11 @@ class DeepSeekV4Model(MTPDecoder):
         hc_head: HcHead.Config
         # pyrefly: ignore [bad-override]
         mtp_layers: list["DeepSeekV4MTPBlock.Config"] = field(default_factory=list)
+
+        @property
+        def pipeline_hidden_shape(self) -> tuple[int, ...]:
+            """V4 stages exchange ``[T, hc_mult, dim]``: one stream per HC branch."""
+            return (self.hc_mult, self.dim)
 
         def build_flops_estimator(
             self,
