@@ -144,11 +144,7 @@ def test_rollout_loop_keeps_the_metrics_a_worker_sent_with_its_group() -> None:
     )
     group_buffer = SimpleNamespace(claim_next=claim_next, finalize_work=finalize_work)
 
-    asyncio.run(
-        controller._rollout_loop(
-            group_buffer=group_buffer, generate_fn=None, release_session_fn=None
-        )
-    )
+    asyncio.run(controller._rollout_loop(group_buffer=group_buffer))
 
     keys = m.MetricsProcessor._aggregate_metrics(finalized[0].metrics)
     assert keys["rollout_worker/event_loop_lag_ms/max"] == 5.0
@@ -1016,7 +1012,6 @@ def _run_with_generator_watcher(
         patch.multiple(
             Controller,
             validate=validate or AsyncMock(return_value=[]),
-            _make_generate_fn=lambda self: None,
             _data_input_loop=_block_forever,
             _rollout_loop=_block_forever,
             _training_batch_builder_loop=_block_forever,
@@ -1245,8 +1240,6 @@ def test_validation_renames_turn_metrics_and_uses_fresh_group_ids() -> None:
 
     controller = object.__new__(Controller)
     controller._validation_group_ids = itertools.count(start=-1, step=-1)
-    controller._make_generate_fn = lambda: None
-    controller._make_release_session_fn = lambda: None
     controller._rollouter = SimpleNamespace(run_group_rollouts=run_group_rollouts)
     release_groups = AsyncMock()
     controller.generator_router = SimpleNamespace(

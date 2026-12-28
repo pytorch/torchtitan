@@ -209,6 +209,8 @@ def test_a_group_runs_end_to_end_in_a_rollout_worker(
         # Monarch runs setup_async and close in different tasks: two endpoint calls.
         await asyncio.create_task(
             worker.setup_async(
+                generate_fn=generate_fn,
+                release_session_fn=release_session_fn,
                 tokenizer_config=None,
                 renderer_config=from_renderers(
                     Qwen3RendererConfig(enable_thinking=False)
@@ -218,8 +220,6 @@ def test_a_group_runs_end_to_end_in_a_rollout_worker(
         )
         try:
             return await worker.run_group(
-                generate_fn=generate_fn,
-                release_session_fn=release_session_fn,
                 sample=VerifiersTaskSample(
                     verifiers_task_data={
                         "idx": 0,

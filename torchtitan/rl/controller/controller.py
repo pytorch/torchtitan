@@ -931,6 +931,8 @@ class Controller(Configurable):
 
             await self._rollouter.setup_async(
                 actor_system=actor_system,
+                generate_fn=self._make_generate_fn(),
+                release_session_fn=self._make_release_session_fn(),
                 tokenizer_config=config.tokenizer,
                 renderer_config=config.renderer,
                 hf_assets_path=config.hf_assets_path,
@@ -992,16 +994,12 @@ class Controller(Configurable):
             validation_reward/_mean           0.25   # mean over all 4 rollouts
             validation_reward/best_of_2/mean  0.5    # best rollout per prompt, averaged (n > 1 only)
         """
-        generate = self._make_generate_fn()
-        release_session_fn = self._make_release_session_fn()
         # Each id is used once, so validations that run at the same time never share one.
         group_ids = [next(self._validation_group_ids) for _ in samples]
         # TODO(naming): reserve "sample" for TrainingSample; rename the rollouter's raw-prompt "sample" -> "prompt"/"data_input".
         group_results = await asyncio.gather(
             *(
                 self._rollouter.run_group_rollouts(
-                    generate_fn=generate,
-                    release_session_fn=release_session_fn,
                     sample=sample,
                     group_id=group_id,
                     group_size=num_samples_per_prompt,
@@ -1164,19 +1162,12 @@ class Controller(Configurable):
         ] = asyncio.Queue(maxsize=1)
 
         # rollout_loop
-        generate_fn = self._make_generate_fn()
-        release_session_fn = self._make_release_session_fn()
-
         # One rollout loop per group that can be in flight at once (`max_active_rollout_groups`).
         # A loop is an asyncio task: it rolls out one group at a time, on the worker the rollouter picks.
         # TODO: support warm start
         rollout_tasks = [
             asyncio.create_task(
-                self._rollout_loop(
-                    group_buffer=self._group_buffer,
-                    generate_fn=generate_fn,
-                    release_session_fn=release_session_fn,
-                ),
+                self._rollout_loop(group_buffer=self._group_buffer),
                 name=f"rollout_loop_{loop_index}",
             )
             for loop_index in range(max_active_rollout_groups)
@@ -1356,13 +1347,7 @@ class Controller(Configurable):
             )
         logger.info("Buffer closed; data input loop stopping")
 
-    async def _rollout_loop(
-        self,
-        *,
-        group_buffer: RolloutGroupWorkBuffer,
-        generate_fn: GenerateFn,
-        release_session_fn: ReleaseSessionFn,
-    ) -> None:
+    async def _rollout_loop(self, *, group_buffer: RolloutGroupWorkBuffer) -> None:
         """Generate + score one group at a time; a failed group becomes an empty group + a failure metric.
 
         Staleness is bounded by the buffer's active-slot budget. Raw rollouts are recorded before any drop,
@@ -1383,8 +1368,6 @@ class Controller(Configurable):
             try:
                 with sl.log_trace_span("rollout_group"):
                     group = await self._rollouter.run_group_rollouts(
-                        generate_fn=generate_fn,
-                        release_session_fn=release_session_fn,
                         sample=work.sample,
                         group_id=work.group_id,
                         group_size=self.config.async_loop.num_samples_per_prompt,

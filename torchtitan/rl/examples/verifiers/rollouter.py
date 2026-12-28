@@ -147,6 +147,8 @@ class VerifiersRolloutWorker(BaseRolloutWorker):
     async def setup_async(
         self,
         *,
+        generate_fn: GenerateFn,
+        release_session_fn: ReleaseSessionFn,
         tokenizer_config: HuggingFaceTokenizer.Config,
         renderer_config: RendererConfig,
         hf_assets_path: str,
@@ -188,6 +190,8 @@ class VerifiersRolloutWorker(BaseRolloutWorker):
         no_proxy = ",".join(dict.fromkeys(entry for entry in no_proxy_entries if entry))
         os.environ["no_proxy"] = os.environ["NO_PROXY"] = no_proxy
 
+        self._release_session_fn = release_session_fn
+        self._generation_server.set_generate_fn(generate_fn)
         # Verifiers' train client runs in this process, so it calls this server on the loopback
         # address.
         await self._generation_server.start()
@@ -225,17 +229,12 @@ class VerifiersRolloutWorker(BaseRolloutWorker):
     async def run_group(
         self,
         *,
-        generate_fn: GenerateFn,
-        release_session_fn: ReleaseSessionFn,
         sample: object,
         group_id: int,
         group_size: int,
         sampling: RequestSampling,
     ) -> RolloutGroup:
         """Run one task `group_size` times in Verifiers, then compute rewards and advantages."""
-        # Each group sets it again. That's safe: every group's `generate_fn` routes the same way.
-        self._generation_server.set_generate_fn(generate_fn)
-
         # ======== Build the task ========
         if not isinstance(sample, VerifiersTaskSample):
             raise TypeError(
@@ -256,7 +255,6 @@ class VerifiersRolloutWorker(BaseRolloutWorker):
             rollout_tasks = [
                 task_group.create_task(
                     self._run_single_rollout(
-                        release_session_fn=release_session_fn,
                         slot=slot,
                         sampling=(
                             sampling
@@ -286,7 +284,6 @@ class VerifiersRolloutWorker(BaseRolloutWorker):
     async def _run_single_rollout(
         self,
         *,
-        release_session_fn: ReleaseSessionFn,
         slot: RunSlot,
         sampling: RequestSampling,
         group_id: int,
@@ -351,7 +348,7 @@ class VerifiersRolloutWorker(BaseRolloutWorker):
                 )
                 await asyncio.gather(
                     *(
-                        release_session_fn(routing_session_id=session_id)
+                        self._release_session_fn(routing_session_id=session_id)
                         for session_id in session_ids
                     )
                 )
