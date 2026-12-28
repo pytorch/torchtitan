@@ -1592,7 +1592,11 @@ def _build_from_hf_config(
         vocab_size=vocab_size,
         dim=dim,
         enable_weight_tying=bool(
-            getattr(text, "tie_word_embeddings", getattr(hf_config, "tie_word_embeddings", False))
+            getattr(
+                text,
+                "tie_word_embeddings",
+                getattr(hf_config, "tie_word_embeddings", False),
+            )
         ),
         norm=_offset_norm(
             dim,

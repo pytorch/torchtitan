@@ -128,9 +128,12 @@ def test_deepseek_v3_matches_671b_flavor() -> None:
     assert from_hf.norm.eps == flavor.norm.eps
     assert from_hf.layers[0].attention_norm.eps == flavor.layers[0].attention_norm.eps
     assert from_hf.layers[0].ffn_norm.eps == flavor.layers[0].ffn_norm.eps
-    assert from_hf.layers[0].attention.rope.theta == flavor.layers[0].attention.rope.theta
     assert (
-        from_hf.layers[0].attention.rope.scaling == flavor.layers[0].attention.rope.scaling
+        from_hf.layers[0].attention.rope.theta == flavor.layers[0].attention.rope.theta
+    )
+    assert (
+        from_hf.layers[0].attention.rope.scaling
+        == flavor.layers[0].attention.rope.scaling
     )
     hf_moe = from_hf.layers[-1].feed_forward
     fl_moe = flavor.layers[-1].feed_forward
