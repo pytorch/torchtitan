@@ -131,6 +131,7 @@ def _qwen3_4b_dapo_math_config(
         hf_assets_path="./assets/hf/Qwen3-4B-Base",
         dump_folder=dump_folder,
         async_loop=AsyncLoopConfig(
+            warmup_trainer_before_first_step=True,
             num_training_steps=150,
             num_prompts_per_train_step=8,
             num_samples_per_prompt=16,
