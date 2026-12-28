@@ -23,7 +23,6 @@ import pytest
 import torch
 from torch.utils._pytree import tree_flatten
 from torchtitan.config.parallelism import ParallelismConfig
-from tests.utils import local_compile_functions_declaring
 from torchtitan.distributed.local_compile import LocalCompileConfig
 from torchtitan.models.common.attention.gdn import (
     _split_in_proj_no_grad,
@@ -36,6 +35,8 @@ from torchtitan.models.qwen3_8_flash_next import (
 )
 from torchtitan.models.qwen3_8_flash_next.embedding import NGramEmbedding
 from torchtitan.models.qwen3_8_flash_next.gdn import SplitInProjGDN
+
+from tests.utils import local_compile_functions_declaring
 
 
 @dataclasses.dataclass

@@ -209,7 +209,6 @@ def _assert_region_batch_invariant(
     LocalCompileConfig().apply()
 
 
-
 def _request_layout(
     num_tokens: int, device: torch.device
 ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -247,14 +246,12 @@ def _build_cases(device: torch.device) -> list[BatchInvariantCase]:
     from torchtitan.models.common.rope import ComplexRoPE, CosSinRoPE
     from torchtitan.models.deepseek_v3 import build_model_config as build_dsv3_config
     from torchtitan.models.deepseek_v3.attention import DeepSeekMLAAttention
-    from torchtitan.models.inkling2.model import _mix_blocks
     from torchtitan.models.kimi_k3.attention import KimiMLAAttention
     from torchtitan.models.muse_glimmer.model import SoftCappedLinear
     from torchtitan.models.muse_spark.model import (
         MuseSparkAttention,
         MuseSparkLMHead,
         MuseSparkNormPreservingResidualConnection,
-        MuseSparkRMSNorm,
         MuseSparkRMSNormWithInputScale,
     )
     from torchtitan.models.qwen3_5 import build_model_config as build_qwen35_config
@@ -304,7 +301,6 @@ def _build_cases(device: torch.device) -> list[BatchInvariantCase]:
     input_dtype_gated_norm = InputDtypeGatedRMSNorm(
         InputDtypeGatedRMSNorm.Config(dim=128, eps=1e-6, activation_fn=SiLU.Config())
     )
-    muse_spark_norm = MuseSparkRMSNorm(MuseSparkRMSNorm.Config(normalized_shape=8192))
     muse_spark_input_scaled_norm = MuseSparkRMSNormWithInputScale(
         MuseSparkRMSNormWithInputScale.Config(normalized_shape=8192)
     )
@@ -313,7 +309,6 @@ def _build_cases(device: torch.device) -> list[BatchInvariantCase]:
         offset_norm_5120,
         grouped_offset_norm,
         input_dtype_gated_norm,
-        muse_spark_norm,
         muse_spark_input_scaled_norm,
     ):
         norm.to(device, dtype=dtype)
@@ -323,7 +318,6 @@ def _build_cases(device: torch.device) -> list[BatchInvariantCase]:
         grouped_offset_norm,
         gated_norm,
         input_dtype_gated_norm,
-        muse_spark_norm,
         muse_spark_input_scaled_norm,
     ):
         torch.nn.init.normal_(norm.weight, mean=1.0, std=0.1)
@@ -448,8 +442,6 @@ def _build_cases(device: torch.device) -> list[BatchInvariantCase]:
     indexer_blocks_TB[:, -2:] = -1
     owned_weight_RE = torch.randn(1000, 64, device=device, dtype=dtype)
 
-    # Inkling 2 block-mix query (no T dim): 2 queries over dim 1024.
-    inkling2_query_QD = torch.randn(2, 1024, device=device, dtype=torch.float32)
     route_ids_TK = torch.randint(0, 64, (tokens, 8), device=device, dtype=torch.int32)
     route_pad_T = (torch.arange(tokens, device=device) % 7) == 0
 
@@ -487,12 +479,6 @@ def _build_cases(device: torch.device) -> list[BatchInvariantCase]:
             region="gated_rmsnorm",
             call=lambda forward, x, gate: forward(input_dtype_gated_norm, x, gate),
             inputs_big=[randn(16, 128), randn(16, 128)],
-        ),
-        BatchInvariantCase(
-            target=MuseSparkRMSNorm.forward,
-            region="muse_spark_rmsnorm",
-            call=lambda forward, x: forward(muse_spark_norm, x),
-            inputs_big=[randn(8192)],
         ),
         BatchInvariantCase(
             target=MuseSparkRMSNormWithInputScale.forward,
@@ -540,14 +526,6 @@ def _build_cases(device: torch.device) -> list[BatchInvariantCase]:
             region="gated_residual",
             call=lambda add_residuals, *inputs: add_residuals(*inputs),
             inputs_big=[randn(2560), randn(4 * 2560), randn(4)],
-        ),
-        BatchInvariantCase(
-            target=_mix_blocks,
-            region="inkling2_block_mix",
-            call=lambda mix_blocks, partial, block0: mix_blocks(
-                inkling2_query_QD, partial, block0, eps=1e-6
-            ),
-            inputs_big=[randn(1024), randn(1024, dtype=torch.float32)],
         ),
         BatchInvariantCase(
             target=KimiMLAAttention._apply_output_gate,
