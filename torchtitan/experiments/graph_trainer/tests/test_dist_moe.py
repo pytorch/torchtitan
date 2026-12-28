@@ -88,7 +88,9 @@ def test_graph_engine_supplies_dist_moe_graph_pp_registration() -> None:
             num_tokens_per_train_step=-1,
             num_tokens_per_microbatch_per_dp_rank=8,
         ),
-        parallelism=SimpleNamespace(fsdp_defer_gradient_reduction=False),
+        parallelism=SimpleNamespace(
+            storage_sharding=SimpleNamespace(defer_gradient_reduction=False)
+        ),
         compile=SimpleNamespace(memory_policy="save_all"),
     )
     engine.precision = SimpleNamespace(param_dtype="bfloat16")

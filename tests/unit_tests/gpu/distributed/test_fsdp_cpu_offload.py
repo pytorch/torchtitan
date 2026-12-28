@@ -4,6 +4,7 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
+
 import pytest
 import torch
 import torch.nn as nn
@@ -14,10 +15,9 @@ from torch.testing._internal.distributed._tensor.common_dtensor import (
     DTensorTestBase,
     with_comms,
 )
-from torchtitan.distributed.fsdp import (
-    apply_fsdp_to_decoder,
-    apply_fsdp_to_multimodal_encoder,
-)
+from torchtitan.config import PrecisionConfig
+from torchtitan.distributed.fsdp import apply_fsdp_to_multimodal_encoder
+from torchtitan.distributed.storage_sharding import FullyShardConfig
 from torchtitan.distributed.utils import dtensor_rng_tracker_off
 from torchtitan.models.base.module import Module
 from torchtitan.models.muse_spark.flavors import muse_spark_navit_encoder_config
@@ -46,7 +46,7 @@ class _Block(Module):
 
 
 class _TinyVLM(Module):
-    """The module shape ``apply_fsdp_to_decoder`` reads, plus a vision encoder.
+    """The module shape ``FullyShardConfig.apply_to_decoder`` reads, plus a vision encoder.
 
     Mirrors how the VLMs (qwen3_5, kimi_k2_7, kimi_k3, muse_glimmer) compose the
     two helpers: the encoder is sharded first as one unit, then the decoder walks
@@ -134,13 +134,14 @@ class TestVisionEncoderCPUOffload(DTensorTestBase):
             reduce_dtype=torch.float32,
             cpu_offload=cpu_offload,
         )
-        apply_fsdp_to_decoder(
-            model,
-            mesh,
-            param_dtype=torch.bfloat16,
-            reduce_dtype=torch.float32,
+        FullyShardConfig(enable_cpu_offloading=cpu_offload).apply_to_decoder(
+            model,  # pyrefly: ignore [bad-argument-type]
+            dp_mesh=mesh,
+            dp_mesh_dims=None,
+            edp_mesh=None,
+            edp_mesh_dims=None,
             pp_enabled=False,
-            cpu_offload=cpu_offload,
+            precision=PrecisionConfig(),
         )
         # trainer.py materializes the whole model on CPU under cpu offload.
         model.to_empty(device="cpu" if cpu_offload else self.device_type)

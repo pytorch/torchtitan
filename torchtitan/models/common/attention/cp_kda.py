@@ -30,7 +30,7 @@ from .cp_linear_attention import (
     UlyssesLinearAttentionMetadata,
 )
 from .kda import InnerKDA
-from .linear_attention import LinearAttentionMetadata
+from .linear_attention import chunk_kernel_options, LinearAttentionMetadata
 
 # Shape suffixes:
 # T = tokens, C = channels, H = heads, K/V = head dimensions,
@@ -270,4 +270,5 @@ class ContextParallelInnerKDA(
             self.num_head_chunks,
             routing=routing,
             group=cp_group,
+            kernel_options=chunk_kernel_options(q_1THK),
         )

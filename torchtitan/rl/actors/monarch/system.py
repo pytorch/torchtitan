@@ -13,9 +13,7 @@ import logging
 from dataclasses import dataclass
 from typing import Any
 
-import torchstore as ts
 from monarch.actor import ProcMesh
-from monarch.rdma import get_rdma_backend
 
 from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.observability import structured_logger as sl
@@ -105,7 +103,7 @@ class MonarchActorSystem(ActorSystem):
         # loop for the controller's GIL.
         self._router_mesh = spawn_cpu_procs(1)
         # Same for the training batch builder: build + pack would contend for the controller's GIL.
-        # It drops its own buffers (maybe_release_oldest_batch): Monarch's drop must run on the owner's host.
+        # It drops its own buffers (maybe_release_oldest_batch): the owner pool lives in that process.
         self._training_batch_builder_mesh = spawn_cpu_procs(1)
 
         await setup_torch_elastic_env(self._trainer_mesh)
@@ -175,13 +173,6 @@ class MonarchActorSystem(ActorSystem):
     async def spawn_training_batch_builder(
         self, config: TrainingBatchBuilder.Config, **kwargs: Any
     ) -> Any:
-        if config.rdma_min_tensor_bytes is not None and get_rdma_backend() == "none":
-            raise ValueError(
-                f"async_loop.training_batch_builder.rdma_min_tensor_bytes={config.rdma_min_tensor_bytes}, but "
-                "Monarch has no RDMA backend (no RDMA bindings, or no ibverbs with TCP fallback "
-                "off). Set it to None, or set MONARCH_RDMA_ALLOW_TCP_FALLBACK=1."
-            )
-
         assert (
             self._training_batch_builder_mesh is not None
         ), "provision before spawning"
@@ -210,28 +201,6 @@ class MonarchActorSystem(ActorSystem):
         self._rollout_worker_mesh = None
         if worker_mesh is not None:
             await worker_mesh.stop()
-
-    async def initialize_torchstore(self) -> None:
-        # StorageVolumes are spawned on the trainer mesh so they are colocated
-        # with the weight source for faster data access in the non-RDMA path.
-        # https://github.com/meta-pytorch/torchstore
-        await ts.initialize(
-            mesh=self._trainer_mesh,
-            strategy=ts.TorchStoreStrategy(),
-            client_type=ts.ClientType.ROUTING,
-        )
-        # TorchStore clients are cached per process. Initialize every actor
-        # rank before the role-less state-dict APIs use that cache.
-        assert self._trainer is not None, "spawn the trainer first"
-        await asyncio.gather(
-            self._trainer.initialize_torchstore_client.call(),
-            *(
-                generator.all_ranks.initialize_torchstore_client.call(
-                    requester_index=requester_index
-                )
-                for requester_index, generator in enumerate(self._generators)
-            ),
-        )
 
     async def initialize_model_state_dict_transport(
         self, config: ModelStateDictTransport.Config

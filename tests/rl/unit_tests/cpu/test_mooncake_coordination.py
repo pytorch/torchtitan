@@ -13,7 +13,7 @@ from unittest.mock import patch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 from torchtitan.rl.generator.vllm import mooncake
-from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.store.data import LoadSpec
+from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.data import LoadSpec
 
 
 def _lookup_worker(rank, rendezvous):

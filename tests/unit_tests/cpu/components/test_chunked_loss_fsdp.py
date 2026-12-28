@@ -421,15 +421,15 @@ class TestChunkedLossFSDP(DTensorTestBase):
                                 dist, "all_gather_single", wraps=dist.all_gather_single
                             ) as all_gather:
                                 loss.backward()
-                            # Only projection is gathered: the head group is not
-                            # gathered again in backward.
-                            # TODO: Drop the stale backward prefetch of a head
-                            # that runs after projection once
-                            # https://github.com/pytorch/pytorch/pull/200476 lands,
-                            # and change the > below to ==.
-                            stale_prefetch = layout != "tied" and deferred and final
-                            expected_gathers = 0 if frozen else 1 + stale_prefetch
-                            if all_gather.call_count > expected_gathers:
+                            # The head group is not gathered again in backward:
+                            # projection is, and so is a separately sharded norm.
+                            # FSDP stops implicit backward prefetch at each
+                            # forward's start, here the chunks' head forward, so
+                            # norm's gather no longer runs early inside loss_fn.
+                            expected_gathers = (
+                                0 if frozen else (2 if layout == "separate" else 1)
+                            )
+                            if all_gather.call_count != expected_gathers:
                                 raise RuntimeError(
                                     f"Expected {expected_gathers} backward all-gathers, "
                                     f"got {all_gather.call_count}"
