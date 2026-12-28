@@ -689,6 +689,7 @@ def test_chat_loss_mask_survives_packing_and_collation(muse_tokenizer):
                     dp_rank=0,
                     dp_world_size=1,
                     streaming_shuffle_buffer_size=1,
+                    map_dataset_dp_sharding="contiguous",
                 ),
             )
         )
