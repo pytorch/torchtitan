@@ -4,6 +4,7 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
+import contextlib
 import dataclasses
 import importlib
 from types import SimpleNamespace
@@ -33,7 +34,10 @@ from torchtitan.rl.generator.vllm.attention.mla import (
     VLLMMLAAttention,
     VLLMMLAInnerAttention,
 )
-from torchtitan.rl.generator.vllm.model_wrapper import _replace_vllm_layer_configs
+from torchtitan.rl.generator.vllm.model_wrapper import (
+    _replace_vllm_layer_configs,
+    VLLMModelWrapper,
+)
 from vllm.model_executor.layers.attention import MLAAttention as VLLMNativeMLAAttention
 
 
@@ -362,3 +366,54 @@ def test_vllm_native_mla_rejects_copied_decode_weights() -> None:
         VLLMNativeMLAAttention, "process_weights_after_loading", copy_decode_weights
     ), pytest.raises(AssertionError, match="must be a view of wkv_b.weight"):
         attention.process_weights_after_loading()
+
+
+class _AddConstant(nn.Module):
+    def __init__(self, constant: float) -> None:
+        super().__init__()
+        self.constant = constant
+
+    def forward(self, h: torch.Tensor) -> torch.Tensor:
+        return h + self.constant
+
+
+class _AddConstantLayers(nn.Module):
+    """Layer ``i`` adds ``i + 1``."""
+
+    def __init__(self, num_layers: int) -> None:
+        super().__init__()
+        self.layers = nn.ModuleDict(
+            {str(i): _AddConstant(i + 1.0) for i in range(num_layers)}
+        )
+
+    def forward(self, tokens, attention_metadata=None, positions=None):
+        h = tokens.float()[:, None].repeat(1, 2)
+        for layer in self.layers.values():
+            h = layer(h)
+        return h
+
+
+def test_aux_hidden_states_are_the_requested_layer_outputs() -> None:
+    # vLLM's layer id i is the output of layer i - 1: ids (3, 1) -> layers 2 and 0.
+    wrapper = object.__new__(VLLMModelWrapper)
+    for name, value in {
+        "model": _AddConstantLayers(4),
+        "parallelism_context": SimpleNamespace(
+            tp_enabled=False, activate_spmd=contextlib.nullcontext
+        ),
+        "_expert_sequence_parallel_size": 1,
+        "_dist_moe_runtime": None,
+        "_aux_hidden_states": None,
+    }.items():
+        object.__setattr__(wrapper, name, value)
+    wrapper.set_aux_hidden_state_layers((3, 1))
+
+    for _ in range(2):
+        hidden_states, aux_hidden_states = wrapper.forward(
+            torch.zeros(3, dtype=torch.long), torch.arange(3)
+        )
+        assert torch.equal(hidden_states, torch.full((3, 2), 10.0))
+        assert [state.tolist() for state in aux_hidden_states] == [
+            [[1.0, 1.0]] * 3,
+            [[6.0, 6.0]] * 3,
+        ]
