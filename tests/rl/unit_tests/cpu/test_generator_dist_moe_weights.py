@@ -39,14 +39,23 @@ def _experts_config(*, hidden_dim: int) -> RoutedExperts.Config:
     )
 
 
+@pytest.mark.parametrize("fuse_swiglu", [False, True])
 def test_generator_weight_loads_refill_block_major_experts_in_place(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, fuse_swiglu: bool
 ) -> None:
     """Each generator weight load rewrites the experts' block-major copy in the same tensors.
 
     A stale copy after a load fails, and so does a new tensor: CUDA graphs keep
-    reading the old address.
+    reading the old address. So does losing W13's interleave through FSDP.
     """
+    # Set dist_moe's interleave policy at this small shape (D 128, F 64).
+    rule_calls = []
+
+    def should_fuse_bf16_swiglu(**kwargs):
+        rule_calls.append(kwargs)
+        return fuse_swiglu
+
+    monkeypatch.setattr(dist_moe, "should_fuse_bf16_swiglu", should_fuse_bf16_swiglu)
     dist.init_process_group(
         "gloo", init_method=f"file://{tmp_path / 'store'}", rank=0, world_size=1
     )
@@ -56,6 +65,8 @@ def test_generator_weight_loads_refill_block_major_experts_in_place(
             .transform(_experts_config(hidden_dim=128))
             .build()
         )
+        # D 128, F 64: passing F as hidden_dim fails.
+        assert rule_calls == [{"hidden_dim": 128, "activation": "swiglu"}]
         initial_weights = {
             name: torch.randn(param.shape) for name, param in experts.named_parameters()
         }
@@ -87,11 +98,15 @@ def test_generator_weight_loads_refill_block_major_experts_in_place(
         def block_major_data(weights: dict[str, torch.Tensor]) -> list[torch.Tensor]:
             """Return the experts' block-major W13 and W2, checked against ``weights``."""
             w13, w2 = experts._weight_operands()
-            for prepared, name in ((w13, "w13.weight"), (w2, "w2.weight")):
+            for prepared, name, interleaved in (
+                (w13, "w13.weight", fuse_swiglu),
+                (w2, "w2.weight", False),
+            ):
                 # W13 [E, 2, F, D] -> [E, 2F, D]; W2 [E, D, F] is unchanged.
                 expected = dist_moe.prepare_bf16_block_major_weight(
-                    weights[name].flatten(1, -2).bfloat16()
+                    weights[name].flatten(1, -2).bfloat16(), fuse_swiglu=interleaved
                 )
+                assert prepared._interleaved_fc13 == interleaved, name
                 assert prepared.block_major_data.equal(expected.block_major_data), name
             return [w13.block_major_data, w2.block_major_data]
 

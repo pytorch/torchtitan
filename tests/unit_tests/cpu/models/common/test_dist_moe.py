@@ -777,9 +777,13 @@ class TestBlockMajorExpertParallel(DTensorTestBase):
             param_init=_parameter_initializers(),
             enable_ep=True,
         )
-        experts = (
-            DistMoeTransform(bf16_block_major_inference=True).transform(stock).build()
-        )
+        # Force dist_moe's interleave rule on, so the re-wrap must keep W13's flag.
+        with patch.object(dist_moe, "should_fuse_bf16_swiglu", return_value=True):
+            experts = (
+                DistMoeTransform(bf16_block_major_inference=True)
+                .transform(stock)
+                .build()
+            )
 
         experts._parallelize(parallelism_context)
 
@@ -787,6 +791,15 @@ class TestBlockMajorExpertParallel(DTensorTestBase):
             # 4 experts over EP 2
             assert weight.shape[0] == 2
             assert isinstance(weight, _DistMoeBlockMajorShardedTensor)
+        assert experts.w13.weight.fuse_swiglu
+        assert not experts.w2.weight.fuse_swiglu
+
+        # A wrapper rebuilt by tensor-subclass flatten and unflatten keeps W13's flag.
+        _, metadata = experts.w13.weight.__tensor_flatten__()
+        rebuilt = type(experts.w13.weight).__tensor_unflatten__(
+            {"_tensor": experts.w13.weight._tensor}, metadata, None, None
+        )
+        assert rebuilt.fuse_swiglu
 
 
 @pytest.mark.parametrize(
