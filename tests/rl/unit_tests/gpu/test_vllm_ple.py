@@ -26,12 +26,13 @@ pytest.importorskip(
 
 from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.distributed.local_compile import LocalCompileConfig
-from torchtitan.models.qwen3_8_flash_next import build_model_config
-from torchtitan.models.qwen3_8_flash_next.embedding import NGramTable, PLELayer
-from torchtitan.models.qwen3_8_flash_next.row_sharded_embedding import (
+from torchtitan.models.common.row_sharded_embedding import (
     prepare_row_sharded_embedding,
     row_sharded_embedding,
+    RowShardedEmbedding,
 )
+from torchtitan.models.qwen3_8_flash_next import build_model_config
+from torchtitan.models.qwen3_8_flash_next.embedding import PLELayer
 from torchtitan.rl.generator.local_compile import INFERENCE_BATCH_INVARIANT_REGION
 from torchtitan.rl.generator.vllm.attention import linear_attention
 from torchtitan.rl.generator.vllm.attention.linear_attention import (
@@ -275,7 +276,9 @@ class TestGatherOwnedRows(DTensorTestBase):
         full_RE[::3, ::2] = -0.0
         rows_per_owner = num_rows // self.world_size
         start = self.rank * rows_per_owner
-        table = NGramTable(NGramTable.Config(num_embeddings=num_rows, embedding_dim=8))
+        table = RowShardedEmbedding(
+            RowShardedEmbedding.Config(num_embeddings=num_rows, embedding_dim=8)
+        )
         table.row_mesh = mesh
         table.weight = torch.nn.Parameter(
             DTensor.from_local(

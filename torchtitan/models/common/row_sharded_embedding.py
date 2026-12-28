@@ -10,17 +10,25 @@
 # requester's validity flag), Q = P * C (slots across all owners),
 # R = table rows, D = embedding features, P = ranks in the row mesh.
 
+from collections.abc import Sequence
 from dataclasses import dataclass
+from typing import cast
 
 import spmd_types as spmd
 import torch
+import torch.nn as nn
 import torch.nn.functional as F
 from spmd_types import rules
+from torch.distributed.checkpoint.protocol import CheckpointableTensor
 
 from torch.distributed.device_mesh import DeviceMesh
 from torch.distributed.functional_collectives import all_to_all_single, wait_tensor
-from torch.distributed.tensor import DTensor
+from torch.distributed.tensor import DTensor, Shard
 from torch.export import register_dataclass
+
+from torchtitan.distributed.parallelism_context import MeshAxisName, ParallelismContext
+from torchtitan.models.base.module import Module
+from torchtitan.models.base.sharding import ShardingConfig
 
 
 @dataclass(kw_only=True, frozen=True, slots=True)
@@ -242,3 +250,187 @@ def row_sharded_embedding(
     return F.embedding(metadata.inverse_indices, returned_vectors_QD).reshape(
         *metadata.input_ids.shape, returned_vectors_QD.shape[-1]
     )
+
+
+def local_block(weight: DTensor) -> tuple[list[int], list[int]]:
+    """This rank's local shape and global offsets of an evenly sharded table.
+
+    Row-owned tables require rows divisible by the DP degree, so every shard
+    has the same size.
+    """
+    mesh = weight.device_mesh
+    coordinate = mesh.get_coordinate()
+    assert coordinate is not None
+    local_shape, offsets = list(weight.shape), [0] * weight.ndim
+    # Apply shards in mesh-axis order.
+    for mesh_axis, placement in enumerate(weight.placements):
+        if isinstance(placement, Shard):
+            dim = placement.dim
+            assert local_shape[dim] % mesh.size(mesh_axis) == 0
+            local_shape[dim] //= mesh.size(mesh_axis)
+            offsets[dim] += coordinate[mesh_axis] * local_shape[dim]
+    return local_shape, offsets
+
+
+def checkpoint_fragment(
+    local: torch.Tensor,
+    *,
+    global_shape: tuple[int, int],
+    global_offsets: tuple[int, int],
+) -> torch.Tensor:
+    """Tag a local block with its DCP coordinates so each owner saves only it.
+
+    DCP's public protocol supports coordinate fields on ordinary tensors:
+    https://github.com/pytorch/pytorch/blob/1392e1f8e4903657d4391f3bd8fcc9ca8a74b758/torch/distributed/checkpoint/protocol.py
+    """
+    fragment = cast(CheckpointableTensor, local)
+    fragment.global_shape = global_shape
+    fragment.global_offsets = (global_offsets,)
+    fragment.local_offsets = ((0, 0),)
+    fragment.local_sizes = (tuple(local.shape),)
+    return local
+
+
+def max_ids_per_owner(
+    head_vocab_sizes: Sequence[int],
+    *,
+    num_embeddings: int,
+    num_tokens: int,
+    num_owners: int,
+) -> int:
+    """Bound the distinct table IDs one requester sends to one row owner.
+
+    Hash head h reads only its contiguous rows ``[offset_h, offset_h + size_h)``,
+    once per token, so an owner receives at most ``min(num_tokens, overlap)``
+    distinct IDs from each head, where ``overlap`` is the number of the head's
+    rows it owns. The bound depends only on the table layout, never on the data.
+    """
+    rows_per_owner = num_embeddings // num_owners
+    offsets = [0]
+    for size in head_vocab_sizes:
+        offsets.append(offsets[-1] + size)
+    return max(
+        sum(
+            min(num_tokens, max(0, min(end, last) - max(begin, first)))
+            for begin, end in zip(offsets[:-1], offsets[1:], strict=True)
+        )
+        for first, last in (
+            (owner * rows_per_owner, (owner + 1) * rows_per_owner)
+            for owner in range(num_owners)
+        )
+    )
+
+
+def row_sharded_embedding_sharding_config() -> ShardingConfig:
+    """DP owns rows; TP splits feature columns of the looked-up vectors."""
+    dp, cp, tp = MeshAxisName.DP, MeshAxisName.CP, MeshAxisName.TP
+    hashes = spmd.SpmdType(
+        {dp: spmd.V, cp: spmd.V, tp: spmd.R}, spmd.PartitionSpec((dp, cp), None)
+    )
+    output = spmd.SpmdType(
+        {dp: spmd.V, cp: spmd.V, tp: spmd.V},
+        spmd.PartitionSpec((dp, cp), None, tp),
+    )
+    return ShardingConfig(
+        state_shardings={
+            "weight": spmd.SpmdType({dp: spmd.S(0), cp: spmd.R, tp: spmd.S(1)})
+        },
+        input_shardings={"input": hashes},
+        # Callers gather the feature shards to TP-Replicate.
+        output_shardings=output,
+    )
+
+
+class RowShardedEmbedding(nn.Embedding, Module):
+    """Embedding table whose rows are owned by data-parallel ranks.
+
+    Under TP each owner's rows are further split into feature columns. Lookups
+    take routing from ``prepare_row_sharded_embedding``; without a row mesh the
+    table is an ordinary local embedding. The model excludes the table from
+    FSDP with ``exclude_row_sharded_embeddings_from_fsdp``.
+    """
+
+    @dataclass(kw_only=True, slots=True)
+    class Config(Module.Config):
+        num_embeddings: int
+        embedding_dim: int
+
+    row_mesh: DeviceMesh | None
+
+    def __init__(self, config: Config):
+        super().__init__(config.num_embeddings, config.embedding_dim)
+        self.row_mesh = None
+
+    def _parallelize(self, parallelism_context: ParallelismContext) -> None:
+        global_shape = torch.Size((self.num_embeddings, self.embedding_dim))
+        global_stride = self.weight.stride()
+        self.row_mesh = parallelism_context.get_optional_mesh("dp")
+        tp_mesh = parallelism_context.get_optional_mesh("tp")
+        if self.row_mesh is None and tp_mesh is not None:
+            # TP shards the table's columns, which only the row-sharded lookup
+            # handles. Without a DP mesh (DP=1), use the size-1 dp_shard mesh.
+            self.row_mesh = parallelism_context.get_mesh("dp_shard")
+        if self.row_mesh is not None and self.num_embeddings % self.row_mesh.size():
+            # SPMD meta allocation pads uneven shards; owners store only valid rows.
+            raise ValueError(
+                "RowShardedEmbedding requires num_embeddings divisible by the "
+                "DP degree"
+            )
+        super()._parallelize(parallelism_context)
+        if self.row_mesh is not None:
+            # The dense SPMD mesh (dp, cp, tp) carries the axes the sharding
+            # config declares, so each placement maps directly.
+            mesh = parallelism_context.spmd_dense_mesh()
+            assert mesh.mesh_dim_names is not None
+            assert self._sharding_config is not None
+            layout = self._sharding_config.state_shardings["weight"]
+            placements = tuple(
+                spmd.spmd_type_to_dtensor_placement(layout.local_type[axis])
+                for axis in mesh.mesh_dim_names
+            )
+            self.weight = torch.nn.Parameter(
+                DTensor.from_local(
+                    self.weight,
+                    mesh,
+                    placements,
+                    shape=global_shape,
+                    stride=global_stride,
+                    run_check=False,
+                ),
+                requires_grad=self.weight.requires_grad,
+            )
+
+    def forward(
+        self,
+        input: torch.Tensor,
+        *,
+        routing: RowShardedEmbeddingMetadata | None = None,
+        dtype: torch.dtype | None = None,
+    ) -> torch.Tensor:
+        if self.row_mesh is None:
+            return F.embedding(input, self.weight).to(dtype=dtype or self.weight.dtype)
+        if routing is None:
+            raise ValueError(
+                "A row-owned table requires lookup routing from preprocess_inputs"
+            )
+        # _parallelize shards the weight's rows over row_mesh (and its feature
+        # columns over TP).
+        return row_sharded_embedding(cast(DTensor, self.weight), routing, dtype=dtype)
+
+
+def exclude_row_sharded_embeddings_from_fsdp(module: nn.Module) -> None:
+    """Keep ancestor FSDP units from gathering row-owned tables.
+
+    Call before applying FSDP to ``module``. An ignored-only FSDP child keeps
+    ancestor FSDP units from gathering the table while retaining their
+    lifecycle.
+    """
+    from torch.distributed.fsdp import fully_shard
+
+    for table in module.modules():
+        if isinstance(table, RowShardedEmbedding) and table.row_mesh is not None:
+            fully_shard(
+                table,
+                mesh=table.row_mesh,
+                ignored_params={table.get_parameter("weight")},
+            )

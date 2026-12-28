@@ -47,6 +47,10 @@ from torchtitan.models.common.decoder_sharding import (
 )
 from torchtitan.models.common.moe.sharding import shared_experts_sharding_config
 from torchtitan.models.common.param_init import depth_scaled_std
+from torchtitan.models.common.row_sharded_embedding import (
+    row_sharded_embedding_sharding_config,
+    RowShardedEmbedding,
+)
 from torchtitan.models.qwen3_5.flavors import (
     make_qwen35_deltanet_config,
     make_qwen35_vision_encoder_config,
@@ -68,7 +72,8 @@ from .attention import (
     QSAInnerAttention,
     SplitLinear,
 )
-from .embedding import NGramEmbedding, NGramTable, PLELayer
+
+from .embedding import NGramEmbedding, PLELayer
 from .gdn import SplitInProjGDN
 from .model import (
     GatedResidual,
@@ -82,7 +87,6 @@ from .sharding import (
     grouped_norm_sharding,
     indexer_sharding,
     ngram_embedding_sharding,
-    ngram_table_sharding,
     ple_sharding,
     qsa_inner_sharding,
     residual_mixer_sharding,
@@ -188,11 +192,11 @@ def _ple_config(
             head_vocab_sizes=sizes,
             eos_token_id=eos_token_id,
             split_ngram_parts=split_parts,
-            ngram_embedding=NGramTable.Config(
+            ngram_embedding=RowShardedEmbedding.Config(
                 num_embeddings=table_rows,
                 embedding_dim=embed_dim // (heads_per_ngram * 2),
                 param_init=_EMBEDDING_INIT,
-                sharding_config=ngram_table_sharding(),
+                sharding_config=row_sharded_embedding_sharding_config(),
             ),
             sharding_config=ngram_embedding_sharding(),
         ),

@@ -1,0 +1,83 @@
+# DeepSeek V4.1 Flash
+
+The text model implements teacher-forced training through the complete causal
+encoder and decoder. It reuses TorchTitan's shared MoE, RoPE, normalization,
+expert dispatch, activation rematerialization, and FSDP lifecycle.
+
+## Architecture
+
+The released model has 40 blocks and an encoder boundary after block 20.
+All block indices below are zero based.
+
+- Blocks 0 and 1 use sliding-window attention only.
+- Blocks 2 through 39 combine a 128-token local window with indexed global keys.
+- Blocks 2, 8, 14, and 20 project a new global KV pool. Encoder pools compress
+  two tokens per entry; the decoder pool retains one entry per token.
+- Reindex blocks update selections; Reuse blocks keep the previous selections.
+- Each block computes two sets of single-pass mHC coefficients over four
+  residual streams. The incoming read-in coefficients feed the current sublayer.
+- Engram uses causal 2-, 3-, and 4-gram hashes with gated phrase embeddings.
+
+```text
+tokens -> embeddings -> four residual streams -> 40 blocks -> norm -> logits
+                            |                       ^
+                            +-> Engram hashes        |
+Full producer -> global KV/index keys -> Reindex/Reuse consumers
+```
+
+The debug flavor retains all attention modes, the encoder boundary, three KV
+producers, a decoder Reindex block, two Engram layers, and MoE routing.
+
+## Configuration
+
+```python
+from torchtitan.config.parallelism import ParallelismConfig
+from torchtitan.models.deepseek_v4_1 import build_model_config
+
+config = build_model_config(
+    "debugmodel", parallelism=ParallelismConfig(), seq_len=128,
+)
+```
+
+Supported parallelisms are FSDP and EP; TP, PP and CP are not supported yet. The standard CUDA recipe
+uses the public attention-gym fused kernels. The explicit `reference` backend
+uses eager PyTorch attention for independent CPU comparisons. Training runs the
+full graph; optimized serving prefill is not implemented here.
+
+The adapter maps released HF text checkpoint keys and reads block-scaled FP8
+and packed FP4 tensors through slice-aware DCP loading. The manifest check does
+not download the released parameter values.
+
+## Optimizer
+
+`deepseek_v4_1_optimizer` (in `torchtitan_recipes/tests/models/deepseek_v4_1.py`)
+follows the V4.1 report (Sections 2.5 and 4.2.2):
+
+| Parameters | Optimizer |
+| --- | --- |
+| Linear weights; query projections split by head | DistMuon, update RMS 0.18 |
+| Norm weights | AdamW, weight decay 0.1 |
+| Biases and scaling factors | AdamW, no weight decay |
+| Token embedding, Engram tables (5x learning rate), LM head | AdamW, no weight decay |
+
+The report updates the token embedding, Engram tables and LM head with
+Sinkhorn-balanced momentum, which TorchTitan does not implement. DistMuon
+requires `tensor_parallel_degree=1` and `pipeline_parallel_degree=1`.
+
+## Validation
+
+```bash
+pytest tests/unit_tests/cpu/models/deepseek_v4_1
+python -m scripts.checkpoint_conversion.numerical_tests_deepseek_v4_1 \
+  --reference-dir=/path/to/pinned/inference \
+  --output-json=/tmp/deepseek-v4-1-reference.json
+```
+
+The parity script pins the author's inference code to HF revision `314113f8`.
+Engram tables are row-owned by DP ranks
+([ROW_SHARDED_EMBEDDING.md](../common/ROW_SHARDED_EMBEDDING.md)) and padded to
+multiples of 1024 rows; the adapter trims the padding for HF checkpoints.
+
+Verified: FSDP and FSDP+EP on the debug model (CI `deepseek_v4_1_fsdp+ep`), and
+the released Flash checkpoint trained for 100 steps on 64 GB300 GPUs with
+FSDP64+EP64.
