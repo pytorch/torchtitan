@@ -204,6 +204,7 @@ class TestFTCheckpointManager(unittest.TestCase):
         participating_rank: int,
         *,
         cursor_enabled: bool = True,
+        load_only: bool = False,
         exclude_from_loading: list[str] | None = None,
     ) -> TorchFTCheckpointManager:
         config = TorchFTCheckpointManager.Config(
@@ -217,6 +218,7 @@ class TestFTCheckpointManager(unittest.TestCase):
             initial_load_path=None,
             initial_load_model_only=False,
             enable_ft_dataloader_checkpoints=cursor_enabled,
+            load_only=load_only,
         )
         return TorchFTCheckpointManager(
             config,
@@ -267,6 +269,24 @@ class TestFTCheckpointManager(unittest.TestCase):
         self.assertIs(saved, False)
         full_save.assert_not_called()
         self.assertIs(should_purge, False)
+
+    def test_only_a_load_only_manager_without_cursor_writes_no_checkpoints(self):
+        manager = self._manager(
+            participating_rank=0, cursor_enabled=False, load_only=True
+        )
+        self.addCleanup(manager.close)
+        self.assertIs(manager.writes_checkpoints, False)
+        self.assertIs(manager.save(curr_step=5, last_step=True), False)
+        self.assertEqual(os.listdir(self.test_folder), [])
+
+        for load_only, cursor_enabled in ((True, True), (False, False)):
+            writer = self._manager(
+                participating_rank=0,
+                cursor_enabled=cursor_enabled,
+                load_only=load_only,
+            )
+            self.addCleanup(writer.close)
+            self.assertIs(writer.writes_checkpoints, True)
 
     def test_load_restores_ft_checkpoint_after_main_checkpoint(self):
         manager = self._manager(participating_rank=0)

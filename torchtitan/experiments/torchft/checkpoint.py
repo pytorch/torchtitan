@@ -250,6 +250,12 @@ class TorchFTCheckpointManager(CheckpointManager):
         # pyrefly: ignore [missing-attribute]
         return self.ft_manager.participating_rank() == 0
 
+    @property
+    def writes_checkpoints(self) -> bool:
+        """Whether this manager writes a checkpoint of any kind: a full
+        checkpoint, or the per-replica dataloader checkpoint."""
+        return not self.load_only or bool(self.enable_ft_dataloader_checkpoints)
+
     def _should_purge(self) -> bool:
         return super()._should_purge() and self._is_checkpoint_owner()
 

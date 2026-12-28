@@ -162,10 +162,64 @@ class FaultTolerantTrainingEngine(TrainingEngine):
         start_quorum with a synchronous one. The base engine would overwrite
         that step with the one it computed before the recovery, and advances
         the step and the LR schedule on every attempt, committed or not.
+
+        With semi-sync training (LocalSGD, DiLoCo) the quorum starts in the
+        optimizer's post-step hook, inside optim.step(), and a recovery in
+        it loads the healthy replica's train state. With a checkpointer that
+        writes no checkpoint, the ranks take the recovered step when, after
+        optim.step(), all of them have the same step. Otherwise every rank
+        counts its own step, as the base engine does. Either way the ranks
+        agree on when to log and stop.
         """
-        # use_async_quorum is True for every per-step quorum, async or not.
-        if not (self.ft_manager.enabled and self.ft_manager.use_async_quorum):
+        if not self.ft_manager.enabled:
             return super().optim_step()
+        # use_async_quorum is True for every per-step quorum, async or not.
+        if not self.ft_manager.use_async_quorum:
+            # Semi-sync training. Only the checkpointer gives TorchFT the
+            # train state, so without one a recovery loads no step.
+            # TODO: take a recovered step also with a checkpointer that
+            # writes. Today the ranks of a replica group can hold states of
+            # more than one step under one step count (TorchFT picks the
+            # replica to recover from per rank), and the group would save
+            # them under the recovered step. And the checkpointer does not
+            # handle a step that went back: a resume loads the highest step,
+            # which is from before the recovery (_find_load_step), and a
+            # queued delete can remove a checkpoint saved again under an
+            # earlier step (_purge_stale_checkpoints).
+            if (
+                not hasattr(self, "checkpointer")
+                # pyrefly: ignore [missing-attribute]
+                or self.checkpointer.writes_checkpoints
+            ):
+                return super().optim_step()
+            own_step = self.num_completed_steps
+            with sl.log_trace_span("optim_step"):
+                self.checkpointer.maybe_wait_for_staging()
+                grad_norm = self.optim.step(self.loss, current_step=own_step + 1)
+                # A recovery loaded the step that the healthy replica had
+                # completed before its own optim_step, so both complete that
+                # step plus one.
+                step = self.num_completed_steps + 1
+                # The ranks of a replica group can load different steps, or
+                # only some of them can load one: TorchFT picks the replica to
+                # recover from per rank, and a recovery can fail on a rank.
+                # The highest and the lowest step of the ranks of this
+                # replica group.
+                steps = torch.tensor(
+                    [step, -step], dtype=torch.int64, device=self.device
+                )
+                torch.distributed.all_reduce(steps, op=torch.distributed.ReduceOp.MAX)
+                same_step = bool(steps[0] == -steps[1])
+            if not same_step:
+                if step != own_step + 1:
+                    logger.warning(
+                        f"Not taking the recovered step {step - 1}: the ranks of "
+                        "this replica group don't all have it. The group keeps "
+                        f"its own step {own_step + 1}."
+                    )
+                step = own_step + 1
+            self.num_completed_steps = step
+            return grad_norm
         assert isinstance(self.optim.optimizers, TorchFTOptimizersContainer)
         with sl.log_trace_span("optim_step"):
             if hasattr(self, "checkpointer"):
@@ -188,7 +242,7 @@ class FaultTolerantTrainingEngine(TrainingEngine):
         checkpointer_config = self.config.checkpointer
         if checkpointer_config is None:
             return
-        self.checkpointer = checkpointer_config.build(
+        checkpointer = checkpointer_config.build(
             model_parts=self.model_parts,
             optimizers=self.optim.optimizers,
             lr_schedulers=self.optim.lr_schedulers,
@@ -198,6 +252,17 @@ class FaultTolerantTrainingEngine(TrainingEngine):
             base_folder=self.output_dir,
             ft_manager=self.ft_manager,
         )
+        self.checkpointer = checkpointer
+        if (
+            self.ft_manager.enabled
+            and not self.ft_manager.use_async_quorum
+            and checkpointer.writes_checkpoints
+        ):
+            # See the TODO in optim_step.
+            logger.info(
+                "Semi-sync training with a checkpointer that writes checkpoints: "
+                "a replica group that recovers keeps its own step count."
+            )
 
 
 class FaultTolerantTrainer(Configurable):

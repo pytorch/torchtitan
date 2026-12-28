@@ -4,7 +4,9 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-from contextlib import nullcontext
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, nullcontext
 from datetime import timedelta
 from functools import partial
 from importlib import import_module
@@ -17,7 +19,7 @@ import torch
 
 import torchtitan.experiments.torchft.trainer as ft
 from torchtitan.components.loss import CrossEntropyLoss
-from torchtitan.components.optim import AdamW, LRSchedulersContainer
+from torchtitan.components.optim import AdamW, LRSchedulersContainer, Optim
 from torchtitan.components.validator import Validator
 from torchtitan.config import override
 from torchtitan.config.parallelism import ParallelismConfig
@@ -442,11 +444,14 @@ def _optimizer_and_lr_schedulers():
 def _train_state_loader(engine, lr_schedulers):
     """Load a train state as a checkpoint load or a recovery does: the step
     (TRAIN_STATE), the LR epoch (LR_SCHEDULER) and the learning rate in the
-    optimizer's param groups (OPTIMIZER)."""
+    optimizer's param groups (OPTIMIZER). ``lr_epoch`` is the LR epoch of a
+    state whose LR epoch is not its step."""
 
-    def load(state_dict):
+    def load(state_dict, lr_epoch=None):
         ft.FaultTolerantTrainingEngine.load_state_dict(engine, state_dict)
-        lr_schedulers.load_state_dict({"last_epoch": state_dict["step"]})
+        lr_schedulers.load_state_dict(
+            {"last_epoch": state_dict["step"] if lr_epoch is None else lr_epoch}
+        )
         for scheduler in lr_schedulers.schedulers:
             for group, lr in zip(
                 scheduler.optimizer.param_groups, scheduler.get_last_lr(), strict=True
@@ -828,6 +833,349 @@ def test_ft_engine_advances_the_step_and_learning_rate_only_on_commit(
             learning_rates[committed_step]
         )
     assert engine.step_committed is vote
+
+
+# A recovery that works on a rank whose engine has no checkpointer: TorchFT
+# sets its step, and no train state is loaded.
+_NO_TRAIN_STATE = object()
+
+
+def _semi_sync_rank(
+    semi_sync_method,
+    syncs,
+    fragment_sync_delay=0,
+    with_checkpointer=True,
+    writes_checkpoints=False,
+):
+    """One rank of a replica group in semi-sync training: its engine and the
+    context manager of TorchFT's LocalSGD or DiLoCo (sync_every=2), with a
+    Manager that follows ``syncs``.
+
+    Each entry of ``syncs`` is one sync: what a recovery loads on this rank
+    (a _train_state; None: no recovery, or this rank did not receive the
+    state), TorchFT's step that the recovery sets (the highest step of the
+    quorum), and the commit vote of the replica group.
+    """
+    local_sgd = pytest.importorskip("torchft.local_sgd")
+    optimizers, lr_schedulers = _optimizer_and_lr_schedulers()
+    model = torch.nn.Linear(1, 1, bias=False)
+    engine = object.__new__(ft.FaultTolerantTrainingEngine)
+    syncs = iter(syncs)
+    torchft_step = 0
+    vote = True
+
+    def start_quorum(*args, **kwargs) -> None:
+        # The synchronous quorum of semi-sync training applies a recovery
+        # in start_quorum: TorchFT's step first, then the state.
+        nonlocal torchft_step, vote
+        recovery, max_step, vote = next(syncs)
+        if recovery is not None:
+            torchft_step = max_step
+            if recovery is not _NO_TRAIN_STATE:
+                load_train_state(*recovery)
+
+    def should_commit(*args, **kwargs) -> bool:
+        nonlocal torchft_step
+        torchft_step += vote
+        return vote
+
+    manager = MagicMock()
+    manager.start_quorum.side_effect = start_quorum
+    manager.should_commit.side_effect = should_commit
+    manager.current_step.side_effect = lambda: torchft_step
+    manager.errored.return_value = None
+    manager._use_async_quorum = False
+
+    # TorchFTManager.use_async_quorum is False with a semi_sync_method: the
+    # optimizers then start no quorum and take no vote of their own.
+    ft_manager = SimpleNamespace(enabled=True, use_async_quorum=False, manager=manager)
+    optimizers.configure_fault_tolerance(ft_manager)
+    engine.ft_manager = ft_manager
+    engine.optim = SimpleNamespace(
+        optimizers=optimizers,
+        lr_schedulers=lr_schedulers,
+        ema=None,
+        _is_first_step_call=False,
+        _run_update=lambda loss: optimizers.step(),
+    )
+    # What TorchFTOptim.step runs with no quorum manager.
+    engine.optim.step = partial(Optim.step, engine.optim)
+    engine.loss = torch.tensor(1.0)
+    engine.sdc_replayer = None
+    engine.num_completed_steps = 0
+    engine.ntokens_seen = 0
+    engine.device = torch.device("cpu")
+    if with_checkpointer:
+        # The checkpointer gives TorchFT the train state. The engine takes a
+        # recovered step only with one that writes no checkpoint.
+        engine.checkpointer = Mock(writes_checkpoints=writes_checkpoints)
+    load_train_state = _train_state_loader(engine, lr_schedulers)
+
+    if semi_sync_method == "local_sgd":
+        assert fragment_sync_delay == 0
+        semi_sync = local_sgd.LocalSGD(manager, model, optimizers, sync_every=2)
+    else:
+        semi_sync = local_sgd.DiLoCo(
+            manager,
+            [model],
+            optimizers,
+            torch.optim.SGD(model.parameters(), lr=0.7, foreach=True),
+            sync_every=2,
+            fragment_sync_delay=fragment_sync_delay,
+        )
+    return engine, semi_sync
+
+
+def _semi_sync_steps(rank, num_steps, training_steps=None):
+    """Run optim_steps on one rank of a replica group, ``num_steps`` of them or
+    until it has ``training_steps`` steps, as the trainer's loop. Return after
+    each one its step, the step in its train state, and its LR epoch."""
+    engine, _ = rank
+    steps, state_steps, lr_epochs = [], [], []
+    while len(steps) < num_steps and (
+        # FaultTolerantTrainer.should_continue_training
+        training_steps is None
+        or engine.num_completed_steps < training_steps
+    ):
+        engine.optim.optimizers.zero_grad()
+        engine.optim_step()
+        steps.append(engine.num_completed_steps)
+        state_steps.append(engine.state_dict()["step"])
+        lr_epochs.append(engine.optim.lr_schedulers.state_dict()["last_epoch"])
+    return steps, state_steps, lr_epochs
+
+
+def _replica_group_all_reduce(monkeypatch, num_ranks) -> None:
+    """A stand-in for the process group of a replica group whose ranks are
+    threads: an all_reduce returns when every rank has called it."""
+    proposals: list[torch.Tensor] = []
+    reduced: list[torch.Tensor] = []
+
+    def reduce() -> None:
+        reduced[:] = [torch.stack(proposals).max(dim=0).values]
+        proposals.clear()
+
+    all_ranks = threading.Barrier(num_ranks, action=reduce)
+
+    def all_reduce(tensor, op, group=None) -> None:
+        assert op == torch.distributed.ReduceOp.MAX and group is None
+        proposals.append(tensor.clone())
+        all_ranks.wait(timeout=10)
+        tensor.copy_(reduced[0])
+
+    monkeypatch.setattr(torch.distributed, "all_reduce", all_reduce)
+
+
+def _replica_group_steps(monkeypatch, ranks, num_steps, training_steps=None):
+    """_semi_sync_steps on every rank of a replica group, each on a thread.
+    Return the steps, the steps in the train states and the LR epochs of each
+    rank."""
+    _replica_group_all_reduce(monkeypatch, len(ranks))
+    with ExitStack() as stack, ThreadPoolExecutor(len(ranks)) as executor:
+        for _, semi_sync in ranks:
+            stack.enter_context(semi_sync)
+        return list(
+            executor.map(
+                lambda rank: _semi_sync_steps(rank, num_steps, training_steps), ranks
+            )
+        )
+
+
+# What a replica group gives while it is in the optim_step of its step
+# ``step + 1``: its train state, and the LR epoch that the rank receives with
+# it when that is not the step.
+def _train_state(step, lr_epoch=None):
+    return {"step": step, "ntokens_seen": 4}, lr_epoch
+
+
+@pytest.mark.parametrize(
+    "semi_sync_method, fragment_sync_delay, vote, steps",
+    [
+        # A replica group that joined late. Its first sync, in its second
+        # step, recovers from a group in its step 20: both complete step 20.
+        ("local_sgd", 0, True, [1, 20, 21, 22]),
+        ("diloco", 0, True, [1, 20, 21, 22]),
+        # DiLoCo with fragment_sync_delay=1 starts the quorum, and recovers,
+        # one step before it syncs and votes.
+        ("diloco", 1, True, [20, 21, 22, 23]),
+        # The sync that recovers is voted out: the group has the recovered
+        # state, so it has its step.
+        ("local_sgd", 0, False, [1, 20, 21, 22]),
+        ("diloco", 0, False, [1, 20, 21, 22]),
+    ],
+    ids=[
+        "local_sgd",
+        "diloco",
+        "diloco-sync-delay",
+        "local_sgd-voted-out",
+        "diloco-voted-out",
+    ],
+)
+def test_ft_engine_takes_the_step_of_a_semi_sync_recovery(
+    monkeypatch, semi_sync_method, fragment_sync_delay, vote, steps
+) -> None:
+    """With semi-sync training (LocalSGD, DiLoCo) the quorum starts in the
+    optimizer's post-step hook, inside optim.step(). A recovery in it loads
+    the train state that the healthy replica group gave during its own
+    optim_step, so both complete the loaded step plus one. The recovered
+    group then counts its steps with the others and ends with them."""
+    rank = _semi_sync_rank(
+        semi_sync_method,
+        [(_train_state(19), 9, vote), (None, None, True)],
+        fragment_sync_delay,
+    )
+    # The step, the step in the train state and the LR epoch.
+    assert _replica_group_steps(monkeypatch, [rank], num_steps=4) == [(steps,) * 3]
+    # The learning rate follows the LR epoch.
+    optimizer = rank[0].optim.optimizers.optimizers[0]
+    assert optimizer.param_groups[0]["lr"] == pytest.approx(
+        _learning_rates(25)[steps[-1]]
+    )
+
+
+def test_ft_recovered_replica_group_stops_with_the_group_it_recovered_from(
+    monkeypatch,
+) -> None:
+    """A replica group that recovers from a group in its last step stops with
+    it, also when DiLoCo's fragment_sync_delay puts the sync and its vote in a
+    later step."""
+    # sync_every=2 and fragment_sync_delay=1: DiLoCo starts a quorum in steps
+    # 1, 3 and 5 of training.steps=5. The group recovers in its first step
+    # from a group in its last step.
+    rank = _semi_sync_rank(
+        "diloco", [(_train_state(4), 9, True)], fragment_sync_delay=1
+    )
+    [(steps, _, _)] = _replica_group_steps(
+        monkeypatch, [rank], num_steps=4, training_steps=5
+    )
+    assert steps == [5]
+
+
+@pytest.mark.parametrize(
+    "recoveries, vote, steps, lr_epochs",
+    [
+        # Both ranks recover, from groups in their step 20 (TorchFT picks the
+        # replica group to recover from per rank).
+        ([_train_state(19), _train_state(19)], True, [1, 20, 21, 22], None),
+        # A step that an int32 can't hold.
+        (
+            [_train_state(2**40), _train_state(2**40)],
+            True,
+            [1, 2**40 + 1, 2**40 + 2, 2**40 + 3],
+            None,
+        ),
+        # Both ranks recover step 19 with an LR epoch that is not the step,
+        # the same one (a run resumed without its LR schedule) or another on
+        # each rank: the group takes the step, and each LR schedule goes on
+        # from its own epoch.
+        (
+            [_train_state(19, lr_epoch=29), _train_state(19, lr_epoch=29)],
+            True,
+            [1, 20, 21, 22],
+            [[1, 30, 31, 32], [1, 30, 31, 32]],
+        ),
+        (
+            [_train_state(19), _train_state(19, lr_epoch=9)],
+            True,
+            [1, 20, 21, 22],
+            [[1, 20, 21, 22], [1, 10, 11, 12]],
+        ),
+        # The ranks recover from groups in other steps, or only rank 1
+        # recovers, from a group ahead or behind: the group holds states of
+        # two steps, and counts its own steps.
+        ([_train_state(19), _train_state(29)], True, [1, 2, 3, 4], None),
+        ([None, _train_state(19)], True, [1, 2, 3, 4], None),
+        ([None, _train_state(0)], True, [1, 2, 3, 4], None),
+        # Both ranks recover the step that they completed before this call:
+        # the group takes it, so its step is the same for one more call.
+        ([_train_state(0), _train_state(0)], True, [1, 1, 2, 3], None),
+        # The recovery fails on rank 1, so the sync is voted out, and the
+        # next sync recovers both ranks from a group in its step 22.
+        ([_train_state(19), None], False, [1, 2, 3, 22], None),
+    ],
+    ids=[
+        "same-step",
+        "int64",
+        "epoch-not-step",
+        "two-epochs",
+        "two-steps",
+        "one-rank-ahead",
+        "one-rank-behind",
+        "not-ahead",
+        "partial",
+    ],
+)
+@pytest.mark.parametrize("semi_sync_method", ["local_sgd", "diloco"])
+def test_ft_ranks_take_the_step_of_a_semi_sync_recovery_together(
+    monkeypatch, semi_sync_method, recoveries, vote, steps, lr_epochs
+) -> None:
+    """The ranks of a replica group take the step of a recovery only when all
+    of them have the same step, whatever their LR epochs are. They count
+    their own steps otherwise, with an all-reduce in the replica group. So
+    they have the same step after every optim_step, and agree on when to log
+    and stop."""
+    ranks = [
+        _semi_sync_rank(
+            semi_sync_method,
+            [(recovery, 9, vote), (None if vote else _train_state(21), 10, True)],
+        )
+        for recovery in recoveries
+    ]
+    results = _replica_group_steps(monkeypatch, ranks, num_steps=4)
+    assert [rank_steps for rank_steps, _, _ in results] == [steps] * 2
+    if lr_epochs is not None:
+        assert [rank_lr_epochs for _, _, rank_lr_epochs in results] == lr_epochs
+
+
+@pytest.mark.parametrize("semi_sync_method", ["local_sgd", "diloco"])
+def test_ft_ranks_take_a_recovered_step_behind_their_own(
+    monkeypatch, semi_sync_method
+) -> None:
+    """Both ranks recover, in their second sync, from a group behind them:
+    the step of the group goes back, as with a per-step quorum, and counts
+    on from there."""
+    ranks = [
+        _semi_sync_rank(
+            semi_sync_method, [(None, None, True), (_train_state(0), 9, True)]
+        )
+        for _ in range(2)
+    ]
+    results = _replica_group_steps(monkeypatch, ranks, num_steps=5)
+    assert results == [([1, 2, 3, 1, 2],) * 3] * 2
+
+
+@pytest.mark.parametrize(
+    "with_checkpointer, recovery, lr_epochs",
+    [
+        # No checkpointer: a recovery sets TorchFT's step and loads no train
+        # state.
+        (False, _NO_TRAIN_STATE, [1, 2, 3, 4]),
+        # A checkpointer that writes checkpoints: a recovery loads the train
+        # state of step 19, and the engine does not take its step.
+        (True, _train_state(19), [1, 20, 21, 22]),
+    ],
+    ids=["no-checkpointer", "checkpointer-that-writes"],
+)
+def test_ft_engine_keeps_its_step_unless_the_checkpointer_writes_nothing(
+    monkeypatch, with_checkpointer, recovery, lr_epochs
+) -> None:
+    """Without a checkpointer that writes no checkpoint, the engine counts
+    its own steps in semi-sync training, as the base engine does, and the
+    ranks of the replica group reduce nothing."""
+    monkeypatch.setattr(
+        torch.distributed,
+        "all_reduce",
+        Mock(side_effect=AssertionError("no all-reduce on the base path")),
+    )
+    rank = _semi_sync_rank(
+        "diloco",
+        [(recovery, 9, False), (None, None, True)],
+        with_checkpointer=with_checkpointer,
+        writes_checkpoints=True,
+    )
+    with rank[1]:
+        steps = [1, 2, 3, 4]
+        assert _semi_sync_steps(rank, num_steps=4) == (steps, steps, lr_epochs)
 
 
 @pytest.mark.parametrize(
