@@ -775,9 +775,9 @@ class ModelStateDictDeltaTransport(ModelStateDictTransport):
         finally:
             await super().close()
 
-    def copy_prefetched_(self, state_dict: dict[str, torch.Tensor]) -> Iterable[str]:
+    def copy_prefetched_(self, state_dict: dict[str, torch.Tensor]) -> None:
         """Copy ``state_dict`` in place from the prefetch buffers, applying the
-        changes of a delta ``read``. Returns its keys.
+        changes of a delta ``read``.
 
         After a delta ``read``, the prefetch buffers still hold the preceding push:
         each key with changes is copied to ``state_dict``'s device and updated
@@ -789,7 +789,8 @@ class ModelStateDictDeltaTransport(ModelStateDictTransport):
         assert delta is not None, "connect_generator must be called first"
         entry = delta.group_for_load(state_dict)
         if entry is None:
-            return super().copy_prefetched_(state_dict)
+            super().copy_prefetched_(state_dict)
+            return
         group_id, group = entry
         device = local_tensor(state_dict[next(iter(group.keys))]).device
         apply_ = group.on_device(device)
@@ -830,4 +831,3 @@ class ModelStateDictDeltaTransport(ModelStateDictTransport):
                     )
         super().copy_prefetched_(unchanged)
         delta.finish_group_load(group_id)
-        return state_dict.keys()

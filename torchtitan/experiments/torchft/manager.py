@@ -92,6 +92,16 @@ class TorchFTManager(Configurable):
         semi_sync_method, whose training continues past a failed sync.
         """
 
+        init_sync: bool = True
+        """
+        Passed to torchft.Manager(init_sync=...). True: at TorchFT's step 0
+        the replica groups load the train state of one source group. False
+        skips that transfer, so every replica group must start from identical
+        weights: the same checkpoint, or the same debug.seed (the default None
+        draws a different seed in each group). Groups that fall behind later
+        still heal. Every replica group must use the same value.
+        """
+
         semi_sync_method: str | None = None
         """
         The algorithm to use for semi-sync training. Currently, only "local_sgd" and "diloco" from
@@ -146,6 +156,7 @@ class TorchFTManager(Configurable):
             pg=pg,
             min_replica_size=config.min_replica_size,
             max_retries=config.max_retries if self.use_async_quorum else None,
+            init_sync=config.init_sync,
             load_state_dict=None,
             state_dict=None,
             use_async_quorum=config.use_async_quorum and self.use_async_quorum,

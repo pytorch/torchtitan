@@ -145,7 +145,6 @@ def _generator_worker(
             with torch.no_grad():
                 for name, tensor in state_dict.items():
                     tensor.copy_(engine.prefetched_model_state_dict[name])
-            return state_dict.keys()
 
         engine.load_model_state_dict(fetch)
         loaded_version = 0

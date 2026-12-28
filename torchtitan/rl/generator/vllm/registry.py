@@ -287,7 +287,7 @@ def register_to_vllm(
             caller passes ``precision.param_dtype`` as ``EngineArgs.dtype``.
         checkpointer_config: Optional CheckpointManager configuration for
             initial weight loading. Pass ``None`` for the RL loop, where
-            weights arrive from TorchStore.
+            weights arrive from the trainer.
         dist_moe_runtime: ``DistMoeRuntime.Config(inference=True)`` for models
             with Dist-MoE routed experts; ``None`` otherwise.
         model_state_dict_load_mode: ``Generator.Config``'s field; ``"cpu_prefetch"``

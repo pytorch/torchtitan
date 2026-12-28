@@ -208,8 +208,7 @@ jobs:
     timeout-minutes: 180
     container:
       image: nvidia/cuda:13.0.3-cudnn-devel-ubuntu22.04
-      # TorchStore's same-host model transfers exceed Docker's default /dev/shm.
-      options: --gpus all --shm-size=16g
+      options: --gpus all
     steps:
       - name: Check out repo
         uses: actions/checkout@v7
