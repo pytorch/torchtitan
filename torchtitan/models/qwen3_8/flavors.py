@@ -24,6 +24,7 @@ from torchtitan.models.qwen3_5.flavors import (
     Qwen35Model,
     QWEN3_5_SPECIAL_TOKENS,
     QWEN3_5_VISION_PROCESSOR_KWARGS,
+    with_mtp_layers,
 )
 from torchtitan.models.qwen3_5.rope import MRoPE
 
@@ -118,6 +119,7 @@ def build_model_config(
     parallelism: ParallelismConfig,
     seq_len: int | None = None,
     attn_backend: str = "varlen",
+    num_mtp_layers: int = 0,
 ) -> Qwen35Model.Config:
     get_config, max_context_len = MODEL_FLAVORS[flavor]
     context_len = seq_len or max_context_len
@@ -131,4 +133,6 @@ def build_model_config(
         seq_len=context_len,
         parallelism=parallelism,
     )
-    return config
+    return with_mtp_layers(
+        config, num_mtp_layers=num_mtp_layers, parallelism=parallelism
+    )

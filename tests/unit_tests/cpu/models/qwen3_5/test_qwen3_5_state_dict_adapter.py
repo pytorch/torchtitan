@@ -92,3 +92,46 @@ def test_text_only_flavor_loads_multimodal_checkpoint(tmp_path) -> None:
     # Without an index, a text-only flavor assumes a text-only checkpoint.
     adapter = Qwen35StateDictAdapter(config, hf_assets_path=None)
     assert adapter.hf_language_model_prefix == "model"
+
+
+def test_adapter_round_trips_mtp_layer() -> None:
+    """HF keeps the MTP layer's fusion and output norms outside ``mtp.layers.0``; the
+    adapter maps them to and from ``mtp_layers.0`` (the drafter's weights)."""
+    config = cast(
+        Qwen35Model.Config,
+        build_model_config(
+            "debugmodel", parallelism=ParallelismConfig(), num_mtp_layers=1
+        ),
+    )
+    with torch.device("meta"):
+        model = config.build()
+    native = {
+        key: torch.randn(value.shape)
+        for key, value in model.state_dict().items()
+        if key.startswith("mtp_layers.")
+    }
+    adapter = Qwen35StateDictAdapter(config, hf_assets_path=None)
+
+    hf_state_dict = adapter.to_hf(native)
+    layer = "mtp.layers.0"
+    assert hf_state_dict.keys() == {
+        "mtp.fc.weight",
+        "mtp.pre_fc_norm_embedding.weight",
+        "mtp.pre_fc_norm_hidden.weight",
+        "mtp.norm.weight",
+        f"{layer}.input_layernorm.weight",
+        f"{layer}.post_attention_layernorm.weight",
+        *(
+            f"{layer}.self_attn.{name}.weight"
+            for name in ("q_proj", "k_proj", "v_proj", "o_proj", "q_norm", "k_norm")
+        ),
+        *(
+            f"{layer}.mlp.{name}.weight"
+            for name in ("gate_proj", "up_proj", "down_proj")
+        ),
+    }
+    restored = adapter.from_hf({**hf_state_dict, "lm_head.weight": torch.randn(2, 3)})
+    restored.pop("lm_head.weight")
+    assert restored.keys() == native.keys()
+    for key, value in native.items():
+        assert torch.equal(restored[key], value), key

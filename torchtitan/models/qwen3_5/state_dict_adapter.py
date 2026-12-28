@@ -24,6 +24,7 @@ Other notable conversions:
 - GatedDeltaNet QKV: HF fused in_proj_qkv <-> TT logical in_proj_q/k/v; the base
   adapter then packs in_proj_q/k/v/z/a/b into TT's one in_proj
 - GatedDeltaNet Conv1d: HF fused conv1d <-> TT separate conv_q/k/v
+- MTP: HF mtp.{fc,pre_fc_norm_*,norm} and mtp.layers.0.* <-> TT mtp_layers.0.*
 """
 
 import re
@@ -125,6 +126,28 @@ class Qwen35StateDictAdapter(StateDictAdapter):
             "model.visual.merger.linear_fc2.weight": "vision_encoder.merger.linear_fc2.weight",
             "model.visual.merger.linear_fc2.bias": "vision_encoder.merger.linear_fc2.bias",
         }
+        if model_config.mtp_layers:
+            # HF's one MTP layer keeps its fusion and output norms outside mtp.layers.0;
+            # TorchTitan's Qwen35MTPBlock holds them.
+            self.from_hf_map.update(
+                {
+                    "mtp.fc.weight": "mtp_layers.0.fc.weight",
+                    "mtp.pre_fc_norm_embedding.weight": "mtp_layers.0.pre_fc_norm_embedding.weight",
+                    "mtp.pre_fc_norm_hidden.weight": "mtp_layers.0.pre_fc_norm_hidden.weight",
+                    "mtp.norm.weight": "mtp_layers.0.norm.weight",
+                    "mtp.layers.{}.input_layernorm.weight": "mtp_layers.{}.attention_norm.weight",
+                    "mtp.layers.{}.post_attention_layernorm.weight": "mtp_layers.{}.ffn_norm.weight",
+                    "mtp.layers.{}.self_attn.q_proj.weight": "mtp_layers.{}.attention.wq.weight",
+                    "mtp.layers.{}.self_attn.k_proj.weight": "mtp_layers.{}.attention.wk.weight",
+                    "mtp.layers.{}.self_attn.v_proj.weight": "mtp_layers.{}.attention.wv.weight",
+                    "mtp.layers.{}.self_attn.o_proj.weight": "mtp_layers.{}.attention.wo.weight",
+                    "mtp.layers.{}.self_attn.q_norm.weight": "mtp_layers.{}.attention.q_norm.weight",
+                    "mtp.layers.{}.self_attn.k_norm.weight": "mtp_layers.{}.attention.k_norm.weight",
+                    "mtp.layers.{}.mlp.gate_proj.weight": "mtp_layers.{}.feed_forward.w1.weight",
+                    "mtp.layers.{}.mlp.up_proj.weight": "mtp_layers.{}.feed_forward.w3.weight",
+                    "mtp.layers.{}.mlp.down_proj.weight": "mtp_layers.{}.feed_forward.w2.weight",
+                }
+            )
         if not has_vision_encoder:
             self.from_hf_map = {
                 hf_key: tt_key
@@ -184,6 +207,10 @@ class Qwen35StateDictAdapter(StateDictAdapter):
                 hf_state_dict[to_hf_map[tt_abstract_key].format(layer_num)] = value
 
             elif re.search(r"\.\d+\.", tt_key):
+                if tt_key in to_hf_map:
+                    # e.g. mtp_layers.0.fc.weight, whose HF key (mtp.fc.weight) has no index.
+                    hf_state_dict[to_hf_map[tt_key]] = value
+                    continue
                 tt_abstract_key = re.sub(r"(\d+)", "{}", tt_key, count=1)
                 # pyrefly: ignore [missing-attribute]
                 layer_num = re.search(r"\d+", tt_key).group(0)
