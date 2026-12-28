@@ -12,7 +12,6 @@ from dataclasses import dataclass
 import torch
 from vllm._custom_ops import reshape_and_cache_flash
 from vllm.config import get_current_vllm_config
-from vllm.config.compilation import CUDAGraphMode
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.v1.attention.backend import (
@@ -84,7 +83,7 @@ def _zero_padding_rows(output_TQK, query_start_loc):
 
 
 class QSAPagedMetadataBuilder(AttentionMetadataBuilder[QSAPagedMetadata]):
-    _cudagraph_support = AttentionCGSupport.UNIFORM_SINGLE_TOKEN_DECODE
+    _cudagraph_support = AttentionCGSupport.ALWAYS
     reorder_batch_threshold = 1
 
     def __init__(self, kv_cache_spec, layer_names, vllm_config, device):
@@ -148,14 +147,6 @@ class PagedCache(Module, AttentionLayerBase):
             raise ValueError("Flash-Next paged caches require bf16 or fp16")
         if config.cache_config.cache_dtype != "auto":
             raise ValueError("Flash-Next generation requires an unquantized KV cache")
-        if (
-            not config.model_config.enforce_eager
-            and config.compilation_config.cudagraph_mode
-            not in (CUDAGraphMode.NONE, CUDAGraphMode.FULL_DECODE_ONLY)
-        ):
-            raise ValueError(
-                "Flash-Next generation supports NONE or FULL_DECODE_ONLY CUDA graphs"
-            )
         if config.speculative_config is not None:
             raise ValueError(
                 "Flash-Next generation does not support speculative decoding"
