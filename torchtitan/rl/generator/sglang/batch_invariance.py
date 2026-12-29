@@ -54,7 +54,7 @@ def force_trainer_logprobs_for_batch_invariance() -> None:
                 token_ids_logprobs,
                 positions,
             )
-            if not return_logprob or sampling_info.is_all_greedy:
+            if not return_logprob or sampling_info.facts.all_greedy:
                 return super().forward(*args, **kwargs)
             # A copy: the sampler overwrites the logits with probabilities in place.
             logits = logits_output.next_token_logits / sampling_info.temperatures

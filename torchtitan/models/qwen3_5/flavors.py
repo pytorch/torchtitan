@@ -81,7 +81,6 @@ from .rope import MRoPE
 from .sharding import (
     attention_sharding_config,
     conv_weight_sharding_config,
-    decoder_norm_sharding_config,
     gated_delta_net_sharding_config,
     gated_rms_norm_sharding_config,
     inner_gated_delta_net_sharding_config,
@@ -546,8 +545,7 @@ def _build_qwen35_layers(
                     enable_sp=enable_sp,
                 ),
                 attention_norm=_offset_norm(
-                    dim,
-                    sharding_config=decoder_norm_sharding_config(enable_sp=enable_sp),
+                    dim, sharding_config=norm_sharding_config(enable_sp=enable_sp)
                 ),
                 ffn_norm=_offset_norm(
                     dim, sharding_config=norm_sharding_config(enable_sp=enable_sp)
@@ -641,8 +639,7 @@ def _build_qwen35_moe_layers(
                     enable_sp=enable_sp,
                 ),
                 attention_norm=_offset_norm(
-                    dim,
-                    sharding_config=decoder_norm_sharding_config(enable_sp=enable_sp),
+                    dim, sharding_config=norm_sharding_config(enable_sp=enable_sp)
                 ),
                 ffn_norm=_offset_norm(
                     dim, sharding_config=norm_sharding_config(enable_sp=enable_sp)

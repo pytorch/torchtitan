@@ -14,7 +14,7 @@ from scripts.download_hf_assets import download_hf_assets
 class TestDownloadHfAssets(unittest.TestCase):
     """Tests for the download_hf_assets script
 
-    We mock `huggingface_hub.list_repo_files` and `huggingface_hub.hf_hub_download` to simulate the meta-llama/Llama-3.1-8B repo
+    We mock the Hub to simulate the meta-llama/Llama-3.1-8B repo.
     """
 
     # Complete file list from the actual meta-llama/Llama-3.1-8B repository
@@ -67,6 +67,7 @@ class TestDownloadHfAssets(unittest.TestCase):
 
     def _setup_mocks(self, mock_download, mock_list_files, repo_files=None):
         """Helper to setup mock configurations"""
+        self.mock_model_info = self.enterContext(patch("huggingface_hub.model_info"))
         mock_list_files.return_value = repo_files or self.COMPLETE_REPO_FILES
         mock_download.return_value = None
 
@@ -120,11 +121,19 @@ class TestDownloadHfAssets(unittest.TestCase):
     @patch("huggingface_hub.list_repo_files")
     @patch("huggingface_hub.hf_hub_download")
     def test_download_all_files(self, mock_download, mock_list_files):
-        """Test downloading all files with --all option"""
+        """A moving branch must resolve to one commit for the listing and all files."""
         self._setup_mocks(mock_download, mock_list_files)
 
-        self._call_download_hf_assets(asset_types=[], download_all=True)
+        self._call_download_hf_assets(
+            asset_types=[], download_all=True, revision="main"
+        )
+
+        self.mock_model_info.assert_called_once()
+        commit = self.mock_model_info.return_value.sha
+        self.assertEqual(mock_list_files.call_args.kwargs["revision"], commit)
         self._assert_files_downloaded(mock_download, self.COMPLETE_REPO_FILES)
+        for call in mock_download.call_args_list:
+            self.assertEqual(call.kwargs["revision"], commit)
 
     @patch("huggingface_hub.list_repo_files")
     @patch("huggingface_hub.hf_hub_download")
@@ -159,10 +168,11 @@ class TestDownloadHfAssets(unittest.TestCase):
         # Setup mock download
         mock_download.return_value = None
 
-        # Test downloading safetensors asset type
+        revision = "86518964eaef84e3fdd98e9861759a1384f9c29d"
         self._call_download_hf_assets(
             repo_id="deepseek-ai/DeepSeek-V3",
             asset_types=["safetensors"],
+            revision=revision,
         )
 
         # Verify all 163 safetensors files plus index file are downloaded
@@ -174,6 +184,8 @@ class TestDownloadHfAssets(unittest.TestCase):
         ]
 
         self._assert_files_downloaded(mock_download, expected_files)
+        for call in mock_download.call_args_list:
+            self.assertEqual(call.kwargs["revision"], revision)
 
     @patch("huggingface_hub.list_repo_files")
     @patch("huggingface_hub.hf_hub_download")
@@ -234,8 +246,9 @@ class TestDownloadHfAssets(unittest.TestCase):
             ["chat_template.jinja", "tokenizer.json", "tokenizer_config.json"],
         )
 
+    @patch("huggingface_hub.model_info")
     @patch("huggingface_hub.list_repo_files")
-    def test_missing_files_warning(self, mock_list_files):
+    def test_missing_files_warning(self, mock_list_files, mock_model_info):
         """Test warning when requested files are not found"""
         mock_list_files.return_value = ["config.json", "README.md"]
 

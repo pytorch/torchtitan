@@ -172,7 +172,7 @@ hardware-specific workflows.
   marker. The 1-GPU lane selects `not multi_gpu`, while the multi-GPU lane
   selects `multi_gpu` from the same GPU directory.
 - RL unit tests run in a separate 1-GPU CUDA lane with the RL image, which
-  includes vLLM, Monarch, TorchStore, and the example dependencies. Multi-GPU
+  includes vLLM, Monarch, and the example dependencies. Multi-GPU
   RL parity tests and the RL training loop run in the RL integration lane.
 
 ## Running Tests
