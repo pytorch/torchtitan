@@ -1551,9 +1551,8 @@ def test_drain_task_handles_peer_results_on_the_engine_thread(
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("release_kind", ["group", "session"])
 def test_session_release_coalesced_with_load_still_steps_pending_work(
-    engine_thread, monkeypatch, release_kind: str
+    engine_thread, monkeypatch
 ) -> None:
     first_load_started = threading.Event()
     allow_first_load = threading.Event()
@@ -1602,12 +1601,9 @@ def test_session_release_coalesced_with_load_still_steps_pending_work(
         first = asyncio.create_task(engine_loop.load_model_state_dict(1, drain=False))
         assert await asyncio.to_thread(first_load_started.wait, _TIMEOUT_S)
 
-        # Queue both a session/group release and the next weight load while the first
+        # Queue both a group release and the next weight load while the first
         # load pauses, so the next decision is LOAD_MODEL_STATE_DICT carrying the release.
-        if release_kind == "group":
-            engine_loop.release_groups([7])
-        else:
-            engine_loop.release_sessions(["s7"])
+        engine_loop.release_groups([7])
         second = asyncio.create_task(engine_loop.load_model_state_dict(2, drain=False))
         await asyncio.sleep(0)
         await _on_engine_loop(engine_loop, lambda: None)

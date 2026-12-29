@@ -358,8 +358,7 @@ class EngineLoop:
                     pending_load_messages.clear()
                     # Releasing sessions can queue pending KV offload cleanup that needs
                     # engine steps; recheck so rank 0 does not sleep on an empty queue.
-                    if decision.released_session_ids or decision.released_group_ids:
-                        has_unfinished_requests = self._engine.has_unfinished_requests()
+                    has_unfinished_requests = self._engine.has_unfinished_requests()
                     continue  # back to the start for the next decision
 
                 if decision.action is LoopAction.STEP:
