@@ -48,6 +48,7 @@ from torchtitan.distributed.flex_shard.dist_muon import (
     DistMuon,
 )
 from torchtitan.distributed.parallelism_context import ParallelismContext
+from torchtitan.distributed.process_group_options import NCCLProcessGroupOptions
 
 
 def _flat_mesh(mesh: DeviceMesh) -> DeviceMesh:
@@ -104,7 +105,9 @@ class TestDistMuon(DTensorTestBase):
                 )
             },
             bucket_configs=[BucketConfig(patterns=("matrix",))],
-            max_nccl_ctas_for_comms=8,
+            redistribution_process_group_options=NCCLProcessGroupOptions(
+                max_ctas=8, split_share=False
+            ),
         ).build(
             params=[{"params": [parameter], "param_names": ["matrix"]}],
             parallelism_context=parallelism_context,
@@ -177,7 +180,6 @@ class TestDistMuon(DTensorTestBase):
         def make_optimizer(
             redistributed: torch.nn.Parameter,
             local_blocks: torch.nn.Parameter,
-            ns_steps: int = 2,
         ):
             redistributed_fqn = "layers.0.redistributed"
             local_blocks_fqn = "layers.0.local_blocks"
@@ -215,7 +217,7 @@ class TestDistMuon(DTensorTestBase):
                 weight_decay=weight_decay,
                 momentum=0.8,
                 nesterov=True,
-                ns_steps=ns_steps,
+                ns_steps=2,
             )
             if local_kernels is not None:
                 optimizer._set_kernels(local_kernels)
@@ -360,11 +362,7 @@ class TestDistMuon(DTensorTestBase):
         flat_state_dict = get_flat_optim_state_dict(optimizer)
         resumed_redistributed = make_parameter(redistributed.full_tensor().detach())
         resumed_local_blocks = make_parameter(local_blocks.full_tensor().detach())
-        resumed_optimizer = make_optimizer(
-            resumed_redistributed,
-            resumed_local_blocks,
-            ns_steps=3,
-        )
+        resumed_optimizer = make_optimizer(resumed_redistributed, resumed_local_blocks)
         init_optim_state(resumed_optimizer)
         load_flat_optim_state_dict(resumed_optimizer, flat_state_dict)
         lr *= 0.5

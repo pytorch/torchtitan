@@ -40,11 +40,14 @@ class SamplingConfig:
     max_tokens: int = 100
     """Maximum number of tokens to generate per completion."""
 
-    def __post_init__(self) -> None:
+    def _validate_bounds(self) -> None:
         if self.top_k is not None and self.top_k < 1:
             raise ValueError(f"top_k must be None or >= 1, got {self.top_k}")
         if not 0.0 < self.top_p <= 1.0:
             raise ValueError(f"top_p must be in (0, 1], got {self.top_p}")
+
+    def __post_init__(self) -> None:
+        self._validate_bounds()
         if self.top_p < 1.0 and self.top_k is None:
             raise ValueError(
                 f"top_p < 1 (got {self.top_p}) needs top_k, e.g. the model's recommended "
@@ -86,8 +89,13 @@ class RequestSampling(SamplingConfig):
     n=1 requests stay diverse while remaining reproducible."""
 
     def __post_init__(self) -> None:
-        # Explicit base call: zero-argument super() fails in slots dataclasses.
-        SamplingConfig.__post_init__(self)
+        # A request that returns no top-k rows has no kept set for the trainer to replay,
+        # so top_p < 1 needs no top_k to bound it, e.g. a validation request.
+        if self.num_topk_logprobs == 0:
+            self._validate_bounds()
+        else:
+            # Explicit base call: zero-argument super() fails in slots dataclasses.
+            SamplingConfig.__post_init__(self)
         if self.top_k is not None and 0 < self.num_topk_logprobs < self.top_k:
             raise ValueError(
                 f"num_topk_logprobs ({self.num_topk_logprobs}) must be 0 or >= top_k "

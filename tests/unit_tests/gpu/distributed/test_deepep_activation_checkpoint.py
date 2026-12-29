@@ -128,7 +128,7 @@ class _PostW2(_EPBlock):
         ).scatter_(1, expert_ids_TK, True)
         experts = self.routed_experts
         routed_RD, counts_E, metadata = experts.token_dispatcher.dispatch(
-            x_TD, scores_TK, expert_ids_TK, routing_map_TE
+            x_TD, scores_TK, expert_ids_TK, routing_map_TE, padding_mask_T=None
         )
         offsets_E = counts_E.cumsum(dim=0, dtype=torch.int32)
         gate_up_R2F = experts.w13(routed_RD.bfloat16(), offsets_E)

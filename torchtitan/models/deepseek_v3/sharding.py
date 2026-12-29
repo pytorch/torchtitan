@@ -46,11 +46,14 @@ def mtp_block_sharding_config(*, enable_sp: bool) -> ShardingConfig | None:
 
 
 def mtp_projection_sharding_config(*, enable_sp: bool) -> ShardingConfig:
-    """MTP ``eh_proj``: replicated weight over residual-layout activations."""
+    """
+    MTP ``eh_proj`` over residual-layout activations.
+    Weight is unsharded@TP: R if SP (pending BWD AR handled by FSDP), else I.
+    """
     activation = residual_activation_placement(enable_sp=enable_sp)
     return ShardingConfig(
         state_shardings={
-            "weight": dense_param_placement(tp=spmd.R),
+            "weight": dense_param_placement(tp=spmd.R if enable_sp else spmd.I),
         },
         input_shardings={"input": activation},
         output_shardings=activation,

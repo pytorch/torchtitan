@@ -443,6 +443,56 @@ class TestEMACpuOffload(unittest.TestCase):
                 )
 
     @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA (torch.cuda._sleep)")
+    def test_load_state_dict_waits_for_pending_offload_d2h(self):
+        """load_state_dict() overwrites the pinned CPU ema_params directly, so
+        it must wait for any in-flight D2H on _offload_stream first; otherwise
+        a direct load (e.g. TorchFT recovery) can be silently overwritten when
+        the delayed D2H lands."""
+        model = self._build_sharded_model()
+        ema = EMA.Config(half_life_fractions=[0.05], offload_to_cpu=True).build(
+            model_parts=[model]
+        )
+        with torch.no_grad():
+            for param in model.parameters():
+                param.fill_(1.0)
+        ema.step(1)  # warm up the scratch pool
+        torch.cuda.synchronize()
+
+        # Host-resident state dict (e.g. TorchFT recovery): copy_ runs on the
+        # CPU immediately rather than waiting on the compute stream, so without
+        # _maybe_wait_pending() the delayed D2H deterministically overwrites it.
+        saved = {}
+        for k, v in ema.state_dict().items():
+            if torch.is_tensor(v):
+                local = v.to_local() if isinstance(v, DTensor) else v
+                saved[k] = torch.full_like(local.cpu(), 5.0)
+            else:
+                saved[k] = v
+
+        for ema_opt in ema.optimizers:
+            for param_state in ema_opt.state.values():
+                param_state["ema_params"]["half_life_0p05"].fill_(0.0)
+
+        # Hold the offload stream so its trailing D2H of ~1.0 lands late.
+        with ema._offload_stream:
+            torch.cuda._sleep(1_500_000_000)
+        ema.step(2)
+        self.assertIsNotNone(ema._pending_event)
+
+        ema.load_state_dict(saved)
+        self.assertIsNone(ema._pending_event)
+        torch.cuda.synchronize()
+        for ema_opt in ema.optimizers:
+            for param_state in ema_opt.state.values():
+                actual = param_state["ema_params"]["half_life_0p05"]
+                torch.testing.assert_close(
+                    actual,
+                    torch.full_like(actual, 5.0),
+                    rtol=0,
+                    atol=0,
+                )
+
+    @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA (torch.cuda._sleep)")
     def test_materialized_dtensor_is_safe_to_read_from_another_stream(self):
         """state_dict() hands these tensors to DCP, whose stager copies them
         from its own stream with no wait against the compute stream. An async

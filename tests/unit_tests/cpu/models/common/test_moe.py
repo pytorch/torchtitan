@@ -37,6 +37,7 @@ from torchtitan.models.common.linear import (
 from torchtitan.models.common.linear.hi_mid_lo_linear import HiMidLoLinear
 from torchtitan.models.common.moe import (
     MoE,
+    QuantileBalancer,
     RoundRobinTokenChoiceTopKRouter,
     sharding as moe_sharding,
     TokenChoiceTopKRouter,
@@ -128,14 +129,21 @@ class _CapturingAuxLoss(nn.Module):
 
 
 class _IdentityDispatcher(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.padding_mask_T = None
+
     def dispatch(
         self,
         x_TD,
         topk_scores_TK,
         topk_expert_ids_TK,
         routing_map_TE,
+        *,
+        padding_mask_T,
     ):
         del topk_scores_TK, topk_expert_ids_TK
+        self.padding_mask_T = padding_mask_T
         return x_TD, routing_map_TE.sum(dim=0), None
 
     def combine(self, routed_output_RD, metadata, x_TD):
@@ -233,12 +241,15 @@ class TestMoE(unittest.TestCase):
             routed_experts.output_postprocess.weight.fill_(3.0)
         x_TD = torch.arange(8, dtype=torch.float32).reshape(2, 4).requires_grad_()
 
+        padding_mask_T = torch.tensor([False, True])
         output_TD = routed_experts(
             x_TD,
             torch.ones(2, 1),
             torch.zeros(2, 1, dtype=torch.int64),
             torch.tensor([[True, False], [True, False]]),
+            padding_mask_T=padding_mask_T,
         )
+        self.assertIs(routed_experts.token_dispatcher.padding_mask_T, padding_mask_T)
         expected_TD = F.rms_norm(
             x_TD + 1,
             (4,),
@@ -723,6 +734,15 @@ class TestMoE(unittest.TestCase):
                 grouped_linear.sharding_config.state_shardings["weight"],
                 dense_param_placement(tp=spmd.R),
             )
+
+    def test_quantile_balancer_preserves_expert_bias_on_empty_histogram(self):
+        balancer = QuantileBalancer.Config(num_experts=4, top_k=2, num_bins=10).build()
+        expert_bias_E = torch.tensor([-0.3, -0.1, 0.1, 0.3])
+        empty_histogram_EB = torch.zeros(4, 10, dtype=torch.int32)
+        torch.testing.assert_close(
+            balancer.estimate_expert_bias(empty_histogram_EB, expert_bias_E),
+            expert_bias_E,
+        )
 
 
 if __name__ == "__main__":
