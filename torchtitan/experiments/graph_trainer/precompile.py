@@ -99,6 +99,8 @@ def compute_config_fingerprint(
                 f"parallel:{f.name}:{getattr(parallelism_context, f.name)}\n".encode()
             )
 
+    h.update(f"compile:enable_passes:{compile_config.enable_passes}\n".encode())
+    h.update(f"compile:disable_passes:{list(compile_config.disable_passes)}\n".encode())
     h.update(f"compile:extra_passes:{list(compile_config.extra_passes)}\n".encode())
     h.update(f"compile:memory_policy:{compile_config.memory_policy}\n".encode())
     h.update(

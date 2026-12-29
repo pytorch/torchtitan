@@ -33,7 +33,6 @@ from torchtitan.models.common.attention import (
     QKVLinear,
     VarlenAttentionMetadata,
 )
-from torchtitan.models.common.aux_loss import AuxLoss
 from torchtitan.models.common.decoder import Decoder, TransformerBlock
 from torchtitan.models.common.decoder_sharding import (
     decoder_input_sharding,
@@ -518,6 +517,7 @@ class MuseSparkModel(Decoder):
                     "fused_binary_activation",
                     "fp32_to_bf16_split",
                     "moe_masked_output_postprocess",
+                    "score_scale",
                     "rope",
                     "muse_spark_attention_output",
                     "muse_spark_attention_qk",
@@ -815,7 +815,7 @@ class MuseSparkMultimodalModel(MuseSparkModel, MultimodalModel):
         loss_kwargs = {name: batch.pop(name) for name in loss_kwargs}
         inputs = batch.pop("input")
         labels = batch.pop("labels")
-        if next(self.config.traverse(AuxLoss.Config), None) is not None:
+        if self._uses_aux_loss:
             batch["aux_loss_denominators"] = global_routing_token_counts
         return inputs, labels, batch, loss_kwargs
 

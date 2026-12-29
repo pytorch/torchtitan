@@ -70,24 +70,6 @@ def test_ci_recipes_use_matching_hf_assets(monkeypatch: pytest.MonkeyPatch) -> N
         assert config_fn().hf_assets_path == "tests/assets/tokenizer"
 
 
-@pytest.mark.parametrize(
-    "config_fn",
-    (
-        rl_grpo_fsdp2_gen_tp2_no_compile,
-        rl_grpo_moe_debug_tp4_ep4,
-        rl_grpo_moe_debug_tp4_ep4_batch_invariant,
-        rl_grpo_qwen3_5_debug_tp2_batch_invariant,
-    ),
-)
-def test_ci_recipes_limit_prompt_length_to_model_context(config_fn) -> None:
-    config = config_fn()
-
-    assert (
-        config.rollouter.worker.token_env.max_rollout_tokens
-        == config.trainer.model.max_context_length
-    )
-
-
 def _assistant_turn(content: str) -> RolloutTurn:
     return RolloutTurn(
         rollout_id=RolloutTurnID(group_id=0, rollout_id=0, turn_id=0),
@@ -415,7 +397,7 @@ def test_rollouter_builds_one_env_per_group_member(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     _patch_names(monkeypatch)
-    config = _alphabet_sort_rollouter_config(max_rollout_tokens=2048)
+    config = _alphabet_sort_rollouter_config()
     rollouter = config.build(max_rollouts_in_flight=24)
     worker = config.worker.build()
     asyncio.run(
@@ -423,6 +405,7 @@ def test_rollouter_builds_one_env_per_group_member(
             tokenizer_config=HuggingFaceTokenizer.Config(),
             renderer_config=from_renderers(Qwen3RendererConfig(enable_thinking=False)),
             hf_assets_path="tests/assets/tokenizer",
+            max_context_length=2048,
         )
     )
     sample = rollouter.get_training_sample()
@@ -431,7 +414,7 @@ def test_rollouter_builds_one_env_per_group_member(
 
 
 def test_rollouter_config_wires_alphabet_sort() -> None:
-    config = _alphabet_sort_rollouter_config(max_rollout_tokens=2048)
+    config = _alphabet_sort_rollouter_config()
     assert isinstance(config.training_dataloader, IterableRolloutDataLoader.Config)
     assert isinstance(config.training_dataloader.dataset, AlphabetSortDataset.Config)
     assert isinstance(config.validation_dataset, AlphabetSortDataset.Config)
