@@ -283,14 +283,11 @@ class FlexShardConfig(StorageShardingConfig):
             ep_degree=1 if edp_mesh is None else edp_mesh["ep"].size(),
             edp_mesh=edp_mesh,
         )
-        encoders: tuple[torch.nn.Module, ...] = ()
-        if isinstance(model, MultimodalModel):
-            encoders = tuple(
-                model.get_submodule(name) for name in model.multimodal_encoder_fqns
-            )
         units = [unit for unit in (embedding, norm_and_lm_head) if unit is not None]
-        # As in FSDP2, shard the whole encoder, including its projector, over DP.
-        for encoder in encoders:
+        if isinstance(model, MultimodalModel):
+            # As in FSDP2, shard the whole encoder, including its projector, over DP.
+            (encoder_fqn,) = model.multimodal_encoder_fqns
+            encoder = model.get_submodule(encoder_fqn)
             reshard = get_fsdp_reshard_after_forward_policy(
                 self.reshard_after_forward, pp_enabled
             )
@@ -397,7 +394,6 @@ class FlexShardConfig(StorageShardingConfig):
         if expert_mesh is not None:
             self._configure_prefetch(
                 model,
-                encoders=encoders,
                 units=units,
                 unit_buckets=unit_buckets,
                 storages=flex_shard_module.sharded_bucket_storages,
@@ -570,7 +566,6 @@ class FlexShardConfig(StorageShardingConfig):
     def _configure_prefetch(
         model: "Decoder",
         *,
-        encoders: tuple[torch.nn.Module, ...],
         units: "list[StorageShardingUnit]",
         unit_buckets: "list[list[BucketSpec]]",
         storages: list[Any],
@@ -602,9 +597,7 @@ class FlexShardConfig(StorageShardingConfig):
                 storage.set_buckets_to_backward_prefetch([])
         order = [
             unit_storages[module]
-            for module in FlexShardConfig._decoder_prefetch_order(
-                model, encoders=encoders
-            )
+            for module in FlexShardConfig._decoder_prefetch_order(model)
         ]
         for current, following in zip(order, order[1:]):
             current[0].set_buckets_to_forward_prefetch(following)

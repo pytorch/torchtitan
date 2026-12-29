@@ -186,10 +186,8 @@ class StorageShardingConfig(ABC):
         for configs whose grads don't carry the meshes they're split over."""
 
     @staticmethod
-    def _decoder_prefetch_order(
-        model: Decoder, *, encoders: tuple[torch.nn.Module, ...] = ()
-    ) -> list[torch.nn.Module]:
-        """Return the embedding, encoders, decoder blocks and output projection,
+    def _decoder_prefetch_order(model: Decoder) -> list[torch.nn.Module]:
+        """Return the embedding, each transformer block and the output projection,
         in forward order, each standing for its sharding unit.
 
         With explicit prefetching, each unit prefetches the next one in forward and
@@ -199,7 +197,7 @@ class StorageShardingConfig(ABC):
         if not order:
             return []
         if model.tok_embeddings is not None:
-            order = [model.tok_embeddings, *encoders, *order]
+            order.insert(0, model.tok_embeddings)
         # decoder_storage_sharding_units puts norm and lm_head in one unit, their
         # own or, with tied weights, the embedding's. So lm_head stands for both.
         if model.norm is not None and model.lm_head is not None:
