@@ -7,7 +7,7 @@
 import unittest
 from dataclasses import dataclass
 from tempfile import TemporaryDirectory
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import torch
 import torch.distributed.checkpoint as dcp
@@ -113,6 +113,10 @@ class FakeParallelismContext:
 
     def get_optional_mesh(self, name):
         return self.loss_mesh if name == "loss" else None
+
+    def get_activated_mesh(self, axes):
+        # One rank, which resolve_fsdp_mesh returns without data-parallel dims.
+        return MagicMock(size=MagicMock(return_value=1))
 
 
 # Default AdamW configuration for catch-all
