@@ -26,6 +26,7 @@ from typing import get_args, Literal, TYPE_CHECKING, TypeAlias
 
 import torch
 import torch.distributed as dist
+import torch.nn as nn
 from torch.distributed.device_mesh import DeviceMesh
 
 if TYPE_CHECKING:
@@ -187,6 +188,17 @@ class StorageShardingConfig(ABC):
         ``resolve_sparse_fsdp_mesh``; ``edp_mesh`` is ``None`` without expert
         parallelism), for configs whose grads don't carry the meshes they're split
         over."""
+
+    @abstractmethod
+    def declare_optimizer_state_layouts(
+        self,
+        optimizers: list[torch.optim.Optimizer],
+        *,
+        model_parts: list[nn.Module],
+    ) -> None:
+        """Make the state dicts of ``optimizers``, which optimize the parameters of
+        ``model_parts``, declare where each state sits in the full state, for DCP.
+        ``Optim`` calls this after building its optimizers."""
 
     @staticmethod
     def _decoder_prefetch_order(model: Decoder) -> list[torch.nn.Module]:
