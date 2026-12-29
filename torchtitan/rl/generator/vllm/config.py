@@ -12,8 +12,8 @@ import logging
 from dataclasses import dataclass
 from typing import Literal
 
-from vllm.config import CompilationConfig
-from vllm.config.compilation import CompilationMode, CUDAGraphMode, PassConfig
+from vllm.config import CompilationConfig, KVTransferConfig
+from vllm.config.compilation import CompilationMode, CUDAGraphMode
 
 logger = logging.getLogger(__name__)
 
@@ -71,7 +71,6 @@ class VLLMCudaGraphConfig:
         max_num_seqs: int,
         max_model_len: int,
         expert_sequence_parallel_size: int,
-        enable_sequence_parallel: bool,
         max_num_batched_tokens: int | None = None,
     ) -> CompilationConfig:
         """Build a vLLM ``CompilationConfig`` for the generator.
@@ -84,21 +83,21 @@ class VLLMCudaGraphConfig:
         ``_DEFAULT_MAX_NUM_BATCHED_TOKENS``), so the cap extends to it -- otherwise
         prefill chunks larger than the cap fall back to eager. A step holds at most
         ``max_num_seqs`` requests of at most ``max_model_len`` tokens, so ``FULL`` also
-        stops at ``max_num_seqs * max_model_len``. ``TorchTitanGPUModelRunner._dummy_run``
-        keeps each capture request within ``max_model_len``.
+        stops at ``max_num_seqs * max_model_len``. vLLM's capture splits a graph's
+        tokens evenly over its requests, so each request stays within ``max_model_len``.
 
             FULL, max_num_seqs=8, max_model_len=1000, auto sizes          -> [1, 2, ..., 1536, 2048]
             FULL, max_num_seqs=1, max_model_len=1000, auto sizes          -> [1, 2, ..., 992, 1000]
             FULL, max_num_seqs=1, max_model_len=1000, capture_sizes=[2048] -> ValueError
             FULL_DECODE_ONLY                                              -> unchanged
 
+        ``FULL`` captures mixed graphs at these token counts, and decode graphs at the
+        sizes up to ``max_num_seqs`` as request counts (``TorchTitanCudaGraphManager``).
+
         ``expert_sequence_parallel_size`` is the TP-axis shard count used by the
         internally sequence-sharded MoE path. A value greater than one removes
-        capture sizes that are not multiples of this count, preventing CUDA graph
-        padding from producing a token count that cannot be evenly TP-sharded.
-
-        ``enable_sequence_parallel`` is forwarded to vLLM's sequence parallelism
-        pass. vLLM filters dense-SP CUDA graph sizes using its own TP size.
+        capture sizes that are not multiples of this count, so every graph's tokens
+        already split evenly over TP.
 
         All modes capture with ``mode=CompilationMode.NONE`` to avoid nesting
         vLLM's Inductor compile with TorchTitan local compile.
@@ -107,10 +106,6 @@ class VLLMCudaGraphConfig:
             return CompilationConfig(
                 cudagraph_mode=CUDAGraphMode.NONE,
                 mode=CompilationMode.NONE,
-                pass_config=PassConfig(
-                    enable_sp=enable_sequence_parallel,
-                    sp_min_token_num=1 if enable_sequence_parallel else None,
-                ),
             )
         if max_num_seqs <= 0:
             raise ValueError(f"max_num_seqs must be positive, got {max_num_seqs}")
@@ -165,11 +160,10 @@ class VLLMCudaGraphConfig:
         return CompilationConfig(
             cudagraph_mode=self.mode,
             mode=CompilationMode.NONE,
-            cudagraph_capture_sizes=sizes,
-            pass_config=PassConfig(
-                enable_sp=enable_sequence_parallel,
-                sp_min_token_num=1 if enable_sequence_parallel else None,
-            ),
+            prefill_cudagraph_capture_token_sizes=sizes,
+            decode_cudagraph_capture_request_sizes=[
+                size for size in sizes if size <= max_num_seqs
+            ],
         )
 
 
@@ -200,3 +194,73 @@ def _default_capture_sizes(cap: int, max_num_seqs: int) -> list[int]:
         cap,
     }
     return sorted(size for size in sizes if size <= cap)
+
+
+@dataclass(kw_only=True, slots=True)
+class SimpleCPUKVOffloadConfig:
+    """Save GPU prefix KV to each GPU process's CPU DRAM with vLLM's
+    SimpleCPUOffloadConnector and reload it on a later prefix hit. See
+    ``SIMPLE_CPU_OFFLOAD.md``."""
+
+    cpu_bytes_per_rank: int
+    """CPU DRAM for KV per GPU process (TP=2 uses twice this)."""
+
+    lazy_offload: bool = True
+    """Save a block only when it nears eviction from the GPU cache, so CPU holds blocks
+    the GPU is dropping instead of copies of blocks still on GPU, with fewer copies.
+    False (vLLM's default) saves every full block as it is computed; this only helps
+    when the GPU prefix cache is dropped without eviction (e.g. ``reset_prefix_cache``),
+    which RL with KV offload never does (it rejects
+    ``reset_kv_cache_on_model_state_dict_load=True``)."""
+
+    def __post_init__(self) -> None:
+        if self.cpu_bytes_per_rank <= 0:
+            raise ValueError(
+                f"cpu_bytes_per_rank must be positive, got {self.cpu_bytes_per_rank}"
+            )
+
+    def get_vllm_kv_transfer_config(self) -> KVTransferConfig:
+        """vLLM's connector config, with Titan's subclass of the connector, which
+        scopes save completion to one TP group and takes session release hints."""
+        return KVTransferConfig(
+            kv_connector="SimpleCPUOffloadConnector",
+            kv_role="kv_both",
+            kv_connector_module_path=(
+                "torchtitan.rl.generator.vllm.simple_cpu_offload_connector"
+            ),
+            kv_connector_extra_config={
+                "cpu_bytes_to_use_per_rank": self.cpu_bytes_per_rank,
+                "lazy_offload": self.lazy_offload,
+            },
+        )
+
+
+@dataclass(kw_only=True, slots=True)
+class MooncakeStoreKVOffloadConfig:
+    """Share GPU prefix KV across generators through a Mooncake Store with vLLM's
+    MooncakeStoreConnector. See ``MOONCAKE_STORE.md``."""
+
+    cache_prefix: str
+    """Namespace of every Store key. Use a new value for each launch, including
+    checkpoint resume: the Store outlives a run and policy versions restart."""
+
+    save_decode_cache: bool = False
+    """Also save generated tokens' KV, so the next turn reuses the previous
+    completion."""
+
+    def __post_init__(self) -> None:
+        if not self.cache_prefix:
+            raise ValueError("Mooncake Store requires a non-empty cache_prefix")
+
+    def get_vllm_kv_transfer_config(self) -> KVTransferConfig:
+        """vLLM's connector config, with Titan's subclass of the connector, which
+        coordinates Store lookups and saves across TP ranks."""
+        return KVTransferConfig(
+            kv_connector="MooncakeStoreConnector",
+            kv_role="kv_both",
+            kv_connector_module_path="torchtitan.rl.generator.vllm.mooncake",
+            kv_connector_extra_config={
+                "cache_prefix": self.cache_prefix,
+                "save_decode_cache": self.save_decode_cache,
+            },
+        )

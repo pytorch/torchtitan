@@ -13,6 +13,7 @@ import torch
 
 from torchtitan.config import PrecisionConfig, TrainingConfig
 from torchtitan.config.parallelism import ParallelismConfig
+from torchtitan.distributed.storage_sharding import FullyShardConfig
 from torchtitan.experiments.graph_trainer.configs import GraphTrainerCompileConfig
 
 
@@ -101,7 +102,7 @@ def test_autoparallel_graph_pass_selection_uses_regular_memory_policy():
         ),
         model=SimpleNamespace(layers=[SimpleNamespace(feed_forward=None)]),
         parallelism=SimpleNamespace(
-            fsdp_reshard_after_forward="always",
+            storage_sharding=SimpleNamespace(reshard_after_forward="always"),
             pipeline_parallel_degree=1,
         ),
         training=TrainingConfig(disable_accelerator_graphs=True),
@@ -149,7 +150,9 @@ def test_model_autoparallel_uses_fx_module_path_and_resolved_policy(
         inductor_compilation=inductor_compilation,
     )
     parallelism = ParallelismConfig(
-        fsdp_reshard_after_forward=fsdp_reshard_after_forward
+        storage_sharding=FullyShardConfig(
+            reshard_after_forward=fsdp_reshard_after_forward
+        )
     )
 
     if model_name == "llama":

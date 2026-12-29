@@ -288,23 +288,23 @@ class TestActivationCheckpointing(unittest.TestCase):
         _run_forward_backward(encoder, torch.randn(8, 32))
         self.assertEqual(_forward_counts(encoder), {"82": (1, 2, 1)})
 
-    def test_apply_marks_blocks_of_every_container_and_installs_one_offloader(
+    def test_apply_marks_blocks_of_every_container_and_installs_one_store(
         self,
     ):
-        # The offloader hooks the blocks apply marked, in every container; a
-        # second offloader on the same model part would hook them all twice.
+        # The store hooks the blocks apply marked, in every container; a
+        # second store on the same model part would hook them all twice.
         model = ToyModel(("82",))
         model.vision_encoder = ToyModel(("7",))
         model.mtp_layers = ModuleList([TransformerBlock()])
         with unittest.mock.patch(
-            "torchtitan.distributed.activation_remat.ActivationOffloader"
-        ) as offloader:
+            "torchtitan.distributed.activation_remat.ActivationStore"
+        ) as store:
             ActivationRematConfig(save_regions=["*"], offload_block_input=True).apply(
                 model,
                 block_container_fqns=["vision_encoder.layers", "layers", "mtp_layers"],
             )
-        offloader.assert_called_once()
-        self.assertIs(offloader.call_args.args[0], model)
+        store.assert_called_once()
+        self.assertIs(store.call_args.args[0], model)
         self.assertEqual(
             [
                 block._remat_block_fqn

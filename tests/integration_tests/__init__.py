@@ -35,12 +35,19 @@ class IntegrationTestDefinition:
     disabled: bool = False
     timeout: int | None = None
     golden_numerics_path: str | None = None
-    """Run through loss_compare.py using this mode-specific golden path."""
-    loss_compare_seed_config: Callable[[], Trainer.Config] | None = None
-    """Model-equivalent config for loss_compare.py's single-GPU seed run.
+    """Run through loss_compare.py using this mode-specific golden path.
 
-    Use this when the test config applies a parallel transform. The seed run
-    disables parallelism but does not undo the transform.
+    The config must set ``model.local_compile.regions = []``: Inductor codegen
+    changes in PyTorch would otherwise move the golden. run_tests.py rejects a
+    golden test whose config enables any region.
+    """
+    loss_compare_seed_config: Callable[[], Trainer.Config] | None = None
+    """Config for loss_compare.py's single-GPU seed run on a real PG.
+
+    The golden run starts from the checkpoint this config writes. The seed run
+    disables parallelism but does not undo parallel transforms, so a test config
+    that applies one needs a model-equivalent config here. None skips the seed
+    checkpoint: the model initializes in place on the test layout.
     """
     use_real_pg: bool = False
     """Whether the test requires communication semantics from a real PG."""

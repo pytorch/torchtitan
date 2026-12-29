@@ -19,6 +19,12 @@ import torch.distributed as dist
 import torch.distributed.checkpoint as dist_checkpoint
 import torch.nn as nn
 from torch.distributed._composable.fsdp.fully_shard import FSDPModule
+from torch.distributed.device_mesh import init_device_mesh
+from torch.distributed.fsdp import fully_shard
+from torch.testing._internal.distributed._tensor.common_dtensor import (
+    DTensorTestBase,
+    with_comms,
+)
 from torch.utils.data import DataLoader
 
 from torchtitan.components.checkpointer import CheckpointManager, DATALOADER
@@ -27,21 +33,6 @@ from torchtitan.components.optim import AdamW, EMA, LRSchedulersContainer
 from torchtitan.experiments.torchft.checkpoint import TorchFTCheckpointManager
 from torchtitan.experiments.torchft.manager import TorchFTManager
 from torchtitan.experiments.torchft.optimizer import TorchFTOptimizersContainer
-
-
-class FakeOptimizersContainer:
-    def __init__(self):
-        self._fake_param = torch.tensor([1.0], dtype=torch.float32)
-
-    def state_dict(self):
-        return {"fake_param": self._fake_param}
-
-    def load_state_dict(self, sd: dict):
-        if "fake_param" in sd:
-            self._fake_param = sd["fake_param"]
-
-    def init_cache_state_dict(self):
-        pass
 
 
 class FakeLRSchedulersContainer:
@@ -83,6 +74,7 @@ class DummyFTManager:
     def __init__(self, enabled=True, replica_id=0, participating_rank=0):
         self._enabled = enabled
         self.replica_id = replica_id
+        self.use_async_quorum = True
         if enabled:
             self.manager = mock.MagicMock()
             self.manager.participating_rank.return_value = participating_rank
@@ -100,7 +92,12 @@ class TestFTCheckpointManager(unittest.TestCase):
         self.test_folder = os.path.join(self.base_temp_dir, self._testMethodName)
         os.makedirs(self.test_folder, exist_ok=True)
         self.model_parts = [nn.Linear(2, 2)]
-        self.optimizers = FakeOptimizersContainer()
+        self.optimizers = TorchFTOptimizersContainer(
+            TorchFTOptimizersContainer.Config(
+                optimizers=[AdamW.Config(pattern=r".*", lr=0.08, fused=False)],
+            ),
+            model_parts=self.model_parts,
+        )
         self.lr_schedulers = FakeLRSchedulersContainer()
         self.ema = None
         self.data_loader = FakeDataLoader()
@@ -109,6 +106,7 @@ class TestFTCheckpointManager(unittest.TestCase):
             DATALOADER: self.data_loader,
         }
         self.ft_manager = DummyFTManager(enabled=True, participating_rank=0)
+        self.optimizers.configure_fault_tolerance(self.ft_manager)
         self.patcher_group = mock.patch(
             "torch.distributed.new_group", return_value="pg"
         )
@@ -449,6 +447,143 @@ class TestFTCheckpointManager(unittest.TestCase):
         torch.testing.assert_close(
             joining.model.weight, healthy.model.weight, rtol=0, atol=0
         )
+
+    def test_recovery_model_state_is_captured_right_before_each_quorum(self):
+        # TorchFT reads the recovery state on its quorum thread during the step,
+        # so it must come from a snapshot taken on the training thread right
+        # before start_quorum(), not from model.state_dict() at read time.
+        model = self.model_parts[0]
+        checkpoint = TorchFTCheckpointManager(
+            TorchFTCheckpointManager.Config(
+                folder=self.test_folder,
+                keep_latest_k=0,
+                enable_ft_dataloader_checkpoints=False,
+            ),
+            model_parts=self.model_parts,
+            optimizers=self.optimizers,
+            lr_schedulers=self.lr_schedulers,
+            ema=None,
+            extra_states={},
+            sd_adapter=None,
+            ft_manager=self.ft_manager,
+        )
+        self.addCleanup(checkpoint.close)
+        _, state_dict = self.ft_manager.manager.set_state_dict_fns.call_args.args
+        sent = []
+        self.ft_manager.manager.start_quorum.side_effect = lambda: sent.append(
+            state_dict()["model"]
+        )
+
+        with mock.patch.object(
+            model, "state_dict", side_effect=AssertionError("state_dict() called")
+        ):
+            state_dict()
+
+        # A parameter replaced after the checkpoint manager was built is only
+        # seen through a snapshot refreshed before the quorum.
+        model.weight = nn.Parameter(torch.full((2, 2), 3.0))
+        self.optimizers.zero_grad()
+        torch.testing.assert_close(
+            sent[-1],
+            {"weight": model.weight.detach(), "bias": model.bias.detach()},
+            rtol=0,
+            atol=0,
+        )
+
+    def test_semi_sync_recovery_reads_model_state_dict_when_asked(self):
+        # Semi-sync training runs the quorum synchronously, outside zero_grad(),
+        # so there is no pre-quorum snapshot: the recovery state comes from
+        # model.state_dict() at read time.
+        model = nn.Linear(2, 2, bias=False)
+        ft_manager = DummyFTManager()
+        ft_manager.use_async_quorum = False
+        optimizers = TorchFTOptimizersContainer(
+            TorchFTOptimizersContainer.Config(
+                optimizers=[AdamW.Config(pattern=r".*", lr=0.08, fused=False)],
+            ),
+            model_parts=[model],
+        )
+        optimizers.configure_fault_tolerance(ft_manager)
+        checkpoint = TorchFTCheckpointManager(
+            TorchFTCheckpointManager.Config(
+                folder=self.test_folder,
+                keep_latest_k=0,
+                enable_ft_dataloader_checkpoints=False,
+            ),
+            model_parts=[model],
+            optimizers=optimizers,
+            lr_schedulers=self.lr_schedulers,
+            ema=None,
+            extra_states={},
+            sd_adapter=None,
+            ft_manager=ft_manager,
+        )
+        self.addCleanup(checkpoint.close)
+        _, state_dict = ft_manager.manager.set_state_dict_fns.call_args.args
+
+        # A parameter replaced after the checkpoint manager was built, with no
+        # zero_grad() in between, so only a read at request time sees it.
+        model.weight = nn.Parameter(torch.full((2, 2), 3.0))
+        sent = state_dict()["model"]
+        torch.testing.assert_close(
+            sent, {"weight": model.weight.detach()}, rtol=0, atol=0
+        )
+
+
+class TestFTRecoveryStateWithFSDP(DTensorTestBase):
+    @property
+    def world_size(self):
+        return 2
+
+    @with_comms
+    def test_recovery_state_leaves_unsharded_parameters_in_place(self):
+        # TorchFT reads the state on its quorum thread, while a forward or
+        # backward on the training thread holds FSDP's unsharded parameters.
+        model = nn.Sequential(nn.Linear(8, 24, bias=False), nn.Linear(24, 8))
+        fully_shard(model, mesh=init_device_mesh(self.device_type, (2,)))
+        ft_manager = DummyFTManager()
+        optimizers = TorchFTOptimizersContainer(
+            TorchFTOptimizersContainer.Config(
+                optimizers=[AdamW.Config(pattern=r".*", lr=0.08, fused=False)],
+            ),
+            model_parts=[model],
+        )
+        optimizers.configure_fault_tolerance(ft_manager)
+        with tempfile.TemporaryDirectory() as folder:
+            checkpoint = TorchFTCheckpointManager(
+                TorchFTCheckpointManager.Config(
+                    folder=folder,
+                    keep_latest_k=0,
+                    enable_ft_dataloader_checkpoints=False,
+                ),
+                model_parts=[model],
+                optimizers=optimizers,
+                lr_schedulers=FakeLRSchedulersContainer(),
+                ema=None,
+                extra_states={},
+                sd_adapter=None,
+                ft_manager=ft_manager,
+            )
+            try:
+                _, state_dict = ft_manager.manager.set_state_dict_fns.call_args.args
+                optimizers.zero_grad()
+
+                sharded_shape = model[0].weight.to_local().shape
+                model.unshard()
+                unsharded_weight = model[0].weight
+                state = state_dict()
+                # Not assertIs: its message would print a parameter whose
+                # storage FSDP freed when it resharded.
+                self.assertTrue(
+                    model[0].weight is unsharded_weight,
+                    "the recovery state resharded a parameter in use",
+                )
+                self.assertEqual(
+                    state["model"]["0.weight"].to_local().shape, sharded_shape
+                )
+            finally:
+                model.reshard()
+                checkpoint.close()
 
 
 class _FSDPModuleWithParamGroups(FSDPModule, nn.Module):

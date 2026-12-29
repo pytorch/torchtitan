@@ -18,7 +18,10 @@ from torchtitan.models.deepseek_v4.attention import (
     CompressedSparseAttention,
     DeepSeekV4CompressedSparseAttentionMetadata,
 )
-from torchtitan.models.deepseek_v4.compressor import InnerIndexer
+from torchtitan.models.deepseek_v4.compressor import (
+    compressed_gather_indices,
+    InnerIndexer,
+)
 from torchtitan_recipes.tests.models import deepseek_v4 as config_registry
 
 
@@ -166,6 +169,32 @@ class TestDSVPackedDocuments(unittest.TestCase):
                             )
                         )
                     torch.testing.assert_close(packed, torch.cat(docs))
+
+    def test_compressed_gather_indices_preserves_int32(self):
+        # Docs of 8 (2 comp), 3 (0 comp), 12 (3 comp), and 3 trailing (0 comp).
+        positions = torch.cat(
+            [torch.arange(8), torch.arange(3), torch.arange(12), torch.arange(3)]
+        )
+        metadata = CompressedSparseAttention.Config(
+            window_size=1, compress_ratio=4, softmax_scale=0.1
+        ).build_attention_metadata(positions)
+        topk = torch.tensor(
+            [[0, -1, 1]] * 8
+            + [[-1, -1, -1]] * 3
+            + [[0, 2, -1]] * 12
+            + [[-1, -1, -1]] * 3,
+            dtype=torch.int32,
+        )
+        topk_before = topk.clone()
+
+        got = compressed_gather_indices(topk, metadata, ratio=4)
+
+        expected = torch.tensor(
+            [[0, 0, 1]] * 8 + [[0, 0, 0]] * 3 + [[2, 4, 0]] * 12 + [[0, 0, 0]] * 3,
+            dtype=torch.int32,
+        )
+        torch.testing.assert_close(got, expected)
+        torch.testing.assert_close(topk, topk_before)
 
 
 if __name__ == "__main__":

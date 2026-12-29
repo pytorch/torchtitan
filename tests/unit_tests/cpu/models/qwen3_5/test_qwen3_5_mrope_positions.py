@@ -23,6 +23,7 @@ from unittest.mock import patch
 
 import torch
 from torch import nn
+from torch.nn.attention.flex_attention import flex_attention
 
 
 def _build_config_modules():
@@ -65,6 +66,14 @@ class _RecordingLayer(nn.Module):
         return x
 
 
+class _IdentityVisionAttention(nn.Module):
+    """CPU stand-in for the vision encoder's varlen attention (the flash varlen
+    kernel is CUDA-only); these tests don't read the vision features."""
+
+    def forward(self, q_THK, k_THK, v_THV, *, attention_metadata, scale=None):
+        return v_THV
+
+
 class TestQwen35MRoPEPositions(unittest.TestCase):
     def _build_stub_model(self):
         (
@@ -77,6 +86,9 @@ class TestQwen35MRoPEPositions(unittest.TestCase):
         model = build_model_config(
             "debugmodel_mm", attn_backend="varlen", parallelism=ParallelismConfig()
         ).build()
+        # The model runs the vision encoder on every batch (dummy inputs for text).
+        for block in model.vision_encoder.layers.values():
+            block.attn.inner_attention = _IdentityVisionAttention()
         sink: dict = {}
         for key in list(model.layers.keys()):
             layer = model.layers[key]
@@ -115,7 +127,12 @@ class TestQwen35MRoPEPositions(unittest.TestCase):
                 parallelism_context=parallelism_context,
                 parallelism=parallelism,
             )
-        with torch.no_grad():
+        # The vision encoder always uses flex attention, which Inductor compiles on CPU only
+        # with AVX2 (x86, not macOS); these tests don't depend on the attention kernel.
+        with torch.no_grad(), patch(
+            "torchtitan.models.common.attention.FlexInnerAttention._compiled_flex_attn",
+            flex_attention,
+        ):
             model(inputs, **batch)
         return batch
 

@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import math
 from typing import TYPE_CHECKING
 
 from torchtitan.models.common.attention import Attention, LinearAttention
@@ -76,22 +77,27 @@ def _validate_declared_parallel_axes(
     that never mentions an axis is replicated over that axis, so a model
     that is only partly sharded must not pass.
 
-    Dense and sparse layouts get different treatment. When
-    ``expert_parallel_degree > 1``, layouts on ``routed_experts``
-    submodules (``w13``, ``w2``, postprocess, and Dist-MoE children)
-    live in the sparse ``{dp_replicate, edp_shard, ep}`` region.
-    When EP is off, those weights use the dense mesh, so they are
-    checked as dense layouts. Activation contracts on the
-    ``routed_experts`` container and all other modules always use the
-    dense ``{dp, cp, tp}`` mesh. For each enabled degree in that
-    region, every layout must name the axis explicitly.
+    Dense and sparse layouts get different treatment. As in
+    ``FullyShardConfig.apply_to_decoder``, when ``expert_parallel_degree > 1`` a
+    layout that names the ``ep`` axis lives in the sparse
+    ``{dp_replicate, edp_shard, ep}`` region, and every other layout
+    (including a Dist-MoE postprocess under ``routed_experts``) lives in
+    the dense ``{dp, cp, tp}`` region. For each enabled degree in its
+    region, a layout must name the axis explicitly.
 
-    A config built with ``expert_parallel_degree == 1`` gets dense expert
-    weight placements, so validating it at ``expert_parallel_degree > 1``
-    fails here instead of silently ignoring the EP degree at runtime.
+    With ``expert_parallel_degree > 1``, every ``routed_experts`` subtree
+    must declare ``ep`` on at least one layout. A config built with
+    ``expert_parallel_degree == 1`` gets dense expert weight placements,
+    so validating it at ``expert_parallel_degree > 1`` fails here instead
+    of silently ignoring the EP degree at runtime.
     """
     from torchtitan.distributed.parallelism_context import MeshAxisName
     from torchtitan.models.common.moe import MoE
+
+    # Configs that build their layouts at parallelize time declare none yet.
+    layouts = _collect_model_layouts(model)
+    if not layouts:
+        return
 
     p = parallelism
     model_name = type(model).__qualname__
@@ -106,27 +112,38 @@ def _validate_declared_parallel_axes(
         )
         if degree != 1
     ]
-    # The sparse region and the MoE check come from the same traversal, so
-    # Dist-MoE (which swaps the routed_experts config type) is covered too.
-    sparse_prefixes = tuple(
-        f"{fqn}.routed_experts." if fqn else "routed_experts."
-        for fqn, _, _, _ in model.traverse(MoE.Config)
-    )
     sparse_required = []
     if p.expert_parallel_degree > 1:
-        if not sparse_prefixes:
+        # Dist-MoE swaps the routed_experts config type, so look for the
+        # routed experts through MoE.Config.
+        routed_experts_prefixes = [
+            f"{fqn}.routed_experts." if fqn else "routed_experts."
+            for fqn, _, _, _ in model.traverse(MoE.Config)
+        ]
+        if not routed_experts_prefixes:
             raise ValueError(
                 f"{model_name} has no routed experts; set "
                 "parallelism.expert_parallel_degree to 1 (got "
                 f"{p.expert_parallel_degree})."
             )
+        for prefix in routed_experts_prefixes:
+            if not any(
+                fqn.startswith(prefix) and MeshAxisName.EP in axes
+                for fqn, _, axes in layouts
+            ):
+                raise ValueError(
+                    f"{model_name} declares no 'ep' sharding in "
+                    f"{prefix.rstrip('.')}, but that mesh axis is active. Set "
+                    "its parallelism degree to 1, or declare the axis on the "
+                    "expert weights."
+                )
         # The mesh keeps edp_shard alive whenever EP is enabled.
         sparse_required = [MeshAxisName.EP, MeshAxisName.EDP_SHARD]
         if p.data_parallel_replicate_degree > 1:
             sparse_required.append(MeshAxisName.DP_REPLICATE)
 
-    for fqn, field, axes in _collect_model_layouts(model):
-        if p.expert_parallel_degree > 1 and fqn.startswith(sparse_prefixes):
+    for fqn, field, axes in layouts:
+        if p.expert_parallel_degree > 1 and MeshAxisName.EP in axes:
             required = sparse_required
         else:
             required = dense_required
@@ -152,9 +169,12 @@ def validate_model_training_config(
 ) -> None:
     """Validate compatibility between a model and its training configuration."""
     from torchtitan.distributed.accelerator_graph import accelerator_graphs_supported
+    from torchtitan.distributed.activation_quantization import (
+        Float8Blockwise128Quantizer,
+    )
     from torchtitan.models.common.attention import VarlenInnerAttention
     from torchtitan.models.common.decoder import Decoder
-    from torchtitan.models.common.moe import MoE
+    from torchtitan.models.common.moe import MoE, RoutedExperts
     from torchtitan.models.common.moe.token_dispatcher import (
         DeepEPTokenDispatcher,
         HybridEPTokenDispatcher,
@@ -214,6 +234,35 @@ def validate_model_training_config(
         if mtp_layers and parallelism.pipeline_parallel_degree > 1:
             raise NotImplementedError("MTP does not support pipeline parallelism yet.")
 
+    quantizations = (
+        [activation_remat.quantization]
+        + [override.quantization for override in activation_remat.block_overrides]
+        if activation_remat
+        else []
+    )
+    if any(
+        isinstance(quantization, Float8Blockwise128Quantizer.Config)
+        for quantization in quantizations
+    ):
+        for fqn, experts, _, _ in model.traverse(RoutedExperts.Config):
+            dispatcher = experts.token_dispatcher
+            if not (
+                isinstance(dispatcher, HybridEPTokenDispatcher.Config)
+                and dispatcher.non_blocking_capacity_factor is not None
+            ):
+                continue
+            widths = (experts.w13.in_features, experts.w2.in_features)
+            required = math.lcm(*(128 // math.gcd(width, 128) for width in widths))
+            if (dispatcher.pad_multiple or 1) % required:
+                raise ValueError(
+                    "Float8Blockwise128Quantizer with non-blocking HybridEP "
+                    f"requires pad_multiple to be a multiple of {required} for "
+                    f"{fqn} (rows of {widths[0]} and {widths[1]} elements); got "
+                    f"{dispatcher.pad_multiple}. Set pad_multiple on the HybridEP "
+                    "dispatcher, or remove Float8Blockwise128Quantizer from "
+                    "activation_remat."
+                )
+
     if not training.disable_accelerator_graphs and accelerator_graphs_supported():
         if max_num_documents is None:
             for fqn, _, _, _ in model.traverse(VarlenInnerAttention.Config):
@@ -250,7 +299,9 @@ def validate_model_training_config(
             "debug.spmd_typechecking."
         )
 
-    parallelism.storage.validate_model(model, parallelism=parallelism, debug=debug)
+    parallelism.storage_sharding.validate_model(
+        model, parallelism=parallelism, debug=debug
+    )
 
     validate_context_parallel(model, parallelism)
 
@@ -269,6 +320,8 @@ def validate_context_parallel(
         Ulysses,
         UlyssesInnerAttention,
     )
+    from torchtitan.models.common.attention.cp_gdn import ContextParallelInnerGDN
+    from torchtitan.models.common.attention.cp_kda import ContextParallelInnerKDA
     from torchtitan.models.common.attention.gdn import GDN
     from torchtitan.models.common.decoder import Decoder
 
@@ -323,6 +376,23 @@ def validate_context_parallel(
                     "n_kv_heads that divides tensor_parallel_degree * "
                     "context_parallel_degree and is divisible by "
                     "tensor_parallel_degree."
+                )
+
+        if isinstance(
+            inner_attention,
+            (ContextParallelInnerGDN.Config, ContextParallelInnerKDA.Config),
+        ):
+            num_key_heads = (
+                attention.n_key_heads
+                if isinstance(attention, GDN.Config)
+                else attention.n_heads
+            )
+            local_key_heads = num_key_heads // parallelism.tensor_parallel_degree
+            if local_key_heads % inner_attention.num_head_chunks != 0:
+                raise ValueError(
+                    f"{fqn}.inner_attention num_head_chunks "
+                    f"({inner_attention.num_head_chunks}) must divide the "
+                    f"{local_key_heads} key heads per tensor parallel rank."
                 )
 
         load_balancer_config = parallelism.context_parallel_load_balancer

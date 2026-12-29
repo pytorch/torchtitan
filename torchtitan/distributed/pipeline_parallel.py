@@ -12,6 +12,7 @@ from collections.abc import Callable, Sequence
 from typing import Any, cast
 
 import torch
+import torch._functorch.config as functorch_config
 import torch.nn as nn
 from torch.distributed._mesh_layout import _MeshLayout
 from torch.distributed.device_mesh import DeviceMesh
@@ -42,6 +43,8 @@ logger = logging.getLogger(__name__)
 
 
 __all__ = [
+    "build_decoder_stage_io",
+    "DecoderStageIO",
     "get_module_fqns_per_model_part",
     "prepare_pipeline_schedule_for_accelerator_graph",
     "pipeline_llm",
@@ -119,7 +122,7 @@ def pipeline_llm(
                 f"metadata, but {unsupported}. Split stage boundaries between "
                 "decoder blocks or use a real pipeline process group."
             )
-        stage_io = _build_decoder_stage_io(
+        stage_io = build_decoder_stage_io(
             parallelism_context=parallelism_context,
             parallelism=parallelism,
             training=training,
@@ -165,6 +168,25 @@ def pipeline_llm(
     )
     if _splits_backward(pp_schedule):
         _disable_inplace_wgrad_accum(model_parts)
+        # Zero-bubble schedules split backward into an input-gradient (dI) pass
+        # and a weight-gradient (dW) pass. dI keeps the graph (retain_graph=True)
+        # for dW, which AOTAutograd rejects for a compiled backward that donates
+        # its saved buffers.
+        # 1. The rope, SwiGLU and loss regions don't error because they don't
+        #    participate in dW. The RMSNorm in residual_sum_and_norm does: its
+        #    intermediate tensor is required in the dW compute.
+        # 2. donated_buffer = False is okay for this case, but it is a
+        #    workaround, not a proper fix: the compiled node runs twice, once
+        #    for dI and again for dW, repeating the computation, because
+        #    torch.compile won't partition the dI/dW graph. That is okay for
+        #    RMSNorm, for composability and unblocking, but it is not a good
+        #    long-term fix, since it negates the whole point of the dI/dW split.
+        # 3. TODO(pytorch/pytorch#202127): this RFC is the best way to make
+        #    compile composable with the dI/dW split, since it targets the root
+        #    cause (https://github.com/pytorch/pytorch/issues/202127). Remove
+        #    this workaround once it lands.
+        # Regions compile on their first call, after this point.
+        functorch_config.donated_buffer = False  # pyrefly: ignore [bad-assignment]
 
     # This is used in the train loop to determine whether to pass in the input_ids and labels
     has_first_stage = False
@@ -746,7 +768,7 @@ def _get_pp_rank_to_stage_indices_mapping(
 
 
 @dataclasses.dataclass(frozen=True)
-class _DecoderStageIO:
+class DecoderStageIO:
     """Example tensors describing decoder pipeline boundaries."""
 
     decoder_input: torch.Tensor
@@ -775,7 +797,7 @@ def _unsupported_static_split(
     return None
 
 
-def _build_decoder_stage_io(
+def build_decoder_stage_io(
     *,
     parallelism_context: ParallelismContext,
     parallelism: ParallelismConfig,
@@ -783,7 +805,7 @@ def _build_decoder_stage_io(
     precision: PrecisionConfig,
     model_config: Decoder.Config,
     lm_head_in_loss: bool,
-) -> _DecoderStageIO:
+) -> DecoderStageIO:
     """Build static metadata for tensors crossing decoder stage boundaries."""
     cp_shards = parallelism_context.cp
     num_tokens, cp_remainder = divmod(
@@ -822,7 +844,7 @@ def _build_decoder_stage_io(
             local_vocab_size += tp_rank < remainder
         decoder_output = example(num_tokens, local_vocab_size)
 
-    return _DecoderStageIO(
+    return DecoderStageIO(
         decoder_input=example(num_tokens, dtype=torch.int64),
         hidden=hidden,
         decoder_output=decoder_output.requires_grad_(),
@@ -830,7 +852,7 @@ def _build_decoder_stage_io(
 
 
 def _static_stage_metadata(
-    stage_io: _DecoderStageIO,
+    stage_io: DecoderStageIO,
     stage_idx: int,
     num_stages: int,
 ) -> dict[str, Any]:
@@ -855,7 +877,7 @@ def _pipeline_module_split(
     device: torch.device,
     module_names_per_stage: list[list[str]],
     get_mesh: Callable | None = None,
-    stage_io: _DecoderStageIO | None = None,
+    stage_io: DecoderStageIO | None = None,
 ) -> tuple[list[PipelineStage], list[BaseModel]]:
     """Create pipeline stages based on specified module names for each stage.
 

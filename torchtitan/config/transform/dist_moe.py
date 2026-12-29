@@ -8,12 +8,14 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Literal
 
+from torchtitan.models.base.model import BaseModel
 from torchtitan.models.base.module import Module
 
-from torchtitan.models.common.activation import ClampedSwiGLU, SwiGLU
+from torchtitan.models.common.activation import ClampedSwiGLU, SiTUGLU, SwiGLU
+from torchtitan.models.common.decoder_sharding import replicated_state_sharding_config
 from torchtitan.models.common.dist_moe import (
     _dist_moe as dist_moe,
     DistMoeRoutedExperts,
@@ -46,16 +48,25 @@ def _replace_routed_experts(
         ):
             raise TypeError("Dist-MoE requires stock GroupedLinear W13/W2 projections")
         if isinstance(source.activation_fn, SwiGLU.Config):
-            activation = "swiglu"
-            swiglu_alpha = None
-            swiglu_limit = None
+            activation_values: dict[str, Any] = {"activation": "swiglu"}
         elif isinstance(source.activation_fn, ClampedSwiGLU.Config):
-            activation = "swiglu_clamped"
-            swiglu_alpha = source.activation_fn.alpha
-            swiglu_limit = source.activation_fn.limit
+            activation_values = {
+                "activation": "swiglu_clamped",
+                "swiglu_alpha": source.activation_fn.alpha,
+                "swiglu_limit": source.activation_fn.limit,
+            }
+        elif isinstance(source.activation_fn, SiTUGLU.Config):
+            if source.activation_fn.linear_beta is None:
+                raise ValueError("Dist-MoE SiTU-GLU requires linear_beta")
+            activation_values = {
+                "activation": "situ_glu",
+                "situ_glu_gate_beta": source.activation_fn.beta,
+                "situ_glu_up_beta": source.activation_fn.linear_beta,
+            }
         else:
             raise TypeError(
-                "Dist-MoE supports SwiGLU.Config or ClampedSwiGLU.Config; "
+                "Dist-MoE supports SwiGLU.Config, ClampedSwiGLU.Config, or "
+                "SiTUGLU.Config; "
                 f"got {type(source.activation_fn).__qualname__} at {fqn!r}"
             )
         if not isinstance(source.token_dispatcher, AllToAllTokenDispatcher.Config):
@@ -63,16 +74,28 @@ def _replace_routed_experts(
                 "Dist-MoE requires the standard all-to-all source config; "
                 "the annex replaces its runtime dispatch and combine"
             )
+        # Dist-MoE runs the postprocess on the token owner. The routed-expert
+        # input is token-sharded over DP, CP, and TP, so the state gradients
+        # are partial over those axes and the states use the dense mesh.
+        output_postprocess = source.output_postprocess
+        if (
+            output_postprocess is not None
+            and (sharding_config := output_postprocess.sharding_config) is not None
+        ):
+            output_postprocess = replace(
+                output_postprocess,
+                sharding_config=replicated_state_sharding_config(
+                    *sharding_config.state_shardings
+                ),
+            )
         replacement = replacement_type.Config(
             param_init=source.param_init,
             sharding_config=source.sharding_config,
             w13=source.w13,
             w2=source.w2,
             top_k=source.token_dispatcher.top_k,
-            output_postprocess=source.output_postprocess,
-            activation=activation,
-            swiglu_alpha=swiglu_alpha,
-            swiglu_limit=swiglu_limit,
+            output_postprocess=output_postprocess,
+            **activation_values,
             **values,
         )
         if parent is None:
@@ -88,7 +111,7 @@ def _replace_routed_experts(
 
 @dataclass(kw_only=True, slots=True)
 class DistMoeTransform(ModelConfigTransform):
-    """Replace stock routed experts with BF16 or MXFP8 Dist-MoE execution.
+    """Replace SwiGLU or SiTU-GLU experts with Dist-MoE execution.
 
     Expert activation semantics come from each source
     ``RoutedExperts.Config.activation_fn``. The transform translates supported
@@ -153,20 +176,31 @@ class DistMoeTransform(ModelConfigTransform):
             )
 
     def transform(self, model: Module.Config) -> Module.Config:
-        """Replace each stock routed-expert config with the selected precision."""
+        """Replace each stock routed-expert config with the selected precision.
+
+        Given a whole model, also enables the ``dist_moe_padded_route_mask``
+        local-compile region, which masks padded routes in one kernel.
+        """
         if self.expert_precision == "bf16":
-            return _replace_routed_experts(
+            model = _replace_routed_experts(
                 model,
                 DistMoeRoutedExperts,
                 inplace_wgrad_accum=self.inplace_wgrad_accum,
                 bf16_grouped_gemm_preset=self.bf16_grouped_gemm_preset,
             )
-        return _replace_routed_experts(
-            model,
-            MXFP8DistMoeRoutedExperts,
-            inplace_wgrad_accum=self.inplace_wgrad_accum,
-            block_scaled_config=(
-                self.block_scaled_config or dist_moe.BlockScaledConfig()
-            ),
-            mega_fused_inference=self.mxfp8_mega_fused_inference,
-        )
+        else:
+            model = _replace_routed_experts(
+                model,
+                MXFP8DistMoeRoutedExperts,
+                inplace_wgrad_accum=self.inplace_wgrad_accum,
+                block_scaled_config=(
+                    self.block_scaled_config or dist_moe.BlockScaledConfig()
+                ),
+                mega_fused_inference=self.mxfp8_mega_fused_inference,
+            )
+        if (
+            isinstance(model, BaseModel.Config)
+            and "dist_moe_padded_route_mask" not in model.local_compile.regions
+        ):
+            model.local_compile.regions.append("dist_moe_padded_route_mask")
+        return model

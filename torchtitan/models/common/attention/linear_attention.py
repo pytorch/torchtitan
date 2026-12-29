@@ -66,6 +66,8 @@ def chunk_kernel_options(q: torch.Tensor) -> KernelOptions:
     where they are 2.3-3.9x faster than the fused ones (Qwen3.5-27B GDN fwd+bwd on GB300).
     Fused stays in deterministic mode (warpdrive's backward is not checked for
     determinism) and in batch-invariant mode (paged KDA replay requires fused).
+    Pass these options to every chunk call: Attention Gym's default backend,
+    ``"auto"``, also picks warpdrive on SM100.
     """
     use_warpdrive = (
         q.is_cuda

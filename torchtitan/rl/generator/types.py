@@ -11,40 +11,87 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
+import numpy as np
+
 from torchtitan.rl.rollout.types import Prompt
 
 
 @dataclass(kw_only=True, slots=True)
 class SamplingConfig:
-    """Sampling parameters for one generation request."""
+    """A run's sampling parameters, set in recipes. The controller extends them into each
+    request's `RequestSampling`."""
 
     temperature: float = 0.8
     """Sampling temperature. 0.0 = greedy, higher = more random."""
 
     top_p: float = 1.0
-    """Nucleus sampling threshold. Must be 1.0: the trainer scores tokens over the full vocabulary,
-    so sampling from a truncated nucleus would bias the gradient."""
+    """Nucleus sampling threshold: sample from the most likely tokens that hold ``top_p`` of the
+    probability. Below 1.0 it needs ``top_k``, which bounds the kept set."""
+
+    top_k: int | None = None
+    """Sample from at most the ``top_k`` most likely tokens, fewer with ``top_p``; None keeps
+    every token. The tokens kept form the set S, and each token is sampled from S renormalized:
+
+        p = [A .50, B .30, C .15, D .05], top_k 3, top_p 0.7  ->  S = {A, B}, q_S = [.625, .375]
+
+    vLLM applies ``top_p`` within the top-k, SGLang over the full vocabulary. On training
+    requests each token's top-k row is S (`FinishedRequest.topk_logprobs`)."""
 
     max_tokens: int = 100
     """Maximum number of tokens to generate per completion."""
 
-    seed: int | None = None
-    """Per-request RNG seed. The rollouter offsets this per sample so a group's
-    n=1 requests stay diverse while remaining reproducible (None = nondeterministic)."""
+    def __post_init__(self) -> None:
+        if self.top_k is not None and self.top_k < 1:
+            raise ValueError(f"top_k must be None or >= 1, got {self.top_k}")
+        if not 0.0 < self.top_p <= 1.0:
+            raise ValueError(f"top_p must be in (0, 1], got {self.top_p}")
+        if self.top_p < 1.0 and self.top_k is None:
+            raise ValueError(
+                f"top_p < 1 (got {self.top_p}) needs top_k, e.g. the model's recommended "
+                "value: the trainer replays each sampled token's kept set, and top_k bounds its "
+                "size (top-p alone can keep most of the vocabulary)."
+            )
 
-    stop_token_ids: list[int] | None = None
-    """Renderer role-boundary stop tokens; filled by the controller. Required at
-    generation time: these are the only ids that end a request (the engine's EOS stops
-    are off)."""
+    @property
+    def filters_vocab(self) -> bool:
+        """Whether ``top_k`` or ``top_p`` samples from fewer tokens than the full vocabulary."""
+        return self.top_k is not None or self.top_p < 1.0
+
+
+@dataclass(kw_only=True, slots=True)
+class RequestSampling(SamplingConfig):
+    """One generation request's sampling: the run's `SamplingConfig` plus what the controller
+    fills in per request, so recipes never set these fields.
+
+        RequestSampling(
+            **asdict(SamplingConfig(temperature=1.0)),   # the recipe's
+            stop_token_ids=[151645],                     # the renderer's
+            num_topk_logprobs=32,                        # 0 on validation requests
+            seed=7,                                      # the rollouter adds each sample's index
+        )
+    """
+
+    stop_token_ids: list[int]
+    """Renderer role-boundary stop tokens: the only ids that end a request (the engine's EOS
+    stops are off)."""
+
+    num_topk_logprobs: int
+    """Top-k logprobs per generated token (the k most likely token ids and their logprobs), on
+    top of the sampled token's logprob, which is always returned; 0 for none. On training
+    requests, the policy loss's ``ScoreCentering.Config`` sets it, or ``top_k`` when sampling
+    filters the vocabulary."""
+
+    seed: int | None
+    """RNG seed (None: nondeterministic). The rollouter offsets it per sample so a group's
+    n=1 requests stay diverse while remaining reproducible."""
 
     def __post_init__(self) -> None:
-        # TODO(mask-replay): to allow top_p < 1, turn on vLLM's `return_sampling_mask` (needs a vLLM
-        # upgrade, the V2 model runner, top_k > 0 and processed logprobs), carry each token's kept
-        # ids next to generator_logprobs, and take the trainer's logsumexp of logits / T over them.
-        if self.top_p < 1.0:
+        # Explicit base call: zero-argument super() fails in slots dataclasses.
+        SamplingConfig.__post_init__(self)
+        if self.top_k is not None and 0 < self.num_topk_logprobs < self.top_k:
             raise ValueError(
-                f"top_p must be 1.0, got {self.top_p}: the trainer computes logprobs "
-                "over the full vocabulary."
+                f"num_topk_logprobs ({self.num_topk_logprobs}) must be 0 or >= top_k "
+                f"({self.top_k}): with top-k sampling the top-k logprobs hold the kept set."
             )
 
 
@@ -55,7 +102,7 @@ class EngineRequest:
     request_id: str
     prompt: Prompt
     """The prompt's tokens and images, with the image files' bytes (not pixels)."""
-    sampling: SamplingConfig
+    sampling: RequestSampling
     group_id: int
     """Rollout group id. Sets the vLLM priority: lower is admitted first and preempted last.
     Training ids grow as groups start. Validation ids count down (-1, -2, ...),
@@ -102,3 +149,9 @@ class FinishedRequest:
     token_logprobs: list[float]  # [generated_tokens], of each sampled token
     finish_reason: str | None
     metrics_inputs: RequestMetricsInputs
+    topk_token_ids: np.ndarray | None = None
+    """[generated_tokens, k] int32; None unless `RequestSampling.num_topk_logprobs` > 0."""
+    topk_logprobs: np.ndarray | None = None
+    """[generated_tokens, k] float32 logprobs of `topk_token_ids`. With vocabulary filtering
+    (`SamplingConfig.filters_vocab`), each row is the token's kept set, renormalized over it,
+    padded with -inf (the padding ids are arbitrary valid ids, e.g. 0 on SGLang)."""
