@@ -10,8 +10,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from torchtitan.components.loss import Loss
 from torchtitan.rl.trainer.losses.dapo import DAPOLoss
+from torchtitan.rl.trainer.losses.policy_gradient import PolicyGradientLoss
 
 
 class GRPOLoss(DAPOLoss):
@@ -22,12 +22,9 @@ class GRPOLoss(DAPOLoss):
     """
 
     @dataclass(kw_only=True, slots=True)
-    class Config(Loss.Config):
+    class Config(PolicyGradientLoss.Config):
         clip_eps: float = 0.2
         """Symmetric PPO clip: the ratio is clamped to ``[1 - clip_eps, 1 + clip_eps]``."""
-
-        global_vocab_size: int | None = None
-        """Full vocabulary size from the model spec."""
 
     def __init__(self, config: Config, **kwargs) -> None:
         super().__init__(
@@ -35,6 +32,7 @@ class GRPOLoss(DAPOLoss):
                 ratio_clip_low=config.clip_eps,
                 ratio_clip_high=config.clip_eps,
                 global_vocab_size=config.global_vocab_size,
+                score_centering=config.score_centering,
             ),
             **kwargs,
         )

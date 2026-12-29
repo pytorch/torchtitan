@@ -4,12 +4,17 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
+import contextlib
 import unittest
-from unittest.mock import MagicMock, patch
+from types import SimpleNamespace
+from unittest.mock import patch
 
+import torch
+
+from torchtitan.components.loss import IGNORE_INDEX
 from torchtitan.config.parallelism import ParallelismConfig
+from torchtitan.models.common.aux_loss import AuxLoss
 from torchtitan.models.deepseek_v4 import build_model_config
-from torchtitan.models.deepseek_v4.model import DeepSeekV4Model
 from torchtitan_recipes.tests.models.deepseek_v4 import (
     deepseek_v4_debugmodel,
     deepseek_v4_mtp_debugmodel,
@@ -27,7 +32,6 @@ class TestDeepSeekV4MTPConfig(unittest.TestCase):
         config = deepseek_v4_mtp_debugmodel()
         model_config = config.model
         self.assertEqual(model_config.n_mtp_layers, 1)
-        self.assertIsNotNone(model_config.mtp_layers)
         self.assertEqual(len(model_config.mtp_layers), 1)
 
     def test_mtp_metadata_remains_replicated_at_block_boundary(self):
@@ -39,31 +43,89 @@ class TestDeepSeekV4MTPConfig(unittest.TestCase):
             ),
         )
 
-        assert config.mtp_layers is not None
         mtp_config = config.mtp_layers[0].sharding_config
         assert mtp_config is not None
         self.assertIsNotNone(mtp_config.input_shardings)
 
-    @patch("torchtitan.models.deepseek_v4.model.apply_fsdp_to_mtp_decoder")
-    def test_uses_mtp_fsdp_path(self, apply_fsdp_to_mtp_decoder):
-        model = MagicMock(spec=DeepSeekV4Model)
-        parallelism_context = object()
-        precision = object()
-        parallelism = object()
 
-        DeepSeekV4Model._apply_fsdp(
-            model,
-            parallelism_context=parallelism_context,
-            precision=precision,
-            parallelism=parallelism,
+def _preprocess(model, input_dict, **kwargs):
+    # SPMD annotation needs a device mesh; these tests check the plumbing only.
+    with patch(
+        "torchtitan.models.common.mtp.annotate_input_spmd_types",
+        side_effect=lambda _parallelism_context, batch, _input_sharding: batch,
+    ):
+        return model.preprocess_inputs(
+            input_dict,
+            parallelism_context=SimpleNamespace(
+                cp_enabled=False, activate_spmd=contextlib.nullcontext
+            ),
+            parallelism=SimpleNamespace(),
+            **kwargs,
         )
 
-        apply_fsdp_to_mtp_decoder.assert_called_once_with(
-            model,
-            parallelism_context=parallelism_context,
-            precision=precision,
-            parallelism=parallelism,
+
+class TestDeepSeekV4MTPInputs(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(patch.dict(AuxLoss._group_counts, clear=True))
+        self.enterContext(patch.dict(AuxLoss.group_acc, clear=True))
+
+    def test_preprocess_inputs_prepares_each_depth(self):
+        num_mtp_layers = 4
+        with torch.device("meta"):
+            model = build_model_config(
+                "debugmodel",
+                seq_len=128,
+                n_mtp_layers=num_mtp_layers,
+                parallelism=ParallelismConfig(expert_parallel_degree=1),
+            ).build()
+        # Two packed documents (70 and 50 tokens) and 8 padding tokens.
+        document_1 = torch.arange(71, dtype=torch.long) + 100
+        document_2 = torch.arange(51, dtype=torch.long) + 1000
+        positions = torch.cat(
+            [
+                torch.arange(70, dtype=torch.long),
+                torch.arange(50, dtype=torch.long),
+                torch.arange(8, dtype=torch.long),
+            ]
         )
+        padding_mask = torch.cat(
+            [
+                torch.zeros(70, dtype=torch.bool),
+                torch.zeros(50, dtype=torch.bool),
+                torch.ones(8, dtype=torch.bool),
+            ]
+        )
+        tokens = torch.cat(
+            [
+                document_1[:-1],
+                document_2[:-1],
+                torch.zeros(8, dtype=torch.long),
+            ]
+        )
+        labels = torch.cat(
+            [
+                document_1[1:],
+                document_2[1:],
+                torch.full((8,), IGNORE_INDEX, dtype=torch.long),
+            ]
+        )
+
+        inputs, loss_labels, model_kwargs, _ = _preprocess(
+            model,
+            {
+                "input": tokens,
+                "labels": labels,
+                "positions": positions,
+                "padding_mask": padding_mask,
+            },
+        )
+
+        self.assertEqual(len(inputs), num_mtp_layers + 1)
+        self.assertTrue(torch.equal(inputs[0], tokens))
+        self.assertTrue(torch.equal(model_kwargs["input_ids_T"], tokens))
+        self.assertEqual(len(model_kwargs["mtp_input_valid_masks"]), num_mtp_layers)
+        self.assertEqual(len(loss_labels), num_mtp_layers + 1)
+        self.assertTrue(torch.equal(loss_labels[0], labels))
 
 
 if __name__ == "__main__":

@@ -4,25 +4,21 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-from types import SimpleNamespace
-from typing import cast
-from unittest.mock import patch
 
 import pytest
 import torch
 import torch.nn as nn
 from torch.distributed.device_mesh import init_device_mesh
-from torch.distributed.fsdp import CPUOffloadPolicy
+from torch.distributed.fsdp import CPUOffloadPolicy, fully_shard
 from torch.distributed.fsdp._fully_shard._fsdp_state import _get_module_fsdp_state
 from torch.testing._internal.distributed._tensor.common_dtensor import (
     DTensorTestBase,
     with_comms,
 )
 from torchtitan.config import PrecisionConfig
-from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.distributed.fsdp import apply_fsdp_to_multimodal_encoder
-from torchtitan.distributed.parallelism_context import ParallelismContext
-from torchtitan.distributed.storage import FullyShardConfig
+from torchtitan.distributed.storage_sharding import FullyShardConfig
+from torchtitan.distributed.utils import dtensor_rng_tracker_off
 from torchtitan.models.base.module import Module
 from torchtitan.models.muse_spark.flavors import muse_spark_navit_encoder_config
 from torchtitan.models.muse_spark.vision_encoder import NaViTEncoder
@@ -138,24 +134,15 @@ class TestVisionEncoderCPUOffload(DTensorTestBase):
             reduce_dtype=torch.float32,
             cpu_offload=cpu_offload,
         )
-        with (
-            patch(
-                "torchtitan.distributed.fsdp.resolve_fsdp_mesh",
-                return_value=(mesh, None),
-            ),
-            patch(
-                "torchtitan.distributed.fsdp.resolve_sparse_fsdp_mesh",
-                return_value=(None, None),
-            ),
-        ):
-            FullyShardConfig().apply_to_decoder(
-                model,  # pyrefly: ignore [bad-argument-type]
-                parallelism_context=cast(
-                    ParallelismContext, SimpleNamespace(pp_enabled=False, ep=1)
-                ),
-                precision=PrecisionConfig(),
-                parallelism=ParallelismConfig(fsdp_enable_cpu_offloading=cpu_offload),
-            )
+        FullyShardConfig(enable_cpu_offloading=cpu_offload).apply_to_decoder(
+            model,  # pyrefly: ignore [bad-argument-type]
+            dp_mesh=mesh,
+            dp_mesh_dims=None,
+            edp_mesh=None,
+            edp_mesh_dims=None,
+            pp_enabled=False,
+            precision=PrecisionConfig(),
+        )
         # trainer.py materializes the whole model on CPU under cpu offload.
         model.to_empty(device="cpu" if cpu_offload else self.device_type)
         with torch.no_grad():
@@ -193,6 +180,36 @@ class TestVisionEncoderCPUOffload(DTensorTestBase):
         model = self._build(cpu_offload=False)
         assert not isinstance(_offload_policy(model.vision_encoder), CPUOffloadPolicy)
         assert not isinstance(_offload_policy(model.tok_embeddings), CPUOffloadPolicy)
+
+
+class TestCPUOffloadRandomInit(DTensorTestBase):
+    @property
+    def world_size(self) -> int:
+        return 2
+
+    # trunc_normal_'s rejection loop reduces over the CPU shards.
+    @with_comms(backend="cpu:gloo,cuda:nccl")
+    def test_random_init_of_cpu_shards_advances_the_generator(self) -> None:
+        with torch.device("meta"):
+            linear = nn.Linear(32, 64, bias=False)
+        mesh = self.build_device_mesh()
+        fully_shard(linear, mesh=mesh, offload_policy=CPUOffloadPolicy())
+        # TrainingEngine materializes the whole model on CPU under cpu offload.
+        linear.to_empty(device="cpu")
+        weight = linear.weight
+        tracker = torch.distributed.tensor._random._rng_tracker
+        std = 32**-0.5
+        with torch.no_grad(), dtensor_rng_tracker_off(mesh):
+            first = weight.normal_().to_local().clone()
+            second = weight.normal_().to_local().clone()
+            # DTensor's RNG tracker would rewind the CPU generator: the second
+            # draw would repeat the first and trunc_normal_ would never return.
+            assert not torch.equal(first, second)
+            nn.init.trunc_normal_(weight, std=std, a=-3 * std, b=3 * std)
+        assert weight.to_local().abs().max() <= 3 * std
+        assert torch.distributed.tensor._random._rng_tracker is tracker
+        if tracker is not None:
+            assert tracker.distribute_region_enabled
 
 
 class TestConditionalVisionFSDP(DTensorTestBase):

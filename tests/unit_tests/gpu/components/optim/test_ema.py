@@ -15,6 +15,7 @@ import torch.nn as nn
 from torch.distributed.tensor import DTensor
 
 from torchtitan.components.optim import EMA
+from torchtitan.tools.utils import device_type
 
 
 class _ModelWithExpertBias(nn.Module):
@@ -27,7 +28,7 @@ class _ModelWithExpertBias(nn.Module):
         self.register_buffer("expert_bias_E", torch.zeros(4))
 
 
-@unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
+@unittest.skipUnless(torch.accelerator.is_available(), "requires an accelerator")
 class TestEMACpuOffload(unittest.TestCase):
     """Exercises offload_to_cpu under real FSDP2 DTensor params -- the DTensor
     local-shard allocation and checkpoint materialization require real
@@ -41,16 +42,15 @@ class TestEMACpuOffload(unittest.TestCase):
             # Give the one-rank group its own store and device. Do not set
             # RANK, LOCAL_RANK, or MASTER_PORT in os.environ: they stay set
             # after this class, later tests that spawn ranks inherit them,
-            # and the default nccl backend picks each rank's GPU from
-            # LOCAL_RANK, so every rank would use GPU 0.
-            device = torch.device("cuda", 0)
-            torch.cuda.set_device(device)
+            # and the default backend picks each rank's device from
+            # LOCAL_RANK, so every rank would use device 0.
+            torch.accelerator.set_device_index(0)
             dist.init_process_group(
-                backend="nccl",
+                backend=dist.get_default_backend_for_device(device_type),
                 store=dist.HashStore(),
                 rank=0,
                 world_size=1,
-                device_id=device,
+                device_id=torch.device(device_type, 0),
             )
 
     @classmethod
@@ -62,8 +62,17 @@ class TestEMACpuOffload(unittest.TestCase):
         from torch.distributed.device_mesh import init_device_mesh
         from torch.distributed.fsdp import fully_shard
 
-        mesh = init_device_mesh("cuda", (1,), mesh_dim_names=("dp_shard",))
-        model = nn.Sequential(nn.Linear(32, 32), nn.Linear(32, 32)).cuda()
+        mesh = init_device_mesh(device_type, (1,), mesh_dim_names=("dp_shard",))
+        model = nn.Sequential(nn.Linear(32, 32), nn.Linear(32, 32)).to(device_type)
+        fully_shard(model, mesh=mesh)
+        return model
+
+    def _build_sharded_model_with_buffer(self) -> nn.Module:
+        from torch.distributed.device_mesh import init_device_mesh
+        from torch.distributed.fsdp import fully_shard
+
+        mesh = init_device_mesh(device_type, (1,), mesh_dim_names=("dp_shard",))
+        model = _ModelWithExpertBias().to(device_type)
         fully_shard(model, mesh=mesh)
         return model
 
@@ -78,7 +87,7 @@ class TestEMACpuOffload(unittest.TestCase):
         for ema_opt in ema.optimizers:
             for param_state in ema_opt.state.values():
                 t = param_state["ema_params"]["half_life_0p05"]
-                self.assertFalse(t.is_cuda)
+                self.assertEqual(t.device.type, "cpu")
                 self.assertTrue(t.is_pinned())
 
     def test_step_updates_offloaded_values_correctly(self):
@@ -95,7 +104,7 @@ class TestEMACpuOffload(unittest.TestCase):
             for p in model.parameters():
                 p.fill_(2.0)
         ema.step(1)
-        torch.cuda.synchronize()
+        torch.accelerator.synchronize()
         beta = 2.0 ** (-1.0 / (0.05 * 1))
         for opt in ema.optimizers:
             for p, st in opt.state.items():
@@ -136,91 +145,17 @@ class TestEMACpuOffload(unittest.TestCase):
         )
         # shrink the budget so the model is many chunks rather than one
         ema._SCRATCH_BYTES = 4096
-        torch.cuda.synchronize()
-        before = torch.cuda.memory_allocated()
+        torch.accelerator.synchronize()
+        before = torch.accelerator.memory_allocated()
         for step in range(1, 4):
             ema.step(step)
-        torch.cuda.synchronize()
-        scratch_bytes = torch.cuda.memory_allocated() - before
+        torch.accelerator.synchronize()
+        scratch_bytes = torch.accelerator.memory_allocated() - before
         self.assertGreater(param_bytes, 0)
         self.assertLess(scratch_bytes, param_bytes)
         # and bounded by the budget itself (plus the largest single tensor)
         largest = max(p.numel() * p.element_size() for p in model.parameters())
         self.assertLessEqual(scratch_bytes, max(4096, largest) + 4096)
-
-    def test_compute_stream_waits_for_the_offload_read(self):
-        """The offload stream reads the live params; nothing may overwrite them
-        until that read completes. Without the ordering, the next iteration's
-        optimizer.step() lands mid-read and the EMA absorbs the new value.
-
-        The hazard only exists once the host can run ahead of the GPU, so the
-        first firing (which allocates the scratch pool and device-syncs on the
-        cudaMalloc) is used as a warm-up.
-        """
-        model = self._build_sharded_model()
-        ema = EMA.Config(half_life_fractions=[0.05], offload_to_cpu=True).build(
-            model_parts=[model]
-        )
-        with torch.no_grad():
-            for param in model.parameters():
-                param.fill_(1.0)
-        ema.step(1)  # warm up the scratch pool
-        torch.cuda.synchronize()
-
-        with torch.no_grad():
-            for param in model.parameters():
-                param.fill_(1.0)
-        for ema_opt in ema.optimizers:
-            for param_state in ema_opt.state.values():
-                param_state["ema_params"]["half_life_0p05"].fill_(0.0)
-        torch.cuda.synchronize()
-
-        # hold the offload stream so its read of the params happens late
-        with ema._offload_stream:
-            torch.cuda._sleep(1_500_000_000)
-        ema.step(2)
-        with torch.no_grad():  # the conflicting write, on the compute stream
-            for param in model.parameters():
-                param.fill_(9.0)
-        torch.cuda.synchronize()
-
-        # firing 2 => decay 2 ** (-1 / 0.1) ~= 9.8e-4, so the EMA is ~= the
-        # value the offload stream read: 1.0 if ordered, ~9.0 if it raced.
-        for ema_opt in ema.optimizers:
-            for param_state in ema_opt.state.values():
-                mean = param_state["ema_params"]["half_life_0p05"].float().mean().item()
-                self.assertLess(
-                    mean,
-                    2.0,
-                    "the compute-stream write raced ahead of the offload "
-                    f"stream's read of the live params (EMA mean {mean})",
-                )
-
-    def test_materialized_dtensor_is_safe_to_read_from_another_stream(self):
-        """state_dict() hands these tensors to DCP, whose stager copies them
-        from its own stream with no wait against the compute stream. An async
-        H2D here would let the stager read the buffer before it is filled."""
-        model = self._build_sharded_model()
-        ema = EMA.Config(half_life_fractions=[0.05], offload_to_cpu=True).build(
-            model_parts=[model]
-        )
-        param = next(iter(model.parameters()))
-        pinned = torch.full_like(param.to_local(), 5.0, device="cpu").pin_memory()
-        torch.cuda.synchronize()
-
-        # hold the compute stream, so an async copy would still be pending
-        torch.cuda._sleep(1_500_000_000)
-        materialized = ema._materialize_dtensor(param, pinned)
-
-        # a different stream, deliberately not ordered against the compute one
-        reader = torch.cuda.Stream()
-        with torch.cuda.stream(reader):
-            observed = materialized.to_local().clone()
-        reader.synchronize()
-        torch.cuda.synchronize()
-        torch.testing.assert_close(
-            observed, torch.full_like(observed, 5.0), rtol=0, atol=0
-        )
 
     def test_state_dict_leaves_the_container_pinned(self):
         """state_dict() must not swap live GPU DTensors into the container.
@@ -328,7 +263,7 @@ class TestEMACpuOffload(unittest.TestCase):
             for p in model.parameters():
                 p.fill_(3.0)
         ema.step(1)
-        torch.cuda.synchronize()
+        torch.accelerator.synchronize()
 
         ckpt_dir = tempfile.mkdtemp()
         try:
@@ -343,7 +278,7 @@ class TestEMACpuOffload(unittest.TestCase):
             for opt1, opt2 in zip(ema.optimizers, ema2.optimizers):
                 for (_, st1), (_, st2) in zip(opt1.state.items(), opt2.state.items()):
                     v2 = st2["ema_params"]["half_life_0p05"]
-                    self.assertFalse(v2.is_cuda)
+                    self.assertEqual(v2.device.type, "cpu")
                     self.assertTrue(v2.is_pinned())
                     torch.testing.assert_close(
                         st1["ema_params"]["half_life_0p05"], v2, atol=1e-6, rtol=0
@@ -399,7 +334,7 @@ class TestEMACpuOffload(unittest.TestCase):
                             for i, key in enumerate(keys):
                                 value = copies[key]
                                 if load_offload:
-                                    self.assertFalse(value.is_cuda)
+                                    self.assertEqual(value.device.type, "cpu")
                                     self.assertTrue(value.is_pinned())
                                 torch.testing.assert_close(
                                     local(value),
@@ -407,15 +342,6 @@ class TestEMACpuOffload(unittest.TestCase):
                                     atol=0,
                                     rtol=0,
                                 )
-
-    def _build_sharded_model_with_buffer(self) -> nn.Module:
-        from torch.distributed.device_mesh import init_device_mesh
-        from torch.distributed.fsdp import fully_shard
-
-        mesh = init_device_mesh("cuda", (1,), mesh_dim_names=("dp_shard",))
-        model = _ModelWithExpertBias().cuda()
-        fully_shard(model, mesh=mesh)
-        return model
 
     def test_buffer_offload_round_trip_under_fsdp2(self):
         """Regression test for offload+buffer parity: FSDP2's fully_shard only
@@ -435,13 +361,13 @@ class TestEMACpuOffload(unittest.TestCase):
         bias_state = ema._buffer_optimizers[0].state[model.expert_bias_E]["ema_params"][
             "half_life_0p05"
         ]
-        self.assertFalse(bias_state.is_cuda)
+        self.assertEqual(bias_state.device.type, "cpu")
         self.assertTrue(bias_state.is_pinned())
 
         with torch.no_grad():
             model.expert_bias_E.fill_(2.0)
         ema.step(1)
-        torch.cuda.synchronize()
+        torch.accelerator.synchronize()
         bias_state = ema._buffer_optimizers[0].state[model.expert_bias_E]["ema_params"][
             "half_life_0p05"
         ]
@@ -461,11 +387,87 @@ class TestEMACpuOffload(unittest.TestCase):
             v2 = ema2._buffer_optimizers[0].state[model2.expert_bias_E]["ema_params"][
                 "half_life_0p05"
             ]
-            self.assertFalse(v2.is_cuda)
+            self.assertEqual(v2.device.type, "cpu")
             self.assertTrue(v2.is_pinned())
             torch.testing.assert_close(bias_state, v2, atol=1e-6, rtol=0)
         finally:
             shutil.rmtree(ckpt_dir, ignore_errors=True)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA (torch.cuda._sleep)")
+    def test_compute_stream_waits_for_the_offload_read(self):
+        """The offload stream reads the live params; nothing may overwrite them
+        until that read completes. Without the ordering, the next iteration's
+        optimizer.step() lands mid-read and the EMA absorbs the new value.
+
+        The hazard only exists once the host can run ahead of the GPU, so the
+        first firing (which allocates the scratch pool and device-syncs on the
+        cudaMalloc) is used as a warm-up.
+        """
+        model = self._build_sharded_model()
+        ema = EMA.Config(half_life_fractions=[0.05], offload_to_cpu=True).build(
+            model_parts=[model]
+        )
+        with torch.no_grad():
+            for param in model.parameters():
+                param.fill_(1.0)
+        ema.step(1)  # warm up the scratch pool
+        torch.cuda.synchronize()
+
+        with torch.no_grad():
+            for param in model.parameters():
+                param.fill_(1.0)
+        for ema_opt in ema.optimizers:
+            for param_state in ema_opt.state.values():
+                param_state["ema_params"]["half_life_0p05"].fill_(0.0)
+        torch.cuda.synchronize()
+
+        # hold the offload stream so its read of the params happens late
+        with ema._offload_stream:
+            torch.cuda._sleep(1_500_000_000)
+        ema.step(2)
+        with torch.no_grad():  # the conflicting write, on the compute stream
+            for param in model.parameters():
+                param.fill_(9.0)
+        torch.cuda.synchronize()
+
+        # firing 2 => decay 2 ** (-1 / 0.1) ~= 9.8e-4, so the EMA is ~= the
+        # value the offload stream read: 1.0 if ordered, ~9.0 if it raced.
+        for ema_opt in ema.optimizers:
+            for param_state in ema_opt.state.values():
+                mean = param_state["ema_params"]["half_life_0p05"].float().mean().item()
+                self.assertLess(
+                    mean,
+                    2.0,
+                    "the compute-stream write raced ahead of the offload "
+                    f"stream's read of the live params (EMA mean {mean})",
+                )
+
+    @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA (torch.cuda._sleep)")
+    def test_materialized_dtensor_is_safe_to_read_from_another_stream(self):
+        """state_dict() hands these tensors to DCP, whose stager copies them
+        from its own stream with no wait against the compute stream. An async
+        H2D here would let the stager read the buffer before it is filled."""
+        model = self._build_sharded_model()
+        ema = EMA.Config(half_life_fractions=[0.05], offload_to_cpu=True).build(
+            model_parts=[model]
+        )
+        param = next(iter(model.parameters()))
+        pinned = torch.full_like(param.to_local(), 5.0, device="cpu").pin_memory()
+        torch.cuda.synchronize()
+
+        # hold the compute stream, so an async copy would still be pending
+        torch.cuda._sleep(1_500_000_000)
+        materialized = ema._materialize_dtensor(param, pinned)
+
+        # a different stream, deliberately not ordered against the compute one
+        reader = torch.cuda.Stream()
+        with torch.cuda.stream(reader):
+            observed = materialized.to_local().clone()
+        reader.synchronize()
+        torch.cuda.synchronize()
+        torch.testing.assert_close(
+            observed, torch.full_like(observed, 5.0), rtol=0, atol=0
+        )
 
 
 if __name__ == "__main__":

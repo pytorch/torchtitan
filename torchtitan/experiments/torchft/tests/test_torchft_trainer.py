@@ -248,7 +248,8 @@ def test_ft_averages_logged_loss_and_flops_by_active_replica_count(
     loss_mesh = SimpleNamespace(size=lambda: dp_degree * cp_degree)
     dp_mesh = SimpleNamespace(size=lambda: dp_degree) if dp_degree > 1 else None
     ft_pg = Mock(size=lambda: 2) if use_ft_pg else None
-    meshes = {"dp": dp_mesh, "loss": loss_mesh}
+    cp_mesh = SimpleNamespace()
+    meshes = {"dp": dp_mesh, "cp": cp_mesh, "loss": loss_mesh}
     engine = Mock(
         spec=ft.FaultTolerantTrainingEngine,
         config=Mock(training=Mock(disable_accelerator_graphs=True)),
@@ -287,17 +288,24 @@ def test_ft_averages_logged_loss_and_flops_by_active_replica_count(
         num_pp_microbatches=1,
     )
     # When enabled, the FT group has two active replicas, despite group_size=4.
+    logged_sums = [
+        torch.tensor(4.0),
+        torch.tensor(8),
+        torch.tensor(400.0 * dp_degree * (2 if use_ft_pg else 1), dtype=torch.float64),
+    ]
+
+    def dist_sum_tensor(value, mesh, *ft_pg):
+        # Token counts are summed over DP only; logged values also take ft_pg.
+        if mesh is cp_mesh:
+            return value * cp_degree
+        return logged_sums.pop(0) if ft_pg else value * dp_degree
+
     monkeypatch.setattr(
-        ft.dist_utils,
-        "dist_sum",
-        Mock(side_effect=[4.0, 8, 400 * dp_degree * (2 if use_ft_pg else 1)]),
+        ft.dist_utils, "dist_sum_tensor", Mock(side_effect=dist_sum_tensor)
     )
     monkeypatch.setattr(
-        ft.dist_utils,
-        "dist_sum_tensor",
-        Mock(side_effect=lambda value, mesh: value * dp_degree),
+        ft.dist_utils, "dist_max_tensor", Mock(return_value=torch.tensor(2.0))
     )
-    monkeypatch.setattr(ft.dist_utils, "dist_max", Mock(return_value=2.0))
     monkeypatch.setattr(ft, "collect_aux_loss_metrics", Mock(return_value={}))
 
     microbatch = SimpleNamespace(
@@ -309,7 +317,16 @@ def test_ft_averages_logged_loss_and_flops_by_active_replica_count(
             "padding_mask": torch.zeros(4, dtype=torch.bool),
         },
     )
+    # The previous step's ft_pg all-reduces must finish before zero_grad in
+    # forward_backward starts the next quorum.
+    call_order = Mock()
+    call_order.attach_mock(trainer.metrics_processor.flush, "flush")
+    call_order.attach_mock(engine.forward_backward, "forward_backward")
     ft.FaultTolerantTrainer.train_step(trainer, iter([microbatch]))
+    assert [name for name, _, _ in call_order.mock_calls] == [
+        "flush",
+        "forward_backward",
+    ]
 
     engine.forward_backward.assert_called_once()
     forward_backward_args = engine.forward_backward.call_args.kwargs
@@ -321,14 +338,19 @@ def test_ft_averages_logged_loss_and_flops_by_active_replica_count(
         forward_backward_args["global_routing_token_counts"],
         torch.tensor([4 * dp_degree]),
     )
-    trainer.metrics_processor.log.assert_called_once()
-    _, logged_loss, *_ = trainer.metrics_processor.log.call_args.args
+    trainer.metrics_processor.log_async.assert_called_once()
+    _, logged_loss, *_ = trainer.metrics_processor.log_async.call_args.args
     assert logged_loss == (4.0 if dp_cp_enabled and not use_ft_pg else 2.0)
-    assert trainer.metrics_processor.log.call_args.kwargs["num_flops"] == 400
+    assert trainer.metrics_processor.log_async.call_args.kwargs["num_flops"] == 400
     reduces_flops = dp_cp_enabled and (dp_degree > 1 or use_ft_pg)
-    assert ft.dist_utils.dist_sum.call_count == (2 * dp_cp_enabled + reduces_flops)
+    logged_sum_calls = [
+        call.args
+        for call in ft.dist_utils.dist_sum_tensor.call_args_list
+        if len(call.args) == 3
+    ]
+    assert len(logged_sum_calls) == 2 * dp_cp_enabled + reduces_flops
     if reduces_flops:
-        _, reduced_mesh, reduced_ft_pg = ft.dist_utils.dist_sum.call_args.args
+        _, reduced_mesh, reduced_ft_pg = logged_sum_calls[-1]
         assert reduced_mesh is dp_mesh
         assert reduced_ft_pg is ft_pg
 

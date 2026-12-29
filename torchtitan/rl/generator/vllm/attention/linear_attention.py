@@ -18,6 +18,7 @@ from typing import Any, TypeVar
 
 import torch
 from vllm.config import VllmConfig
+from vllm.forward_context import get_forward_context
 from vllm.v1.attention.backend import (
     AttentionBackend,
     AttentionCGSupport,
@@ -47,6 +48,41 @@ class TorchTitanLinearAttentionMetadata(GDNAttentionMetadata):
     # Read by packed steps only: the decode requests' slots for the decode kernel;
     # the chunk kernel reads the inherited prefill_* fields (see `_stage_decode_split`).
     decode_state_indices: torch.Tensor | None = None
+    # The packed path's query offsets, set when the build staged the packed buffers:
+    # a packed step, or a FULL capture or dummy build (stage_packed), whose own path
+    # can be single-token. ``update_block_table`` stages them in the next group.
+    packed_query_start_loc: torch.Tensor | None = None
+
+
+def get_linear_attention_metadata(
+    prefix: str,
+) -> TorchTitanLinearAttentionMetadata | None:
+    """Return this step's metadata for the GDN/KDA layer ``prefix``, or None if vLLM built none.
+
+    vLLM's warmup runs build no attention metadata, and its kernel-autotune runs
+    (``is_profile`` dummy runs) build none for any linear-attention layer:
+
+      no metadata at all                          -> None
+      no linear-attention layer has metadata      -> None
+      other linear-attention layers have it       -> RuntimeError
+    """
+    attn_metadata = get_forward_context().attn_metadata
+    if attn_metadata is None:
+        return None
+    assert isinstance(attn_metadata, dict), type(attn_metadata)
+    if prefix not in attn_metadata:
+        if any(
+            isinstance(metadata, TorchTitanLinearAttentionMetadata)
+            for metadata in attn_metadata.values()
+        ):
+            raise RuntimeError(
+                f"No attention metadata for {prefix}, but other "
+                "linear-attention layers have it."
+            )
+        return None
+    metadata = attn_metadata[prefix]
+    assert isinstance(metadata, TorchTitanLinearAttentionMetadata), type(metadata)
+    return metadata
 
 
 class TorchTitanLinearAttentionBackend(AttentionBackend):
@@ -78,12 +114,12 @@ class TorchTitanLinearAttentionMetadataBuilder(
         cls, vllm_config: VllmConfig, kv_cache_spec: KVCacheSpec
     ) -> AttentionCGSupport:
         parallel = vllm_config.parallel_config
-        # DP>1 keeps FULL: TorchTitanCudagraphDispatcher.dispatch replays the mixed
+        # DP>1 keeps FULL: TorchTitanCudaGraphManager.dispatch replays the mixed
         # graph for padded decode ranks. Not in batch-invariant mode: the packed kernels
         # with cached state don't match the decode kernels bitwise (measured for GDN;
         # KDA assumed).
         # TODO: once they match, drop the batch-invariant clauses here and in
-        # TorchTitanCudagraphDispatcher.dispatch.
+        # TorchTitanCudaGraphManager.dispatch.
         if parallel.data_parallel_size != 1 and is_in_batch_invariant_mode():
             return AttentionCGSupport.UNIFORM_BATCH
         return AttentionCGSupport.ALWAYS
@@ -135,9 +171,6 @@ class TorchTitanLinearAttentionMetadataBuilder(
         self.zero_state_block_column = torch.zeros(
             self.num_reqs_capacity, 1, device=device, dtype=torch.long
         )
-        # TorchTitanGPUModelRunner sets this before each build: True when the step
-        # replays a FULL graph captured for packed batches.
-        self.replays_packed_graph = False
 
     def build(
         self,
@@ -162,7 +195,7 @@ class TorchTitanLinearAttentionMetadataBuilder(
                     "Linear attention (GDN/KDA) sequence length exceeds the state "
                     f"block-table capacity; got {m.max_seq_len} and "
                     f"{max_state_seq_len}. A request is at most max_model_len long, "
-                    "and TorchTitanGPUModelRunner._dummy_run caps capture requests there."
+                    "and vLLM splits a capture's tokens evenly over its requests."
                 )
         # vLLM's `mamba_get_block_table_tensor`, one column: "align" keeps the
         # running state in the request's last block, "none" in its only one.
@@ -190,10 +223,11 @@ class TorchTitanLinearAttentionMetadataBuilder(
             else (0, 0, 0, 0)
         )
         # If every request is processing one token, use the single-token
-        # (decode-style) path, unless the runner picked a packed FULL graph for the
-        # step. Building it as the packed step makes update_block_table restage its
-        # offsets too.
-        single_token = m.max_query_len == 1 and not self.replays_packed_graph
+        # (decode-style) path. On a FULL mixed-graph replay, max_query_len is the
+        # graph's captured one (TorchTitanGPUModelRunner.prepare_inputs), so the build
+        # matches the capture. Building the packed step makes update_block_table
+        # restage its offsets too.
+        single_token = m.max_query_len == 1
         # A FULL dummy run can replay the mixed-batch graph too (stage_packed).
         decode_split = (
             self._stage_decode_split(num_decodes, capacity)
@@ -267,6 +301,7 @@ class TorchTitanLinearAttentionMetadataBuilder(
             decode_state_indices=self.decode_state_indices[:capacity],
             prefill_query_start_loc=prefill_query_start_loc,
             prefill_state_indices=self.prefill_state_indices[: capacity + 1],
+            packed_query_start_loc=self.query_start_loc[: capacity + 2],
         )
 
     def update_block_table(
@@ -285,16 +320,24 @@ class TorchTitanLinearAttentionMetadataBuilder(
         self._stage_state_indices(blk_table, metadata.state_block_column)
         extent = metadata.has_initial_state.shape[0]
         self.has_initial_state[:extent].copy_(metadata.has_initial_state)
-        # Single-token metadata runs eager or replays decode graphs, both reading the
-        # static decode offsets, so only the packed path copies the query offsets.
-        query_start_loc = self.decode_query_start_loc[: extent + 1]
+        # Stage the packed buffers whenever the first group did. A FULL dummy run of
+        # one-token requests builds single-token metadata, but at DP>1 it can replay
+        # a mixed graph, which reads them.
         decode_split = {}
-        if metadata.execution_path is LinearAttentionExecutionPath.PACKED:
-            query_start_loc = self.query_start_loc[: extent + 1]
-            query_start_loc.copy_(metadata.non_spec_query_start_loc)
+        if metadata.packed_query_start_loc is not None:
+            self.query_start_loc[: metadata.packed_query_start_loc.shape[0]].copy_(
+                metadata.packed_query_start_loc
+            )
             decode_split = self._stage_decode_split(
                 metadata.num_decodes, metadata.decode_state_indices.shape[0]
             )
+        # Single-token metadata runs eager or replays decode graphs, both reading the
+        # static decode offsets.
+        query_start_loc = (
+            self.query_start_loc[: extent + 1]
+            if metadata.execution_path is LinearAttentionExecutionPath.PACKED
+            else self.decode_query_start_loc[: extent + 1]
+        )
         return replace(
             metadata,
             non_spec_query_start_loc=query_start_loc,

@@ -5,8 +5,6 @@
 # LICENSE file in the root directory of this source tree.
 
 import dataclasses
-from types import SimpleNamespace
-from typing import cast
 from unittest import mock
 
 import pytest
@@ -16,14 +14,14 @@ import torch.nn as nn
 from torch.distributed.tensor import Shard
 
 from torchtitan.config import PrecisionConfig
-from torchtitan.config.parallelism import FSDPSymmMemScope, ParallelismConfig
+from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.distributed.fsdp import (
     enable_fsdp_symm_mem,
     linear_param_shard_placements,
     maybe_store_frozen_params_in_param_dtype_,
 )
 from torchtitan.distributed.parallelism_context import ParallelismContext
-from torchtitan.distributed.storage import FullyShardConfig
+from torchtitan.distributed.storage_sharding import FullyShardConfig, SymmMemScope
 from torchtitan.models.base.module import Module
 from torchtitan.models.common.decoder import TransformerBlock
 from torchtitan.models.common.feed_forward import DenseFeedForward
@@ -104,24 +102,17 @@ def test_fully_shard_shards_an_moe_held_as_mlp() -> None:
     dp_mesh = mock.MagicMock(mesh_dim_names=("dp_shard",))
     dp_mesh["dp_shard"].size.return_value = 2
 
-    with (
-        mock.patch("torchtitan.distributed.storage.fully_shard") as fully_shard,
-        mock.patch(
-            "torchtitan.distributed.fsdp.resolve_fsdp_mesh",
-            return_value=(dp_mesh, None),
-        ),
-        mock.patch(
-            "torchtitan.distributed.fsdp.resolve_sparse_fsdp_mesh",
-            return_value=(None, None),
-        ),
-    ):
+    with mock.patch(
+        "torchtitan.distributed.storage_sharding.fsdp.fully_shard"
+    ) as fully_shard:
         FullyShardConfig().apply_to_decoder(
             model,
-            parallelism_context=cast(
-                ParallelismContext, SimpleNamespace(pp_enabled=False, ep=1)
-            ),
+            dp_mesh=dp_mesh,
+            dp_mesh_dims=None,
+            edp_mesh=None,
+            edp_mesh_dims=None,
+            pp_enabled=False,
             precision=PrecisionConfig(),
-            parallelism=ParallelismConfig(),
         )
 
     block_call = next(c for c in fully_shard.call_args_list if c.args[0] == [block])
@@ -161,7 +152,7 @@ def test_stacked_linear_shard_placements_use_num_linears() -> None:
     ],
 )
 def test_enable_fsdp_symm_mem_scope(
-    scope: FSDPSymmMemScope, dense_enabled: bool, sparse_enabled: bool, block_cls: type
+    scope: SymmMemScope, dense_enabled: bool, sparse_enabled: bool, block_cls: type
 ) -> None:
     model = nn.Module()
     dense = block_cls()

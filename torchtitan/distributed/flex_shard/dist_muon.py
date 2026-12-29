@@ -16,6 +16,7 @@ from typing import Any, cast, Literal, NoReturn, overload
 
 import torch
 from torch import Tensor
+from torch.distributed.device_mesh import DeviceMesh
 from torch.distributed.tensor import DTensor, Replicate, Shard
 from torch.distributed.tensor._utils import _compute_local_shape_and_global_offset
 from torch.distributed.tensor.placement_types import _StridedShard
@@ -31,6 +32,7 @@ from ._optimizer_reshard_schedule import (
     _ComputeRegionMapping,
     _device_mesh_coordinate,
     _device_mesh_ranks,
+    _dtensor_global_runs_by_dim,
     _dtensor_storage_region_for_participant,
     _dtensor_storage_regions,
     _DTensorStorageDomain,
@@ -54,6 +56,7 @@ from .optimizer_reshard import (
 __all__ = [
     "DistMuon",
 ]
+
 
 _NSCoefficients = tuple[float, float, float]
 _NSCoefficientSchedule = _NSCoefficients | tuple[_NSCoefficients, ...]
@@ -131,6 +134,7 @@ def _initialize_dist_muon(
     *,
     compute_sharding_by_fqn: Mapping[str, ComputeLayout],
     bucket_configs: Sequence[BucketConfig],
+    transport_meshes: Sequence[DeviceMesh],
 ) -> None:
     """Initialize FlexShard for one newly constructed DistMuon.
 
@@ -141,14 +145,11 @@ def _initialize_dist_muon(
     frozen because optimizer state and collectives depend on them.
     """
     _validate_compute_sharding_configuration(compute_sharding_by_fqn)
+    if any(mesh.ndim != 1 for mesh in transport_meshes):
+        raise ValueError("DistMuon transport_meshes must be one-dimensional")
 
     for param_group in optimizer.param_groups:
-        group_params = tuple(param_group["params"])
-        raw_param_names = param_group.get("param_names")
-        param_names = () if raw_param_names is None else tuple(raw_param_names)
-        if raw_param_names is None or len(group_params) != len(param_names):
-            raise ValueError("params and param_names must be aligned")
-        for param, fqn in zip(group_params, param_names, strict=True):
+        for fqn in param_group["param_names"]:
             if fqn not in compute_sharding_by_fqn:
                 raise ValueError(f"missing compute sharding for Muon parameter {fqn!r}")
 
@@ -162,15 +163,19 @@ def _initialize_dist_muon(
         get_fqn=lambda layout: layout.fqn,
         get_storage_dtensor=lambda layout: layout.param,
         requires_redistribution=lambda layout: (not layout.storage_is_compute_ready),
-        get_redistribution_storage_mesh_axis=lambda layout: (
-            layout.redistribution_storage_mesh_axis
+        get_redistribution_storage_mesh_axes=lambda layout: (
+            layout.redistribution_storage_mesh_axes
         ),
+        transport_meshes=transport_meshes,
     )
     optimizer._initialize_plan(compute_layouts)
     optimizer._validate_plan_across_ranks()
     optimizer._redistribution_runtime = _BucketedRedistributionRuntime[
         _ParameterComputeLayout
-    ](tensor_device)
+    ](
+        tensor_device,
+        compute_device=optimizer._ns_device if tensor_device.type == "cpu" else None,
+    )
     optimizer._redistribution_runtime.reserve_buffers(
         optimizer._bucket_plans,
         local_tensor_spec=optimizer._local_tensor_spec,
@@ -185,6 +190,15 @@ class DistMuon(Optimizer):
     are frozen after resharding is applied. Every configured parameter must
     have a layout-compatible DTensor gradient before each rank enters
     ``step()``.
+
+    ``transport_meshes`` is a pool of caller-owned 1D meshes. Each bucket
+    uses the mesh whose ranks equal the storage ranks of its transport axes,
+    in storage order, for example a ``dp_shard_tp`` mesh for a bucket that
+    redistributes over ``(dp_shard, tp)``. Without a matching mesh, a
+    single-axis transport reuses its storage group and a combined transport
+    raises. Construction and checkpoint loading reuse the bound groups;
+    DistMuon does not create communicators or choose their initialization
+    options.
 
     Matrix-batch compute views use batched BF16 kernels. They implement the
     same mathematical update as ``torch.optim.Muon`` running one matrix at a
@@ -207,6 +221,15 @@ class DistMuon(Optimizer):
     back.
     Momentum, parameters, gradients and redistribution buffers stay where they
     are, so this only changes anything when the parameters live on the host.
+
+    Host redistribution requires ProcessGroup support for asynchronous
+    all_to_all_single with up to two buckets in flight. Communication lookahead
+    can cross local-only buckets, independently of ``ns_device``.
+    With host storage and accelerator NS, two staging slots pipeline H2D -> NS
+    -> D2H. NS and accelerator scratch use the call-time compute stream. Pinned
+    host capacity persists for the optimizer lifetime; each slot reuses one
+    host buffer for input and output. Construction and checkpoint loading
+    reserve capacities, and each step releases accelerator scratch after use.
     """
 
     _specs: tuple[_BucketSpec, ...]
@@ -221,6 +244,7 @@ class DistMuon(Optimizer):
         *,
         compute_sharding_by_fqn: Mapping[str, ComputeLayout],
         bucket_configs: Sequence[BucketConfig],
+        transport_meshes: Sequence[DeviceMesh] = (),
         lr: float = 1e-3,
         weight_decay: float = 0.1,
         momentum: float = 0.95,
@@ -232,6 +256,9 @@ class DistMuon(Optimizer):
         ns_device: Literal["accelerator"] | None = None,
     ) -> None:
         self._ns_device = self._resolve_ns_device(ns_device)
+        self._momentum_kernel = None
+        self._normalizer = None
+        self._update_kernel = None
         defaults = {
             "lr": lr,
             "weight_decay": weight_decay,
@@ -251,7 +278,20 @@ class DistMuon(Optimizer):
             self,
             compute_sharding_by_fqn=compute_sharding_by_fqn,
             bucket_configs=bucket_configs,
+            transport_meshes=transport_meshes,
         )
+
+    def _set_kernels(self, backend: Literal["triton"]) -> None:
+        """Select local kernels before training; this interface is experimental."""
+        if backend != "triton":
+            raise ValueError(f"Unsupported local kernels: {backend!r}")
+
+        from .kernels.cuda.triton import muon
+
+        muon.check_supported(p for group in self.param_groups for p in group["params"])
+        self._momentum_kernel = muon.momentum_
+        self._normalizer = muon.normalize_
+        self._update_kernel = muon.decay_and_update_
 
     @staticmethod
     def _resolve_ns_device(ns_device: str | None) -> torch.device | None:
@@ -378,8 +418,8 @@ class DistMuon(Optimizer):
                     resolved_compute_layout_signature=(
                         resolved_transition.resolved_compute_layout_signature
                     ),
-                    redistribution_storage_mesh_axis=(
-                        resolved_transition.redistribution_storage_mesh_axis
+                    redistribution_storage_mesh_axes=(
+                        resolved_transition.redistribution_storage_mesh_axes
                     ),
                     compute_dtype=compute_dtype,
                 )
@@ -618,6 +658,7 @@ class DistMuon(Optimizer):
             momentum=group["momentum"],
             nesterov=group["nesterov"],
             out=out,
+            kernel=self._momentum_kernel,
         )
         torch.autograd.graph.increment_version(momentum_state)
 
@@ -646,6 +687,7 @@ class DistMuon(Optimizer):
             ns_coefficients=group["ns_coefficients"],
             ns_steps=group["ns_steps"],
             eps=group["eps"],
+            normalizer=self._normalizer,
         )
         if staged is not compute:
             compute.copy_(staged, non_blocking=False)
@@ -667,6 +709,7 @@ class DistMuon(Optimizer):
             weight_decay=group["weight_decay"],
             adjust_lr_fn=group["adjust_lr_fn"],
             compute_matrix_shape=compute_layout.lr_reference_shape,
+            kernel=self._update_kernel,
         )
         torch.autograd.graph.increment_version(compute_layout.param)
 
@@ -794,12 +837,13 @@ def _validate_matrix_batch_storage_placements(
     ):
         if mesh_axis_size == 1 or type(placement) is Replicate:
             continue
-        if type(placement) is not Shard:
+        if type(placement) not in (Shard, _StridedShard):
             raise ValueError(
                 f"Muon parameter {fqn!r} with matrix-batch storage "
-                "requires exact Shard or Replicate placements"
+                "requires Shard, _StridedShard, or Replicate placements"
             )
-        if placement.dim % param.ndim != 0:
+        sharded_placement = cast(Shard | _StridedShard, placement)
+        if sharded_placement.dim % param.ndim != 0:
             raise ValueError(
                 f"Muon parameter {fqn!r} with matrix-batch storage "
                 "requires shards along tensor dimension 0"
@@ -887,22 +931,9 @@ def _resolve_storage_to_compute_redistribution_requirement(
             if type(target_sharding) is BlockShard
             and param.device_mesh.size(storage_mesh_axis) > 1
         )
-        if len(active_block_shard_mesh_axes) > 1:
-            axis_names = [
-                mesh_axis_names[axis] for axis in active_block_shard_mesh_axes
-            ]
-            raise NotImplementedError(
-                f"Muon parameter {fqn!r} requests matrix-batch compute on "
-                f"multiple active mesh axes {axis_names}; only one active "
-                "BlockShard axis is supported"
-            )
-
-        redistribution_storage_mesh_axis = (
-            active_block_shard_mesh_axes[0] if active_block_shard_mesh_axes else None
-        )
         nonreplicated_other_mesh_axes = []
         for storage_mesh_axis, placement in enumerate(param.placements):
-            if storage_mesh_axis == redistribution_storage_mesh_axis:
+            if storage_mesh_axis in active_block_shard_mesh_axes:
                 continue
             storage_sharding = _normalize_storage_placement(
                 placement,
@@ -912,22 +943,26 @@ def _resolve_storage_to_compute_redistribution_requirement(
             if type(storage_sharding) is not Replicate:
                 nonreplicated_other_mesh_axes.append(mesh_axis_names[storage_mesh_axis])
         if nonreplicated_other_mesh_axes:
-            if redistribution_storage_mesh_axis is None:
+            if not active_block_shard_mesh_axes:
                 raise NotImplementedError(
                     f"Muon parameter {fqn!r} matrix-batch compute requires an "
                     "active BlockShard target for every non-replicated storage "
                     f"mesh axis; non-replicated axes: {nonreplicated_other_mesh_axes}"
                 )
             raise NotImplementedError(
-                f"Muon parameter {fqn!r} matrix-batch compute along mesh "
-                f"axis {mesh_axis_names[redistribution_storage_mesh_axis]!r} "
-                "requires every other storage mesh axis to be replicated; "
+                f"Muon parameter {fqn!r} matrix-batch compute requires every "
+                "non-replicated storage mesh axis to use BlockShard; "
                 f"non-replicated axes: {nonreplicated_other_mesh_axes}"
             )
 
-        if redistribution_storage_mesh_axis is None:
-            redistribution_storage_mesh_axes = ()
+        if len(active_block_shard_mesh_axes) != 1 or (
+            type(param.placements[active_block_shard_mesh_axes[0]]) is _StridedShard
+        ):
+            # Several axes, or strided rows that never match sequential compute
+            # blocks, always redistribute over every active axis.
+            redistribution_storage_mesh_axes = active_block_shard_mesh_axes
         else:
+            redistribution_storage_mesh_axis = active_block_shard_mesh_axes[0]
             storage_sharding = cast(
                 Replicate | Shard,
                 _normalize_storage_placement(
@@ -973,7 +1008,7 @@ class _ParameterComputeLayout:
     compute_sharding: _ResolvedComputeSharding
     storage_to_compute_transition: _StorageToComputeTransition
     resolved_compute_layout_signature: tuple[Any, ...]
-    redistribution_storage_mesh_axis: int | None
+    redistribution_storage_mesh_axes: tuple[int, ...]
     compute_dtype: torch.dtype
 
     @property
@@ -1031,7 +1066,7 @@ class _ResolvedStorageToComputeTransition:
     compute_sharding: _ResolvedComputeSharding
     storage_to_compute_transition: _StorageToComputeTransition
     resolved_compute_layout_signature: tuple[Any, ...]
-    redistribution_storage_mesh_axis: int | None = None
+    redistribution_storage_mesh_axes: tuple[int, ...] = ()
 
 
 def _resolve_muon_redistribution_plans(
@@ -1054,7 +1089,7 @@ def _resolve_muon_redistribution_plans(
             else _dtensor_storage_regions(
                 layout.param,
                 participants,
-                required_storage_mesh_axis=layout.redistribution_storage_mesh_axis,
+                required_storage_mesh_axes=layout.redistribution_storage_mesh_axes,
             )
             for layout in context.items
         )
@@ -1355,27 +1390,9 @@ def _validate_shard_order_compute_targets(
             )
 
 
-def _is_supported_orthogonal_dim0_shard_redistribution(
-    *,
-    ndim: int,
-    block_shard: BlockShard | None,
-    source_storage_placement: object,
-    target_compute_sharding: _AxisComputeSharding | None,
-    preserved_storage_placement: object,
-) -> bool:
-    if block_shard is not None or ndim < 3:
-        return False
-    if (
-        type(source_storage_placement) is not Shard
-        or type(target_compute_sharding) is not _StridedShard
-        or type(preserved_storage_placement) is not Shard
-    ):
-        return False
-
-    storage_dim = _normalize_dim(source_storage_placement.dim, ndim)
-    compute_dim = _normalize_dim(target_compute_sharding.dim, ndim)
-    preserved_dim = _normalize_dim(preserved_storage_placement.dim, ndim)
-    return storage_dim == ndim - 2 and compute_dim == preserved_dim == 0
+def _is_shard_on_dim(placement: object, dim: int, ndim: int) -> bool:
+    """Exact ``Shard`` (not ``_StridedShard``) on normalized tensor dimension."""
+    return type(placement) is Shard and placement.dim % ndim == dim
 
 
 def _resolve_storage_to_compute_transition(
@@ -1542,120 +1559,65 @@ def _resolve_storage_to_compute_transition(
     transport_mesh_axes = tuple(
         sorted(set(changed_storage_mesh_axes).union(active_owned_storage_mesh_axes))
     )
-    if len(transport_mesh_axes) > 1:
-        axis_names = [mesh_axis_names[axis] for axis in transport_mesh_axes]
-        raise NotImplementedError(
-            f"Muon parameter {fqn!r} requires compute redistribution or "
-            f"owned compute on multiple mesh axes {axis_names}; multi-axis "
-            "transport is not implemented"
+    if len(transport_mesh_axes) == 1 and block_shard is None:
+        (transport_mesh_axis,) = transport_mesh_axes
+        # The transport turns each rank's matrix rows into whole matrices of
+        # the batch.
+        rows_become_whole_matrices = _is_shard_on_dim(
+            param.placements[transport_mesh_axis], param.ndim - 2, param.ndim
+        ) and _is_shard_on_dim(
+            normalized_target_sharding_by_storage_mesh_axis.get(transport_mesh_axis),
+            0,
+            param.ndim,
         )
+        # A later mesh axis that keeps Shard(0) storage owns the outer batch
+        # chunks (e.g. ep). Undeclared, Shard(0) nests in mesh order, putting
+        # the transport axis outside it and contradicting the storage layout.
+        preserved_batch_shard_axis = next(
+            (
+                axis
+                for axis in range(transport_mesh_axis + 1, len(param.placements))
+                if _is_shard_on_dim(param.placements[axis], 0, param.ndim)
+            ),
+            None,
+        )
+        if rows_become_whole_matrices and preserved_batch_shard_axis is not None:
+            preserved_axis_name = mesh_axis_names[preserved_batch_shard_axis]
+            transport_axis_name = mesh_axis_names[transport_mesh_axis]
+            raise ValueError(
+                f"Muon parameter {fqn!r} must declare "
+                "shard_order_by_tensor_dim={0: "
+                f"({preserved_axis_name!r}, {transport_axis_name!r})}} "
+                f"when preserving Shard(0) on mesh axis {preserved_axis_name!r}"
+            )
 
-    redistribution_storage_mesh_axis = (
-        transport_mesh_axes[0] if transport_mesh_axes else None
-    )
-    uses_supported_orthogonal_shard_redistribution = False
-    if redistribution_storage_mesh_axis is not None:
-        redistribution_axis_name = mesh_axis_names[redistribution_storage_mesh_axis]
-        for storage_mesh_axis, placement in enumerate(param.placements):
-            if storage_mesh_axis == redistribution_storage_mesh_axis:
-                if type(placement) not in (Replicate, Shard):
-                    raise NotImplementedError(
-                        f"Muon parameter {fqn!r} cannot redistribute "
-                        f"{type(placement).__name__} storage on mesh axis "
-                        f"{redistribution_axis_name!r}"
-                    )
-            else:
-                preserved_storage_sharding = _normalize_storage_placement(
-                    placement,
-                    ndim=param.ndim,
-                    mesh_axis_size=param.device_mesh.size(storage_mesh_axis),
-                )
-                if type(preserved_storage_sharding) is Replicate:
-                    continue
-                redistribution_storage_placement = param.placements[
-                    redistribution_storage_mesh_axis
-                ]
-                redistribution_compute_sharding = (
-                    normalized_target_sharding_by_storage_mesh_axis.get(
-                        redistribution_storage_mesh_axis
-                    )
-                )
-                if (
-                    not uses_supported_orthogonal_shard_redistribution
-                    and _is_supported_orthogonal_dim0_shard_redistribution(
-                        ndim=param.ndim,
-                        block_shard=block_shard,
-                        source_storage_placement=redistribution_storage_placement,
-                        target_compute_sharding=redistribution_compute_sharding,
-                        preserved_storage_placement=placement,
-                    )
-                ):
-                    uses_supported_orthogonal_shard_redistribution = True
-                    continue
-                if (
-                    type(redistribution_storage_placement) is Shard
-                    and type(redistribution_compute_sharding)
-                    in (Shard, _StridedShard, BlockShard)
-                    and type(placement) is Shard
-                ):
-                    target_compute_shard = cast(
-                        Shard | _StridedShard | BlockShard,
-                        redistribution_compute_sharding,
-                    )
-                    storage_dim = _normalize_dim(
-                        redistribution_storage_placement.dim, param.ndim
-                    )
-                    target_dim = _normalize_dim(target_compute_shard.dim, param.ndim)
-                    preserved_dim = _normalize_dim(placement.dim, param.ndim)
-                    if (
-                        storage_dim == param.ndim - 2
-                        and target_dim == preserved_dim == 0
-                        and type(redistribution_compute_sharding) is Shard
-                        and redistribution_storage_mesh_axis < storage_mesh_axis
-                    ):
-                        preserved_axis_name = mesh_axis_names[storage_mesh_axis]
-                        raise ValueError(
-                            f"Muon parameter {fqn!r} must declare "
-                            "shard_order_by_tensor_dim={0: "
-                            f"({preserved_axis_name!r}, "
-                            f"{redistribution_axis_name!r})}} when preserving "
-                            f"Shard(0) on mesh axis {preserved_axis_name!r}"
-                        )
-                    raise NotImplementedError(
-                        f"Muon parameter {fqn!r} cannot redistribute storage on "
-                        f"mesh axis {redistribution_axis_name!r} from "
-                        f"Shard({storage_dim}) to "
-                        f"{redistribution_compute_sharding!r} while "
-                        f"preserving Shard({preserved_dim}) storage on mesh axis "
-                        f"{mesh_axis_names[storage_mesh_axis]!r}; orthogonal-shard "
-                        "redistribution is not implemented"
-                    )
-                raise NotImplementedError(
-                    f"Muon parameter {fqn!r} cannot redistribute mesh axis "
-                    f"{redistribution_axis_name!r} while storage mesh axis "
-                    f"{mesh_axis_names[storage_mesh_axis]!r} has non-replicated "
-                    f"placement {placement}; this implementation requires every "
-                    "other storage mesh axis to be replicated"
-                )
-
-    reordered_axis_names = [
-        mesh_axis_names[storage_mesh_axis]
-        for storage_mesh_axis, target_sharding in (
-            normalized_target_sharding_by_storage_mesh_axis.items()
+    transport_axis_set = set(transport_mesh_axes)
+    for storage_mesh_axis, placement in enumerate(param.placements):
+        source_sharding = _normalize_storage_placement(
+            placement,
+            ndim=param.ndim,
+            mesh_axis_size=param.device_mesh.size(storage_mesh_axis),
         )
-        if type(target_sharding) is _StridedShard
-    ]
-    if (
-        reordered_axis_names
-        and redistribution_storage_mesh_axis is not None
-        and not uses_supported_orthogonal_shard_redistribution
-    ):
-        raise ValueError(
-            f"Muon parameter {fqn!r} has an unsupported shard order on mesh "
-            f"axes {reordered_axis_names}; DistMuon currently reorders a mesh "
-            "axis only when a preceding redistribution axis preserves one "
-            "rightward Shard axis on the same tensor dimension"
+        if type(source_sharding) is _UnsupportedStoragePlacement:
+            raise NotImplementedError(
+                f"Muon parameter {fqn!r} cannot redistribute storage "
+                f"placement {source_sharding.representation} on mesh axis "
+                f"{mesh_axis_names[storage_mesh_axis]!r}"
+            )
+        if storage_mesh_axis in transport_axis_set:
+            continue
+        target_sharding = normalized_target_sharding_by_storage_mesh_axis.get(
+            storage_mesh_axis,
+            source_sharding,
         )
+        if block_shard is not None and type(target_sharding) is BlockShard:
+            continue
+        if target_sharding != source_sharding:
+            raise ValueError(
+                f"Muon parameter {fqn!r} changed mesh axis "
+                f"{mesh_axis_names[storage_mesh_axis]!r} outside its "
+                "optimizer transport group"
+            )
 
     resolved_target_signature = []
     resolved_shard_dims = []
@@ -1697,6 +1659,20 @@ def _resolve_storage_to_compute_transition(
             "matrix or matrix-batch tensor"
         )
     if active_owned_storage_mesh_axes:
+        nonreplicated_axes = [
+            axis_name
+            for storage_mesh_axis, (axis_name, target_sharding) in enumerate(
+                resolved_target_signature
+            )
+            if storage_mesh_axis not in owned_axis_set
+            and type(target_sharding) is not Replicate
+        ]
+        if nonreplicated_axes:
+            raise ValueError(
+                f"Muon owned compute for parameter {fqn!r} requires every "
+                "non-owned mesh axis to be replicated; non-replicated axes: "
+                f"{nonreplicated_axes}"
+            )
         compute_sharding: _ResolvedComputeSharding = Owned()
     elif compute_shard_dims:
         if block_shard is None and param.ndim == 2:
@@ -1718,7 +1694,7 @@ def _resolve_storage_to_compute_transition(
     else:
         raise ValueError(f"unsupported storage-to-compute layout for {fqn!r}")
 
-    if redistribution_storage_mesh_axis is None:
+    if not transport_mesh_axes:
         return _ResolvedStorageToComputeTransition(
             compute_sharding=compute_sharding,
             storage_to_compute_transition=_NoRedistributionTransition(),
@@ -1729,7 +1705,7 @@ def _resolve_storage_to_compute_transition(
         compute_sharding=compute_sharding,
         storage_to_compute_transition=_RedistributionTransition(),
         resolved_compute_layout_signature=resolved_compute_layout_signature,
-        redistribution_storage_mesh_axis=redistribution_storage_mesh_axis,
+        redistribution_storage_mesh_axes=transport_mesh_axes,
     )
 
 
@@ -1823,8 +1799,19 @@ def _prepare_muon_input(
     momentum: float,
     nesterov: bool,
     out: Tensor,
+    kernel: Callable[..., None] | None = None,
 ) -> Tensor:
     """Update momentum and prepare the Tensor passed to Muon computation."""
+    if kernel is not None:
+        kernel(
+            gradient,
+            momentum_buffer,
+            out,
+            weight=1 - momentum,
+            momentum=momentum,
+            nesterov=nesterov,
+        )
+        return out
     momentum_buffer.lerp_(gradient, 1 - momentum)
     if nesterov:
         torch.lerp(
@@ -1847,6 +1834,7 @@ def _compute_muon_direction(
     ns_coefficients: _NSCoefficientSchedule,
     ns_steps: int,
     eps: float,
+    normalizer: Callable[[Tensor, Tensor, float], None] | None = None,
 ) -> Tensor:
     """Compute independent matrix directions with relative shape scaling."""
     reference_ratio = (
@@ -1862,6 +1850,7 @@ def _compute_muon_direction(
                 ns_coefficients=ns_coefficients,
                 ns_steps=ns_steps,
                 eps=eps,
+                normalizer=normalizer,
             )
         )
         if reference_ratio is None:
@@ -1913,14 +1902,12 @@ def _direction_row_scale(
     }
     if all(scale == 1.0 for scale in scale_by_block_rows.values()):
         return None
-    region = _dtensor_storage_region_for_participant(
-        param, param.device_mesh.get_rank()
-    )
-    row_start = region.offsets[0]
+    row_runs = _dtensor_global_runs_by_dim(param, param.device_mesh.get_rank())[0]
     scales = [
         scale_by_block_rows[block_rows]
+        for row_start, _local_offset, num_rows in row_runs
         for block_rows, span in _block_row_spans(
-            compute_sharding, row_start, row_start + region.shape[0]
+            compute_sharding, row_start, row_start + num_rows
         )
         for _ in range(span)
     ]
@@ -1938,6 +1925,7 @@ def _apply_muon_update(
     weight_decay: float,
     adjust_lr_fn: str | None,
     compute_matrix_shape: torch.Size | tuple[int, ...],
+    kernel: Callable[..., None] | None = None,
 ) -> Tensor:
     """Apply decoupled weight decay and a computed Muon direction."""
     adjusted_lr = _adjust_muon_learning_rate(
@@ -1945,6 +1933,9 @@ def _apply_muon_update(
         adjust_lr_fn,
         compute_matrix_shape,
     )
+    if kernel is not None:
+        kernel(parameter, direction, decay=1 - lr * weight_decay, alpha=-adjusted_lr)
+        return parameter
     parameter.mul_(1 - lr * weight_decay)
     parameter.add_(direction, alpha=-adjusted_lr)
     return parameter
@@ -1956,6 +1947,7 @@ def _zeropower_via_newtonschulz(
     ns_coefficients: _NSCoefficientSchedule,
     ns_steps: int,
     eps: float,
+    normalizer: Callable[[Tensor, Tensor, float], None] | None = None,
 ) -> Tensor:
     """Compute Muon's approximate polar factor without optimizer state."""
     coefficients_by_step = _ns_coefficients_by_step(ns_coefficients, ns_steps)
@@ -1963,7 +1955,12 @@ def _zeropower_via_newtonschulz(
     transposed = result.shape[-2] > result.shape[-1]
     if transposed:
         result = result.transpose(-2, -1)
-    result.div_(result.norm(dim=(-2, -1), keepdim=True).clamp_min(eps))
+    norm = result.norm(dim=(-2, -1), keepdim=True)
+    if normalizer is None:
+        result.div_(norm.clamp_min(eps))
+    else:
+        normalizer(result, norm, eps)
+    del norm
 
     if result.ndim == 2:
         for a, b, c in coefficients_by_step:
