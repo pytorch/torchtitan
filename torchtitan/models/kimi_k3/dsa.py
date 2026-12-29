@@ -14,6 +14,8 @@ import torch
 import torch.nn as nn
 import torch_remat as remat
 
+from torchtitan.distributed.spmd_types import spmd_mesh_group
+
 from torchtitan.models.base.module import Module
 from torchtitan.models.common.attention import (
     Attention,
@@ -117,6 +119,11 @@ class KimiDSAIndexer(Module):
     def forward(
         self, q_TC: torch.Tensor, x_TD: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        if spmd.is_type_checking() and spmd_mesh_group("tp") is not None:
+            # The indexer is TP-invariant: its params only receive the aux-loss
+            # gradient, which is identical on every rank.
+            q_TC = spmd.reinterpret_no_grad(q_TC, "tp", dst=spmd.I)
+            x_TD = spmd.reinterpret_no_grad(x_TD, "tp", dst=spmd.I)
         idx_q_TJ = self.wq_b(q_TC)
         remat.recompute_needs_tensor(idx_q_TJ)
         idx_q_TIE = idx_q_TJ.view(
