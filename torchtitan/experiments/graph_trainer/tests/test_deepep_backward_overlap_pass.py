@@ -8,6 +8,7 @@
 
 import copy
 import operator
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -19,7 +20,10 @@ import torchtitan.distributed.deepep.deepep  # noqa: F401
 from torchtitan.experiments.graph_trainer.deepep_backward_overlap_pass import (
     deepep_backward_overlap_pass,
 )
-from torchtitan.experiments.graph_trainer.deepep_overlap_pass import _call_target
+from torchtitan.experiments.graph_trainer.deepep_overlap_pass import (
+    _call_target,
+    deepep_overlap_pass,
+)
 from torchtitan.experiments.graph_trainer.ep_pass_utils import ordered_nodes
 
 
@@ -117,6 +121,17 @@ class _CommunicationInterpreter(fx.Interpreter):
                 token.clone(),
                 *(result if isinstance(result, tuple) else (result,)),
             )
+        if target is torch.ops.deepep.launch_dispatch.default:
+            assert self.pending is None
+            self.pending = tuple(x.clone() for x in args[:3])
+            return torch.zeros(1, dtype=torch.int64)
+        if target is torch.ops.deepep.wait_dispatch.default:
+            assert self.pending is not None
+            data, self.pending = self.pending, None
+            return *data, torch.tensor([4]), args[3]
+        if target is torch.ops.deepep.combine.default:
+            assert self.pending is None
+            return args[0].clone()
         if target is torch.ops.deepep.combine_bwd.default:
             assert self.pending is None, "DeepEP buffer reused before wait"
             return args[0].clone()
@@ -253,3 +268,93 @@ def test_interleaved_independent_chain_keeps_its_order(effects):
     launch = next(n for n in graph.nodes if n.name == record.launch)
     assert order[launch] < order[nodes["wgrad"]] < order[extra] < order[wait]
     assert record.num_filler == 3
+
+
+def _joint_graph(*, effects, layers=2):
+    """Stack MoE handles in forward order and consume them in reverse."""
+    graph = fx.Graph()
+    call = graph.call_function
+    x, idx, scores, weight, token = (
+        graph.placeholder(name) for name in ("x", "idx", "scores", "weight", "token")
+    )
+    ep = torch.ops.deepep
+    mm = torch.ops.aten.mm.default
+
+    def exchange(op, *args):
+        nonlocal token
+        if not effects:
+            return call(op, args)
+        out = call(torch.ops.higher_order.with_effects, (token, op, *args))
+        token = call(operator.getitem, (out, 0))
+        return out
+
+    def single(out):
+        return call(operator.getitem, (out, 1)) if effects else out
+
+    handles = []
+    shared = []
+    for _ in range(layers):
+        pending = single(exchange(ep.launch_dispatch.default, x, idx, scores, 8, 4))
+        wait = exchange(ep.wait_dispatch.default, x, idx, scores, pending, 2)
+        recv = call(operator.getitem, (wait, int(effects)))
+        handle = call(operator.getitem, (wait, 4 + int(effects)))
+        handle.meta["val"] = torch.zeros(1, dtype=torch.int64)
+        handles.append(handle)
+        routed = call(mm, (recv, weight))
+        combined = single(exchange(ep.combine.default, routed, handle, True, 4))
+        shared.append(call(mm, (x, weight)))
+        x = call(torch.ops.aten.add.Tensor, (combined, shared[-1]))
+
+    grad = x
+    wgrads = []
+    for handle in reversed(handles):
+        recv = single(exchange(ep.combine_bwd.default, grad, handle, 4))
+        wgrads.append(call(mm, (weight, recv)))
+        dx = call(mm, (recv, weight))
+        dispatch = exchange(
+            ep.dispatch_bwd.default, dx, scores, handle, 4, 1, torch.float32
+        )
+        dispatch.meta["autograd_backward"] = True
+        grad = call(operator.getitem, (dispatch, int(effects)))
+    graph.output((x, grad, *wgrads, token))
+    return fx.GraphModule(torch.nn.Module(), graph), shared, wgrads
+
+
+@pytest.mark.parametrize("effects", [False, True])
+@pytest.mark.parametrize(
+    "forward,backward", [(False, False), (True, False), (False, True), (True, True)]
+)
+def test_joint_deepep_schedule(effects, forward, backward):
+    gm, shared, wgrads = _joint_graph(effects=effects)
+    args = (
+        torch.randn(4, 4),
+        torch.zeros(4, 1, dtype=torch.int64),
+        torch.rand(4, 1),
+        torch.randn(4, 4),
+        torch.empty(0),
+    )
+    reference = _CommunicationInterpreter(gm).run(*args)
+    with patch.object(gm, "recompile", wraps=gm.recompile) as recompile:
+        deepep_overlap_pass(gm, args, forward=forward, backward=backward)
+        assert recompile.call_count == int(forward or backward)
+    gm.graph.lint()
+    runner = _CommunicationInterpreter(gm)
+    torch.testing.assert_close(runner.run(*args), reference, rtol=0, atol=0)
+    assert runner.pending is None
+
+    positions = {n.name: i for i, n in enumerate(gm.graph.nodes)}
+    for enabled, key, work in (
+        (forward, "deepep_dispatch_overlap", shared),
+        (backward, "deepep_backward_overlap", wgrads),
+    ):
+        if not enabled:
+            assert key not in gm.meta
+            continue
+        for record, node in zip(gm.meta[key], work, strict=True):
+            assert record.num_filler == 1
+            assert (
+                positions[record.launch] < positions[node.name] < positions[record.wait]
+            )
+    before = gm.code
+    deepep_overlap_pass(gm, forward=forward, backward=backward)
+    assert gm.code == before

@@ -4,39 +4,17 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-"""Schedule independent MoE work between a DeepEP dispatch launch and its wait.
+"""Schedule forward and backward DeepEP windows on the joint FX graph.
 
-Enabling ``compile.deepep_dispatch_overlap`` configures the DeepEP token
-dispatcher to give the traced step a ``deepep.launch_dispatch`` node and a
-``deepep.wait_dispatch`` node per MoE layer. The launch returns once communication
-is queued; the wait blocks the host until the receive counts arrive and then
-materializes the received tokens.
-Eager code runs the two back to back, so the GPU idles during the host wait.
+The two exchanges have opposite dependence directions. Forward dispatch
+already has a launch and wait. Walk forward from the wait, leaving its
+consumers in place. Backward combine is still synchronous. Walk backward
+from that call, leaving its input producers before the new launch. In both
+directions the remaining pure work runs between launch and wait.
 
-This pass moves forward work that does not depend on the wait -- in the common
-MoE layout the shared experts, which eager code computes after the combine -- in
-front of the wait, directly after the launch. The GPU then runs that work while
-the dispatch is in flight. It is a scheduler only: no node is added, removed, or
-changed, and all other nodes retain their relative order.
-
-Contract
-========
-For each forward ``wait_dispatch`` node W with launch node L:
-
-* the window is the graph order between L and the first consumer of the output
-  of the ``deepep.combine`` node fed by W (the end of the MoE layer);
-* filler comes after W, does not depend on W, has no side
-  effect (no mutating schema, no DeepEP op, no effect token), and whose inputs
-  are either before L or filler themselves, so it is computable before W;
-* we stop at mutations except for the private scatter that unpermutes routed
-  tokens for the matched combine. Random ops, opaque calls and unrelated
-  collectives remain barriers;
-* the new order keeps L, then the filler, then W; all other nodes keep their
-  relative order.
-
-Backward is untouched: the dispatch backward is one ``dispatch_bwd`` op. The
-two-chunk ``ep_overlap`` pass is unrelated; DeepEP's single communication buffer
-cannot hold two in-flight dispatches, which is why this pass only sinks waits.
+Match and plan on the original graph. Keep effect tokens, handle identity
+and the single in-flight exchange order intact. The graph uses one compute
+stream and DeepEP's own communication stream.
 """
 
 from __future__ import annotations
@@ -46,7 +24,7 @@ import operator
 from dataclasses import dataclass
 
 import torch
-import torch.fx as fx
+from torch import fx
 
 from torchtitan.experiments.graph_trainer.common_utils import _is_backward_node
 from torchtitan.experiments.graph_trainer.ep_pass_utils import ordered_nodes
@@ -63,6 +41,25 @@ class DeepEPOverlapRecord:
     combine: str
     num_filler: int
     filler_targets: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class DeepEPBackwardOverlapRecord:
+    combine_backward: str
+    launch: str
+    wait: str
+    num_filler: int
+    filler_targets: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class _Window:
+    """A missing launch denotes an unsplit backward combine."""
+
+    wait: fx.Node
+    combine: fx.Node
+    launch: fx.Node | None = None
+    private_write: fx.Node | None = None
 
 
 def _deepep_op(name: str):
@@ -109,19 +106,15 @@ def _value_users(node: fx.Node) -> list[fx.Node]:
             users.extend(user.users)
         else:
             users.append(user)
+    # A single-use view only reshapes the combine output. It stays after the
+    # wait, but independent work can still precede its first real consumer.
+    while (
+        len(users) == 1
+        and users[0].target is torch.ops.aten.view.default
+        and len(users[0].users) == 1
+    ):
+        users = list(users[0].users)
     return users
-
-
-def _descendants(node: fx.Node) -> set[fx.Node]:
-    result: set[fx.Node] = set()
-    stack = list(node.users)
-    while stack:
-        current = stack.pop()
-        if current in result:
-            continue
-        result.add(current)
-        stack.extend(current.users)
-    return result
 
 
 def _is_movable(node: fx.Node) -> bool:
@@ -147,147 +140,301 @@ def _is_movable(node: fx.Node) -> bool:
     )
 
 
-def _is_private_unpermute(
-    node: fx.Node, combine: fx.Node, wait_descendants: set[fx.Node]
-) -> bool:
-    """Recognize the private accumulator in DeepEP's _unpermute_tokens."""
+def _private_unpermute(
+    combine: fx.Node, wait_descendants: set[fx.Node]
+) -> fx.Node | None:
+    """Find the private scatter feeding combine, possibly through a BF16 cast."""
+    node = _op_args(combine)[0]
+    if isinstance(node, fx.Node) and node.target is torch.ops.aten._to_copy.default:
+        if (
+            len(node.users) != 1
+            or len(node.args) != 1
+            or node.kwargs != {"dtype": torch.bfloat16}
+        ):
+            return None
+        node = node.args[0]
     if (
-        node.op != "call_function"
+        not isinstance(node, fx.Node)
+        or node.op != "call_function"
         or node.target is not torch.ops.aten.scatter_add_.default
         or len(node.args) != 4
         or len(node.users) != 1
-        or _op_args(combine)[:1] != (node,)
     ):
-        return False
+        return None
     dest, dim, index, src = node.args
-    return (
-        dim == 0
-        and isinstance(dest, fx.Node)
-        and dest.op == "call_function"
-        and dest.target is torch.ops.aten.zeros.default
-        and dest in wait_descendants
-        and len(dest.users) == 1
-        and dest is not index
-        and dest is not src
+    if (
+        dim != 0
+        or not isinstance(dest, fx.Node)
+        or dest.op != "call_function"
+        or dest.target is not torch.ops.aten.zeros.default
+        or len(dest.users) != 1
+        or dest is index
+        or dest is src
+    ):
+        return None
+    # A fixed-size accumulator can be allocated before wait. In that case
+    # require both the routed rows and their indices to come from this wait.
+    if dest not in wait_descendants and not (
+        dest.args
+        and isinstance(dest.args[0], (list, tuple))
+        and all(type(size) is int and size >= 0 for size in dest.args[0])
+        and isinstance(index, fx.Node)
+        and index in wait_descendants
+        and isinstance(src, fx.Node)
+        and src in wait_descendants
+    ):
+        return None
+    return node
+
+
+def _set_new_metadata(node: fx.Node, source: fx.Node, value) -> None:
+    node.meta = {
+        key: val
+        for key, val in source.meta.items()
+        if key not in {"val", "tensor_meta", "unbacked_bindings"}
+    }
+    if "val" in source.meta:
+        node.meta["val"] = value
+
+
+def _has_compute(nodes: list[fx.Node]) -> bool:
+    """Return True if any movable node allocates or computes rather than only aliasing."""
+    return any(
+        isinstance(node.target, torch._ops.OpOverload)
+        and bool(node.target._schema.returns)
+        and not node.target._schema.returns[0].alias_info
+        for node in nodes
     )
 
 
-def _collect_filler(
-    window: list[fx.Node],
-    *,
-    launch: fx.Node,
-    wait: fx.Node,
-    combine: fx.Node,
-    wait_descendants: set[fx.Node],
-    order: dict[fx.Node, int],
-) -> list[fx.Node]:
-    filler: list[fx.Node] = []
-    filler_set: set[fx.Node] = set()
-    launch_order = order[launch]
-    for node in window:
-        if order[node] <= order[wait] or node is combine:
+def _split_dispatch_backward(gm: fx.GraphModule, wait: fx.Node) -> fx.Node:
+    """Keep the original node's output convention while inserting a launch."""
+    grad_recv_x, grad_recv_scores, handle_id, num_tokens, num_topk, dtype = _op_args(
+        wait
+    )
+    launch_op = _deepep_op("launch_dispatch_bwd")
+    wait_op = _deepep_op("wait_dispatch_bwd")
+    assert launch_op is not None and wait_op is not None
+    handle_value = handle_id.meta.get("val")
+    pending_value = (
+        handle_value.new_empty((1,), dtype=torch.int64, device="cpu")
+        if isinstance(handle_value, torch.Tensor)
+        else None
+    )
+    launch_args = (grad_recv_x, grad_recv_scores, handle_id)
+    sizes = (num_tokens, num_topk, dtype)
+    with gm.graph.inserting_before(wait):
+        if wait.target is torch.ops.higher_order.with_effects:
+            token = wait.args[0]
+            assert isinstance(token, fx.Node)
+            launch = gm.graph.call_function(
+                torch.ops.higher_order.with_effects, (token, launch_op, *launch_args)
+            )
+            _set_new_metadata(launch, wait, (token.meta.get("val"), pending_value))
+            next_token = gm.graph.call_function(operator.getitem, (launch, 0))
+            _set_new_metadata(next_token, wait, token.meta.get("val"))
+            pending = gm.graph.call_function(operator.getitem, (launch, 1))
+            _set_new_metadata(pending, wait, pending_value)
+            wait.args = (next_token, wait_op, grad_recv_x, pending, *sizes)
+        else:
+            launch = gm.graph.call_function(launch_op, launch_args)
+            _set_new_metadata(launch, wait, pending_value)
+            wait.target = wait_op
+            wait.args = (grad_recv_x, launch, *sizes)
+    return launch
+
+
+def _forward_window(nodes: list[fx.Node], index: int, launch_op, combine_op) -> _Window:
+    wait = nodes[index]
+    launch = _value_producer(_op_args(wait)[3])
+    if _call_target(launch) is not launch_op:
+        raise ValueError(
+            f"deepep_dispatch_overlap: {wait.name} does not consume a "
+            f"deepep.launch_dispatch result (got {launch.name})"
+        )
+
+    # Stop at the first reachable combine instead of visiting every subsequent
+    # layer and the entire backward graph for each forward dispatch.
+    reachable = {wait}
+    for pos in range(index + 1, len(nodes)):
+        node = nodes[pos]
+        if reachable.isdisjoint(node.all_input_nodes):
             continue
-        if _is_backward_node(node):
-            break
-        if not _is_movable(node):
-            # The fresh buffer cannot alias a shared-expert input. Leave its
-            # write after wait and keep looking for independent shared work.
-            if _is_private_unpermute(node, combine, wait_descendants):
+        if _call_target(node) is combine_op:
+            private_write = _private_unpermute(node, reachable)
+            return _Window(wait, node, launch, private_write)
+        reachable.add(node)
+    raise ValueError(
+        f"deepep_dispatch_overlap: no deepep.combine depends on {wait.name}"
+    )
+
+
+def _windows(nodes: list[fx.Node], *, forward: bool, backward: bool) -> list[_Window]:
+    launch_op = _deepep_op("launch_dispatch")
+    wait_op = _deepep_op("wait_dispatch")
+    combine_op = _deepep_op("combine")
+    dispatch_bwd = _deepep_op("dispatch_bwd")
+    combine_bwd = _deepep_op("combine_bwd")
+    if forward and (launch_op is None or wait_op is None or combine_op is None):
+        logger.info("DeepEP forward ops are not registered, skipping forward overlap")
+        forward = False
+    if backward and (dispatch_bwd is None or combine_bwd is None):
+        logger.warning(
+            "DeepEP backward ops are not registered, skipping backward overlap"
+        )
+        backward = False
+
+    windows: list[_Window] = []
+    combines: dict[fx.Node, fx.Node] = {}
+    for index, node in enumerate(nodes):
+        target = _call_target(node)
+        if forward and target is wait_op and not _is_backward_node(node):
+            windows.append(_forward_window(nodes, index, launch_op, combine_op))
+        elif backward and target is combine_bwd:
+            combines[_op_args(node)[1]] = node
+        elif backward and target is dispatch_bwd:
+            combine = combines.get(_op_args(node)[2])
+            if combine is None:
+                logger.warning(
+                    "deepep_backward_overlap: no matching combine_bwd for %s", node.name
+                )
                 continue
+            windows.append(_Window(node, combine))
+    return windows
+
+
+def _plan_window(
+    window: _Window, nodes: list[fx.Node], order: dict[fx.Node, int]
+) -> list[fx.Node]:
+    """Propagate the dependency closure outwards from the communication."""
+    wait = order[window.wait]
+    if window.launch is None:
+        # Only the pure suffix after the last barrier may move past launch.
+        positions = range(wait - 1, order[window.combine], -1)
+        blocked = {window.wait}
+    else:
+        consumers = _value_users(window.combine)
+        if not consumers:
+            raise ValueError(
+                f"deepep_dispatch_overlap: {window.combine.name} has no consumer"
+            )
+        positions = range(wait + 1, min(order[user] for user in consumers))
+        # Work that needs inputs produced inside the existing launch/wait
+        # interval must stay after the wait, just like its direct consumers.
+        blocked = set(nodes[order[window.launch] + 1 : wait + 1])
+
+    filler = []
+    for pos in positions:
+        node = nodes[pos]
+        if window.launch is not None and _is_backward_node(node):
             break
-        if node in wait_descendants:
+        if node is window.combine or node is window.private_write:
+            # Cross only the matched combine and its proven private scatter.
+            # Neither the write nor its consumers can move.
+            blocked.add(node)
             continue
-        inputs = node.all_input_nodes
-        if any(order[inp] > launch_order and inp not in filler_set for inp in inputs):
-            continue
-        filler.append(node)
-        filler_set.add(node)
+        if not _is_movable(node):
+            break
+        edges = node.users if window.launch is None else node.all_input_nodes
+        if blocked.isdisjoint(edges):
+            filler.append(node)
+        else:
+            blocked.add(node)
+    if window.launch is None:
+        filler.reverse()
     return filler
+
+
+def deepep_overlap_pass(
+    gm: fx.GraphModule,
+    example_inputs: tuple | None = None,
+    *,
+    forward: bool = True,
+    backward: bool = True,
+    schedule_backward_compute: bool = True,
+) -> fx.GraphModule:
+    """Plan both directions together, then apply the schedule and recompile once."""
+    del example_inputs
+    if not forward and not backward:
+        return gm
+    order = ordered_nodes(gm)
+    nodes = list(order)
+    plans: list[tuple[_Window, list[fx.Node]]] = []
+    for window in _windows(nodes, forward=forward, backward=backward):
+        if window.launch is None and not schedule_backward_compute:
+            plans.append((window, []))
+            continue
+        filler = _plan_window(window, nodes, order)
+        if window.launch is None and not _has_compute(filler):
+            continue
+        plans.append((window, filler))
+
+    forward_records: list[DeepEPOverlapRecord] = []
+    backward_records: list[DeepEPBackwardOverlapRecord] = []
+    changed: list[tuple[fx.Node, list[fx.Node], fx.Node]] = []
+    for window, filler in plans:
+        wait = window.wait
+        launch = window.launch
+        targets = tuple(sorted({str(n.target) for n in filler}))
+        if launch is None:
+            launch = _split_dispatch_backward(gm, wait)
+            backward_records.append(
+                DeepEPBackwardOverlapRecord(
+                    window.combine.name, launch.name, wait.name, len(filler), targets
+                )
+            )
+        else:
+            forward_records.append(
+                DeepEPOverlapRecord(
+                    launch.name, wait.name, window.combine.name, len(filler), targets
+                )
+            )
+            if not filler:
+                continue
+        for node in filler:
+            wait.prepend(node)
+        changed.append((launch, filler, wait))
+
+    if changed:
+        gm.graph.lint()
+        final = ordered_nodes(gm)
+        for launch, filler, wait in changed:
+            if not all(final[launch] < final[n] < final[wait] for n in filler):
+                raise ValueError(
+                    f"deepep_overlap failed to place work between {launch.name} and {wait.name}"
+                )
+        gm.recompile()
+    if forward:
+        gm.meta["deepep_dispatch_overlap"] = forward_records
+    if backward:
+        gm.meta["deepep_backward_overlap"] = backward_records
+    logger.info(
+        "deepep_overlap: %d forward waits, %d backward splits, %d moved nodes",
+        len(forward_records),
+        len(backward_records),
+        sum(len(filler) for _, filler, _ in changed),
+    )
+    return gm
 
 
 def deepep_dispatch_overlap_pass(
     gm: fx.GraphModule, example_inputs: tuple | None = None
 ) -> fx.GraphModule:
-    """Move wait-independent MoE work between each DeepEP dispatch launch and wait."""
-    del example_inputs
-    launch_op = _deepep_op("launch_dispatch")
-    wait_op = _deepep_op("wait_dispatch")
-    combine_op = _deepep_op("combine")
-    if launch_op is None or wait_op is None or combine_op is None:
-        logger.info("deepep_dispatch_overlap: DeepEP ops are not registered, skipping")
-        return gm
+    """Schedule only forward dispatch on graphs with pre-split exchanges."""
+    return deepep_overlap_pass(gm, example_inputs, forward=True, backward=False)
 
-    order = ordered_nodes(gm)
-    nodes = list(gm.graph.nodes)
-    records: list[DeepEPOverlapRecord] = []
-    expected: list[tuple[fx.Node, list[fx.Node], fx.Node]] = []
-    for wait in nodes:
-        if _call_target(wait) is not wait_op or _is_backward_node(wait):
-            continue
-        launch = _value_producer(_op_args(wait)[3])
-        if _call_target(launch) is not launch_op:
-            raise ValueError(
-                f"deepep_dispatch_overlap: {wait.name} does not consume a "
-                f"deepep.launch_dispatch result (got {launch.name})"
-            )
-        wait_descendants = _descendants(wait)
-        combines = [n for n in wait_descendants if _call_target(n) is combine_op]
-        if not combines:
-            raise ValueError(
-                f"deepep_dispatch_overlap: no deepep.combine depends on {wait.name}"
-            )
-        combine = min(combines, key=order.__getitem__)
-        consumers = _value_users(combine)
-        if not consumers:
-            raise ValueError(f"deepep_dispatch_overlap: {combine.name} has no consumer")
-        stop = min(order[n] for n in consumers)
-        window = [n for n in nodes if order[launch] < order[n] < stop]
-        filler = _collect_filler(
-            window,
-            launch=launch,
-            wait=wait,
-            combine=combine,
-            wait_descendants=wait_descendants,
-            order=order,
-        )
-        records.append(
-            DeepEPOverlapRecord(
-                launch=launch.name,
-                wait=wait.name,
-                combine=combine.name,
-                num_filler=len(filler),
-                filler_targets=tuple(sorted({str(n.target) for n in filler})),
-            )
-        )
-        if not filler:
-            continue
-        for node in filler:
-            wait.prepend(node)
-        expected.append((launch, filler, wait))
 
-    gm.meta["deepep_dispatch_overlap"] = records
-    if not expected:
-        logger.info(
-            "deepep_dispatch_overlap: %d dispatch wait(s), nothing to move",
-            len(records),
-        )
-        return gm
-
-    gm.graph.lint()
-    gm.recompile()
-    new_order = ordered_nodes(gm)
-    for launch, filler, wait in expected:
-        first = min(new_order[n] for n in filler)
-        last = max(new_order[n] for n in filler)
-        if not (new_order[launch] < first and last < new_order[wait]):
-            raise ValueError(
-                "deepep_dispatch_overlap failed to place filler between "
-                f"{launch.name} and {wait.name}"
-            )
-    logger.info(
-        "deepep_dispatch_overlap: moved %d node(s) before %d of %d dispatch wait(s)",
-        sum(len(filler) for _, filler, _ in expected),
-        len(expected),
-        len(records),
+def deepep_backward_overlap_pass(
+    gm: fx.GraphModule,
+    example_inputs: tuple | None = None,
+    *,
+    schedule_compute: bool = True,
+) -> fx.GraphModule:
+    """Schedule only backward combine, or split in place for an API-only control."""
+    return deepep_overlap_pass(
+        gm,
+        example_inputs,
+        forward=False,
+        backward=True,
+        schedule_backward_compute=schedule_compute,
     )
-    return gm

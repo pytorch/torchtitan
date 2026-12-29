@@ -20,11 +20,9 @@ from torch.fx.experimental.proxy_tensor import make_fx
 
 pytest.importorskip("deep_ep")
 from torchtitan.distributed.deepep import deepep
-from torchtitan.experiments.graph_trainer.deepep_backward_overlap_pass import (
-    deepep_backward_overlap_pass,
-)
 from torchtitan.experiments.graph_trainer.deepep_overlap_pass import (
     deepep_dispatch_overlap_pass,
+    deepep_overlap_pass,
 )
 from torchtitan.experiments.graph_trainer.ep_pass_utils import ordered_nodes
 
@@ -122,6 +120,45 @@ def test_shared_branch_crosses_private_unpermute_without_moving_the_write():
     assert gm.meta["deepep_dispatch_overlap"][0].num_filler == 3
 
 
+@pytest.mark.parametrize(
+    "case",
+    ["private", "extra_cast_user", "other_dtype", "unrelated_index", "shared_view"],
+)
+def test_private_scatter_with_static_buffer_cast_and_view(case):
+    gm, n = _build_moe_layer_graph()
+    graph = gm.graph
+    aten = torch.ops.aten
+    with graph.inserting_before(n["combine"]):
+        index = graph.call_function(operator.getitem, (n["wait"], 1))
+        if case == "unrelated_index":
+            index = n["launch"].args[1]
+        dest = graph.call_function(aten.zeros.default, ([128, 4],))
+        scatter = graph.call_function(
+            aten.scatter_add_.default, (dest, 0, index, n["routed"])
+        )
+        dtype = torch.float16 if case == "other_dtype" else torch.bfloat16
+        cast = graph.call_function(aten._to_copy.default, (scatter,), {"dtype": dtype})
+        if case == "extra_cast_user":
+            graph.call_function(aten.alias.default, (cast,))
+    n["combine"].replace_input_with(n["routed"], cast)
+    with graph.inserting_after(n["combine"]):
+        view = graph.call_function(aten.view.default, (n["combine"], [1, -1, 4]))
+    n["out"].replace_input_with(n["combine"], view)
+    if case == "shared_view":
+        with graph.inserting_before(n["out"]):
+            graph.call_function(aten.alias.default, (view,))
+
+    deepep_dispatch_overlap_pass(gm)
+    graph.lint()
+    order = ordered_nodes(gm)
+    assert order[n["wait"]] < order[scatter] < order[cast] < order[n["combine"]]
+    assert order[n["combine"]] < order[view] < order[n["out"]]
+    if case == "private":
+        assert order[n["launch"]] < order[n["shared"]] < order[n["wait"]]
+    else:
+        assert order[view] < order[n["shared"]]
+
+
 @pytest.mark.parametrize("case", ["external", "alias", "extra_user", "other_write"])
 def test_scatter_is_a_barrier_without_a_private_unpermute(case):
     gm, n = _build_moe_layer_graph()
@@ -185,7 +222,7 @@ def test_backward_waits_are_ignored():
 
 @pytest.mark.parametrize("do_expand", [False, True])
 @pytest.mark.parametrize("split", [False, True])
-def test_trace_training_layout_through_both_passes(monkeypatch, do_expand, split):
+def test_trace_training_layout_through_joint_pass(monkeypatch, do_expand, split):
     monkeypatch.setattr(deepep, "_buffer", SimpleNamespace(num_max_tokens_per_rank=8))
 
     def step(x, indices, scores, weight, shared):
@@ -213,8 +250,7 @@ def test_trace_training_layout_through_both_passes(monkeypatch, do_expand, split
         torch.randn(16, 16, requires_grad=True),
         torch.randn(16, 16, requires_grad=True),
     )
-    deepep_dispatch_overlap_pass(gm)
-    deepep_backward_overlap_pass(gm)
+    deepep_overlap_pass(gm)
     gm.graph.lint()
     targets = {n.target for n in gm.graph.nodes}
     assert (torch.ops.aten.scatter_add_.default in targets) is not do_expand

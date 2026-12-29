@@ -313,7 +313,8 @@ class GraphTrainerCompileConfig:
     Inductor compilation. GraphTrainer automatically splits dispatch into
     ``deepep.launch_dispatch`` and ``deepep.wait_dispatch`` before tracing.
     For a split-only ablation, keep this enabled and add
-    ``deepep_dispatch_overlap_pass`` to ``disable_passes``. Forward only.
+    ``deepep_dispatch_overlap_pass`` to ``disable_passes``. This disables only
+    forward scheduling. Disable ``deepep_overlap_pass`` to skip both directions.
     Independent of ``ep_overlap``, which chunks the input and needs a second
     in-flight exchange that DeepEP's single buffer cannot hold.
     """
@@ -325,7 +326,8 @@ class GraphTrainerCompileConfig:
     Requires DeepEP v2.5 deferred epilogues and regional Inductor compilation.
     The pass preserves the ordered communication effects and only reorders pure
     compute within one handle's backward interval. Independent of the forward
-    dispatch overlap flag.
+    dispatch overlap flag. Disable just this direction by adding
+    ``deepep_backward_overlap_pass`` to ``disable_passes``.
     """
 
     precompile_artifact_dir: str = ""
