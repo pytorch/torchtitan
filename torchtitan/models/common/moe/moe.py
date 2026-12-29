@@ -39,7 +39,7 @@ from torchtitan.models.common.activation import (
 )
 from torchtitan.models.common.aux_loss import AuxLoss
 from torchtitan.models.common.feed_forward import DenseFeedForward, FeedForward
-from torchtitan.models.common.linear import GroupedLinear
+from torchtitan.models.common.linear import GroupedLinear, scale_rows_by_scores
 from torchtitan.models.common.linear.hi_mid_lo_linear import HiMidLoLinear
 
 from .token_dispatcher import (
@@ -136,18 +136,18 @@ class RoutedExperts(Module):
         *,
         padding_mask_T: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """Dispatch tokens to experts, compute, combine, and scatter_add.
+        """Dispatch tokens to experts, compute, and combine each token's routes.
 
         When parallelized, ``local_spmd`` (from ``sharding_config``) establishes
         the local SPMD types for the forward body.
 
-        ``padding_mask_T`` is unused: padding rows are dispatched and computed
-        like real tokens, and the router already leaves them out of the
-        load-balancing statistics.
+        ``padding_mask_T`` is forwarded to ``self.token_dispatcher.dispatch()``
+        (stock dispatchers currently ignore it and compute padding rows like
+        real tokens, while the router already leaves them out of load-balancing
+        statistics).
         """
         # TODO(acisseJZhong): skip padding rows' dispatch, expert compute and
         # combine in the stock token dispatchers too, as Dist-MoE does.
-        del padding_mask_T
         (
             routed_input_RD,
             num_global_tokens_per_local_expert_e,
@@ -157,6 +157,7 @@ class RoutedExperts(Module):
             topk_scores_TK,
             topk_expert_ids_TK,
             routing_map_TE,
+            padding_mask_T=padding_mask_T,
         )
         offsets_E = torch.cumsum(
             num_global_tokens_per_local_expert_e,
@@ -207,11 +208,9 @@ class RoutedExperts(Module):
                 if isinstance(metadata, EPDispatchMetadata):
                     # A nonlinear postprocess must run before score multiplication.
                     remat.recompute_needs_tensor(routed_output_RD, metadata.scores_R)
-                    # Promote the product without saving a float32 output copy.
-                    routed_output_RD = (
-                        routed_output_RD
-                        * metadata.scores_R.reshape(-1, 1).to(torch.float32)
-                    ).to(routed_output_RD.dtype)
+                    routed_output_RD = scale_rows_by_scores(
+                        routed_output_RD, metadata.scores_R
+                    )
         out_TD = self.token_dispatcher.combine(
             routed_output_RD,
             metadata,
@@ -517,6 +516,7 @@ class QuantileBalancer(Module):
     ) -> torch.Tensor:
         """Estimate the next mean-centered expert bias from the histogram."""
         counts_E = histogram_EB.sum(dim=-1, dtype=torch.int64)
+        has_counts = (counts_E > 0).all()
         target_count_E = counts_E.float() * (self.top_k / self.num_experts)
         cumulative_counts_EB = histogram_EB.cumsum(dim=-1, dtype=torch.int64)
         target_rank_E = target_count_E.ceil().to(torch.int64)
@@ -533,7 +533,12 @@ class QuantileBalancer(Module):
 
         bin_width = (expert_bias_E.max() - expert_bias_E.min() + 2.0) / self.num_bins
         quantile_position_E = target_bin_E.float() + fraction_E
-        return (quantile_position_E - quantile_position_E.mean()) * bin_width
+        next_expert_bias_E = (
+            quantile_position_E - quantile_position_E.mean()
+        ) * bin_width
+        # No unmasked tokens in this optimizer step (summed over the loss mesh):
+        # keep the previous bias instead of the 0/0 NaN estimate.
+        return torch.where(has_counts, next_expert_bias_E, expert_bias_E)
 
     def _init_self_buffers(self, *, buffer_device: torch.device | None = None) -> None:
         if buffer_device is None:
@@ -767,8 +772,8 @@ class MoE(FeedForward):
           to expert-owning ranks.
        b. expert computation (W13, activation, and W2 on local tensors)
        c. combine (TokenDispatcher) — reverse the dispatch reordering.
-          - LocalTokenDispatcher (no EP): scatter_add only.
-          - AllToAll: all-to-all communication, then scatter_add.
+          - LocalTokenDispatcher (no EP): score-weighted gather-sum only.
+          - AllToAll: all-to-all communication, then the same gather-sum.
           - DeepEP: combine_tokens followed by backend synchronization.
           - HybridEP: synchronous combine_tokens.
     3. Shared experts compute their output.

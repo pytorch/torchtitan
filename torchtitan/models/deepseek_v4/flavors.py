@@ -29,6 +29,10 @@ from torchtitan.models.common import (
     SqrtSoftplus,
     VocabParallelEmbedding,
 )
+from torchtitan.models.common.attention.sparse_indexer import (
+    InnerIndexer,
+    SparseIndexerLoss,
+)
 from torchtitan.models.common.config_utils import (
     fused_gate_up_param_init,
     fused_grouped_gate_up_param_init,
@@ -60,7 +64,7 @@ from .attention import (
     HeavilyCompressedAttention,
     SlidingWindowAttention,
 )
-from .compressor import Compressor, Indexer, InnerIndexer, SparseIndexerLoss
+from .compressor import Compressor, Indexer
 from .mhc import HcHead, HcPost, HcPre
 from .model import DeepSeekV4Model, DeepSeekV4TransformerBlock
 from .moe import DeepSeekV4Router
@@ -293,7 +297,6 @@ def _make_v4_attn_config(
             reduce_mesh="loss",
             softmax_scale=softmax_scale,
             num_heads=n_heads,
-            compress_ratio=compress_ratio,
         )
         if compress_ratio == 4
         else None

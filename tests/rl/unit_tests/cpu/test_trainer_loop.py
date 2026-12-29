@@ -8,7 +8,7 @@
 
 Each step's push finishes before the next step's forward/backward, and its pull
 overlaps that forward/backward. These tests run the loop with fake actors (no GPU /
-Monarch / TorchStore) and check that ordering.
+Monarch) and check that ordering.
 """
 
 import asyncio
@@ -217,7 +217,7 @@ def test_next_push_waits_for_the_previous_pull() -> None:
     events: list[str] = []
     _run(_controller(events, on_pull=slow_pull), num_training_steps=2)
 
-    # Push 2 must not overwrite the TorchStore key while pull 1 reads it.
+    # Push 2 must not overwrite the staging buffer while pull 1 reads it.
     second_push = [i for i, event in enumerate(events) if event == "push start"][1]
     assert events.index("release 5 trained") < second_push
 

@@ -142,11 +142,13 @@ class TokenEnv(Configurable):
         config: `TokenEnv.Config`.
         message_env: the user's `MessageEnv` subclass instance.
         renderer: a `renderers.Renderer` that converts messages <-> token ids.
+        max_context_length: the generator model's ``max_context_length``. A prompt of this
+            many tokens or more ends the rollout: the generator rejects it.
 
     Example:
 
-        env = TokenEnv.Config(max_rollout_tokens=32768).build(
-            message_env=MyMessageEnv(...), renderer=renderer
+        env = TokenEnv.Config().build(
+            message_env=MyMessageEnv(...), renderer=renderer, max_context_length=32768
         )
         env_output = await env.init()
         while not env_output.status.is_terminal():
@@ -157,9 +159,6 @@ class TokenEnv(Configurable):
     @dataclass(kw_only=True, slots=True)
     class Config(Configurable.Config):
         """Limits enforced by the wrapper"""
-
-        max_rollout_tokens: int
-        """A prompt of this many tokens or more ends the rollout."""
 
         # TODO: its unclear if timeout should be on this layer or handled by the messageEnv
         step_timeout_s: float | None = 1800.0
@@ -175,9 +174,11 @@ class TokenEnv(Configurable):
         *,
         message_env: MessageEnv,
         renderer: Renderer,
+        max_context_length: int,
     ) -> None:
         self._message_env = message_env
         self._renderer = renderer
+        self._max_context_length = max_context_length
         self._config = config
         self._tools: list[ToolSpec] | None = None
         self._messages: list[Message] = []
@@ -416,7 +417,7 @@ class TokenEnv(Configurable):
         await self._message_env.close()
 
     def _is_prompt_too_long(self, *, prompt_len: int) -> bool:
-        return prompt_len >= self._config.max_rollout_tokens
+        return prompt_len >= self._max_context_length
 
     def _to_prompt(self, rendered: RenderedTokens) -> Prompt:
         """The generator's input for the rendered conversation: its tokens and images.
