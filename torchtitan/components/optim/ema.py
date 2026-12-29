@@ -541,9 +541,7 @@ class EMA(OptimizersContainer):
         return materialized
 
     def load_state_dict(self, state_dict: dict[str, Any]) -> None:
-        if self.offload_to_cpu:
-            # The trailing D2H has to land before overwriting the pinned EMA copies.
-            self._maybe_wait_pending()
+        self._maybe_wait_pending()
         if not state_dict:
             # Checkpoint had no EMA data (excluded via exclude_from_loading,
             # or predates this feature) -- cold-start from the just-loaded

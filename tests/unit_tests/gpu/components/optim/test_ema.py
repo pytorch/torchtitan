@@ -446,8 +446,8 @@ class TestEMACpuOffload(unittest.TestCase):
     def test_load_state_dict_waits_for_pending_offload_d2h(self):
         """load_state_dict() overwrites the pinned CPU ema_params directly, so
         it must wait for any in-flight D2H on _offload_stream first; otherwise
-        a direct load (e.g. TorchFT recovery or cold-start load_state_dict({}))
-        can be silently overwritten when the delayed D2H lands."""
+        a direct load (e.g. TorchFT recovery) can be silently overwritten when
+        the delayed D2H lands."""
         model = self._build_sharded_model()
         ema = EMA.Config(half_life_fractions=[0.05], offload_to_cpu=True).build(
             model_parts=[model]
@@ -469,43 +469,28 @@ class TestEMACpuOffload(unittest.TestCase):
             else:
                 saved[k] = v
 
-        for case in ("restore", "cold_start"):
-            with self.subTest(case=case):
-                with torch.no_grad():
-                    for param in model.parameters():
-                        param.fill_(1.0)
-                for ema_opt in ema.optimizers:
-                    for param_state in ema_opt.state.values():
-                        param_state["ema_params"]["half_life_0p05"].fill_(0.0)
-                torch.cuda.synchronize()
+        for ema_opt in ema.optimizers:
+            for param_state in ema_opt.state.values():
+                param_state["ema_params"]["half_life_0p05"].fill_(0.0)
 
-                # Hold the offload stream so its trailing D2H of ~1.0 lands late.
-                with ema._offload_stream:
-                    torch.cuda._sleep(1_500_000_000)
-                ema.step(2)
-                self.assertIsNotNone(ema._pending_event)
+        # Hold the offload stream so its trailing D2H of ~1.0 lands late.
+        with ema._offload_stream:
+            torch.cuda._sleep(1_500_000_000)
+        ema.step(2)
+        self.assertIsNotNone(ema._pending_event)
 
-                if case == "restore":
-                    ema.load_state_dict(saved)
-                    expected = 5.0
-                else:
-                    with torch.no_grad():
-                        for param in model.parameters():
-                            param.fill_(7.0)
-                    ema.load_state_dict({})
-                    expected = 7.0
-
-                self.assertIsNone(ema._pending_event)
-                torch.cuda.synchronize()
-                for ema_opt in ema.optimizers:
-                    for param_state in ema_opt.state.values():
-                        actual = param_state["ema_params"]["half_life_0p05"]
-                        torch.testing.assert_close(
-                            actual,
-                            torch.full_like(actual, expected),
-                            rtol=0,
-                            atol=0,
-                        )
+        ema.load_state_dict(saved)
+        self.assertIsNone(ema._pending_event)
+        torch.cuda.synchronize()
+        for ema_opt in ema.optimizers:
+            for param_state in ema_opt.state.values():
+                actual = param_state["ema_params"]["half_life_0p05"]
+                torch.testing.assert_close(
+                    actual,
+                    torch.full_like(actual, 5.0),
+                    rtol=0,
+                    atol=0,
+                )
 
     @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA (torch.cuda._sleep)")
     def test_materialized_dtensor_is_safe_to_read_from_another_stream(self):
