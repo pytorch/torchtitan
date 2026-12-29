@@ -85,10 +85,7 @@ def _search_r1_rollouter_config() -> Rollouter.Config:
                 reward_fns=[RewardExactMatch.Config(weight=1.0)],
             ),
             message_env=SearchR1Env.Config(),
-            token_env=TokenEnv.Config(
-                max_rollout_tokens=3072,
-                max_num_turns=4,
-            ),
+            token_env=TokenEnv.Config(max_num_turns=4),
             advantage=AdvantageEstimator.Config(should_std_normalize=True),
         ),
     )

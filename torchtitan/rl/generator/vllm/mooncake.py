@@ -29,10 +29,10 @@ import torch.distributed as dist
 from vllm.config import VllmConfig
 from vllm.distributed import get_tp_group
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
-from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.store.connector import (
+from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.connector import (
     MooncakeStoreConnector as VllmMooncakeStoreConnector,
 )
-from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.store.worker import (
+from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.worker import (
     LookupKeyServer,
 )
 from vllm.v1.kv_cache_interface import KVCacheConfig

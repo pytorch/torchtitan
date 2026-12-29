@@ -471,9 +471,10 @@ class EMA(OptimizersContainer):
             yield chunk_p, chunk_e, scratch
 
     def _maybe_wait_pending(self) -> None:
-        """Host-side wait for the trailing D2H, before ema_params is read on
-        the host at checkpoint save. Firing-to-firing ordering needs no host
-        sync: the whole pipeline runs on one stream and is already ordered."""
+        """Host-side wait for the trailing D2H, before ema_params is read or
+        overwritten on the host (checkpoint save/load). Firing-to-firing
+        ordering needs no host sync: the whole pipeline runs on one stream and
+        is already ordered."""
         if self._pending_event is not None:
             self._pending_event.synchronize()
             self._pending_event = None
@@ -540,6 +541,7 @@ class EMA(OptimizersContainer):
         return materialized
 
     def load_state_dict(self, state_dict: dict[str, Any]) -> None:
+        self._maybe_wait_pending()
         if not state_dict:
             # Checkpoint had no EMA data (excluded via exclude_from_loading,
             # or predates this feature) -- cold-start from the just-loaded

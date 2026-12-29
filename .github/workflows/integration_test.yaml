@@ -8,6 +8,17 @@ on:
       - ciflow/real-pg/*
     paths-ignore:
       - 'torchtitan/experiments/**'
+      - 'torchtitan/rl/**'
+      - 'tests/rl/**'
+      - 'torchtitan_recipes/rl/**'
+      - 'torchtitan_recipes/tests/rl/**'
+      - 'tests/integration_tests/rl.py'
+      - 'scripts/rl/**'
+      - 'scripts/install_rl_env.sh'
+      - 'tests/assets/losses/rl_grpo_cuda.txt'
+      - '.github/workflows/*_rl*.yaml'
+      - 'docs/**'
+      - '**.md'
   schedule:
     - cron: '0 */6 * * *'
   workflow_dispatch:
