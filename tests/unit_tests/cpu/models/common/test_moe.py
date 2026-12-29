@@ -37,8 +37,7 @@ from torchtitan.models.common.linear import (
 from torchtitan.models.common.linear.hi_mid_lo_linear import HiMidLoLinear
 from torchtitan.models.common.moe import (
     MoE,
-    QuantileBalancedTopKRouter,
-    register_moe_quantile_balancing_hook,
+    QuantileBalancer,
     RoundRobinTokenChoiceTopKRouter,
     sharding as moe_sharding,
     TokenChoiceTopKRouter,
@@ -727,42 +726,13 @@ class TestMoE(unittest.TestCase):
             )
 
     def test_quantile_balancer_preserves_expert_bias_on_empty_histogram(self):
-        router = QuantileBalancedTopKRouter.Config(
-            num_experts=4,
-            top_k=2,
-            gate=HiMidLoLinear.Config(in_features=4, out_features=4, bias=False),
-            score_func=Sigmoid.Config(),
-            num_bins=10,
-        ).build()
-        moe = MoE.__new__(MoE)
-        nn.Module.__init__(moe)
-        moe.router = router
-        moe.freeze_expert_bias = False
-        initial_bias_E = torch.tensor([-0.3, -0.1, 0.1, 0.3])
-        moe.register_buffer("expert_bias_E", initial_bias_E.clone())
-
-        # All-padding forward records zero counts in required_bias_histogram_EB.
-        router(
-            torch.randn(4, 4),
-            moe.expert_bias_E,
-            padding_mask_T=torch.ones(4, dtype=torch.bool),
+        balancer = QuantileBalancer.Config(num_experts=4, top_k=2, num_bins=10).build()
+        expert_bias_E = torch.tensor([-0.3, -0.1, 0.1, 0.3])
+        empty_histogram_EB = torch.zeros(4, 10, dtype=torch.int32)
+        torch.testing.assert_close(
+            balancer.estimate_expert_bias(empty_histogram_EB, expert_bias_E),
+            expert_bias_E,
         )
-        self.assertEqual(
-            router.quantile_balancer.required_bias_histogram_EB.sum().item(), 0
-        )
-
-        optimizer = torch.optim.SGD(router.parameters(), lr=0.0, foreach=False)
-        parallelism_context = SimpleNamespace(
-            ep_enabled=False,
-            tp=1,
-            get_optional_mesh=lambda _name: None,
-        )
-        register_moe_quantile_balancing_hook(optimizer, [moe], parallelism_context)
-
-        optimizer.step()
-
-        self.assertTrue(torch.isfinite(moe.expert_bias_E).all())
-        torch.testing.assert_close(moe.expert_bias_E, initial_bias_E)
 
 
 if __name__ == "__main__":

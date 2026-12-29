@@ -528,18 +528,16 @@ class QuantileBalancer(Module):
         )
         fraction_E = (
             target_count_E - counts_before_E.float()
-        ) / counts_in_bin_E.clamp(min=1).float()
+        ) / counts_in_bin_E.float()
 
         bin_width = (expert_bias_E.max() - expert_bias_E.min() + 2.0) / self.num_bins
         quantile_position_E = target_bin_E.float() + fraction_E
         next_expert_bias_E = (
             quantile_position_E - quantile_position_E.mean()
         ) * bin_width
-        return torch.where(
-            has_counts,
-            next_expert_bias_E,
-            expert_bias_E.to(next_expert_bias_E.dtype),
-        )
+        # No unmasked tokens in this optimizer step (summed over the loss mesh):
+        # keep the previous bias instead of the 0/0 NaN estimate.
+        return torch.where(has_counts, next_expert_bias_E, expert_bias_E)
 
     def _init_self_buffers(self, *, buffer_device: torch.device | None = None) -> None:
         if buffer_device is None:
