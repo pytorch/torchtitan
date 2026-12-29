@@ -12,7 +12,7 @@ import json
 import logging
 import os
 import tempfile
-from collections.abc import Callable, Iterable
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from hashlib import sha256
 from typing import Any
@@ -66,6 +66,7 @@ from torchtitan.rl.generator.vllm.stat_logger import (
     StatLoggerContext,
     VllmOtelStatLogger,
 )
+from torchtitan.rl.transport.model_state_dict import TensorShard
 from torchtitan.tools.utils import device_type
 
 logger = logging.getLogger(__name__)
@@ -540,7 +541,7 @@ class VLLMEngine(GenerationEngine):
         return self._get_model().model_state_dict_loader.prefetched_model_state_dict
 
     @property
-    def model_state_dict_load_groups(self) -> list[list[str]]:
+    def model_state_dict_load_groups(self) -> list[dict[str, TensorShard]]:
         return self._get_model().model_state_dict_loader.model_state_dict_load_groups
 
     def add_requests(
@@ -719,7 +720,7 @@ class VLLMEngine(GenerationEngine):
             )
 
     def load_model_state_dict(
-        self, fetch: Callable[[dict[str, torch.Tensor]], Iterable[str]]
+        self, fetch: Callable[[dict[str, torch.Tensor]], None]
     ) -> None:
         """Fetch the model state dict into the model's weights one FSDP group at a time, and
         reset the KV cache (and, for image prompts, vLLM's encoder cache) when configured."""

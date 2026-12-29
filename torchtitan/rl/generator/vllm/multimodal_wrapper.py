@@ -39,10 +39,10 @@ it serves only vLLM's startup: the vision processor's largest image (`_largest_p
 sizes the encoder budget, and a dummy image of that size profiles the encoder's memory.
 
 Supported models: a `MultimodalModel` with a ``vision_encoder`` behind ``get_vision_embeds``
-(``Qwen35MultimodalModel``, ``MuseSparkMultimodalModel``) and merged patches as placeholder
-tokens; image tokens take 3D positions with ``MRoPE.Config`` attention (Qwen3.5) and 1D
-positions otherwise (Muse Spark). Before the engine is built, the controller checks that the
-model is a `MultimodalModel` with a vision encoder.
+(``Qwen35MultimodalModel``, ``MuseSparkMultimodalModel``, ``MuseGlimmerMultimodalModel``) and
+merged patches as placeholder tokens; image tokens take 3D positions with ``MRoPE.Config``
+attention (Qwen3.5) and 1D positions otherwise (Muse Spark, Muse Glimmer). Before the engine is
+built, the controller checks that the model is a `MultimodalModel` with a vision encoder.
 """
 
 from __future__ import annotations
@@ -320,9 +320,9 @@ class VLLMMultimodalModelWrapper(VLLMModelWrapper, SupportsMultiModal, SupportsM
     Implements vLLM's multimodal (`embed_multimodal`, `embed_input_ids`) and M-RoPE
     (`get_mrope_input_positions`) interfaces for models with a ``vision_encoder`` reached
     through the model's ``get_vision_embeds`` and merged patches as placeholder tokens:
-    Qwen3.5, whose image tokens take 3D M-RoPE positions, and Muse Spark, whose take 1D
-    positions like text (vLLM then never calls `get_mrope_input_positions`). vLLM feeds
-    multimodal models embeddings, also for text-only steps.
+    Qwen3.5, whose image tokens take 3D M-RoPE positions, and Muse Spark / Muse Glimmer,
+    whose take 1D positions like text (vLLM then never calls `get_mrope_input_positions`).
+    vLLM feeds multimodal models embeddings, also for text-only steps.
 
     """
 

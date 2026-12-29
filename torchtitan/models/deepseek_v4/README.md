@@ -19,7 +19,9 @@ shipped for them.
 - `attention.py`: DeepSeek V4 sparse attention variants, including sliding
   window attention, heavily compressed attention, and compressed sparse
   attention.
-- `compressor.py`: KV compression and sparse-index selection helpers.
+- `compressor.py`: KV compression and indexer projections. CSA uses the
+  [shared sparse indexer](../common/attention/sparse_indexer.py) for top-k
+  selection and distillation.
 - `mhc.py`: multi-token/head-coupled branch mixing modules.
 - `moe.py`: DeepSeek V4 MoE router and expert wrapper.
 - `sharding.py`: declarative sharding config for TP, SP, EP, FSDP, DTensor, and

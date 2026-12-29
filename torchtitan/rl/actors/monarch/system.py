@@ -13,7 +13,6 @@ import logging
 from dataclasses import dataclass
 from typing import Any
 
-import torchstore as ts
 from monarch.actor import ProcMesh
 
 from torchtitan.config.parallelism import ParallelismConfig
@@ -202,28 +201,6 @@ class MonarchActorSystem(ActorSystem):
         self._rollout_worker_mesh = None
         if worker_mesh is not None:
             await worker_mesh.stop()
-
-    async def initialize_torchstore(self) -> None:
-        # StorageVolumes are spawned on the trainer mesh so they are colocated
-        # with the weight source for faster data access in the non-RDMA path.
-        # https://github.com/meta-pytorch/torchstore
-        await ts.initialize(
-            mesh=self._trainer_mesh,
-            strategy=ts.TorchStoreStrategy(),
-            client_type=ts.ClientType.ROUTING,
-        )
-        # TorchStore clients are cached per process. Initialize every actor
-        # rank before the role-less state-dict APIs use that cache.
-        assert self._trainer is not None, "spawn the trainer first"
-        await asyncio.gather(
-            self._trainer.initialize_torchstore_client.call(),
-            *(
-                generator.all_ranks.initialize_torchstore_client.call(
-                    requester_index=requester_index
-                )
-                for requester_index, generator in enumerate(self._generators)
-            ),
-        )
 
     async def initialize_model_state_dict_transport(
         self, config: ModelStateDictTransport.Config
