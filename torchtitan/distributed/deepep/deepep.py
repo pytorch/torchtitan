@@ -708,12 +708,15 @@ def get_buffer(
     buffer is recreated as deterministic once any caller asks for it, and kept so.
     """
     global _buffer
+    # Expanded backward reduces local picks before sending. This also affects sizing.
+    allow_multiple_reduction = True
     needed_bytes = EPBuffer.get_buffer_size_hint(
         group,
         num_max_tokens_per_rank,
         hidden,
         num_topk=num_topk,
         use_fp8_dispatch=use_fp8_dispatch,
+        allow_multiple_reduction=allow_multiple_reduction,
     )
     if _buffer is not None and _buffer.group == group:
         deterministic = deterministic or _buffer.deterministic
@@ -727,8 +730,7 @@ def get_buffer(
         num_topk=num_topk,
         use_fp8_dispatch=use_fp8_dispatch,
         deterministic=deterministic,
-        # Expanded backward requires reducing local picks before sending.
-        allow_multiple_reduction=True,
+        allow_multiple_reduction=allow_multiple_reduction,
         explicitly_destroy=True,
     )
     return _buffer

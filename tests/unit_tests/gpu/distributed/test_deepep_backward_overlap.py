@@ -10,6 +10,7 @@ This covers communication gradients on two CUDA ranks. It does not exercise the
 GraphTrainer scheduling pass, full-model gradients, or measure overlap speedup.
 """
 
+import gc
 import os
 import unittest
 from unittest.mock import patch
@@ -212,6 +213,33 @@ class TestDeepEPBackwardOverlap(DTensorTestBase):
                         torch.testing.assert_close(
                             independent, expected_independent, rtol=0, atol=0
                         )
-            del handle_id
+
+            # Boxed execution can drop the last references immediately after launch.
+            handle_key = handle_id.item()
+            expected = torch.ops.deepep.dispatch_bwd(
+                grad_recv_x,
+                score_gradient,
+                handle_id,
+                num_tokens,
+                _TOP_K,
+                torch.float32,
+            )
+            pending_id = torch.ops.deepep.launch_dispatch_bwd(
+                grad_recv_x, score_gradient, handle_id
+            )
+            del handle_id, scores, score_gradient, topk_idx
+            # Try to reuse the temporary FP32 scores before waiting. Enqueue the
+            # fills before GC so the host pause doesn't give communication a head start.
+            pressure = [
+                torch.full_like(recv_scores, float("nan"), dtype=torch.float32)
+                for _ in range(16)
+            ]
+            gc.collect()
+            self.assertNotIn(handle_key, deepep._handle_cache)
+            actual = torch.ops.deepep.wait_dispatch_bwd(
+                grad_recv_x, pending_id, num_tokens, _TOP_K, torch.float32
+            )
+            torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+            del pressure
         torch.cuda.synchronize(device)
         self.assertFalse(deepep._pending_dispatch_bwd_cache)
