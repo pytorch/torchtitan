@@ -448,6 +448,11 @@ class EngineLoop:
         # Flush peer DP completions buffered by the reader thread so outstanding counts
         # and DP-router loads are current before deciding whether to sleep or route.
         self._request_dispatcher.rank0_drain_ready_results()
+        if self._queue.closed:
+            # EngineLoopQueue.close() enqueues the terminal message via
+            # call_soon_threadsafe; yield once so it lands in self._queue before
+            # draining below.
+            await asyncio.sleep(0)
         # * If there are outstanding generations, or KV transfers still running after final outputs, we
         #   empty the queue and make the next decision right away, so they can keep stepping.
         # * If a draining load is pending, decide right away too: its last admitted request may just
