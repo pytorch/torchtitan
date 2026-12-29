@@ -107,6 +107,7 @@ class Qwen3Model(Decoder):
                     "fused_binary_activation",
                     "rope",
                     "fp32_to_bf16_split",
+                    "score_scale",
                     "residual_sum_and_norm",
                 ]
             )

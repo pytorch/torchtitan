@@ -10,7 +10,7 @@ import pytest
 import torch
 
 from torchtitan.rl.generator.vllm.attention import attention as vllm_attention
-from vllm.v1.kv_cache_interface import FullAttentionSpec
+from vllm.v1.kv_cache_interface import AttentionSpec
 from vllm.v1.worker.utils import select_common_block_size
 
 
@@ -84,7 +84,7 @@ def test_hybrid_kv_blocks_split_into_flash_attention_pages(
 
 def test_fa4_page_size_with_kv_cache_spec():
     """vLLM 0.33 and later call the hook with the layer's KV cache spec."""
-    spec = FullAttentionSpec(
+    spec = AttentionSpec(
         block_size=16, num_kv_heads=1, head_size=128, dtype=torch.bfloat16
     )
     backend = vllm_attention.TorchTitanVarlenInnerAttentionBackend

@@ -7,10 +7,12 @@
 import argparse
 import dataclasses
 import os
-from pathlib import Path
 
 from tests.integration_tests import IntegrationTestDefinition
-from tests.integration_tests.hardware_skips import register_hardware_skips
+from tests.integration_tests.hardware_skips import (
+    HARDWARE_SKIPS_DIR,
+    register_hardware_skips,
+)
 from tests.integration_tests.run_tests import run_tests
 from torchtitan_recipes.graph_trainer.llama3 import graph_trainer_llama3_8b
 
@@ -335,7 +337,7 @@ def _build_llama3_tests() -> list[IntegrationTestDefinition]:
         ),
         # === GraphRuntime tests ===
         # Note: aot_fx_trace applies CUDA graph by default; the ROCm skip lives
-        # in hardware_skips/skipped_tests.toml.
+        # in tests/integration_tests/hardware_skips/graph_trainer.toml.
         #
         # Disable cuda_graph: replaying coalesced FSDP collectives with CP fails
         # with "CUDA error: invalid argument".
@@ -751,9 +753,7 @@ def main():
         raise RuntimeError("Please provide an empty output directory.")
 
     test_list = _TEST_SUITES_FUNCTION[args.test_suite]()
-    register_hardware_skips(
-        Path(__file__).parent / "hardware_skips" / "skipped_tests.toml"
-    )
+    register_hardware_skips(HARDWARE_SKIPS_DIR / "graph_trainer.toml")
     run_tests(args, test_list)
 
 

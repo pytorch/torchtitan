@@ -195,7 +195,7 @@ class OtherKernel(torch.autograd.Function):
     pass
 
 attn_gym._ShortConv = Kernel
-attn_gym._ConfiguredShortConv = (
+attn_gym.TritonShortConv = (
     OtherKernel if sys.argv[1] == "True" else attn_gym._MissingKernel
 )
 register = Mock()
@@ -382,11 +382,13 @@ class OtherKernel(torch.autograd.Function):
 
 short_conv = ModuleType("attn_gym.linear.short_conv.cute")
 short_conv._ShortConv = Kernel
-short_conv._ConfiguredShortConv = OtherKernel
+short_conv_ops = ModuleType("attn_gym.linear.short_conv.ops")
+short_conv_ops.TritonShortConv = OtherKernel
 linear = ModuleType("attn_gym.linear")
 linear.KernelOptions = object()
 available = {
     "attn_gym.linear.short_conv.cute": short_conv,
+    "attn_gym.linear.short_conv.ops": short_conv_ops,
     "attn_gym.linear": linear,
 }
 
@@ -401,7 +403,7 @@ def load_module(name):
 facade.import_module = load_module
 facade._BACKEND_ERRORS.clear()
 facade._BACKEND_KERNELS.clear()
-for name in ("_ShortConv", "_ConfiguredShortConv", "_L2Norm", "KernelOptions", "_ChunkKDA"):
+for name in ("_ShortConv", "TritonShortConv", "_L2Norm", "KernelOptions", "_ChunkKDA"):
     facade.__dict__.pop(name, None)
 register = Mock()
 spmd.register_local_autograd_function = register
