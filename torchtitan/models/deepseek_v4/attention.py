@@ -98,7 +98,7 @@ class DSV4InnerAttention(InnerAttention):
             self,
             metadata: "DeepSeekV4CompressedSparseAttentionMetadata",
             positions: torch.Tensor,
-        ) -> dict[str, torch.Tensor]:
+        ) -> dict[str, torch.Tensor | int]:
             """Compressed pool offsets and group indices, computed once."""
             ratio = self.compress_ratio
             cu = metadata.cu_seq_q
