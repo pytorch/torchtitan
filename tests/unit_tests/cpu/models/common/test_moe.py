@@ -37,6 +37,7 @@ from torchtitan.models.common.linear import (
 from torchtitan.models.common.linear.hi_mid_lo_linear import HiMidLoLinear
 from torchtitan.models.common.moe import (
     MoE,
+    QuantileBalancer,
     RoundRobinTokenChoiceTopKRouter,
     sharding as moe_sharding,
     TokenChoiceTopKRouter,
@@ -733,6 +734,15 @@ class TestMoE(unittest.TestCase):
                 grouped_linear.sharding_config.state_shardings["weight"],
                 dense_param_placement(tp=spmd.R),
             )
+
+    def test_quantile_balancer_preserves_expert_bias_on_empty_histogram(self):
+        balancer = QuantileBalancer.Config(num_experts=4, top_k=2, num_bins=10).build()
+        expert_bias_E = torch.tensor([-0.3, -0.1, 0.1, 0.3])
+        empty_histogram_EB = torch.zeros(4, 10, dtype=torch.int32)
+        torch.testing.assert_close(
+            balancer.estimate_expert_bias(empty_histogram_EB, expert_bias_E),
+            expert_bias_E,
+        )
 
 
 if __name__ == "__main__":
