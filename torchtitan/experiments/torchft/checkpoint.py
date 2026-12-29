@@ -57,7 +57,7 @@ class TorchFTCheckpointManager(CheckpointManager):
 
     1. **Full persistent checkpoint** — saved by the replica with
        ``ft_manager.participating_rank() == 0``. Contains model, optimizer,
-       lr_scheduler, dataloader, and train_state.
+       lr_scheduler, dataloader, train_state, and TorchFT's Manager state.
 
     2. **Per-replica checkpoint** — contains only the dataloader and is
        saved/loaded by all replicas to/from their own folder, prefixed with
@@ -119,6 +119,15 @@ class TorchFTCheckpointManager(CheckpointManager):
 
         if self.ft_manager:
             assert ft_manager is not None
+            if ft_manager.use_async_quorum:
+                # TorchFT's step, so that a resumed replica group reports its
+                # checkpoint's step to the lighthouse, which then heals the
+                # groups behind instead of running its step-0 init_sync.
+                # Per-step quorum only: with semi_sync_method the step advances
+                # only on syncs, so an equal step doesn't mean equal weights.
+                # The recovery state_dict() below leaves it out: TorchFT sends
+                # its own.
+                self.states["torchft"] = self.ft_manager
             model_state = self.states[MODEL]
             assert isinstance(model_state, ModelWrapper)
             assert isinstance(optimizers, TorchFTOptimizersContainer)

@@ -81,7 +81,7 @@ class Rollouter(Configurable):
                     reward_fns=[RewardCorrect.Config(), RewardFormat.Config(weight=0.3)]
                 ),
                 message_env=MyEnv.Config(),
-                token_env=TokenEnv.Config(max_rollout_tokens=32768),
+                token_env=TokenEnv.Config(),
             ),
         ).build(max_rollouts_in_flight=256)
 
@@ -183,6 +183,7 @@ class Rollouter(Configurable):
         tokenizer_config: HuggingFaceTokenizer.Config,
         renderer_config: RendererConfig,
         hf_assets_path: str,
+        max_context_length: int,
         vision_processor_config: VisionProcessor.Config | None = None,
     ) -> None:
         """Spawn one rollout worker per `rollouts_per_worker` training rollouts in flight, rounded up,
@@ -212,6 +213,7 @@ class Rollouter(Configurable):
             tokenizer_config=tokenizer_config,
             renderer_config=renderer_config,
             hf_assets_path=hf_assets_path,
+            max_context_length=max_context_length,
             vision_processor_config=vision_processor_config,
         )
 
@@ -389,6 +391,7 @@ class BaseRolloutWorker(Configurable, ABC):
         tokenizer_config: HuggingFaceTokenizer.Config,
         renderer_config: RendererConfig,
         hf_assets_path: str,
+        max_context_length: int,
         vision_processor_config: VisionProcessor.Config | None = None,
     ) -> None:
         """Called once in the worker process after it is spawned:
@@ -397,9 +400,12 @@ class BaseRolloutWorker(Configurable, ABC):
         3. start this process's metrics.
         A subclass that overrides it calls `super().setup_async(...)` last, or ends with steps 2 and 3 itself.
 
+        ``max_context_length``: the generator model's ``max_context_length``; a prompt that
+        reaches it ends the rollout.
         ``vision_processor_config``: `Controller.Config.vision_processor`, for a renderer that
         reads image files; None for text prompts.
         """
+        self._max_context_length = max_context_length
         tokenizer = tokenizer_config.build(tokenizer_path=hf_assets_path)
         vision_processor = (
             vision_processor_config.build()
@@ -591,6 +597,7 @@ class MessageEnvRolloutWorker(BaseRolloutWorker):
             self._token_env_config.build(
                 message_env=self._message_env_config.build(env_input=sample),
                 renderer=self._renderer,
+                max_context_length=self._max_context_length,
             )
             for _ in range(group_size)
         ]

@@ -163,9 +163,7 @@ def rl_muse_spark_816b_a42b_slake_lora_gb300(
             worker=MessageEnvRolloutWorker.Config(
                 rubric=Rubric.Config(reward_fns=[RewardSlakeAnswer.Config(weight=1.0)]),
                 message_env=SlakeEnv.Config(),
-                token_env=TokenEnv.Config(
-                    max_rollout_tokens=max_total_tokens, max_num_turns=1
-                ),
+                token_env=TokenEnv.Config(max_num_turns=1),
             ),
         ),
         vision_processor=VisionProcessor.Config(**MUSE_SPARK_VISION_PROCESSOR_KWARGS),
