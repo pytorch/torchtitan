@@ -280,3 +280,11 @@ Under PP, the ownership of MTP layers across pipeline stages must be defined, an
 - Wrapping and communication order when PP is combined with FSDP, TP, and EP.
 
 Until PP integration is complete, enabling MTP with PP should remain unsupported.
+
+### 2. FlexShard
+
+`parallelism.storage_sharding=FlexShardConfig()` shards DeepSeek-V3 without MTP layers, and rejects MTP layers (`FlexShardConfig.validate_model`):
+
+- The LM head runs once per objective, and FlexShard sums those calls' gradients in bf16, where FSDP2 sums them in fp32.
+- `MTPDecoder._apply_fsdp()`'s steps after sharding (the prefetch into the MTP pass, completing the norm and LM head's forward under chunked loss, and keeping `tok_embeddings` gathered across the MTP pass) use FSDP2's APIs.
+- `eh_proj`, `enorm`, `hnorm` and `mtp_norm` have no `param_init`, so they initialize through `reset_parameters()`, which would run on each rank's local shard. `FlexShardConfig.validate_model` rejects such modules for every model.

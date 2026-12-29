@@ -99,6 +99,7 @@ class FlexShardConfig(StorageShardingConfig):
         )
         from torchtitan.models.base.module import Module
         from torchtitan.models.common.decoder import Decoder
+        from torchtitan.models.common.mtp import MTPDecoder
         from torchtitan.quantization.utils import has_quantization
 
         # TODO: Remove each rejection once FlexShard supports the feature.
@@ -132,15 +133,26 @@ class FlexShardConfig(StorageShardingConfig):
             )
 
         # Decoder._apply_fsdp is the only path that applies storage sharding, so
-        # a model that overrides it would shard with FSDP2.
+        # a model that overrides it would shard with FSDP2. MTPDecoder's override
+        # calls Decoder._apply_fsdp unchanged for a model without MTP layers, and
+        # MTP layers are rejected below.
         model_cls = model_config._owner
-        if getattr(model_cls, "_apply_fsdp", None) is not Decoder._apply_fsdp:
+        if getattr(model_cls, "_apply_fsdp", None) not in (
+            Decoder._apply_fsdp,
+            MTPDecoder._apply_fsdp,
+        ):
             name = (
                 type(model_config).__qualname__
                 if model_cls is None
                 else model_cls.__name__
             )
             unsupported.append(f"models that override Decoder._apply_fsdp ({name})")
+        if getattr(model_config, "mtp_layers", None):
+            # TODO: Allow once FlexShard matches FSDP2 with MTP layers. lm_head runs
+            # once per objective, and FlexShard sums the calls' grads in bf16, where
+            # FSDP2 sums them in fp32. MTPDecoder._apply_fsdp's steps after sharding
+            # are FSDP2's too.
+            unsupported.append("MTP layers")
         # FlexShard's Shard placement all-gathers a bucket in one dtype.
         if any(
             module_config.preserve_dtype_params
