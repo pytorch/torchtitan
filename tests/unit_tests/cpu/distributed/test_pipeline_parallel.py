@@ -24,6 +24,7 @@ from torchtitan.distributed.pipeline_parallel import (
     _static_stage_metadata,
     _unsupported_static_split,
     build_decoder_stage_io,
+    validate_pipeline_split_layers,
 )
 from torchtitan_recipes.tests.models.llama3 import build_model_config
 
@@ -687,3 +688,54 @@ def test_build_pipeline_schedule_forwards_max_outstanding_sends(monkeypatch):
     )
 
     assert schedule_kwargs["max_outstanding_sends"] == 2
+
+
+def test_validate_pipeline_split_layers_rejects_duplicate_across_stages():
+    # split_module would otherwise build two independent copies of layers.1.
+    with pytest.raises(ValueError, match=r"layers\.1.*stage 0.*stage 1"):
+        validate_pipeline_split_layers(
+            [
+                ["tok_embeddings", "layers.0", "layers.1"],
+                ["layers.1", "layers.2", "norm", "lm_head"],
+            ]
+        )
+
+
+@pytest.mark.parametrize(
+    "split",
+    [
+        [
+            ["tok_embeddings", "layers.0", "layers.2"],
+            ["layers.1", "norm", "lm_head"],
+        ],
+        [
+            ["tok_embeddings", "layers.2", "layers.3"],
+            ["layers.0", "layers.1", "norm", "lm_head"],
+        ],
+    ],
+    ids=["interleaved_out_of_order", "reversed_stages"],
+)
+def test_validate_pipeline_split_layers_rejects_out_of_order_layers(split):
+    with pytest.raises(ValueError, match="non-decreasing"):
+        validate_pipeline_split_layers(split)
+
+
+@pytest.mark.parametrize(
+    "split",
+    [
+        # MTP + PP intentionally replicates tok_embeddings on the last stage.
+        [
+            ["tok_embeddings", "layers.0", "layers.1"],
+            ["layers.2", "layers.3", "norm", "lm_head", "tok_embeddings"],
+        ],
+        # Embedding-only and head-only stages have no layers.* entries.
+        [
+            ["tok_embeddings"],
+            ["layers.0", "layers.1"],
+            ["norm", "lm_head"],
+        ],
+    ],
+    ids=["replicated_tok_embeddings", "stages_without_layers"],
+)
+def test_validate_pipeline_split_layers_allows_valid_splits(split):
+    validate_pipeline_split_layers(split)
