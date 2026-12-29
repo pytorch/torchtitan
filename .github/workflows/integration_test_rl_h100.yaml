@@ -23,26 +23,145 @@ permissions:
   contents: read
 
 jobs:
-  set-matrix:
+  set-matrix-1gpu:
     if: github.repository_owner == 'pytorch' || github.event_name != 'schedule'
+    uses: ./.github/workflows/set-matrix.yaml
+    with:
+      runner-cuda: mt-l-x86iamx-22-225-h100
+      gpu-arch: cuda
+      is-experimental: true
+
+  rl-1gpu-h100-unit-tests:
+    name: RL 1 GPU H100 Unit Tests
+    needs: set-matrix-1gpu
+    if: ${{ needs.set-matrix-1gpu.outputs.matrix != '' && fromJSON(needs.set-matrix-1gpu.outputs.matrix).include[0] != null }}
+    uses: pytorch/test-infra/.github/workflows/linux_job_v3.yml@main
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.set-matrix-1gpu.outputs.matrix) }}
+    with:
+      runner: ${{ matrix.runner }}
+      gpu-arch-type: ${{ matrix.gpu-arch-type }}
+      gpu-arch-version: ${{ matrix.gpu-arch-version }}
+      docker-image: 308535385114.dkr.ecr.us-east-1.amazonaws.com/torchtitan/torchtitan-ubuntu-22.04-clang12:rl-${{ needs.set-matrix-1gpu.outputs.docker-hash }}
+      repository: pytorch/torchtitan
+      timeout: 60
+      script: |
+        set -eux
+
+        CONDA_ENV=$(conda env list --json | jq -r ".envs | .[-1]")
+        conda activate "${CONDA_ENV}"
+
+        DRIVER_VERSION=$(nvidia-smi --query-gpu=driver_version --format=csv,noheader | head -n 1 || true)
+        echo "CUDA driver version: ${DRIVER_VERSION}"
+
+        pip config --user set global.progress_bar off
+
+        python -m pip install uv
+
+        # Monarch and the shared RL deps are in the image; nvcc lets FlashInfer
+        # JIT-compile kernels.
+        bash scripts/install_rl_env.sh --skip-base --flash-attn 3,4 --nvcc
+
+        export PYTHONPATH="$PWD:${PYTHONPATH:-}"
+
+        python - <<'PY'
+        import torch
+
+        capability = torch.cuda.get_device_capability()
+        if capability != (9, 0):
+            raise RuntimeError(
+                f"H100 RL unit tests require SM90, got SM{capability[0]}{capability[1]}"
+            )
+        PY
+
+        sudo mkdir -p "$RUNNER_TEMP/artifacts-to-be-uploaded/rl"
+        sudo chown -R "$(id -u):$(id -g)" "$RUNNER_TEMP/artifacts-to-be-uploaded"
+
+        RL_TEST_DUMP_FOLDER="$RUNNER_TEMP/artifacts-to-be-uploaded/rl" \
+          torchrun --nproc-per-node=1 -m pytest \
+          tests/rl/unit_tests/gpu/test_bitwise_parity.py::TestBitwiseParityKimiK3DebugVarlen -v
+
+  set-matrix-2gpu:
+    if: github.repository_owner == 'pytorch' || github.event_name != 'schedule'
+    uses: ./.github/workflows/set-matrix.yaml
+    with:
+      runner-cuda: mt-l-x86iamx-44-450-h100-2
+      gpu-arch: cuda
+      is-experimental: true
+
+  rl-2gpu-h100-unit-tests:
+    name: RL 2 GPU H100 Unit Tests
+    needs: set-matrix-2gpu
+    if: ${{ needs.set-matrix-2gpu.outputs.matrix != '' && fromJSON(needs.set-matrix-2gpu.outputs.matrix).include[0] != null }}
+    uses: pytorch/test-infra/.github/workflows/linux_job_v3.yml@main
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.set-matrix-2gpu.outputs.matrix) }}
+    with:
+      runner: ${{ matrix.runner }}
+      gpu-arch-type: ${{ matrix.gpu-arch-type }}
+      gpu-arch-version: ${{ matrix.gpu-arch-version }}
+      docker-image: 308535385114.dkr.ecr.us-east-1.amazonaws.com/torchtitan/torchtitan-ubuntu-22.04-clang12:rl-${{ needs.set-matrix-2gpu.outputs.docker-hash }}
+      repository: pytorch/torchtitan
+      timeout: 60
+      script: |
+        set -eux
+
+        CONDA_ENV=$(conda env list --json | jq -r ".envs | .[-1]")
+        conda activate "${CONDA_ENV}"
+
+        DRIVER_VERSION=$(nvidia-smi --query-gpu=driver_version --format=csv,noheader | head -n 1 || true)
+        echo "CUDA driver version: ${DRIVER_VERSION}"
+
+        pip config --user set global.progress_bar off
+
+        python -m pip install uv
+
+        # Monarch and the shared RL deps are in the image; nvcc lets FlashInfer
+        # JIT-compile kernels.
+        bash scripts/install_rl_env.sh --skip-base --flash-attn 3,4 --nvcc
+
+        export PYTHONPATH="$PWD:${PYTHONPATH:-}"
+
+        python - <<'PY'
+        import torch
+
+        capability = torch.cuda.get_device_capability()
+        if capability != (9, 0):
+            raise RuntimeError(
+                f"H100 RL unit tests require SM90, got SM{capability[0]}{capability[1]}"
+            )
+        PY
+
+        torchrun --nproc-per-node=2 -m pytest \
+          tests/rl/unit_tests/gpu/test_generator_dp_cudagraph.py::test_vllm_dp_decode_graphs_with_prefilling_peer -v
+        torchrun --nproc-per-node=2 -m pytest \
+          tests/rl/unit_tests/gpu/test_generator_dp_cudagraph.py::test_vllm_dp_linear_attention_full_graphs -v
+
+  set-matrix-8gpu:
+    if: >-
+      (github.repository_owner == 'pytorch' || github.event_name != 'schedule')
+      && (github.event_name == 'workflow_dispatch' || github.event.schedule == '0 0 * * *')
     uses: ./.github/workflows/set-matrix.yaml
     with:
       runner-cuda: mt-l-bx86iamx-176-1800-h100-8
       gpu-arch: cuda
       is-experimental: true
 
-  rl-kimi-k3:
-    needs: set-matrix
-    if: ${{ needs.set-matrix.outputs.matrix != '' && fromJSON(needs.set-matrix.outputs.matrix).include[0] != null }}
+  rl-8gpu-h100-integration:
+    name: RL 8 GPU H100 Integration Tests
+    needs: set-matrix-8gpu
+    if: ${{ needs.set-matrix-8gpu.outputs.matrix != '' && fromJSON(needs.set-matrix-8gpu.outputs.matrix).include[0] != null }}
     uses: pytorch/test-infra/.github/workflows/linux_job_v3.yml@main
     strategy:
       fail-fast: false
-      matrix: ${{ fromJSON(needs.set-matrix.outputs.matrix) }}
+      matrix: ${{ fromJSON(needs.set-matrix-8gpu.outputs.matrix) }}
     with:
       runner: ${{ matrix.runner }}
       gpu-arch-type: ${{ matrix.gpu-arch-type }}
       gpu-arch-version: ${{ matrix.gpu-arch-version }}
-      docker-image: 308535385114.dkr.ecr.us-east-1.amazonaws.com/torchtitan/torchtitan-ubuntu-22.04-clang12:rl-${{ needs.set-matrix.outputs.docker-hash }}
+      docker-image: 308535385114.dkr.ecr.us-east-1.amazonaws.com/torchtitan/torchtitan-ubuntu-22.04-clang12:rl-${{ needs.set-matrix-8gpu.outputs.docker-hash }}
       repository: pytorch/torchtitan
       upload-artifact: h100-rl-outputs
       timeout: 60
@@ -80,18 +199,5 @@ jobs:
         OUTPUT_DIR="$RUNNER_ARTIFACT_DIR/rl"
         mkdir -p "$OUTPUT_DIR"
 
-        RL_TEST_DUMP_FOLDER="$OUTPUT_DIR" torchrun --nproc-per-node=1 -m pytest \
-          tests/rl/unit_tests/gpu/test_bitwise_parity.py::TestBitwiseParityKimiK3DebugVarlen -v
-        # TODO: the test_generator_dp_cudagraph.py tests below are unit tests, not
-        # integration tests. They run here because FULL CUDA graphs of the MoE debug
-        # models need SM90, and the GPU unit-test job (unit_test_gpu_rl.yaml) runs on
-        # A10G. Move them to an SM90 unit-test job.
-        torchrun --nproc-per-node=2 -m pytest \
-          tests/rl/unit_tests/gpu/test_generator_dp_cudagraph.py::test_vllm_dp_decode_graphs_with_prefilling_peer -v
-        torchrun --nproc-per-node=2 -m pytest \
-          tests/rl/unit_tests/gpu/test_generator_dp_cudagraph.py::test_vllm_dp_linear_attention_full_graphs -v
-
-        if [[ "${{ github.event_name }}" == workflow_dispatch || "${{ github.event.schedule }}" == '0 0 * * *' ]]; then
-          python -m tests.integration_tests.run_tests "$OUTPUT_DIR/integration" \
-            --ngpu 8 --test_suite rl_h100
-        fi
+        python -m tests.integration_tests.run_tests "$OUTPUT_DIR/integration" \
+          --ngpu 8 --test_suite rl_h100

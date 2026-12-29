@@ -59,25 +59,26 @@ jobs:
         export TORCHTITAN_QWEN3_5_0_8B_HF_PATH=$(python -c "from huggingface_hub import snapshot_download; print(snapshot_download('Qwen/Qwen3.5-0.8B'))")
         pytest tests/rl/unit_tests/gpu -m "not multi_gpu" --strict-markers --durations=20 -vv
 
-  set-matrix-multi-gpu:
+  set-matrix-4gpu:
     if: github.repository_owner == 'pytorch' || github.event_name != 'schedule'
     uses: ./.github/workflows/set-matrix.yaml
     with:
+      runner-cuda: mt-l-x86aavx2-45-167-a10g-4
       gpu-arch: cuda
 
-  rl-multi-gpu-unit-tests:
-    name: RL Multi-GPU Unit Tests
-    needs: set-matrix-multi-gpu
-    if: ${{ needs.set-matrix-multi-gpu.outputs.matrix != '' && fromJSON(needs.set-matrix-multi-gpu.outputs.matrix).include[0] != null }}
+  rl-4gpu-unit-tests:
+    name: RL 4 GPU Unit Tests
+    needs: set-matrix-4gpu
+    if: ${{ needs.set-matrix-4gpu.outputs.matrix != '' && fromJSON(needs.set-matrix-4gpu.outputs.matrix).include[0] != null }}
     uses: pytorch/test-infra/.github/workflows/linux_job_v3.yml@main
     strategy:
       fail-fast: false
-      matrix: ${{ fromJSON(needs.set-matrix-multi-gpu.outputs.matrix) }}
+      matrix: ${{ fromJSON(needs.set-matrix-4gpu.outputs.matrix) }}
     with:
       runner: ${{ matrix.runner }}
       gpu-arch-type: ${{ matrix.gpu-arch-type }}
       gpu-arch-version: ${{ matrix.gpu-arch-version }}
-      docker-image: 308535385114.dkr.ecr.us-east-1.amazonaws.com/torchtitan/torchtitan-ubuntu-22.04-clang12:rl-${{ needs.set-matrix-multi-gpu.outputs.docker-hash }}
+      docker-image: 308535385114.dkr.ecr.us-east-1.amazonaws.com/torchtitan/torchtitan-ubuntu-22.04-clang12:rl-${{ needs.set-matrix-4gpu.outputs.docker-hash }}
       repository: pytorch/torchtitan
       # No upload-artifact: the bitwise parity suites dump a distributed checkpoint per test.
       timeout: 90
@@ -101,7 +102,7 @@ jobs:
         sudo chown -R $(id -u):$(id -g) "$RUNNER_TEMP/artifacts-to-be-uploaded"
 
         # Each multi-GPU test runs in its own torchrun launch so it gets a fresh
-        # process group and vLLM engine.
+        # process group and vLLM engine. All suites below need <=4 GPUs.
         RL_TEST_DUMP_FOLDER="$RUNNER_TEMP/artifacts-to-be-uploaded" \
           HF_ASSETS_PATH="$MODEL_PATH" torchrun --nproc-per-node=2 -m pytest \
           tests/rl/unit_tests/gpu/test_bitwise_parity.py::TestBitwiseParityVarlen -v
@@ -116,8 +117,46 @@ jobs:
         # Launches its own two-GPU torchrun per parallel layout.
         TORCHTITAN_QWEN3_5_0_8B_HF_PATH=$(python -c "from huggingface_hub import snapshot_download; print(snapshot_download('Qwen/Qwen3.5-0.8B'))") \
           pytest tests/rl/unit_tests/gpu/test_cp_images.py -v
-
-        # KV offload tests spawn their own generator processes (eight GPUs total).
+        # Spawns two TP=2 generator instances (4 GPUs total).
         python -m pytest -q \
-          'tests/rl/unit_tests/gpu/test_kv_offload.py::test_cpu_kv_and_weight_version_isolation[cpu-tp2-dp2-ep4]' \
           'tests/rl/unit_tests/gpu/test_kv_offload.py::test_cpu_kv_and_weight_version_isolation[cpu-hybrid-tail-tp2]'
+
+  set-matrix-8gpu:
+    if: github.repository_owner == 'pytorch' || github.event_name != 'schedule'
+    uses: ./.github/workflows/set-matrix.yaml
+    with:
+      gpu-arch: cuda
+
+  rl-8gpu-unit-tests:
+    name: RL 8 GPU Unit Tests
+    needs: set-matrix-8gpu
+    if: ${{ needs.set-matrix-8gpu.outputs.matrix != '' && fromJSON(needs.set-matrix-8gpu.outputs.matrix).include[0] != null }}
+    uses: pytorch/test-infra/.github/workflows/linux_job_v3.yml@main
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.set-matrix-8gpu.outputs.matrix) }}
+    with:
+      runner: ${{ matrix.runner }}
+      gpu-arch-type: ${{ matrix.gpu-arch-type }}
+      gpu-arch-version: ${{ matrix.gpu-arch-version }}
+      docker-image: 308535385114.dkr.ecr.us-east-1.amazonaws.com/torchtitan/torchtitan-ubuntu-22.04-clang12:rl-${{ needs.set-matrix-8gpu.outputs.docker-hash }}
+      repository: pytorch/torchtitan
+      timeout: 60
+      script: |
+        set -eux
+
+        CONDA_ENV=$(conda env list --json | jq -r ".envs | .[-1]")
+        conda activate "${CONDA_ENV}"
+
+        pip config --user set global.progress_bar off
+
+        python -m pip install uv
+
+        # Monarch and the shared RL deps are in the image. vLLM samples with
+        # FlashInfer, which JIT-compiles CUDA kernels; the image has no nvcc.
+        bash scripts/install_rl_env.sh --skip-base --flash-attn none --nvcc
+
+        export PYTHONPATH="$PWD:${PYTHONPATH:-}"
+        # Spawns two TP=2, DP=2 generator instances (8 GPUs total).
+        python -m pytest -q \
+          'tests/rl/unit_tests/gpu/test_kv_offload.py::test_cpu_kv_and_weight_version_isolation[cpu-tp2-dp2-ep4]'
