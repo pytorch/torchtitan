@@ -378,7 +378,6 @@ def test_flex_shard_rejects_models_it_cannot_shard_or_initialize() -> None:
     # than silently shard with FSDP2.
     def validate(config):
         config.parallelism.storage_sharding = FlexShardConfig()
-        config.training.disable_accelerator_graphs = True
         validate_model_training_config(
             config.model,
             parallelism=config.parallelism,
