@@ -78,3 +78,40 @@ when an exporter must only run on the metrics rank.
 The RL metrics processor accepts the same `loggers` list, builds it on the
 controller, and retains its own aggregation and console filters. RL uses the
 same W&B project default without changing environment variables.
+
+## Expert balance of MoE layers
+
+Set `expert_balance_metrics` on the trainer config to log, at every
+`metrics.log_freq`, how evenly each MoE layer loaded its experts in the
+optimizer step being logged. It is off by default:
+
+```python
+config.expert_balance_metrics = ExpertBalanceMetrics.Config()
+```
+
+The load of an expert is the number of tokens routed to it, summed over the
+microbatches of the step and over all ranks.
+
+| Metric | Definition over the experts of one layer |
+| --- | --- |
+| `expert_balance/<layer>/load_cv` | Population standard deviation of the load over its mean |
+| `expert_balance/<layer>/peak_load_factor` | Maximum load over the mean load |
+| `expert_balance/<layer>/cold_expert_fraction` | Fraction of experts with less than a tenth of the mean load |
+
+`<layer>` is the module path of the MoE, such as `layers.3.feed_forward`.
+Example: a layer of four experts that receive `[0, 10, 10, 20]` tokens logs
+`load_cv` 0.707, `peak_load_factor` 2 and `cold_expert_fraction` 0.25. A layer
+that received no tokens logs NaN for all three.
+
+Every MoE layer of the model is logged, whichever way its load is balanced
+and whether or not the layers have the same number of experts. On a logged
+step the trainer sums the routers' token counts over all ranks before the
+optimizer step, with one all-reduce per mesh for all layers. The sum is exact while one rank routes
+fewer than 2^24 tokens to one expert in one step. With the option set, an
+optimizer step post-hook zeroes the counts at every step, so that layers
+without a balancing hook (`load_balance_coeff=None` or
+`freeze_expert_bias=True`) also report a single step.
+
+The option raises a `ValueError` for a model without MoE layers, with pipeline
+parallelism, where a rank only holds the counts of its own stages, and with
+the TorchFT trainer.

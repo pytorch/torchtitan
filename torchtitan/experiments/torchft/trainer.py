@@ -227,6 +227,10 @@ class FaultTolerantTrainer(Configurable):
                     f"{type(self.optim).__name__} and "
                     f"{type(self.optim.optimizer).__name__}."
                 )
+            if self.expert_balance_metrics is not None:
+                raise ValueError(
+                    "expert_balance_metrics is not supported with TorchFT."
+                )
 
     engine: FaultTolerantTrainingEngine
 

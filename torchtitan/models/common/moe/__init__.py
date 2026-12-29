@@ -6,6 +6,7 @@
 
 from .moe import (
     BatchWiseLoadBalanceLoss,
+    ExpertBalanceMetrics,
     MicrobatchWiseLoadBalanceLoss,
     MoE,
     QuantileBalancedTopKRouter,
@@ -19,6 +20,7 @@ from .moe import (
 
 __all__ = [
     "BatchWiseLoadBalanceLoss",
+    "ExpertBalanceMetrics",
     "MicrobatchWiseLoadBalanceLoss",
     "MoE",
     "QuantileBalancedTopKRouter",
