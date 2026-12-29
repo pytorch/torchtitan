@@ -78,11 +78,13 @@ class _TokenEnvConfig:
     def __init__(self) -> None:
         self.envs: list[_TokenEnv] = []
         self.renderers: list[object] = []
+        self.max_context_lengths: list[int] = []
 
-    def build(self, *, message_env, renderer) -> _TokenEnv:
+    def build(self, *, message_env, renderer, max_context_length) -> _TokenEnv:
         env = _TokenEnv()
         self.envs.append(env)
         self.renderers.append(renderer)
+        self.max_context_lengths.append(max_context_length)
         return env
 
 
@@ -153,6 +155,7 @@ def test_worker_executes_group_without_actor_mesh() -> None:
             tokenizer_config=HuggingFaceTokenizer.Config(),
             renderer_config=from_renderers(Qwen3RendererConfig(enable_thinking=False)),
             hf_assets_path="tests/assets/tokenizer",
+            max_context_length=32768,
         )
         group = await worker.run_group(
             generate_fn=generate_fn,
@@ -179,6 +182,10 @@ def test_worker_executes_group_without_actor_mesh() -> None:
             "Qwen3Renderer",
             "Qwen3Renderer",
         ]
+        # The generator's context length from setup_async reaches every env.
+        assert token_env_config.max_context_lengths == [32768] * len(
+            token_env_config.envs
+        )
         assert [call[1]["request_id"] for call in generate_fn.calls] == [
             "group=7/rollout=0/turn=0",
             "group=7/rollout=1/turn=0",
@@ -308,6 +315,7 @@ def test_a_failed_rollout_is_kept_logged_once_and_left_out_of_the_advantage(
             tokenizer_config=HuggingFaceTokenizer.Config(),
             renderer_config=from_renderers(Qwen3RendererConfig(enable_thinking=False)),
             hf_assets_path="tests/assets/tokenizer",
+            max_context_length=32768,
         )
         return await worker.run_group(
             generate_fn=_GenerateFnFailingRolloutZero(),
@@ -361,9 +369,10 @@ def test_delta_prompts_rebuild_the_full_prompt_samples() -> None:
     async def run() -> None:
         for rollout_id in range(20):
             renderer = _RewritingRenderer(rng)
-            env = TokenEnv.Config(max_rollout_tokens=32768).build(
+            env = TokenEnv.Config().build(
                 message_env=_CountingMessageEnv(num_turns=rng.randint(1, 6)),
                 renderer=renderer,
+                max_context_length=32768,
             )
             rollout = await worker._run_single_rollout(
                 generate_fn=generate_fn,

@@ -80,6 +80,8 @@ class TestDiskStorageAdapter(unittest.TestCase):
 
 @dataclass
 class _StubCompileConfig:
+    enable_passes: bool = True
+    disable_passes: list = field(default_factory=list)
     extra_passes: list = field(default_factory=list)
     memory_policy: str = "default"
     full_recompute_save_ops: str = ""
@@ -258,6 +260,101 @@ class TestPrecompileMain(unittest.TestCase):
 
         self.assertEqual(events, ["setup", "validate", "precompile"])
 
+    def test_precompile_respects_enable_and_disable_passes(self):
+        from torchtitan.experiments.graph_trainer import (
+            make_fx_tracer,
+            passes,
+            precompile,
+            precompile_main,
+        )
+
+        for enable_passes in (True, False):
+            with self.subTest(enable_passes=enable_passes):
+                gm = torch.fx.GraphModule(torch.nn.Module(), torch.fx.Graph())
+                traced_result = SimpleNamespace(gm=gm, example_inputs=(), state_fqns=[])
+                compile_config = SimpleNamespace(
+                    enable_passes=enable_passes,
+                    disable_passes=["reassign_collective_pgs_pass"],
+                    precompile_artifact_dir="/tmp/precompile",
+                )
+                config = SimpleNamespace(
+                    loss=MagicMock(),
+                    training=SimpleNamespace(num_tokens_per_microbatch_per_dp_rank=8),
+                )
+                model = MagicMock()
+                model_config = SimpleNamespace(vocab_size=16)
+                parallelism_context = MagicMock(
+                    dp_shard=1,
+                    dp_replicate=1,
+                    cp=1,
+                    cp_enabled=False,
+                    tp_enabled=False,
+                )
+                selected_passes = [object()]
+                mandatory_passes = [object()]
+                with (
+                    patch.object(
+                        make_fx_tracer,
+                        "minimal_fx_tracer",
+                        return_value=MagicMock(return_value=traced_result),
+                    ),
+                    patch.object(
+                        precompile, "get_spmd_precompile_meshes", return_value=[]
+                    ),
+                    patch.object(
+                        precompile_main,
+                        "maybe_register_attention_metadata_pytree_nodes",
+                    ),
+                    patch.object(
+                        passes, "compile_time_passes", return_value=selected_passes
+                    ) as mock_compile_passes,
+                    patch.object(
+                        passes,
+                        "construct_mandatory_graph_passes",
+                        return_value=mandatory_passes,
+                    ) as mock_mandatory_passes,
+                    patch.object(
+                        passes, "apply_graph_passes", return_value=gm
+                    ) as mock_apply,
+                    patch.object(precompile_main, "DiskStorageAdapter"),
+                    patch.object(
+                        precompile,
+                        "compute_config_fingerprint",
+                        return_value="fp",
+                    ),
+                    patch.object(precompile, "precompile_fx_trace_save"),
+                ):
+                    precompile_main._precompile_aot_fx_trace(
+                        config,
+                        model,
+                        model_config,
+                        compile_config,
+                        parallelism_context,
+                        torch.device("cpu"),
+                        tokenizer=None,
+                    )
+
+                if enable_passes:
+                    mock_compile_passes.assert_called_once_with(
+                        traced_result,
+                        config,
+                        parallelism_context=parallelism_context,
+                    )
+                    mock_mandatory_passes.assert_not_called()
+                    expected_passes = selected_passes
+                else:
+                    mock_compile_passes.assert_not_called()
+                    mock_mandatory_passes.assert_called_once_with()
+                    expected_passes = mandatory_passes
+
+                mock_apply.assert_called_once_with(
+                    gm,
+                    traced_result.example_inputs,
+                    expected_passes,
+                    compile_config=compile_config,
+                    respect_disable_passes=enable_passes,
+                )
+
 
 class TestConfigFingerprint(unittest.TestCase):
     def test_deterministic(self):
@@ -360,6 +457,35 @@ class TestConfigFingerprint(unittest.TestCase):
         fp_ab = compute_config_fingerprint(_make_stub_model(), cfg_ab, dims)
         fp_ba = compute_config_fingerprint(_make_stub_model(), cfg_ba, dims)
         self.assertNotEqual(fp_ab, fp_ba)
+
+    def test_enable_and_disable_passes_sensitivity(self):
+        from torchtitan.experiments.graph_trainer.precompile import (
+            compute_config_fingerprint,
+        )
+
+        model = _make_stub_model()
+        dims = _StubParallelismContext()
+
+        fp_default = compute_config_fingerprint(model, _StubCompileConfig(), dims)
+        fp_disabled = compute_config_fingerprint(
+            model, _StubCompileConfig(enable_passes=False), dims
+        )
+        fp_skip_one = compute_config_fingerprint(
+            model,
+            _StubCompileConfig(disable_passes=["reassign_collective_pgs_pass"]),
+            dims,
+        )
+        fp_skip_two = compute_config_fingerprint(
+            model,
+            _StubCompileConfig(
+                disable_passes=["reassign_collective_pgs_pass", "custom_codegen_pass"]
+            ),
+            dims,
+        )
+        self.assertEqual(
+            len({fp_default, fp_disabled, fp_skip_one, fp_skip_two}),
+            4,
+        )
 
 
 class TestPrecompileLossSetup(unittest.TestCase):

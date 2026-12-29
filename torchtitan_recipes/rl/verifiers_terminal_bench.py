@@ -80,14 +80,12 @@ def _terminal_bench_rollouter_config(
     train_dataset: str,
     validation_dataset: str,
     *,
-    max_context_length: int,
     max_turns: int,
 ) -> Rollouter.Config:
     """Select Harbor datasets by id.
 
-    `max_context_length` is the generator's sequence length; the generation
-    server caps each rollout at it. `max_turns` is the agent turn limit,
-    which Verifiers enforces.
+    `max_turns` is the agent turn limit, which Verifiers enforces. The generation
+    server caps each rollout at the generator model's `max_context_length`.
     """
     if train_dataset == validation_dataset:
         raise ValueError(
@@ -134,9 +132,7 @@ def _terminal_bench_rollouter_config(
                     ),
                 ),
             ),
-            generation_server=GenerationServer.Config(
-                max_rollout_tokens=max_context_length
-            ),
+            generation_server=GenerationServer.Config(),
         ),
     )
 
@@ -184,7 +180,6 @@ def rl_grpo_qwen35_9b_terminal_bench() -> Controller.Config:
         rollouter=_terminal_bench_rollouter_config(
             train_dataset="local/tmax@v1",
             validation_dataset="terminal-bench/terminal-bench-2-1",
-            max_context_length=max_context_length,
             max_turns=120,
         ),
         renderer=from_renderers(
@@ -326,7 +321,6 @@ def rl_grpo_qwen35_35b_a3b_terminal_bench() -> Controller.Config:
         rollouter=_terminal_bench_rollouter_config(
             train_dataset="local/tmax@v1",
             validation_dataset="terminal-bench/terminal-bench-2-1",
-            max_context_length=max_context_length,
             max_turns=120,
         ),
         renderer=from_renderers(
@@ -445,7 +439,6 @@ def rl_grpo_muse_glimmer_30b_terminal_bench() -> Controller.Config:
         rollouter=_terminal_bench_rollouter_config(
             train_dataset="local/tmax@v1",
             validation_dataset="terminal-bench/terminal-bench-2-1",
-            max_context_length=max_context_length,
             max_turns=8,
         ),
         renderer=from_renderers(
