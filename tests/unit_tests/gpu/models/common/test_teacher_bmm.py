@@ -8,11 +8,9 @@ import unittest
 
 import torch
 
-from torchtitan.models.deepseek_v4.attention import (
-    DeepSeekV4CompressedSparseAttentionMetadata,
-)
-from torchtitan.models.deepseek_v4.compressor import (
-    compressed_gather_indices,
+from torchtitan.models.common.attention import VarlenAttentionMetadata
+from torchtitan.models.common.attention.sparse_indexer import (
+    packed_gather_indices,
     SparseIndexerLoss,
 )
 
@@ -22,28 +20,17 @@ class TestSparseIndexerTeacherBmm(unittest.TestCase):
     def test_fp32_output_bmm_matches_fp64_reference(self) -> None:
         """CUDA bf16 _teacher matches fp64 reference to fp32 precision."""
         torch.manual_seed(0)
-        seq_len, num_heads, dim, topk, ratio = 160, 16, 128, 32, 1
+        seq_len, num_heads, dim, topk = 160, 16, 128, 32
         scale = dim**-0.5
         loss_fn = SparseIndexerLoss.Config(
             coeff=1.0,
             softmax_scale=scale,
             num_heads=num_heads,
-            compress_ratio=ratio,
             chunk_size=64,
         ).build()
 
         cu = torch.tensor([0, 80, seq_len], device="cuda", dtype=torch.int32)
-        empty = torch.empty(0, dtype=torch.int32, device="cuda")
-        meta = DeepSeekV4CompressedSparseAttentionMetadata(
-            cu_seq_q=cu,
-            cu_seq_k=cu,
-            max_q=80,
-            max_k=80,
-            window_size=(-1, -1),
-            cu_seq_compressed=cu,
-            group_start=empty,
-            group_first=torch.empty(0, dtype=torch.bool, device="cuda"),
-        )
+        meta = VarlenAttentionMetadata(cu_seq_q=cu, cu_seq_k=cu, max_q=80, max_k=80)
         rows = torch.arange(seq_len, device="cuda")
         doc_pos = rows % 80
         slots = torch.arange(topk, device="cuda").unsqueeze(0)
@@ -58,7 +45,7 @@ class TestSparseIndexerTeacherBmm(unittest.TestCase):
         k = torch.randn(seq_len, dim, device="cuda", dtype=torch.bfloat16)
         actual = loss_fn._teacher(q, k, topk_idx, lse, meta)
 
-        gather = compressed_gather_indices(topk_idx, meta, ratio)
+        gather = packed_gather_indices(topk_idx, meta)
         logits64 = torch.einsum("thd,tkd->thk", q.double(), k[gather].double()) * scale
         logits64 = logits64 - lse[:, :, None].double()
         logits64 = logits64.masked_fill(~(topk_idx >= 0)[:, None], -torch.inf)

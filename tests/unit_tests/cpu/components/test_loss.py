@@ -441,19 +441,32 @@ class TestLoss(unittest.TestCase):
         )
 
     def test_cross_entropy_and_logsumexp_matches_cross_entropy_loss(self):
-        """CE matches ``cross_entropy_loss``; lse is the per-token logsumexp, 0 when ignored."""
+        """CE matches ``cross_entropy_loss``, lse is per-token logsumexp (0 when
+        ignored), and the gradient of ``CE + sum(lse**2)`` matches an fp64 reference.
+        """
         torch.manual_seed(0)
         num_tokens, vocab_size = 32, 100
         pred = torch.randn(num_tokens, vocab_size) * 4
         labels = torch.randint(0, vocab_size, (num_tokens,))
         labels[::3] = IGNORE_INDEX
-        expected_lse = torch.where(
-            labels != IGNORE_INDEX, torch.logsumexp(pred.double(), dim=-1), 0
-        )
 
+        # fp64 reference.
+        ref_logits = pred.double().requires_grad_(True)
+        ref_lse = torch.where(
+            labels != IGNORE_INDEX, torch.logsumexp(ref_logits, dim=-1), 0
+        )
+        ref_ce = F.cross_entropy(
+            ref_logits, labels, reduction="sum", ignore_index=IGNORE_INDEX
+        )
+        (ref_ce + ref_lse.square().sum()).backward()
+
+        pred.requires_grad_(True)
         ce, lse = cross_entropy_and_logsumexp(pred, labels)
-        torch.testing.assert_close(ce, cross_entropy_loss(pred, labels))
-        torch.testing.assert_close(lse, expected_lse.float())
+        torch.testing.assert_close(ce, cross_entropy_loss(pred.detach(), labels))
+        torch.testing.assert_close(lse, ref_lse.detach().float())
+
+        (ce + lse.square().sum()).backward()
+        torch.testing.assert_close(pred.grad, ref_logits.grad.float())
 
 
 class TestGradAccumulator(unittest.TestCase):

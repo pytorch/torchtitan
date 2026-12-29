@@ -68,6 +68,32 @@ def fake_async_save(*args, **kwargs):
     return DummyFuture()
 
 
+class _TrainState:
+    def __init__(self, step):
+        self.step = step
+
+    def state_dict(self):
+        return {"step": self.step}
+
+    def load_state_dict(self, sd: dict):
+        self.step = sd["step"]
+
+
+class _Manager(mock.MagicMock):
+    """TorchFT's Manager with its checkpointed state. DCP saves an object's
+    state_dict() only if its class defines state_dict and load_state_dict."""
+
+    step = 0
+    batches_committed = 0
+
+    def state_dict(self):
+        return {"step": self.step, "batches_committed": self.batches_committed}
+
+    def load_state_dict(self, state_dict):
+        self.step = state_dict["step"]
+        self.batches_committed = state_dict["batches_committed"]
+
+
 class DummyFTManager:
     """Mimics TorchFTManager for testing without requiring torchft."""
 
@@ -76,7 +102,7 @@ class DummyFTManager:
         self.replica_id = replica_id
         self.use_async_quorum = True
         if enabled:
-            self.manager = mock.MagicMock()
+            self.manager = _Manager()
             self.manager.participating_rank.return_value = participating_rank
         else:
             self.manager = None
@@ -304,10 +330,12 @@ class TestFTCheckpointManager(unittest.TestCase):
         self.assertNotIn("dataloader", loads[0][1])
         manager.close()
 
-    def _build_replica(self, replica_id, *, with_ema=False):
+    def _build_replica(
+        self, replica_id, *, with_ema=False, train_state=None, per_step_quorum=True
+    ):
         model = nn.Linear(1, 1, bias=False)
         ft_manager = DummyFTManager(replica_id=replica_id)
-        ft_manager.use_async_quorum = True
+        ft_manager.use_async_quorum = per_step_quorum
         ft_manager.manager.should_commit.return_value = True
         optimizers = TorchFTOptimizersContainer(
             TorchFTOptimizersContainer.Config(
@@ -334,6 +362,7 @@ class TestFTCheckpointManager(unittest.TestCase):
         checkpoint = TorchFTCheckpointManager(
             TorchFTCheckpointManager.Config(
                 folder=os.path.join(self.test_folder, str(replica_id)),
+                interval=1,
                 keep_latest_k=0,
                 initial_load_model_only=False,
                 enable_ft_dataloader_checkpoints=False,
@@ -342,7 +371,7 @@ class TestFTCheckpointManager(unittest.TestCase):
             optimizers=optimizers,
             lr_schedulers=schedulers,
             ema=ema,
-            extra_states={},
+            extra_states={"train_state": train_state or _TrainState(step=0)},
             sd_adapter=None,
             ft_manager=ft_manager,
         )
@@ -358,7 +387,46 @@ class TestFTCheckpointManager(unittest.TestCase):
             ema=ema,
             state_dict=state_dict,
             load_state_dict=load_state_dict,
+            manager=ft_manager.manager,
+            checkpoint=checkpoint,
         )
+
+    def test_resume_restores_the_torchft_step(self):
+        """A persistent checkpoint holds TorchFT's Manager state, so a resumed
+        replica group reports the checkpoint's step to the lighthouse, which
+        runs its step-0 init_sync only when every group is at step 0. The
+        recovery state_dict() leaves it out: TorchFT sends its own."""
+        saved = self._build_replica(replica_id=0, train_state=_TrainState(step=16))
+        saved.manager.step = 16
+        saved.manager.batches_committed = 32
+        self.assertTrue(saved.checkpoint.save(curr_step=16))
+        self.assertNotIn("torchft", saved.state_dict())
+
+        train_state = _TrainState(step=0)
+        resumed = self._build_replica(replica_id=0, train_state=train_state)
+        self.assertTrue(resumed.checkpoint.load())
+        self.assertEqual(resumed.manager.step, 16)
+        self.assertEqual(resumed.manager.batches_committed, 32)
+        self.assertEqual(train_state.step, 16)
+
+    def test_semi_sync_checkpoint_leaves_out_the_torchft_step(self):
+        """With semi_sync_method the Manager's step advances only on syncs, so a
+        group resumed between two syncs must not report the live groups' step
+        (it would skip the heal). Its checkpoint doesn't hold TorchFT's state,
+        and a resume leaves the Manager's step alone."""
+        saved = self._build_replica(
+            replica_id=0, train_state=_TrainState(step=16), per_step_quorum=False
+        )
+        saved.manager.step = 3
+        self.assertNotIn("torchft", saved.checkpoint.states)
+        self.assertTrue(saved.checkpoint.save(curr_step=16))
+
+        resumed = self._build_replica(
+            replica_id=0, train_state=_TrainState(step=0), per_step_quorum=False
+        )
+        resumed.manager.step = 0
+        self.assertTrue(resumed.checkpoint.load())
+        self.assertEqual(resumed.manager.step, 0)
 
     def test_optimizer_cache_metadata_changes_only_after_explicit_refresh(self):
         replica = self._build_replica(replica_id=0)
