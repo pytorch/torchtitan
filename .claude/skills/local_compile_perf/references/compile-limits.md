@@ -3,7 +3,7 @@
 Limits with a known rewrite are in symptoms.md and patterns.md. These are the rest: design around them.
 Format: **limit**: symptom -> workaround.
 
-- **FMA contraction**: compiled differs from eager by ~1 bf16 ulp (seen on GB300; H100 was bitwise) -> tolerant tests (~1 ulp); bitwise only for batch invariance.
+- **FMA contraction**: compiled differs from eager by ~1 bf16 ulp (seen on GB300; H100 was bitwise) -> tolerant tests (~1 ulp); bitwise checks only for batch invariance and `is_bitwise=True` regions.
 - **Masked loads with symbolic T (GB300)**: many-load kernels ~2x slower -> keep small dims static; T stays dynamic (one graph), so expect this on broadcast-heavy kernels.
 - **`maybe_mark_dynamic` forbidden in graphs**: trace error -> mark in eager before the region (pattern 5).
 - **size-0/1 dims always specialize**: extra graphs -> avoid size-1 call signatures, or budget for them.

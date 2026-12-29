@@ -232,8 +232,10 @@ class TestKDA(unittest.TestCase):
         try:
             model = self._make_kda(seed=42)
             reference = deepcopy(model)
-            optimizer = torch.optim.SGD(model.parameters(), lr=0.01)
-            reference_optimizer = torch.optim.SGD(reference.parameters(), lr=0.01)
+            optimizer = torch.optim.SGD(model.parameters(), lr=0.01, foreach=True)
+            reference_optimizer = torch.optim.SGD(
+                reference.parameters(), lr=0.01, foreach=True
+            )
 
             def forward_backward(inputs, metadata):
                 loss = model(inputs, metadata).float().square().sum()

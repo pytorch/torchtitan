@@ -100,7 +100,7 @@ def parallelize_autoparallel_llama(
         cast_forward_inputs=False,
     )
     reshard_after_forward = get_fsdp_reshard_after_forward_policy(
-        parallelism.fsdp_reshard_after_forward,
+        parallelism.storage_sharding.reshard_after_forward,
         parallelism_context.pp_enabled,
     )
 

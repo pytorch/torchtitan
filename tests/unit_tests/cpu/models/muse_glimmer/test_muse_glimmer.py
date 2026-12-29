@@ -70,7 +70,7 @@ class TestMuseGlimmerConditionalVision(unittest.TestCase):
                 torch.zeros(4, dtype=torch.long),
                 pixel_values=pixels,
                 grid_thw=torch.tensor([[2, 2, 2]]),
-                vision_bank_indices_T=torch.zeros(4, dtype=torch.long),
+                image_vision_bank_indices_T=torch.zeros(4, dtype=torch.long),
             )
 
     def test_image_features_forward_and_backward(self):
@@ -127,7 +127,7 @@ class TestMuseGlimmerConditionalVision(unittest.TestCase):
                     hidden_TD,
                     pixel_values=None,
                     grid_thw=None,
-                    vision_bank_indices_T=None,
+                    image_vision_bank_indices_T=None,
                 )
                 result_TD.sum().backward()
             finally:

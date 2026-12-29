@@ -175,8 +175,6 @@ class TestAsyncQKVNumerics(DTensorTestBase):
 
     @with_comms
     def test_matches_standard_qkv_linear(self):
-        from torchtitan.distributed.spmd_types import set_current_spmd_mesh
-
         R = self.world_size
         device = self.device_type
         dim, head_dim, num_heads, num_kv_heads = 64, 16, 8, 4
@@ -235,8 +233,7 @@ class TestAsyncQKVNumerics(DTensorTestBase):
         torch.stack([output.sum() for output in expected]).sum().backward()
 
         x_local_TD = x_TD.detach().chunk(R, 0)[self.rank].contiguous().requires_grad_()
-        mesh = parallelism_context.spmd_dense_mesh()
-        with set_current_spmd_mesh(mesh), typecheck(local=False):
+        with parallelism_context.activate_spmd(), typecheck(local=False):
             spmd.assert_type(x_local_TD, input_layout)
             actual = async_qkv(x_local_TD)
             torch.stack([output.sum() for output in actual]).sum().backward()
@@ -279,7 +276,6 @@ class TestAsyncFeedForwardNumerics(DTensorTestBase):
 
     @with_comms
     def test_matches_standard_feed_forward(self):
-        from torchtitan.distributed.spmd_types import set_current_spmd_mesh
         from torchtitan.models.common.config_utils import make_ffn_config
 
         R = self.world_size
@@ -336,9 +332,8 @@ class TestAsyncFeedForwardNumerics(DTensorTestBase):
             parallelism_context.build_mesh()
         dist_gemm._parallelize(parallelism_context)
 
-        mesh = parallelism_context.spmd_dense_mesh()
         x_shard = x.detach().chunk(R, 0)[self.rank].contiguous().requires_grad_()
-        with set_current_spmd_mesh(mesh), typecheck(local=False):
+        with parallelism_context.activate_spmd(), typecheck(local=False):
             spmd.assert_type(x_shard, input_layout)
             out_shard = dist_gemm(x_shard)
             out_shard.sum().backward()
@@ -381,7 +376,10 @@ class TestAsyncFusedSwiGLUNumerics(DTensorTestBase):
 
     @with_comms
     def test_matches_native_feed_forward(self):
-        from torchtitan.distributed.spmd_types import set_current_spmd_mesh
+        from torchtitan.distributed.spmd_types import (
+            set_current_spmd_mesh,
+            set_spmd_meshes,
+        )
         from torchtitan.models.common.config_utils import make_ffn_config
         from torchtitan_recipes.overrides.fused_swiglu import fused_swiglu
 
@@ -429,6 +427,7 @@ class TestAsyncFusedSwiGLUNumerics(DTensorTestBase):
             )
 
         mesh = init_device_mesh(self.device_type, (R,), mesh_dim_names=("tp",))
+        set_spmd_meshes(dense_mesh=mesh, sparse_mesh=None, dense_sp_enabled=True)
         with set_current_spmd_mesh(mesh):
             out_shard = fused(x.chunk(R, 0)[self.rank].contiguous())
 

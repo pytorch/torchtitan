@@ -167,7 +167,7 @@ def convert_ema_to_hf(
     # plus the buffers named above, so the remaining tensors (unaveraged
     # buffers, frozen parameters) still come from the checkpoint, keeping the
     # export complete and loadable.
-    state_dict = ModelWrapper(model)._get_state_dict()
+    state_dict = ModelWrapper(model).snapshot_state_dict()
     dcp.load(
         {EMA: ema, **state_dict},
         checkpoint_id=input_dir,
@@ -198,7 +198,7 @@ def convert_ema_to_hf(
     storage_writer = HuggingFaceStorageWriter(
         path=output_dir,
         save_distributed=True,
-        fqn_to_index_mapping=sd_adapter.fqn_to_index_mapping_for_save(hf_state_dict),
+        fqn_to_index_mapping=sd_adapter.fqn_to_index_mapping,
         enable_consolidation=True,
         thread_count_consolidation=5,
     )

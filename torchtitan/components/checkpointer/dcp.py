@@ -19,11 +19,7 @@ from typing import Any, cast, TYPE_CHECKING
 import torch
 import torch.distributed as dist
 import torch.distributed.checkpoint as dcp
-from torch.distributed.checkpoint import (
-    CheckpointableTensor,
-    HuggingFaceStorageWriter,
-    Metadata,
-)
+from torch.distributed.checkpoint import HuggingFaceStorageWriter, Metadata
 from torch.distributed.checkpoint._consolidate_hf_safetensors import (
     consolidate_safetensors_files_on_every_rank,
 )
@@ -33,7 +29,6 @@ from torch.distributed.checkpoint.state_dict_saver import (
     AsyncSaveResponse,
 )
 from torchtitan.config import TORCH_DTYPE_MAP
-from torchtitan.distributed.flex_shard_backend import load_hf_into_local_shards
 from torchtitan.observability import structured_logger as sl
 from torchtitan.tools import filesystem
 from torchtitan.tools.garbage_collector import GarbageCollector
@@ -42,9 +37,9 @@ from .base import (
     BaseCheckpointManager,
     EMA,
     export_state_dict,
+    FilesystemCheckpointStorage,
     LR_SCHEDULER,
     MODEL,
-    ModelWrapper,
     OPTIMIZER,
     purge_thread,
 )
@@ -69,27 +64,6 @@ class AsyncMode(str, enum.Enum):
     DISABLED = "disabled"
     ASYNC = "async"
     ASYNC_WITH_PINNED_MEM = "async_with_pinned_mem"
-
-
-class _FilesystemCheckpointStorage:
-    """``CheckpointStorage`` backed by ``torchtitan.tools.filesystem``.
-
-    Local paths go through ``os``/``shutil`` and remote fsspec URIs through
-    fsspec, so DCP keeps reading and writing remote checkpoint folders exactly
-    as it did before.
-    """
-
-    def isdir(self, path: str) -> bool:
-        return filesystem.isdir(path)
-
-    def isfile(self, path: str) -> bool:
-        return filesystem.isfile(path)
-
-    def listdir(self, path: str) -> list[str]:
-        return filesystem.listdir(path)
-
-    def remove(self, path: str) -> None:
-        filesystem.rmtree(path)
 
 
 class CheckpointManager(BaseCheckpointManager):
@@ -141,7 +115,26 @@ class CheckpointManager(BaseCheckpointManager):
 
     @dataclass(kw_only=True, slots=True)
     class Config(BaseCheckpointManager.Config):
-        pass
+        def __post_init__(self) -> None:
+            BaseCheckpointManager.Config.__post_init__(self)
+            # DCP's Hugging Face storage reads and writes local paths only, so
+            # reject a remote URI up front instead of failing deep in DCP.
+            # TODO: drop once https://github.com/pytorch/pytorch/issues/205015
+            # is fixed in the nightly CI uses.
+            if self.last_save_in_hf and filesystem.is_remote(self.folder):
+                raise ValueError(
+                    "last_save_in_hf is not supported with a remote "
+                    f"checkpointer.folder: {self.folder}"
+                )
+            if (
+                self.initial_load_in_hf
+                and self.initial_load_path
+                and filesystem.is_remote(self.initial_load_path)
+            ):
+                raise ValueError(
+                    "initial_load_in_hf is not supported with a remote "
+                    f"initial_load_path: {self.initial_load_path}"
+                )
 
     def __init__(
         self,
@@ -158,13 +151,18 @@ class CheckpointManager(BaseCheckpointManager):
 
         self.folder = filesystem.join(base_folder, config.folder)
         self.interval = config.interval
-        self._storage = _FilesystemCheckpointStorage()
+        self._storage = FilesystemCheckpointStorage()
 
         self._validate_extra_state_keys(extra_states)
+        (
+            model,
+            self._resume_base_model_view,
+            self._fresh_start_model_view,
+        ) = self._build_model_views(model_parts, config)
         self.states = dict(extra_states)
         self.states.update(
             {
-                MODEL: ModelWrapper(model_parts),
+                MODEL: model,
                 OPTIMIZER: optimizers,
                 LR_SCHEDULER: lr_schedulers,
             }
@@ -334,13 +332,6 @@ class CheckpointManager(BaseCheckpointManager):
 
         # Post-Processing
         if to_hf and fqn_to_index_mapping:
-            # Each rank's to_hf output holds only its own PP stage and experts;
-            # the save's global metadata lists the tensors of every rank.
-            assert self.sd_adapter is not None and isinstance(ret, Metadata)
-            fqn_to_index_mapping = self.sd_adapter.fqn_to_index_mapping_for_save(
-                ret.state_dict_metadata
-            )
-            assert fqn_to_index_mapping is not None
             consolidate_safetensors_files_on_every_rank(
                 input_dir=os.path.join(checkpoint_id, "sharded"),
                 output_dir=checkpoint_id,
@@ -386,16 +377,6 @@ class CheckpointManager(BaseCheckpointManager):
                 "trying to load checkpoint in HF safetensors format, "
                 "but sd_adapter is not provided."
             )
-            # FlexShard's local shards declare their layouts, and the adapters
-            # would take each for the whole tensor.
-            if any(isinstance(v, CheckpointableTensor) for v in state_dict.values()):
-                load_hf_into_local_shards(
-                    self.sd_adapter,
-                    state_dict,
-                    self.sd_adapter.get_hf_storage_reader(checkpoint_id),
-                )
-                states[MODEL].load_state_dict(state_dict)
-                return
 
             hf_state_dict = self.sd_adapter.to_hf(
                 state_dict, to_quantized_layout=from_quantized
@@ -641,7 +622,7 @@ class CheckpointManager(BaseCheckpointManager):
 
         checkpoint_id = self._create_last_step_id(curr_step)
         if self.last_save_model_only:
-            model = self.states[MODEL]
+            model = self._full_model()
             states = export_state_dict(
                 model.state_dict(), dtype=self.export_dtype, model_parts=model.model
             )

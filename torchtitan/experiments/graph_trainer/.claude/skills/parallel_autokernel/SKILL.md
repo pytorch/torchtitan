@@ -1,5 +1,5 @@
 ---
-name: parallel_autokernel
+name: parallel-autokernel
 description: Run many autokernel runs concurrently on disjoint problem subsets of one substitute-kernels cache_dir, as independent, resumable workers (for example one preemptible cluster job per pattern), then monitor them and collect the promoted kernels. Use when asked to tune a whole kernel cache in parallel, on a cluster, or across many GPUs or jobs.
 ---
 
