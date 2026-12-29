@@ -68,6 +68,8 @@ def test_text_only_flavor_loads_multimodal_checkpoint(tmp_path) -> None:
         "model.language_model.embed_tokens.weight": "model-00001.safetensors",
         "model.language_model.norm.weight": "model-00001.safetensors",
         "model.visual.merger.norm.weight": "model-00001.safetensors",
+        "model.visual.blocks.0.attn.qkv.weight": "model-00001.safetensors",
+        "model.visual.blocks.0.attn.qkv.bias": "model-00001.safetensors",
     }
     (tmp_path / "model.safetensors.index.json").write_text(
         json.dumps({"weight_map": weight_map})
@@ -85,9 +87,34 @@ def test_text_only_flavor_loads_multimodal_checkpoint(tmp_path) -> None:
         "model.language_model.embed_tokens.weight",
         "model.language_model.norm.weight",
     }
+    qkv_weight = torch.randn(48, 16)
+    qkv_bias = torch.randn(48)
     hf_state_dict["model.visual.merger.norm.weight"] = torch.randn(3)
-    restored = adapter.from_hf(hf_state_dict)
+    hf_state_dict["model.visual.blocks.0.attn.qkv.weight"] = qkv_weight
+    hf_state_dict["model.visual.blocks.0.attn.qkv.bias"] = qkv_bias
+    restored = adapter.from_hf(dict(hf_state_dict))
     assert restored.keys() == native.keys()
+
+    # Multimodal flavor still splits vision fused QKV into wq/wk/wv.
+    mm_cfg = cast(
+        Qwen35Model.Config,
+        build_model_config("debugmodel_mm", parallelism=ParallelismConfig()),
+    )
+    mm_restored = Qwen35StateDictAdapter(mm_cfg, hf_assets_path=str(tmp_path)).from_hf(
+        {
+            "model.visual.blocks.0.attn.qkv.weight": qkv_weight,
+            "model.visual.blocks.0.attn.qkv.bias": qkv_bias,
+        }
+    )
+    for idx, proj in enumerate(("wq", "wk", "wv")):
+        assert torch.equal(
+            mm_restored[f"vision_encoder.layers.0.attn.{proj}.weight"],
+            qkv_weight.chunk(3, dim=0)[idx],
+        )
+        assert torch.equal(
+            mm_restored[f"vision_encoder.layers.0.attn.{proj}.bias"],
+            qkv_bias.chunk(3, dim=0)[idx],
+        )
 
     # Without an index, a text-only flavor assumes a text-only checkpoint.
     adapter = Qwen35StateDictAdapter(config, hf_assets_path=None)
