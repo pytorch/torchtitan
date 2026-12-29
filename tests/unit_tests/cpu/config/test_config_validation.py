@@ -29,6 +29,7 @@ from torchtitan_recipes.data import c4_document_capacity
 from torchtitan_recipes.tests.models.deepseek_v3 import (
     deepseek_v3_debugmodel,
     deepseek_v3_debugmodel_hybridep,
+    deepseek_v3_debugmodel_mtp,
 )
 from torchtitan_recipes.tests.models.deepseek_v4 import deepseek_v4_debugmodel
 from torchtitan_recipes.tests.models.flux import flux_debugmodel
@@ -353,7 +354,6 @@ def test_flex_shard_rejects_models_it_cannot_shard_or_initialize() -> None:
     # than silently shard with FSDP2.
     def validate(config):
         config.parallelism.storage_sharding = FlexShardConfig()
-        config.training.disable_accelerator_graphs = True
         validate_model_training_config(
             config.model,
             parallelism=config.parallelism,
@@ -365,9 +365,15 @@ def test_flex_shard_rejects_models_it_cannot_shard_or_initialize() -> None:
 
     validate(llama3_debugmodel())
     with pytest.raises(
-        ValueError,
-        match=r"models that override Decoder._apply_fsdp \(DeepSeekV4Model\)",
+        ValueError, match=r"models that override Decoder._apply_fsdp \(FluxModel\)"
     ):
+        validate(flux_debugmodel())
+    # MTPDecoder's override calls Decoder._apply_fsdp unchanged without MTP layers.
+    validate(deepseek_v3_debugmodel())
+    with pytest.raises(ValueError, match="MTP layers"):
+        validate(deepseek_v3_debugmodel_mtp())
+    # FlexShard's Shard placement all-gathers a bucket in one dtype.
+    with pytest.raises(ValueError, match="preserve_dtype_params"):
         validate(deepseek_v4_debugmodel())
 
     # Without param_init, a module falls back to reset_parameters(), which would

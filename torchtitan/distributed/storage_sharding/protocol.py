@@ -36,7 +36,7 @@ if TYPE_CHECKING:
     from torchtitan.components.checkpointer import CheckpointManager
     from torchtitan.components.loss import Loss
     from torchtitan.components.optim import Optim
-    from torchtitan.config import DebugConfig, PrecisionConfig, TrainingConfig
+    from torchtitan.config import DebugConfig, PrecisionConfig
     from torchtitan.config.parallelism import ParallelismConfig
     from torchtitan.models.base.model import BaseModel
     from torchtitan.models.common.decoder import Decoder
@@ -128,10 +128,9 @@ class StorageShardingConfig(ABC):
         model_config: BaseModel.Config,
         *,
         parallelism: ParallelismConfig,
-        training: TrainingConfig,
         debug: DebugConfig,
     ) -> None:
-        """Reject the model, parallelism and training settings it
+        """Reject the model, parallelism and debug settings it
         doesn't support. ``validate_model_training_config`` calls this."""
 
     def validate_trainer(
@@ -173,6 +172,8 @@ class StorageShardingConfig(ABC):
         norm_type: float = 2.0,
         error_if_nonfinite: bool = False,
         foreach: bool | None,
+        dp_mesh: DeviceMesh | None,
+        dp_mesh_dims: DataParallelMeshDims | None,
         edp_mesh: DeviceMesh | None,
         pp_mesh: DeviceMesh | None,
     ) -> torch.Tensor:
@@ -182,9 +183,11 @@ class StorageShardingConfig(ABC):
         and return that norm. With ``error_if_nonfinite``, raise if the norm is
         ``nan`` or infinite.
 
-        ``edp_mesh`` is the mesh ``apply_to_decoder`` sharded the routed experts
-        over (``resolve_sparse_fsdp_mesh``), ``None`` without expert parallelism,
-        for configs whose grads don't carry the meshes they're split over."""
+        ``dp_mesh``, ``dp_mesh_dims`` and ``edp_mesh`` are the meshes
+        ``apply_to_decoder`` sharded over (``resolve_fsdp_mesh`` and
+        ``resolve_sparse_fsdp_mesh``; ``edp_mesh`` is ``None`` without expert
+        parallelism), for configs whose grads don't carry the meshes they're split
+        over."""
 
     @abstractmethod
     def declare_optimizer_state_layouts(

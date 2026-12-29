@@ -65,6 +65,8 @@ def test_clip_grad_norm_combines_gradients_on_different_meshes(
             1.0,
             norm_type=norm_type,
             foreach=None,
+            dp_mesh=None,
+            dp_mesh_dims=None,
             edp_mesh=None,
             pp_mesh=None,
         )
