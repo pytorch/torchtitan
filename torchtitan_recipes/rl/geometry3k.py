@@ -103,7 +103,7 @@ def rl_grpo_qwen3_5_0_8b_geometry3k() -> Controller.Config:
             worker=MessageEnvRolloutWorker.Config(
                 rubric=Rubric.Config(reward_fns=[RewardMathVerify.Config(weight=1.0)]),
                 message_env=Geometry3kEnv.Config(),
-                token_env=TokenEnv.Config(max_rollout_tokens=seq_len),
+                token_env=TokenEnv.Config(),
             ),
         ),
         vision_processor=VisionProcessor.Config(**QWEN3_5_VISION_PROCESSOR_KWARGS),

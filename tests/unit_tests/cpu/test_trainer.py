@@ -1045,7 +1045,7 @@ def test_trainer_accumulates_reused_accelerator_graph_losses(
 
     metrics_processor = SimpleNamespace(
         should_log=MagicMock(return_value=True),
-        step_last_log=0,
+        step_last_log=None,
         reset=MagicMock(),
         log_async=MagicMock(),
         flush=MagicMock(),
@@ -1110,6 +1110,7 @@ def test_trainer_accumulates_reused_accelerator_graph_losses(
         "global_valid_tokens": loss_token_counts.reshape(-1)[0] * 3
     }
     # The first step after loading starts a new metrics window.
+    assert metrics_processor.step_last_log == 0
     metrics_processor.reset.assert_called_once()
     assert trainer.num_completed_steps == 1
 
@@ -1129,6 +1130,38 @@ def test_trainer_accumulates_reused_accelerator_graph_losses(
     # A step in the middle of a window does not start a new one.
     metrics_processor.reset.assert_not_called()
     assert trainer.num_completed_steps == 2
+
+
+def test_train_step_initializes_metrics_window_after_resume() -> None:
+    metrics_processor = SimpleNamespace(
+        should_log=MagicMock(return_value=False),
+        step_last_log=None,
+        reset=MagicMock(),
+        flush=MagicMock(),
+    )
+    engine = cast(
+        TrainingEngine,
+        SimpleNamespace(
+            config=SimpleNamespace(),
+            optim=SimpleNamespace(step=MagicMock(return_value=torch.tensor(1.0))),
+            parallelism_context=SimpleNamespace(dp_enabled=False),
+            gradient_accumulation_steps=1,
+            num_pp_microbatches=1,
+            device=torch.device("cpu"),
+            forward_backward=MagicMock(
+                return_value=ForwardBackwardResult(torch.tensor(1.0), [], 0)
+            ),
+            loss=torch.tensor(1.0),
+            metrics_processor=metrics_processor,
+            num_completed_steps=96,
+        ),
+    )
+
+    Trainer.train_step(_training_loop(engine), iter([_batch()]))
+
+    assert metrics_processor.step_last_log == 96
+    metrics_processor.reset.assert_called_once()
+    assert engine.num_completed_steps == 97
 
 
 class TestTrainStepLossMetricsUnderCP(DTensorTestBase):

@@ -112,9 +112,11 @@ and [`torchtitan_recipes`](torchtitan_recipes/README.md) for the verified recipe
 | [DeepSeek V3](torchtitan/models/deepseek_v3) | 16B, 236B, 671B | Text | `deepseek_v3_671b` (+ Dist-MoE, NVFP4) | |
 | [DeepSeek V4](torchtitan/models/deepseek_v4) | Flash, Pro | Text | | Soon |
 | [gpt-oss](torchtitan/models/gpt_oss) | 20B, 120B | Text | | ✅ |
+| [Inkling 2](torchtitan/models/inkling2) | Mini (26B), Small (594B) | Text | | |
 | [Kimi K2.7](torchtitan/models/kimi_k2_7) | Moonlight-16B-A3B, Kimi-VL-A3B, K2.5 | Text, vision | | |
-| [Kimi K3](torchtitan/models/kimi_k3) | K3 | Text, vision | | Soon |
+| [Kimi K3](torchtitan/models/kimi_k3) | K3 | Text, vision | `kimi_k3_dist_moe_mxfp8_gb300_512_64k` | Soon |
 | [Muse Glimmer](torchtitan/models/muse_glimmer) | 30B | Text, vision | `muse_glimmer_30b` | ✅ |
+| [Muse Glimmer 1.5](torchtitan/models/muse_glimmer1_5) | 30B | Text, vision | | ✅ text, image |
 | [Muse-Spark-Open](torchtitan/models/muse_spark) | 816B-A42B | Text, vision, audio | `muse_spark_816b_a42b_dist_moe_bf16_spmd_256` | ✅ text |
 | [FLUX](torchtitan/models/flux) | dev, schnell | Text-to-image | `flux_dev`, `flux_schnell` | |
 
@@ -156,7 +158,7 @@ the [model guide](torchtitan/models/README.md).
 **Post-training with [TitanRL](torchtitan/rl/README.md)**
 - One model definition shared by the trainer and vLLM
 - [Bitwise trainer/generator parity](torchtitan/rl/BITWISE_PARITY.md) in batch-invariant mode
-- Async rollouts orchestrated with Monarch; trainer-to-generator model state dict transfer over TorchStore
+- Async rollouts orchestrated with Monarch; trainer-to-generator model state dict transfer over one-sided RDMA reads (`torch.distributed._transport`)
 - GRPO and DAPO losses; [DAPO Math](torchtitan/rl/examples/dapo_math), [Search-R1](torchtitan/rl/examples/search_r1), and [Verifiers](torchtitan/rl/examples/verifiers) examples
 
 **Checkpointing**
@@ -235,7 +237,7 @@ validated against; see [RELEASE.md](RELEASE.md).
   USE_CPP=0 pip install --pre -r .github/requirements-torchao.txt --index-url https://download.pytorch.org/whl/nightly/cu132
   ```
 - **RL:** `scripts/install_rl_env.sh` installs the PyTorch nightly, a vLLM
-  release, Monarch, TorchStore and the FlashAttention build for your GPU. See the
+  release, Monarch and the FlashAttention build for your GPU. See the
   [RL quick start](torchtitan/rl/README.md#quick-start).
 - **Extras** for vision, FLUX, RL, and development are also available as
   `pip install -e ".[vlm,flux,rl,dev]"`.

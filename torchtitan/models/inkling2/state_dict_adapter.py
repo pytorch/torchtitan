@@ -27,6 +27,7 @@ _ROOT_KEYS = {
     "norm.weight": "model.norm.weight",
     "lm_head.weight": "lm_head.weight",
     "final_query": "model.final_input.query",
+    "message_query": "model.message_input.query",
 }
 
 _LAYER_KEYS = {
@@ -49,6 +50,11 @@ _LAYER_KEYS = {
     "feed_forward.routed_experts.w2.weight": "mlp.experts.down_proj",
     "feed_forward.router.gate.weight": "mlp.gate.weight",
     "feed_forward.expert_bias_E": "mlp.gate.e_score_correction_bias",
+    **{
+        f"message_gates.{stream}.{proj}.weight": f"{stream}_message_gate.{proj}.weight"
+        for stream in ("q", "k", "v", "mlp")
+        for proj in ("down_proj", "forget_gate_proj", "message_gate_proj")
+    },
 }
 
 # TODO: Use DCP's quantized HF reader when it recognizes Inkling 2's NVFP4
