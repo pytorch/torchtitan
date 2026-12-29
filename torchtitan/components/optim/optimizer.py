@@ -393,6 +393,7 @@ class OptimizersContainer(Optimizer, Stateful, Configurable):
         model: nn.Module,
         optimizer_config: BaseOptimizer.Config,
         claimed: set[str],
+        parallelism_context: ParallelismContext | None,
     ) -> dict[str, Any]:
         """Build one named PyTorch parameter group from an optimizer config."""
         try:
@@ -410,7 +411,14 @@ class OptimizersContainer(Optimizer, Stateful, Configurable):
                 param_names.append(canonical_fqn(name))
                 claimed.add(name)
 
-        if not params:
+        # A wholly frozen PP part still steps its scheduler and participates in
+        # gradient clipping. Keep its empty group without hiding pattern errors
+        # on parts with trainable parameters.
+        if not params and (
+            parallelism_context is None
+            or not parallelism_context.pp_enabled
+            or any(p.requires_grad for p in model.parameters())
+        ):
             raise ValueError(
                 f"Optimizer pattern {optimizer_config.pattern!r} matched no parameters"
             )
@@ -436,11 +444,12 @@ class OptimizersContainer(Optimizer, Stateful, Configurable):
                     model,
                     optimizer_config,
                     claimed,
+                    parallelism_context,
                 )
                 optimizer = optimizer_config.build(
                     params=[param_group], parallelism_context=parallelism_context
                 )
-                if enable_accelerator_graph:
+                if enable_accelerator_graph and param_group["params"]:
                     if any(
                         "capturable" not in group for group in optimizer.param_groups
                     ):
@@ -565,7 +574,11 @@ class OptimizersContainer(Optimizer, Stateful, Configurable):
     def _post_init(self, all_params: list[nn.Parameter]) -> None:
         # We need to call Optimizer.__init__() to initialize some necessary optimizer
         # functionality such as hooks (e.g. register_step_pre_hook for MoE load balancing).
-        Optimizer.__init__(self, all_params, {})
+        # PyTorch accepts an empty parameter group on a frozen stage.
+        if not all_params and self.optimizers:
+            Optimizer.__init__(self, [{"params": []}], {})
+        else:
+            Optimizer.__init__(self, all_params, {})
 
     def init_cache_state_dict(self) -> None:
         """Initialize cached state dict for TorchFT. No-op for base class."""
