@@ -461,7 +461,7 @@ class BaseRolloutWorker(Configurable, ABC):
         self,
         rollouts: list[Rollout],
         env_input: object,
-    ) -> list[RubricOutput]:
+    ) -> list[RubricOutput | BaseException]:
         """Score one group's rollouts. Default impl delegates to `self.rubric.score_group`.
 
         Args:
@@ -469,7 +469,7 @@ class BaseRolloutWorker(Configurable, ABC):
             env_input: the env initial input shared by the group.
 
         Returns:
-            One `RubricOutput` per rollout, in input order.
+            One `RubricOutput` per rollout, in input order, or the exception its scoring raised.
         """
         return await self.rubric.score_group(rollouts, env_input)
 
@@ -524,6 +524,7 @@ class BaseRolloutWorker(Configurable, ABC):
             advantages  [0.5,                   None,                    -0.5]
 
         A rollout that isn't `is_trainable()` gets no reward or advantage, and isn't trained.
+        A rollout whose scoring raises becomes ERROR_INFRA, so it is left out the same way.
 
         Args:
             rollouts: one per sibling, in rollout-id order.
@@ -540,23 +541,31 @@ class BaseRolloutWorker(Configurable, ABC):
 
         # TODO: score each rollout as it ends, so fast rollouts don't wait for the slowest sibling.
         #   Keep group scoring for rewards that compare siblings, e.g. a ranking.
-        # TODO: a reward fn that raises (e.g. a judge that is down) fails the whole group. Catch it
-        #   per rollout instead, so its siblings still train.
         rubric_outputs = await self.score_group(rollouts_to_score, sample)
+        scored_rollouts = []
         for rollout, rubric_output in zip(
             rollouts_to_score, rubric_outputs, strict=True
         ):
+            if isinstance(rubric_output, BaseException):
+                rollout.status = RolloutStatus.ERROR_INFRA
+                rollout.logs.setdefault("errors", []).append(error_entry(rubric_output))
+                log_failed_rollout(rollout)
+                continue
             rollout.reward = rubric_output.reward
             rollout.reward_breakdown = rubric_output.reward_breakdown
+            scored_rollouts.append(rollout)
+
+        if not scored_rollouts:
+            return RolloutGroup(group_id=group_id, rollouts=rollouts)
 
         # ======== Compute advantages ========
         # TODO: run an ordered list of group postprocessors here, e.g. a length penalty, or drop a
         # group whose rewards all match, then compute advantages. The advantage estimator becomes
         # one of them.
         advantages = self.advantage_estimator(
-            RolloutGroup(group_id=group_id, rollouts=rollouts_to_score)
+            RolloutGroup(group_id=group_id, rollouts=scored_rollouts)
         )
-        for rollout, advantage in zip(rollouts_to_score, advantages, strict=True):
+        for rollout, advantage in zip(scored_rollouts, advantages, strict=True):
             rollout.advantage = advantage
         return RolloutGroup(group_id=group_id, rollouts=rollouts)
 
