@@ -6,7 +6,7 @@
 
 """DeepSeek V4 model configurations used by tests."""
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from typing import Any
 
 import torch
@@ -31,7 +31,6 @@ from torchtitan.distributed.flex_shard import (
     Owned,
 )
 from torchtitan.distributed.parallelism_context import MeshAxisName
-from torchtitan.distributed.storage_sharding import FlexShardConfig
 from torchtitan.models.common.config_utils import (
     decoder_vocab_size,
     DEFAULT_DEBUG_MODEL_SEQ_LEN,
@@ -413,32 +412,6 @@ def deepseek_v4_mtp_debugmodel(
         parallelism=parallelism,
         activation_remat=None,
         checkpointer=None,
-    )
-
-
-def deepseek_v4_mtp_debugmodel_flex4_ep4() -> Trainer.Config:
-    """Exercise FP32 parameters and MTP with the FlexShard storage backend."""
-    seq_len = 512
-    config = deepseek_v4_mtp_debugmodel(
-        seq_len=seq_len,
-        parallelism=ParallelismConfig(
-            data_parallel_shard_degree=4, expert_parallel_degree=4
-        ),
-    )
-    # FlexShard validates the optimizer and loss when the trainer config is built.
-    assert isinstance(config.loss, ChunkedLossWrapper.Config)
-    return replace(
-        config,
-        parallelism=replace(config.parallelism, storage_sharding=FlexShardConfig()),
-        loss=config.loss.loss_fn,
-        optim=Optim.Config(
-            optimizer=OptimizersContainer.Config(
-                optimizers=[AdamW.Config(pattern=r".*", lr=1e-5, fused=True)],
-            ),
-        ),
-        training=replace(
-            config.training, num_tokens_per_microbatch_per_dp_rank=seq_len
-        ),
     )
 
 

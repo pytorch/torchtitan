@@ -11,6 +11,12 @@ With ``parallelism.storage_sharding=FlexShardConfig()``, ``apply_to_decoder``
 uses the same units, placements and reshard policy as FSDP2. Each unit gets
 one ``fsdp2_compatible`` bucket per mesh and all-gather dtype.
 
+From the same initial weights, Llama 3, Qwen3 MoE and Muse Spark train
+bitwise identically to FSDP2 in the parity tests. With DeepSeek V4 MTP,
+FSDP2's ``e_proj`` and ``h_proj`` gradients can lack 16-byte alignment.
+Then ``_foreach_norm`` can reduce identical gradients in a different order,
+changing the FP32 norm by one ULP and affecting clipping.
+
 With expert parallelism, ``fully_shard`` gives an MoE block one group per mesh,
 and FlexShard uses the same meshes: the parameters whose SPMD type has the
 ``ep`` axis on ``edp_shard``, the rest on ``dp_shard``. torchtitan declares what
@@ -23,10 +29,12 @@ FlexShard parameters and grads are plain local shards, with no DTensor.
 with flex_shard's ``init_from_full``: it fills the full parameter and the shard
 keeps its part, as one device would initialize it, while each of FSDP2's DTensor
 shards draws its own random values. ``_grad_norm`` reduces a bucket's grad norm
-as DTensor does. Two more differences change only memory and
+as DTensor does. The following differences affect memory and
 communication. FSDP2 skips the embedding's backward all-gather
 (``set_unshard_in_backward``), which FlexShard can't yet, so it gathers the
-embedding again in backward, with the same values. And an MoE block's expert
+embedding again in backward, with the same values. With MTP and an untied
+embedding that reshards after forward, FlexShard gathers it at each MTP
+depth, while FSDP2 keeps it unsharded across depths. An MoE block's expert
 bucket hooks the routed experts, not the block, so FlexShard reshards them as
 soon as the routed experts finish forward or backward, while FSDP2 keeps the
 block's expert group unsharded until the whole block finishes. FlexShard is
@@ -71,8 +79,9 @@ __all__ = ["FlexShardConfig"]
 
 @dataclass(kw_only=True, slots=True)
 class FlexShardConfig(StorageShardingConfig):
-    """FlexShard, bitwise identical to FSDP2's ``fully_shard`` for what it
-    supports. ``validate_model`` and ``validate_trainer`` reject the rest. Each
+    """FlexShard targets bitwise parity with FSDP2's ``fully_shard``. DeepSeek V4
+    with MTP can differ in gradient norm due to buffer alignment (see above).
+    ``validate_model`` and ``validate_trainer`` reject unsupported features. Each
     rejection is temporary: it goes once FlexShard supports the feature."""
 
     def validate_model(
@@ -235,8 +244,8 @@ class FlexShardConfig(StorageShardingConfig):
     ) -> None:
         """Shard ``model`` with FlexShard (meta-pytorch/flex_shard).
 
-        Each bucket names the unit's modules, with its placements and reshard
-        setting, and a root bucket takes the parameters left over, as
+        Each bucket uses its unit's placements and reshard setting.
+        The root unit takes the remaining parameters, as
         ``fully_shard(model)`` does. Gradients are summed over ``dp_mesh`` without
         division, as ``disable_fsdp_gradient_division`` makes FSDP2 do. Each parameter's
         ``param_init`` function is wrapped with flex_shard's ``init_from_full``, so
@@ -404,7 +413,7 @@ class FlexShardConfig(StorageShardingConfig):
         for p in parameters:
             if p.grad is not None:
                 mesh = flex_shard.get_mesh(p)
-                # The root bucket holds every parameter that no other bucket does.
+                # The root unit holds every parameter that no other unit does.
                 assert mesh is not None, tuple(p.shape)
                 params_by_mesh[mesh].append(p)
         # Under EP, the expert buckets on edp_shard hold parameters that EP split
@@ -602,9 +611,8 @@ class FlexShardConfig(StorageShardingConfig):
         parallelism.
 
         The grads are plain local shards. This reduces them in the order
-        ``get_total_norm`` does for DTensor grads sharded over ``mesh``, so the
-        result is bitwise equal: each grad's local norm, reduced over the mesh, then
-        the norm of those norms.
+        ``get_total_norm`` does for DTensor grads sharded over ``mesh``: each
+        grad's local norm, reduced over the mesh, then the norm of those norms.
 
         Under expert parallelism, ``mesh`` also spans ep. A parameter that EP split
         over ep has an outer layout. One that EP replicated, typed ``R`` on ep, has

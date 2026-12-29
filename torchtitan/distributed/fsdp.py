@@ -110,7 +110,7 @@ def linear_param_shard_placements(
 
 class StorageShardingUnit(NamedTuple):
     """Modules that a ``StorageShardingConfig`` shards together: one ``fully_shard``
-    call with FSDP2, or one bucket with FlexShard.
+    call with FSDP2, or one bucket per mesh and all-gather dtype with FlexShard.
 
     ``placements`` holds every parameter whose placement isn't ``Shard(0)``,
     plus all routed-expert parameters. ``routed_experts`` is the block's routed

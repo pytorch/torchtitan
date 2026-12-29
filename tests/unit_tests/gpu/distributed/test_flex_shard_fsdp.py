@@ -4,12 +4,9 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-"""Training with ``parallelism.storage_sharding=FlexShardConfig()``."""
+"""``parallelism.storage_sharding=FlexShardConfig()`` against FSDP2, bit for bit."""
 
-import os
 from itertools import product
-from tempfile import TemporaryDirectory
-from unittest.mock import patch
 
 import pytest
 import spmd_types as spmd
@@ -21,7 +18,7 @@ from torch.testing._internal.distributed._tensor.common_dtensor import (
     with_comms,
 )
 
-from torchtitan.components.optim import AdamW, GradientClipper
+from torchtitan.components.optim import GradientClipper
 from torchtitan.config import PrecisionConfig
 from torchtitan.config.configs import DebugConfig
 from torchtitan.config.parallelism import ParallelismConfig
@@ -33,7 +30,9 @@ from torchtitan.distributed.storage_sharding import (
     FullyShardConfig,
     StorageShardingConfig,
 )
+from torchtitan.models.common.mtp import MTPDecoder, MTPLossWrapper
 from torchtitan.models.common.param_init import skip_param_init
+from torchtitan.models.deepseek_v4 import build_model_config as build_deepseek_v4_config
 from torchtitan.models.llama3 import build_model_config as build_llama3_config
 from torchtitan.models.muse_spark import build_model_config as build_muse_spark_config
 from torchtitan.models.qwen3 import build_model_config as build_qwen3_config
@@ -62,6 +61,13 @@ def _build_tied_llama3_config(flavor: str, **kwargs):
     model_config.enable_weight_tying = True
     model_config.tok_embeddings.param_init = {"weight": skip_param_init}
     return model_config
+
+
+def _build_deepseek_v4_config(flavor: str, *, attn_backend: str, **kwargs):
+    # V4 uses its own sparse attention backend.
+    return build_deepseek_v4_config(
+        flavor.removesuffix("_mtp"), n_mtp_layers=int(flavor.endswith("_mtp")), **kwargs
+    )
 
 
 def _local(tensor: torch.Tensor) -> torch.Tensor:
@@ -145,11 +151,15 @@ class TestFlexShardDecoder(DTensorTestBase):
                     ep_mesh = parallelism_context.get_mesh("ep")
                     expected = expected.chunk(ep_mesh.size())[ep_mesh.get_local_rank()]
                 mesh = parallelism_context.get_mesh("edp_shard")
-            expected = expected.chunk(mesh.size(), placement.dim)
-            self.assertTrue(
-                torch.equal(param, expected[mesh.get_local_rank()]),
-                msg=f"{context} init {fqn}",
+            shards = expected.chunk(mesh.size(), placement.dim)
+            rank = mesh.get_local_rank()
+            # chunk omits trailing empty shards, e.g. V4's mHC scales on four ranks.
+            local = (
+                shards[rank]
+                if rank < len(shards)
+                else expected.narrow(placement.dim, 0, 0)
             )
+            self.assertTrue(torch.equal(param, local), msg=f"{context} init {fqn}")
 
     def _train(
         self, model, model_config, parallelism, parallelism_context, microbatches
@@ -159,6 +169,8 @@ class TestFlexShardDecoder(DTensorTestBase):
         optim = torch.optim.AdamW(model.parameters(), lr=1e-3, foreach=True)
         # One packed sequence per microbatch, as the data loader produces.
         positions = torch.arange(_SEQ_LEN, device=self.device_type)
+        n_mtp = len(model.mtp_layers) if isinstance(model, MTPDecoder) else 0
+        mtp_loss = MTPLossWrapper.Config().build() if n_mtp else None
         history = []
         for step in range(3):
             losses = []
@@ -178,28 +190,39 @@ class TestFlexShardDecoder(DTensorTestBase):
                     parallelism=parallelism,
                     # The trainer's count for MoE load balancing, without padding.
                     global_routing_token_counts=torch.tensor(
-                        [_SEQ_LEN * self.world_size * microbatches],
+                        [_SEQ_LEN * self.world_size * microbatches] * (1 + n_mtp),
                         device=self.device_type,
                     ),
                 )
                 with parallelism_context.activate_spmd():
                     logits = model(inputs, **model_kwargs)
-                    loss = F.cross_entropy(logits.float(), labels)
+                    if mtp_loss is None:
+                        loss = F.cross_entropy(logits.float(), labels)
+                    else:
+                        loss, _ = mtp_loss(logits, labels)
                     with spmd.no_typecheck():
                         loss.backward()
                 losses.append(loss.detach())
+            # A different reduction order in the MTP projection norms can
+            # change clipping even when the incoming gradients match.
+            before_clip = self._local_grads(model) if n_mtp else {}
             grad_norm = gradient_clipper.clip_grad_norm_(
                 list(model.parameters()), 1.0, parallelism_context=parallelism_context
             )
-            grads = {
-                fqn: _local(param.grad).clone()
-                for fqn, param in model.named_parameters()
-                if param.grad is not None
-            }
+            grads = self._local_grads(model)
             optim.step()
             optim.zero_grad()
-            history.append((losses, grad_norm, grads, self._local_params(model)))
+            history.append(
+                (losses, grad_norm, grads, self._local_params(model), before_clip)
+            )
         return history
+
+    def _local_grads(self, model) -> dict[str, torch.Tensor]:
+        return {
+            fqn: _local(param.grad).clone()
+            for fqn, param in model.named_parameters()
+            if param.grad is not None
+        }
 
     def _local_params(self, model) -> dict[str, torch.Tensor]:
         return {
@@ -253,6 +276,10 @@ class TestFlexShardDecoder(DTensorTestBase):
             with torch.no_grad():
                 for fqn, param in fsdp2.named_parameters():
                     flex_params[fqn].copy_(_local(param))
+                # V4 also initializes its hash routing tables from the RNG.
+                for fqn, buffer in fsdp2.named_buffers():
+                    if fqn.endswith(".tid2eid"):
+                        flex.get_buffer(fqn).copy_(_local(buffer))
             expected_history = self._train(fsdp2, *fsdp2_setup, microbatches)
             actual_history = self._train(flex, *flex_setup, microbatches)
             for step, (expected, actual) in enumerate(
@@ -266,6 +293,9 @@ class TestFlexShardDecoder(DTensorTestBase):
                         torch.equal(expected_loss, actual_loss),
                         msg=f"{step_context} loss",
                     )
+                self._assert_equal_tensors(
+                    expected[4], actual[4], f"{step_context} grad before clipping"
+                )
                 self.assertTrue(
                     torch.equal(expected[1], actual[1]), msg=f"{step_context} grad norm"
                 )
@@ -313,38 +343,13 @@ class TestFlexShardDecoder(DTensorTestBase):
         )
 
     @with_comms
-    def test_deepseek_v4_mtp_updates_sharded_weights(self):
-        from torchtitan_recipes.tests.models.deepseek_v4 import (
-            deepseek_v4_mtp_debugmodel_flex4_ep4,
+    def test_matches_fsdp2_for_deepseek_v4_with_expert_parallelism(self):
+        # Each block has BF16 and preserved FP32 weights on dp_shard, plus
+        # routed expert weights on edp_shard.
+        self._check_matches_fsdp2(
+            ep=2,
+            cases=[
+                ((_build_deepseek_v4_config, "debugmodel"), "default", 1),
+                ((_build_deepseek_v4_config, "debugmodel_mtp"), "default", 1),
+            ],
         )
-
-        config = deepseek_v4_mtp_debugmodel_flex4_ep4()
-        config.training.steps = 2
-        config.debug.seed = 0
-        # Weight decay alone could change the projection with a zero gradient.
-        optimizer = config.optim.optimizer.optimizers[0]
-        assert isinstance(optimizer, AdamW.Config)
-        optimizer.weight_decay = 0.0
-        with TemporaryDirectory() as dump_folder, patch.dict(
-            os.environ, {"LOCAL_RANK": str(self.rank)}
-        ):
-            config.dump_folder = dump_folder
-            trainer = config.build()
-            try:
-                mtp = trainer.engine.model_parts[0].get_submodule("mtp_layers.0")
-                weight = mtp.get_parameter("e_proj.weight")
-                self.assertTrue(flex_shard.is_flex_shard_param(weight))
-                initial_weight = weight.detach().clone()
-
-                # Check the gathered weights, not the local optimizer shards.
-                def check_dtypes(layer, _args):
-                    self.assertEqual(layer.hc_attn_pre.hc_fn.dtype, torch.float32)
-                    self.assertEqual(layer.e_proj.weight.dtype, torch.bfloat16)
-
-                mtp.register_forward_pre_hook(check_dtypes)
-                trainer.train()
-                self.assertEqual(trainer.engine.num_completed_steps, 2)
-                self.assertTrue(torch.isfinite(weight).all())
-                self.assertFalse(torch.equal(weight, initial_weight))
-            finally:
-                trainer.close()
