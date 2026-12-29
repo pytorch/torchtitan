@@ -39,6 +39,7 @@ Geometry3K (`rl_grpo_qwen3_5_0_8b_geometry3k`) and Muse Spark 816B-A42B on SLAKE
 |---|---|
 | Llama 3 | ✅ Supported |
 | Muse Glimmer | ✅ Supported |
+| Muse Glimmer 1.5 | ✅ Supported (text and image) |
 | Muse Spark | ✅ Supported (text and image) |
 | Qwen 3 | ✅ Supported |
 | Qwen 3.5/3.6/3.8 | ✅ Supported (text and image) |
@@ -68,7 +69,7 @@ optimization, checkpointing, profiling, GC, SDC replay, and CUDA graphs.
 The distributed layer builds on two core components:
 
 - **[Monarch](https://github.com/meta-pytorch/monarch) as the controller:** orchestrates trainers and generators on separate GPU meshes with asynchronous communication.
-- **[`ModelStateDictTransport`](transport/MODEL_STATE_DICT_TRANSPORT.md) for model state dict transfer:** generators read the trainer's model state dict with one-sided RDMA reads over `torch.distributed._transport` (NIXL or Mooncake). `model_state_dict_load_mode="gpu_fetch"` requires `model_state_dict_transport=None`, which uses [TorchStore](https://github.com/meta-pytorch/torchstore) instead.
+- **[`ModelStateDictTransport`](transport/MODEL_STATE_DICT_TRANSPORT.md) for model state dict transfer:** generators read the trainer's model state dict with one-sided RDMA reads over `torch.distributed._transport`.
 
 ### Package organization
 
@@ -114,9 +115,9 @@ The package is organized by responsibility and dependency boundary:
   actually customized.
 
 Dependencies flow from domain components to standalone services, then to
-actor adapters and the controller. Rollout domain components must not
-depend on Monarch or TorchStore, standalone services must not depend on
-Monarch, and core TorchTitan must not acquire RL-only optional dependencies.
+actor adapters and the controller. Rollout domain components and standalone
+services must not depend on Monarch, and core TorchTitan must not acquire
+RL-only optional dependencies.
 
 ## Write an experiment
 
@@ -133,7 +134,7 @@ rollouter = Rollouter.Config(
     validation_dataset=MyValidationDataset.Config(),
     worker=MessageEnvRolloutWorker.Config(
         message_env=MyEnv.Config(),
-        token_env=TokenEnv.Config(max_rollout_tokens=32768),
+        token_env=TokenEnv.Config(),
         rubric=Rubric.Config(
             reward_fns=[RewardCorrect.Config(weight=1.0)]
         ),
@@ -227,8 +228,8 @@ scripts/install_rl_env.sh
 ```
 
 The script installs the core and RL requirements (Monarch, OpenTelemetry, ...),
-PyTorch and torchvision CUDA nightlies, a vLLM release, TorchStore and
-batch-invariant ops (git main, without dependencies so they cannot replace the
+PyTorch and torchvision CUDA nightlies, a vLLM release, batch-invariant ops
+(git main, without dependencies so it cannot replace the
 nightly torch), Mooncake and NIXL for `ModelStateDictTransport` (NIXL also for RDMA microbatches), and the Flash
 Attention build for the local GPU: FA4 on Blackwell (SM100+), FA3 on Hopper
 (SM90). TorchTitan uses the FA2 implementation bundled with PyTorch on older
@@ -236,9 +237,9 @@ GPUs such as A100. Flags documented in the script header select another CUDA
 tag (`--cuda`), force Flash Attention versions (`--flash-attn`), or install
 `nvcc` for FlashInfer's JIT when no CUDA toolkit is present (`--nvcc`).
 
-Gated DeltaNet (Qwen3.5) runs Attention Gym's warpdrive chunk kernels on Blackwell
-(SM100/SM103) and its fused kernels elsewhere. TorchTitan's pinned
-`attn-gym[linear]` dependency installs them.
+Gated DeltaNet (Qwen3.5) runs Attention Gym's warpdrive chunk kernels on the
+GPUs where Attention Gym selects them, and its fused kernels elsewhere.
+TorchTitan's pinned `attn-gym[linear]` dependency installs them.
 
 **NOTE:** The pinned vLLM release (`vllm_version` in `scripts/install_rl_env.sh`)
 is a CUDA 13 wheel. It pins an older PyTorch, but its compiled kernels use only

@@ -6,7 +6,9 @@ datasets >= 5.2.0
 pyarrow < 26
 tensorboard
 wandb
-tokenizers >= 0.15.0
+# TODO: tokenizers 1.0 moved encode/decode/token_to_id to Tokenizer.compile();
+# lift the cap once torchtitan/components/tokenizer.py supports it.
+tokenizers >= 0.15.0, < 1.0
 renderers == 0.3.0
 # TODO: remove when renderers declares httpx.
 httpx == 0.28.1
@@ -14,7 +16,7 @@ safetensors
 einops
 pillow
 spmd_types == 0.3.1
-attn-gym[linear]==0.0.21
+attn-gym[linear]==0.0.22
 # TODO: pin a release once torch_remat publishes one with SavedTensorInfo.region
 # (meta-pytorch/remat 6c05e8d), which per-region activation offload needs.
 torch_remat @ git+https://github.com/meta-pytorch/remat.git@6c05e8d8d6895a60dcc02674af0774b28155b5af
