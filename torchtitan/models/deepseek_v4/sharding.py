@@ -64,7 +64,7 @@ def _hc_branch_placement(*, enable_sp: bool) -> SpmdType:
     """Placement of the ``(tokens, hc_mult, dim)`` hyper-connection branches."""
     if enable_sp:
         return hc_head_input_sequence_parallel_placement()
-    return dense_activation_placement(tp=spmd.I, cp=spmd.S(0))
+    return _invariant_token_placement_3d()
 
 
 def _hc_mix_placement(*, enable_sp: bool) -> SpmdType:
@@ -74,11 +74,13 @@ def _hc_mix_placement(*, enable_sp: bool) -> SpmdType:
     return dense_activation_placement(tp=spmd.I, cp=spmd.S(0))
 
 
-def _hc_state_shardings() -> dict[str, SpmdType]:
+def _hc_state_shardings(*, enable_sp: bool) -> dict[str, SpmdType]:
+    # SP: per-rank grads are partial (summed over TP); no SP: each rank has the full grad.
+    placement = dense_param_placement(tp=spmd.R if enable_sp else spmd.I)
     return {
-        "hc_fn": _dense_param_rep,
-        "hc_base": _dense_param_rep,
-        "hc_scale": _dense_param_rep,
+        "hc_fn": placement,
+        "hc_base": placement,
+        "hc_scale": placement,
     }
 
 
@@ -179,7 +181,7 @@ def hc_pre_sharding_config(*, enable_sp: bool) -> ShardingConfig:
     """Hyper-connection pre-mix: branches in, ``(x, post, comb)`` out."""
     hc_branch_layout = _hc_branch_placement(enable_sp=enable_sp)
     return ShardingConfig(
-        state_shardings=_hc_state_shardings(),
+        state_shardings=_hc_state_shardings(enable_sp=enable_sp),
         input_shardings={"x": hc_branch_layout},
         output_shardings=(
             residual_activation_placement(enable_sp=enable_sp),
@@ -204,9 +206,9 @@ def hc_post_sharding_config(*, enable_sp: bool) -> ShardingConfig:
 
 
 def hc_head_sharding_config(*, enable_sp: bool) -> ShardingConfig:
-    """Root hyper-connection head: branches in, residual layout out."""
+    """Root or MTP hyper-connection head: branches in, residual layout out."""
     return ShardingConfig(
-        state_shardings=_hc_state_shardings(),
+        state_shardings=_hc_state_shardings(enable_sp=enable_sp),
         input_shardings={"x": _hc_branch_placement(enable_sp=enable_sp)},
         output_shardings=residual_activation_placement(enable_sp=enable_sp),
     )
@@ -220,16 +222,6 @@ def deepseek_v4_router_sharding_config(
     if layer_id < n_hash_layers:
         config.state_shardings["tid2eid"] = _dense_param_rep
     return config
-
-
-def mtp_hc_head_sharding_config() -> ShardingConfig:
-    """MTP hyper-connection head over replicated activations."""
-    replicated_activation = dense_activation_placement(tp=spmd.R, cp=spmd.S(0))
-    return ShardingConfig(
-        state_shardings=_hc_state_shardings(),
-        input_shardings={"x": replicated_activation},
-        output_shardings=replicated_activation,
-    )
 
 
 def mtp_block_sharding_config() -> ShardingConfig:
