@@ -35,7 +35,7 @@ if TYPE_CHECKING:
     from torchtitan.components.checkpointer import CheckpointManager
     from torchtitan.components.loss import Loss
     from torchtitan.components.optim import Optim
-    from torchtitan.config import DebugConfig, PrecisionConfig, TrainingConfig
+    from torchtitan.config import DebugConfig, PrecisionConfig
     from torchtitan.config.parallelism import ParallelismConfig
     from torchtitan.models.base.model import BaseModel
     from torchtitan.models.common.decoder import Decoder
@@ -127,10 +127,9 @@ class StorageShardingConfig(ABC):
         model_config: BaseModel.Config,
         *,
         parallelism: ParallelismConfig,
-        training: TrainingConfig,
         debug: DebugConfig,
     ) -> None:
-        """Reject the model, parallelism and training settings it
+        """Reject the model, parallelism and debug settings it
         doesn't support. ``validate_model_training_config`` calls this."""
 
     def validate_trainer(
