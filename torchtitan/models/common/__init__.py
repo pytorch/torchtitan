@@ -38,6 +38,7 @@ from .attention import (
     VarlenInnerAttention,
 )
 from .decoder import Decoder, TransformerBlock
+from .looped_decoder import LoopedDecoder
 from .embedding import VocabParallelEmbedding
 from .feed_forward import compute_ffn_hidden_dim, DenseFeedForward, FeedForward
 from .linear import ColumnParallelLinear, GroupedLinear, Linear, RowParallelLinear
@@ -82,6 +83,7 @@ __all__ = [
     "LayerNorm",
     "Linear",
     "LinearAttentionMetadata",
+    "LoopedDecoder",
     "BatchWiseLoadBalanceLoss",
     "MoE",
     "MicrobatchWiseLoadBalanceLoss",
