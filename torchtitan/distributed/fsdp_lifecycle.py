@@ -6,7 +6,7 @@
 
 """Runtime FSDP lifecycle helpers that isolate private upstream state."""
 
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from typing import Any, cast, NamedTuple
 
@@ -39,6 +39,33 @@ def complete_fsdp_grouped_forward(module: FSDPModule, output: Any) -> Any:
         output = state._post_forward(cast(nn.Module, module), None, output)
         state._modules_to_run_forward.clear()
     return output
+
+
+def reshard_fsdp_param_groups(
+    module: FSDPModule, *, param_groups: Iterable[FSDPParamGroup]
+) -> None:
+    """Reshard ``param_groups`` of ``module``, first finishing any partial forward.
+
+    ``complete_fsdp_grouped_forward`` finishes all sibling groups on ``module``
+    (which keep ``reshard_after_forward=False`` so skipped siblings stay unsharded).
+    """
+    # TODO: Use public scoped FSDP2 reshard that preserves untouched sibling
+    # groups. https://github.com/pytorch/pytorch/issues/203176
+    complete_fsdp_grouped_forward(module, None)
+    for param_group in param_groups:
+        param_group.reshard()
+
+
+def unshard_fsdp_param_groups(param_groups: Iterable[FSDPParamGroup]) -> None:
+    """Synchronously unshard ``param_groups`` without touching sibling groups."""
+    # TODO: Use public scoped FSDP2 unshard that preserves untouched sibling
+    # groups. https://github.com/pytorch/pytorch/issues/203176
+    groups = tuple(param_groups)
+    for param_group in groups:
+        param_group.lazy_init()
+        param_group.unshard(async_op=False)
+    for param_group in groups:
+        param_group.wait_for_unshard()
 
 
 @contextmanager
