@@ -399,6 +399,7 @@ class FlexShardConfig(StorageShardingConfig):
         foreach: bool | None,
         edp_mesh: DeviceMesh | None,
         pp_mesh: DeviceMesh | None,
+        pp_norm_dtype: torch.dtype | None = None,
     ) -> torch.Tensor:
         # validate_model has checked that flex_shard is installed.
         # pyrefly: ignore [missing-import]
@@ -439,7 +440,8 @@ class FlexShardConfig(StorageShardingConfig):
             norms,
             max_norm=max_norm,
             norm_type=norm_type,
-            error_if_nonfinite=error_if_nonfinite,
+            parameters=parameters,
+            pp_norm_dtype=pp_norm_dtype,
             foreach=foreach,
             pp_mesh=pp_mesh,
         )
@@ -638,12 +640,17 @@ class FlexShardConfig(StorageShardingConfig):
             ]
         norms = torch.stack(norm_list)
         if math.isinf(norm_type):
-            if error_if_nonfinite and norm_type == math.inf:
-                # A MAX collective can drop a NaN on one shard.
-                norms.masked_fill_(norms.isnan(), math.inf)
             dist.all_reduce(norms, op=dist.ReduceOp.MAX, group=mesh.get_group())
         else:
             norms **= norm_type
             dist.all_reduce(norms, group=mesh.get_group())
             norms **= 1.0 / norm_type
-        return torch.linalg.vector_norm(norms, norm_type)
+        total_norm = torch.linalg.vector_norm(norms, norm_type)
+        if error_if_nonfinite and not torch.isfinite(total_norm):
+            raise RuntimeError(
+                f"The total norm of order {norm_type} for gradients from `parameters` "
+                "is non-finite, so it cannot be clipped. To disable this error and "
+                "scale the gradients by the non-finite norm anyway, set "
+                "`error_if_nonfinite=False`"
+            )
+        return total_norm

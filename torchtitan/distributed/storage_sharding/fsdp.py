@@ -220,6 +220,7 @@ class FullyShardConfig(StorageShardingConfig):
         foreach: bool | None,
         edp_mesh: DeviceMesh | None,
         pp_mesh: DeviceMesh | None,
+        pp_norm_dtype: torch.dtype | None = None,
     ) -> torch.Tensor:
         # FSDP2's grads are DTensors, which carry their meshes, edp_mesh included.
         del edp_mesh
@@ -246,7 +247,8 @@ class FullyShardConfig(StorageShardingConfig):
             norm = torch.nn.utils.get_total_norm(
                 [p.grad for p in params if p.grad is not None],
                 norm_type,
-                foreach=foreach,
+                error_if_nonfinite,
+                foreach,
             )
             # If norm is a DTensor, the placements must be
             # `torch.distributed._tensor.ops.math_ops._NormPartial`. We can simply
@@ -268,7 +270,8 @@ class FullyShardConfig(StorageShardingConfig):
             norms,
             max_norm=max_norm,
             norm_type=norm_type,
-            error_if_nonfinite=error_if_nonfinite,
+            parameters=parameters,
+            pp_norm_dtype=pp_norm_dtype,
             foreach=foreach,
             pp_mesh=pp_mesh,
         )

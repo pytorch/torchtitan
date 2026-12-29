@@ -37,6 +37,24 @@ class GradientClipper(Configurable):
 
     def __init__(self, config: Config) -> None:
         self.config = config
+        self._pp_norm_dtype: torch.dtype | None = None
+
+    def prepare_for_pipeline(
+        self,
+        parameters: list[nn.Parameter],
+        *,
+        parallelism_context: ParallelismContext,
+    ) -> None:
+        """Prepare collectively before tracing or capturing optimizer updates.
+
+        The optimizer owns a fixed parameter layout and PP group. Repeat on
+        every rank if either changes. Tracing may replace the tensors while
+        preserving their dtypes.
+        """
+        storage = parallelism_context.storage_sharding
+        self._pp_norm_dtype = storage.resolve_pp_norm_dtype(
+            parameters, pp_mesh=parallelism_context.get_mesh("pp")
+        )
 
     def clip_grad_norm_(
         self,
@@ -64,6 +82,7 @@ class GradientClipper(Configurable):
             foreach=True,
             edp_mesh=edp_mesh,
             pp_mesh=parallelism_context.get_optional_mesh("pp"),
+            pp_norm_dtype=self._pp_norm_dtype,
         )
 
 
@@ -144,6 +163,10 @@ class Optim(Configurable):
             else None
         )
         self.gradient_clipper = config.gradient_clipper.build()
+        if parallelism_context.pp_enabled:
+            self.gradient_clipper.prepare_for_pipeline(
+                self.parameters, parallelism_context=parallelism_context
+            )
 
         self._run_update = self._update
         if enable_accelerator_graph:
