@@ -112,8 +112,10 @@ if [[ "${VALIDATION_SUITE}" == rl* ]]; then
     --extra-index-url "${PYTORCH_INDEX_URL}" \
     --index-strategy unsafe-best-match "vllm==${VLLM_VERSION}"
   python -m pip install --no-deps \
-    "git+https://github.com/meta-pytorch/torchstore.git@main" \
     "git+https://github.com/thinking-machines-lab/batch_invariant_ops.git@main"
+  # The transport backends ModelStateDictTransport uses, as in scripts/install_rl_env.sh.
+  python -m pip install --no-deps "mooncake-transfer-engine-cuda13==0.3.14" \
+    "nixl==1.5.0" "nixl-cu13==1.5.0"
   # Match RL CI's Attention Gym kernels instead of the optional tilelang path.
   python -m pip uninstall -y tilelang
   if [[ "${VALIDATION_SUITE}" != "rl-b200" ]]; then
@@ -188,8 +190,9 @@ assert torchtitan.__version__ == os.environ["RC_VERSION"]
 assert "site-packages" in torchtitan.__file__
 assert torch.__version__.split("+")[0] == os.environ["TORCH_VERSION"]
 assert torchvision.__version__.split("+")[0] == os.environ["TORCHVISION_VERSION"]
-expected_cuda = "13.2" if os.environ["VALIDATION_SUITE"].startswith("rl") else "13.0"
-assert torch.version.cuda == expected_cuda
+# The wheel's CUDA version must match the index, e.g. ".../cu132" -> "13.2".
+cuda_tag = os.environ["PYTORCH_INDEX_URL"].rstrip("/").rsplit("/", 1)[-1]
+assert torch.version.cuda == f"{cuda_tag[2:-1]}.{cuda_tag[-1]}", (torch.version.cuda, cuda_tag)
 assert torch.cuda.is_available()
 assert torch.cuda.device_count() >= 8
 if os.environ["VALIDATION_SUITE"] in ("b200", "rl-b200"):
@@ -203,7 +206,6 @@ if os.environ["VALIDATION_SUITE"].startswith("rl"):
 
     import batch_invariant_ops
     import monarch
-    import torchstore
     import vllm
     from packaging.version import Version
 
@@ -211,7 +213,7 @@ if os.environ["VALIDATION_SUITE"].startswith("rl"):
 
     assert Version(version("vllm")) == Version(os.environ["VLLM_VERSION"])
     assert "site-packages" in torchtitan_recipes.__file__
-    for name in ("vllm", "torchmonarch", "torchstore", "batch_invariant_ops"):
+    for name in ("vllm", "torchmonarch", "batch_invariant_ops"):
         print(f"{name}={version(name)}")
 else:
     import torchao
@@ -311,7 +313,8 @@ run_torchft_tests() {
   local lighthouse_pid
   local status=0
 
-  python -m pip install torchft==0.2.0
+  # torchft imports opentelemetry.sdk._logs.LoggingHandler, removed in 1.46.0.
+  python -m pip install torchft==0.2.0 "opentelemetry-sdk<1.46"
 
   RUST_BACKTRACE=1 torchft_lighthouse \
     --min_replicas 1 \

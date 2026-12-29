@@ -177,8 +177,10 @@ def test_rollout_keeps_each_image_on_its_placeholders(
             advantage=_Config(None),
         )
     )
-    env = TokenEnv.Config(max_rollout_tokens=1024).build(
-        message_env=_TwoImageEnv(image_paths), renderer=renderer
+    env = TokenEnv.Config().build(
+        message_env=_TwoImageEnv(image_paths),
+        renderer=renderer,
+        max_context_length=1024,
     )
     rollout = asyncio.run(
         worker._run_single_rollout(
