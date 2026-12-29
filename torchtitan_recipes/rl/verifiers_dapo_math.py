@@ -68,7 +68,7 @@ def _math_taskset_config(
     return VerifiersMathTasksetConfig(id=taskset_id, dataset=dataset)
 
 
-def _verifiers_math_rollouter_config(*, max_rollout_tokens: int) -> Rollouter.Config:
+def _verifiers_math_rollouter_config() -> Rollouter.Config:
     training_taskset = _math_taskset_config("dapo_math")
     return Rollouter.Config(
         training_dataloader=IterableRolloutDataLoader.Config(
@@ -91,9 +91,7 @@ def _verifiers_math_rollouter_config(*, max_rollout_tokens: int) -> Rollouter.Co
                     harness=VerifiersNullHarnessConfig(id="null"),
                 ),
             ),
-            generation_server=GenerationServer.Config(
-                max_rollout_tokens=max_rollout_tokens
-            ),
+            generation_server=GenerationServer.Config(),
         ),
     )
 
@@ -133,7 +131,7 @@ def _qwen3_4b_verifiers_config(
             target_offpolicy_steps=4,
             validation=ValidationConfig(steps=num_validation_samples, freq=25),
         ),
-        rollouter=_verifiers_math_rollouter_config(max_rollout_tokens=max_total_tokens),
+        rollouter=_verifiers_math_rollouter_config(),
         renderer=from_renderers(Qwen3RendererConfig(enable_thinking=True)),
         num_generators=6,
         metrics=MetricsProcessor.Config(
