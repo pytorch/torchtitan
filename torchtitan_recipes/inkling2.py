@@ -19,7 +19,7 @@ from torchtitan.components.optim import (
 from torchtitan.config import TrainingConfig
 from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.distributed.activation_remat import ActivationRematConfig
-from torchtitan.models.inkling2 import build_model_config
+from torchtitan.models.inkling2 import build_model_config, Inkling2Mini
 from torchtitan.trainer import Trainer
 
 from torchtitan_recipes.data import c4_document_capacity
@@ -38,6 +38,12 @@ def build_training_config(
 ) -> Trainer.Config:
     parallelism = parallelism or ParallelismConfig()
     model = build_model_config(flavor, seq_len=seq_len, parallelism=parallelism)
+    # Default w13 remat plus attention: cheap to replay, expensive to retain.
+    recompute_regions = ["*routed_experts.w13.*", "attention.inner_attention"]
+    if isinstance(model, Inkling2Mini.Config):
+        # Mini also replays its message gates from the block inputs; their
+        # [T, 2D] input and FP32 [T, D] outputs dominate saved memory.
+        recompute_regions.append("*message_gates.*")
     return Trainer.Config(
         model=model,
         hf_assets_path=hf_assets_path,
@@ -63,9 +69,7 @@ def build_training_config(
         ),
         parallelism=parallelism,
         activation_remat=ActivationRematConfig(
-            save_regions=["*"],
-            # Default w13 remat plus attention: cheap to replay, expensive to retain.
-            recompute_regions=["*routed_experts.w13.*", "attention.inner_attention"],
+            save_regions=["*"], recompute_regions=recompute_regions
         ),
         checkpointer=CheckpointManager.Config(
             initial_load_path=initial_load_path,

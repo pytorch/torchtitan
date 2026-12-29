@@ -13,7 +13,6 @@ SGLang reads before it builds the model.
 
 from __future__ import annotations
 
-import functools
 import logging
 from typing import Any
 
@@ -36,12 +35,11 @@ TORCHTITAN_ARCHITECTURE = "TorchTitanForCausalLM"
 # ``ServerArgs.model_config_parser`` value selecting the TorchTitan config parser.
 TORCHTITAN_CONFIG_PARSER = "torchtitan"
 
-# SGLang caps a request at context_len - 1 tokens and rejects prompts of
-# context_len - 6 tokens or more (max_req_len and max_req_input_len in its
-# TpModelWorker). SGLangEngine sets SGLang's context length this many tokens above
-# the model's max_context_length, so SGLang accepts the prompts vLLM accepts (up to
-# max_context_length - 1 tokens), and caps each request's output itself.
-CONTEXT_LENGTH_MARGIN = 6
+# SGLang accepts prompts of at most context_len - 6 tokens (max_req_input_len in
+# its TpModelWorker). SGLangEngine sets SGLang's context length this many tokens
+# above the model's max_context_length, so SGLang accepts the prompts vLLM accepts
+# (up to max_context_length - 1 tokens), and caps each request's output itself.
+CONTEXT_LENGTH_MARGIN = 5
 
 
 def _model_config_to_hf_config_dict(cfg: Decoder.Config) -> dict[str, Any]:
@@ -117,70 +115,6 @@ def _linear_attention_config_kwargs(
         )
     (values,) = dimensions
     return dict(linear_layer_ids=sorted(layers), **dict(zip(dimension_fields, values)))
-
-
-def _patch_hybrid_full_attention_v_head_dim() -> None:
-    """Build the full attention KV pool of TorchTitan's hybrid linear attention models
-    with the model's V head dim, which MLA's per-head K/V (Kimi K3) make differ from
-    K's.
-
-    TODO(https://github.com/sgl-project/sglang/issues/48461): SGLang's
-    HybridLinearKVPool builds its MHATokenToKVPool without ``v_head_dim`` (V rows of
-    K's head dim), though its pool sizing counts it.
-    """
-    from sglang.srt.mem_cache.kv_cache_configurator import KVCacheConfigurator
-
-    original = KVCacheConfigurator._hybrid_full_attention_pool_class
-
-    def _hybrid_full_attention_pool_class(self, **kwargs):
-        pool_class = original(self, **kwargs)
-        model_config = self.model_config
-        if (
-            model_config.hf_config.architectures != [TORCHTITAN_ARCHITECTURE]
-            or self.use_mla_backend
-            or model_config.v_head_dim == model_config.head_dim
-        ):
-            return pool_class
-        return functools.partial(pool_class, v_head_dim=model_config.v_head_dim)
-
-    KVCacheConfigurator._hybrid_full_attention_pool_class = (
-        _hybrid_full_attention_pool_class
-    )
-
-
-def _patch_page_major_attention_backend_allow_list() -> None:
-    """Let ``TorchTitanVarlenAttnBackend`` run on SGLang's unified memory
-    (``enable_unified_memory``), whose per-layer K/V caches are views with a page
-    stride of the whole entry.
-
-    SGLang accepts only backends it audited for such views, by name. The TorchTitan
-    backend is SGLang's FlashAttention backend with PyTorch's varlen FlashAttention
-    kernel (FA3 or FA4), which reads that stride, so check it as ``fa3``.
-
-    TODO(https://github.com/sgl-project/sglang/pull/49681): register the backend
-    with ``page_major_kv_layout=True`` and drop this patch once the pinned SGLang
-    has that PR.
-    """
-    from sglang.srt.arg_groups import kv_cache_hook
-
-    from torchtitan.rl.generator.sglang.attention.attention import (
-        TORCHTITAN_VARLEN_ATTENTION_BACKEND,
-    )
-
-    original = kv_cache_hook.handle_page_major_kv_layout
-    backends_of = kv_cache_hook.attention_backends_of
-
-    def handle_page_major_kv_layout(server_args: Any) -> None:
-        kv_cache_hook.attention_backends_of = lambda cfg: tuple(
-            "fa3" if backend == TORCHTITAN_VARLEN_ATTENTION_BACKEND else backend
-            for backend in backends_of(cfg)
-        )
-        try:
-            original(server_args)
-        finally:
-            kv_cache_hook.attention_backends_of = backends_of
-
-    kv_cache_hook.handle_page_major_kv_layout = handle_page_major_kv_layout
 
 
 def register_to_sglang(
@@ -260,10 +194,10 @@ def register_to_sglang(
                 hf_assets_path=hf_assets_path,
             )
 
-    # TODO(https://github.com/sgl-project/sglang/issues/48475): SGLang registers models
-    # by importing packages (ModelRegistry.register(package_name)); write the dict
-    # directly to register a class built at runtime.
-    ModelRegistry.models[TORCHTITAN_ARCHITECTURE] = TorchTitanForCausalLM
+    # Every engine build registers a new class, so overwrite the previous one.
+    ModelRegistry.register_class(
+        TORCHTITAN_ARCHITECTURE, TorchTitanForCausalLM, overwrite=True
+    )
 
     gdn_kwargs = _linear_attention_config_kwargs(
         model_config,
@@ -321,16 +255,18 @@ def register_to_sglang(
         add_radix_supported_deterministic_attention_backend_choices(
             [TORCHTITAN_VARLEN_ATTENTION_BACKEND]
         )
-        register_attention_backend(TORCHTITAN_VARLEN_ATTENTION_BACKEND)(
-            TorchTitanVarlenAttnBackend
-        )
+        # As SGLang's FlashAttention backend, it reads page-major K/V views and builds
+        # full prefill CUDA graph metadata, so it may run on SGLang's unified memory.
+        register_attention_backend(
+            TORCHTITAN_VARLEN_ATTENTION_BACKEND,
+            page_major_kv_layout=True,
+            full_prefill_cuda_graph=True,
+        )(TorchTitanVarlenAttnBackend)
         from sglang.srt.configs.linear_attn_model_registry import (
             LinearAttnModelSpec,
             register_linear_attn_model,
         )
 
-        _patch_hybrid_full_attention_v_head_dim()
-        _patch_page_major_attention_backend_allow_list()
         # SGLang's extra_buffer mamba radix cache strategy keeps overlap scheduling
         # and snapshots each request's state at chunk boundaries mid-prompt, into the
         # track slots the backends fill (TorchTitanLinearAttnBackend).

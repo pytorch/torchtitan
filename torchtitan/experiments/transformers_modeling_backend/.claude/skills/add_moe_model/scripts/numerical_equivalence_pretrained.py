@@ -116,8 +116,8 @@ def test_pretrained(model_dir: str, device: torch.device, seed: int = 42) -> dic
     titan_moe.load_state_dict(titan_sd_stripped, strict=False)
     titan_moe.eval()
 
-    # Forward through titan MoE
-    tt_out = titan_moe(x)
+    # Titan's MoE takes one row per token.
+    tt_out = titan_moe(x.flatten(0, 1)).reshape_as(hf_out)
 
     # Compare
     hf_flat = hf_out.flatten().float()
