@@ -31,7 +31,7 @@ from torchtitan.config import apply_overrides, ConfigLoader, TORCH_DTYPE_MAP
 from torchtitan.distributed import ParallelismContext
 from torchtitan.distributed.fsdp import maybe_store_frozen_params_in_param_dtype_
 from torchtitan.experiments.graph_trainer.common_utils import (
-    maybe_register_blockmask_pytree_node,
+    maybe_register_attention_metadata_pytree_nodes,
 )
 from torchtitan.experiments.graph_trainer.memory_policy import (
     validate_memory_policy_config,
@@ -43,7 +43,7 @@ from torchtitan.experiments.graph_trainer.precompile import (
 from torchtitan.experiments.graph_trainer.storage import DiskStorageAdapter
 from torchtitan.models.common.aux_loss import AuxLoss
 from torchtitan.models.common.decoder import Decoder
-from torchtitan.models.deepseek_v3.mtp import get_mtp_token_counts
+from torchtitan.models.common.mtp import get_mtp_token_counts
 from torchtitan.observability.logging import init_logger
 from torchtitan.tools import utils
 
@@ -114,6 +114,7 @@ def _common_setup(config):
         ep=parallelism.expert_parallel_degree,
         world_size=world_size,
         enable_sequence_parallel=parallelism.enable_sequence_parallel,
+        storage_sharding=parallelism.storage_sharding,
     )
     parallelism_context.build_mesh()
 
@@ -283,7 +284,7 @@ def _precompile_aot_fx_trace(
         else contextlib.nullcontext()
     )
 
-    maybe_register_blockmask_pytree_node()
+    maybe_register_attention_metadata_pytree_nodes()
 
     logger.info("Tracing fwd+loss+bwd via make_fx...")
     with parallelism_context.activate_spmd(), loss_parallel_ctx:

@@ -6,6 +6,7 @@
 
 import dataclasses
 import importlib
+from types import SimpleNamespace
 from unittest import mock
 
 import pytest
@@ -62,6 +63,49 @@ def test_vllm_replacement_preserves_attention_scale(model_name, expected_scale):
             with torch.device("meta"):
                 attention = attention_config.build()
             assert scale == attention.softmax_scale
+
+
+@pytest.mark.parametrize("train_indexer", [False, True])
+def test_vllm_replacement_preserves_indexer_trainability(monkeypatch, train_indexer):
+    """Trainable indexers must not enter the generator's frozen parameter set."""
+    pytest.importorskip(
+        "attn_gym.sparse.indexer.paged",
+        reason="Flash-Next conversion requires the Attention Gym paged indexer",
+    )
+    from torchtitan.models.qwen3_8_flash_next import build_model_config
+    from torchtitan.models.qwen3_8_flash_next.attention import (
+        QSAAttention,
+        QSAIndexerLoss,
+    )
+    from torchtitan.rl.generator.vllm.attention import qsa
+
+    config = SimpleNamespace(
+        cache_config=SimpleNamespace(cache_dtype="auto", block_size=16),
+        model_config=SimpleNamespace(
+            dtype=torch.bfloat16, enforce_eager=True, max_model_len=64
+        ),
+        speculative_config=None,
+        parallel_config=SimpleNamespace(
+            decode_context_parallel_size=1, tensor_parallel_size=1
+        ),
+        compilation_config=SimpleNamespace(static_forward_context={}),
+    )
+    monkeypatch.setattr(qsa, "get_current_vllm_config", lambda: config)
+    model_config = build_model_config(
+        "debugmodel",
+        seq_len=64,
+        parallelism=ParallelismConfig(),
+        indexer_loss=QSAIndexerLoss.Config(coeff=1.0) if train_indexer else None,
+    )
+    generator_config = _replace_vllm_layer_configs(model_config)
+    with torch.device("meta"):
+        attention = generator_config.layers[3].attention.build()
+    assert type(attention) is QSAAttention
+    assert all(
+        parameter.requires_grad == train_indexer
+        for parameter in attention.indexer.parameters()
+    )
+    assert attention.inner_attention.indexer_loss is None
 
 
 @pytest.mark.parametrize(
@@ -271,6 +315,7 @@ def test_vllm_native_mla_decode_weights_follow_weight_sync(tmp_path) -> None:
         attention.is_aiter_triton_fp4_bmm_enabled = False
         attention.is_aiter_triton_fp8_bmm_enabled = False
         attention.dcp_q_replicate = False
+        attention.dcp_manager = None
         attention.quant_config = None
         attention.kv_lora_rank = 5
         attention.num_heads = 2
@@ -281,7 +326,8 @@ def test_vllm_native_mla_decode_weights_follow_weight_sync(tmp_path) -> None:
             attention.register_buffer(name, torch.tensor(0.0), persistent=False)
         block.vllm_mla = attention
 
-        attention.process_weights_after_loading(torch.bfloat16)
+        attention.act_dtype = torch.bfloat16
+        attention.process_weights_after_loading()
 
         assert not attention.state_dict()
         assert {"W_UK_T", "W_UV"} <= {name for name, _ in attention.named_buffers()}
@@ -309,11 +355,11 @@ def test_vllm_native_mla_rejects_copied_decode_weights() -> None:
     torch.nn.Module.__init__(attention)
     attention.kv_b_proj = _VLLMKVBProj(wkv_b)
 
-    def copy_decode_weights(self, act_dtype) -> None:
+    def copy_decode_weights(self) -> None:
         self.W_UK_T = nn.Parameter(torch.zeros(2, 3, 5), requires_grad=False)
         self.W_UV = nn.Parameter(torch.zeros(2, 5, 4), requires_grad=False)
 
     with mock.patch.object(
         VLLMNativeMLAAttention, "process_weights_after_loading", copy_decode_weights
     ), pytest.raises(AssertionError, match="must be a view of wkv_b.weight"):
-        attention.process_weights_after_loading(torch.bfloat16)
+        attention.process_weights_after_loading()

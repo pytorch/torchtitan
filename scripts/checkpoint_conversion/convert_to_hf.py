@@ -45,7 +45,7 @@ def convert_to_hf(
     sd_adapter = adapter_cls(model_config, hf_assets_path)
 
     # allocate state dict memory with empty weights to load checkpoint
-    state_dict = model._get_state_dict()
+    state_dict = model.snapshot_state_dict()
     dcp.load(
         state_dict,
         checkpoint_id=input_dir,
@@ -60,7 +60,7 @@ def convert_to_hf(
     storage_writer = HuggingFaceStorageWriter(
         path=output_dir,
         save_distributed=True,
-        fqn_to_index_mapping=sd_adapter.fqn_to_index_mapping_for_save(hf_state_dict),
+        fqn_to_index_mapping=sd_adapter.fqn_to_index_mapping,
         enable_consolidation=True,
         thread_count_consolidation=5,
     )

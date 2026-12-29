@@ -66,10 +66,20 @@ def _install_unsharded_weight(linear: NVFP4Linear) -> NVFP4Linear:
     return linear
 
 
-@pytest.mark.parametrize("input_shape", [(128, 128), (2, 128, 128)])
-def test_nvfp4_linear_matches_torchao(input_shape):
+@pytest.mark.parametrize(
+    "input_shape,input_grad,weight_grad",
+    [
+        ((128, 128), True, True),
+        ((2, 128, 128), True, True),
+        ((128, 128), True, False),
+        ((128, 128), False, True),
+        ((128, 128), False, False),
+    ],
+)
+def test_nvfp4_linear_matches_torchao(input_shape, input_grad, weight_grad):
     torch.manual_seed(1)
     linear = _make_nvfp4_linear()
+    linear.weight.requires_grad_(weight_grad)
     torchao_linear = TorchAONVFP4Linear(
         128,
         128,
@@ -87,7 +97,7 @@ def test_nvfp4_linear_matches_torchao(input_shape):
         *input_shape,
         device="cuda",
         dtype=torch.bfloat16,
-        requires_grad=True,
+        requires_grad=input_grad,
     )
     input_ao = input_tt.detach().clone().requires_grad_()
     grad_output = torch.randn(
@@ -101,14 +111,19 @@ def test_nvfp4_linear_matches_torchao(input_shape):
 
     rng_state = torch.cuda.get_rng_state()
     output_tt.backward(grad_output)
+    after_tt = torch.cuda.get_rng_state()
     torch.cuda.set_rng_state(rng_state)
     output_ao.backward(grad_output)
 
+    assert not torch.equal(after_tt, rng_state)
+    assert torch.equal(after_tt, torch.cuda.get_rng_state())
     torch.testing.assert_close(output_tt, output_ao, rtol=0, atol=0)
-    torch.testing.assert_close(input_tt.grad, input_ao.grad, rtol=0, atol=0)
+    torch.testing.assert_close(
+        input_tt.grad, input_ao.grad if input_grad else None, rtol=0, atol=0
+    )
     torch.testing.assert_close(
         linear.weight.grad,
-        torchao_linear.weight.grad,
+        torchao_linear.weight.grad if weight_grad else None,
         rtol=0,
         atol=0,
     )
@@ -118,14 +133,23 @@ def test_nvfp4_linear_matches_torchao(input_shape):
     assert output_tt._base is None
 
 
-def test_nvfp4_linear_saves_fsdps_weight_holder():
+@pytest.mark.parametrize(
+    "input_grad,weight_grad",
+    [
+        (True, True),
+        (True, False),
+        (False, True),
+    ],
+)
+def test_nvfp4_linear_saves_only_needed_operands(input_grad, weight_grad):
     linear = _install_unsharded_weight(_make_nvfp4_linear(bias=False))
+    linear.weight.requires_grad_(weight_grad)
     input_MK = torch.randn(
         128,
         128,
         device="cuda",
         dtype=torch.bfloat16,
-        requires_grad=True,
+        requires_grad=input_grad,
     )
     saved_tensors = []
 
@@ -139,17 +163,22 @@ def test_nvfp4_linear_saves_fsdps_weight_holder():
     weight_saves = [
         tensor for tensor in saved_tensors if isinstance(tensor, _UnshardedFSDPTensor)
     ]
-    assert len(weight_saves) == 1
+    assert len(weight_saves) == int(input_grad)
+    # 1 for sr_seed, 3 for x_col_* if weight_grad, 1 for weight holder if input_grad.
+    assert len(saved_tensors) == 1 + 3 * weight_grad + input_grad
+    unsharded_weight = linear.weight
+    assert isinstance(unsharded_weight, _UnshardedFSDPTensor)
+    operands = unsharded_weight.operands
+    operand_storages = {
+        operands.weight_qdata_fprop.untyped_storage()._cdata,
+        operands.weight_scale_fprop.untyped_storage()._cdata,
+        operands.weight_qdata_dgrad.untyped_storage()._cdata,
+        operands.weight_scale_dgrad.untyped_storage()._cdata,
+        operands.weight_amax.untyped_storage()._cdata,
+    }
     assert all(
-        tensor is weight_saves[0]
-        or tensor.untyped_storage()._cdata
-        not in {
-            weight_saves[0].operands.weight_qdata_fprop.untyped_storage()._cdata,
-            weight_saves[0].operands.weight_scale_fprop.untyped_storage()._cdata,
-            weight_saves[0].operands.weight_qdata_dgrad.untyped_storage()._cdata,
-            weight_saves[0].operands.weight_scale_dgrad.untyped_storage()._cdata,
-            weight_saves[0].operands.weight_amax.untyped_storage()._cdata,
-        }
+        isinstance(tensor, _UnshardedFSDPTensor)
+        or tensor.untyped_storage()._cdata not in operand_storages
         for tensor in saved_tensors
     )
 

@@ -43,7 +43,7 @@ from torchtitan.models.common.linear import GroupedLinear
 from torchtitan.models.common.linear.hi_mid_lo_linear import HiMidLoLinear
 
 from .token_dispatcher import (
-    DeepEPDispatchMetadata,
+    EPDispatchMetadata,
     HybridEPTokenDispatcher,
     LocalTokenDispatcher,
 )
@@ -63,7 +63,9 @@ from .token_dispatcher import (
 #        for the up/gate projections and (E, D, F) for the down one)
 
 
-@local_compile("moe_masked_output_postprocess", batch_invariant=False)
+@local_compile(
+    "moe_masked_output_postprocess", is_batch_invariant=False, is_bitwise=False
+)
 def _masked_output_postprocess(
     postprocess: Module, routed_output_RD: torch.Tensor, offsets_E: torch.Tensor
 ) -> torch.Tensor:
@@ -170,7 +172,7 @@ class RoutedExperts(Module):
             remat.recompute_needs_tensor(gate_up_R2F)
             hidden_RF = self.activation_fn(gate_up_R2F, offsets=offsets_E)
             if (
-                isinstance(metadata, DeepEPDispatchMetadata)
+                isinstance(metadata, EPDispatchMetadata)
                 and self.output_postprocess is None
             ):
                 routed_output_RD = self.w2(
@@ -202,7 +204,7 @@ class RoutedExperts(Module):
                     )
                 else:
                     routed_output_RD = self.output_postprocess(routed_output_RD)
-                if isinstance(metadata, DeepEPDispatchMetadata):
+                if isinstance(metadata, EPDispatchMetadata):
                     # A nonlinear postprocess must run before score multiplication.
                     remat.recompute_needs_tensor(routed_output_RD, metadata.scores_R)
                     # Promote the product without saving a float32 output copy.
@@ -544,7 +546,7 @@ class QuantileBalancer(Module):
             )
 
 
-@local_compile("moe_aux_loss", batch_invariant=False)
+@local_compile("moe_aux_loss", is_batch_invariant=False, is_bitwise=False)
 def _microbatch_load_balance_local_stats(
     scores_TE: torch.Tensor,
     routing_map_TE: torch.Tensor,
@@ -1047,9 +1049,11 @@ def register_moe_load_balancing_hook(
         model_parts: list[nn.Module],
     ) -> Iterator[tuple[nn.Module, _MoELike]]:
         for model_part in model_parts:
-            # MTP decoder blocks live only in ``mtp_layers``. Visit both
-            # containers so MTP expert bias and usage counters receive the
-            # same update as the main decoder layers.
+            # MTP decoder blocks live in ``mtp_layers`` after FSDP wrapping;
+            # they are only temporarily inserted into ``layers`` while FSDP
+            # is applied. Keep both containers in the runtime hook so MTP
+            # expert bias and usage counters receive the same update as the
+            # main decoder layers.
             layer_containers = [model_part.get_submodule("layers")]
             mtp_layers = getattr(model_part, "mtp_layers", None)
             if mtp_layers is not None:
