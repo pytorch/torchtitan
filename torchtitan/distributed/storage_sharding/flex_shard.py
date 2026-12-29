@@ -373,8 +373,7 @@ class FlexShardConfig(StorageShardingConfig):
 
         flex_shard_module = flex_shard(model, buckets=buckets)
         self._wrap_param_inits(model)
-        # MTP reuses the embedding. Let FlexShard learn the actual call order.
-        if expert_mesh is not None and not getattr(model, "mtp_layers", None):
+        if expert_mesh is not None:
             self._configure_prefetch(
                 model,
                 units=units,

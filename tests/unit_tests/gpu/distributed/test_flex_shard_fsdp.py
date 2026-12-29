@@ -21,7 +21,7 @@ from torch.testing._internal.distributed._tensor.common_dtensor import (
     with_comms,
 )
 
-from torchtitan.components.optim import GradientClipper
+from torchtitan.components.optim import AdamW, GradientClipper
 from torchtitan.config import PrecisionConfig
 from torchtitan.config.configs import DebugConfig
 from torchtitan.config.parallelism import ParallelismConfig
@@ -321,16 +321,27 @@ class TestFlexShardDecoder(DTensorTestBase):
         config = deepseek_v4_mtp_debugmodel_flex4_ep4()
         config.training.steps = 2
         config.debug.seed = 0
+        # Weight decay alone could change the projection with a zero gradient.
+        optimizer = config.optim.optimizer.optimizers[0]
+        assert isinstance(optimizer, AdamW.Config)
+        optimizer.weight_decay = 0.0
         with TemporaryDirectory() as dump_folder, patch.dict(
             os.environ, {"LOCAL_RANK": str(self.rank)}
         ):
             config.dump_folder = dump_folder
             trainer = config.build()
             try:
-                model = trainer.engine.model_parts[0]
-                weight = dict(model.named_parameters())["mtp_layers.0.e_proj.weight"]
+                mtp = trainer.engine.model_parts[0].get_submodule("mtp_layers.0")
+                weight = mtp.get_parameter("e_proj.weight")
                 self.assertTrue(flex_shard.is_flex_shard_param(weight))
                 initial_weight = weight.detach().clone()
+
+                # Check the gathered weights, not the local optimizer shards.
+                def check_dtypes(layer, _args):
+                    self.assertEqual(layer.hc_attn_pre.hc_fn.dtype, torch.float32)
+                    self.assertEqual(layer.e_proj.weight.dtype, torch.bfloat16)
+
+                mtp.register_forward_pre_hook(check_dtypes)
                 trainer.train()
                 self.assertEqual(trainer.engine.num_completed_steps, 2)
                 self.assertTrue(torch.isfinite(weight).all())
