@@ -331,33 +331,43 @@ def test_a_failed_rollout_is_kept_logged_once_and_left_out_of_the_advantage(
 
 
 class _RewardFailsFor(RewardFn):
-    """Rewards rollout_id, but raises for the rollouts in `failing_ids`."""
+    """Rewards rollout_id, but raises `error` for the rollouts in `failing_ids`."""
 
     @dataclass(kw_only=True, slots=True)
     class Config(RewardFn.Config):
         failing_ids: tuple[int, ...]
+        error: BaseException
 
     def __init__(self, config: Config) -> None:
         super().__init__(config)
         self._failing_ids = config.failing_ids
+        self._error = config.error
 
     async def __call__(self, rollout, env_input) -> float:
         if rollout.rollout_id in self._failing_ids:
-            raise ConnectionError("judge is down")
+            raise self._error
         return float(rollout.rollout_id)
 
 
 @pytest.mark.parametrize(
-    "failing_ids, rewards, advantages",
+    "failing_ids, error, rewards, advantages",
     [
         # Rewards 0 and 2, centered on their mean 1. Rollout 0's reward of 0.0 still counts.
-        ((1,), [0.0, None, 2.0], [-1.0, None, 1.0]),
+        ((1,), ConnectionError("judge is down"), [0.0, None, 2.0], [-1.0, None, 1.0]),
+        # A cancelled judge call: CancelledError is a BaseException, not an Exception.
+        ((1,), asyncio.CancelledError(), [0.0, None, 2.0], [-1.0, None, 1.0]),
         # Nothing left to center.
-        ((0, 1, 2), [None, None, None], [None, None, None]),
+        (
+            (0, 1, 2),
+            ConnectionError("judge is down"),
+            [None, None, None],
+            [None, None, None],
+        ),
     ],
 )
 def test_a_reward_fn_that_raises_fails_only_its_rollout(
     failing_ids: tuple[int, ...],
+    error: BaseException,
     rewards: list[float | None],
     advantages: list[float | None],
     caplog,
@@ -365,7 +375,9 @@ def test_a_reward_fn_that_raises_fails_only_its_rollout(
     worker = MessageEnvRolloutWorker(
         SimpleNamespace(
             rubric=Rubric.Config(
-                reward_fns=[_RewardFailsFor.Config(failing_ids=failing_ids)]
+                reward_fns=[
+                    _RewardFailsFor.Config(failing_ids=failing_ids, error=error)
+                ]
             ),
             message_env=_MessageEnvConfig(),
             token_env=_TokenEnvConfig(),
@@ -389,51 +401,10 @@ def test_a_reward_fn_that_raises_fails_only_its_rollout(
             assert rollout.status is RolloutStatus.COMPLETED
             continue
         assert rollout.status is RolloutStatus.ERROR_INFRA
-        (error,) = rollout.logs["errors"]
-        assert (error["type"], error["message"]) == ("ConnectionError", "judge is down")
+        (entry,) = rollout.logs["errors"]
+        assert (entry["type"], entry["message"]) == (type(error).__name__, str(error))
         log_line = f"rollout group=7/rollout={rollout.rollout_id} failed: ERROR_INFRA"
         assert caplog.text.count(log_line) == 1
-
-
-class _JudgeCancelledForRollout1(RewardFn):
-    """Rewards rollout_id, but rollout 1 awaits a judge call that was cancelled."""
-
-    @dataclass(kw_only=True, slots=True)
-    class Config(RewardFn.Config):
-        pass
-
-    async def __call__(self, rollout, env_input) -> float:
-        if rollout.rollout_id == 1:
-            judge_call = asyncio.get_running_loop().create_future()
-            judge_call.cancel()
-            await judge_call
-        return float(rollout.rollout_id)
-
-
-def test_a_cancelled_judge_call_fails_only_its_rollout() -> None:
-    # CancelledError is a BaseException, not an Exception.
-    worker = MessageEnvRolloutWorker(
-        SimpleNamespace(
-            rubric=Rubric.Config(reward_fns=[_JudgeCancelledForRollout1.Config()]),
-            message_env=_MessageEnvConfig(),
-            token_env=_TokenEnvConfig(),
-            advantage=AdvantageEstimator.Config(),
-        )
-    )
-    rollouts = [
-        Rollout(group_id=7, rollout_id=rollout_id, status=RolloutStatus.COMPLETED)
-        for rollout_id in range(3)
-    ]
-
-    group = asyncio.run(
-        worker.make_scored_group(rollouts=rollouts, sample="sample", group_id=7)
-    )
-
-    assert [rollout.advantage for rollout in group.rollouts] == [-1.0, None, 1.0]
-    cancelled = group.rollouts[1]
-    assert cancelled.status is RolloutStatus.ERROR_INFRA
-    assert cancelled.reward is None
-    assert cancelled.logs["errors"][0]["type"] == "CancelledError"
 
 
 def test_delta_prompts_rebuild_the_full_prompt_samples() -> None:

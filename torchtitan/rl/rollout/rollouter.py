@@ -518,6 +518,7 @@ class BaseRolloutWorker(Configurable, ABC):
             advantages  [0.5,                   None,                    -0.5]
 
         A rollout that isn't `is_trainable()` gets no reward or advantage, and isn't trained.
+        A rollout whose scoring raises becomes ERROR_INFRA, so it is left out the same way.
 
         Args:
             rollouts: one per sibling, in rollout-id order.
@@ -535,6 +536,7 @@ class BaseRolloutWorker(Configurable, ABC):
         # TODO: score each rollout as it ends, so fast rollouts don't wait for the slowest sibling.
         #   Keep group scoring for rewards that compare siblings, e.g. a ranking.
         rubric_outputs = await self.score_group(rollouts_to_score, sample)
+        scored_rollouts = []
         for rollout, rubric_output in zip(
             rollouts_to_score, rubric_outputs, strict=True
         ):
@@ -545,10 +547,9 @@ class BaseRolloutWorker(Configurable, ABC):
                 continue
             rollout.reward = rubric_output.reward
             rollout.reward_breakdown = rubric_output.reward_breakdown
+            scored_rollouts.append(rollout)
 
-        # Leave out the rollouts whose scoring failed.
-        rollouts_to_score = [r for r in rollouts_to_score if r.reward is not None]
-        if not rollouts_to_score:
+        if not scored_rollouts:
             return RolloutGroup(group_id=group_id, rollouts=rollouts)
 
         # ======== Compute advantages ========
@@ -556,9 +557,9 @@ class BaseRolloutWorker(Configurable, ABC):
         # group whose rewards all match, then compute advantages. The advantage estimator becomes
         # one of them.
         advantages = self.advantage_estimator(
-            RolloutGroup(group_id=group_id, rollouts=rollouts_to_score)
+            RolloutGroup(group_id=group_id, rollouts=scored_rollouts)
         )
-        for rollout, advantage in zip(rollouts_to_score, advantages, strict=True):
+        for rollout, advantage in zip(scored_rollouts, advantages, strict=True):
             rollout.advantage = advantage
         return RolloutGroup(group_id=group_id, rollouts=rollouts)
 

@@ -44,6 +44,9 @@ class RewardFn(Configurable, abc.ABC):
     async def __call__(self, rollout: Rollout, env_input: object) -> float:
         """Return this fn's score for one rollout.
 
+        Raise only for a failure outside the policy, e.g. an unreachable judge: the rollout is
+        then left out of training. For bad output, e.g. a malformed answer, return a low score.
+
         Args:
             rollout: Rollout to score.
             env_input: Dataset payload used to build the env (target/metadata).
