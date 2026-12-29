@@ -8,8 +8,8 @@
 
 import copy
 import gc
-from contextlib import nullcontext
 from itertools import product
+from typing import Literal
 from unittest.mock import patch
 
 import pytest
@@ -18,7 +18,6 @@ import torch
 import torch.distributed as dist
 import torch.distributed.distributed_c10d as c10d
 import torch.nn as nn
-import torch.nn.functional as F
 from torch.distributed.device_mesh import init_device_mesh
 from torch.distributed.tensor import DTensor
 from torch.testing._internal.distributed._tensor.common_dtensor import (
@@ -26,12 +25,19 @@ from torch.testing._internal.distributed._tensor.common_dtensor import (
     with_comms,
 )
 
-from torchtitan.components.loss import ChunkedLossWrapper
+from torchtitan.components.loss import ChunkedLossWrapper, CrossEntropyLoss
 from torchtitan.components.optim import GradientClipper
 from torchtitan.config import PrecisionConfig
 from torchtitan.config.configs import DebugConfig
 from torchtitan.config.parallelism import ParallelismConfig
+from torchtitan.config.transform import ContextParallelTransform
 from torchtitan.distributed import utils as dist_utils
+from torchtitan.distributed.accelerator_graph import (
+    accelerator_graph_teardown,
+    NUM_ACCELERATOR_GRAPH_WARMUP_STEPS,
+    wrap_fwd_bwd_with_accelerator_graph,
+    wrap_with_accelerator_graph,
+)
 from torchtitan.distributed.fsdp import post_validate_fsdp_for_accelerator_graph
 from torchtitan.distributed.local_compile import LocalCompileConfig
 from torchtitan.distributed.parallelism_context import ParallelismContext
@@ -40,7 +46,12 @@ from torchtitan.distributed.storage_sharding import (
     FullyShardConfig,
     StorageShardingConfig,
 )
+from torchtitan.models.common.attention import FlexInnerAttention
+from torchtitan.models.common.attention.cp_attention import (
+    AllGatherKVFlexInnerAttention,
+)
 from torchtitan.models.common.param_init import skip_param_init
+from torchtitan.models.deepseek_v3 import build_model_config as build_deepseek_v3_config
 from torchtitan.models.llama3 import build_model_config as build_llama3_config
 from torchtitan.models.muse_spark import build_model_config as build_muse_spark_config
 from torchtitan.models.qwen3 import build_model_config as build_qwen3_config
@@ -49,6 +60,7 @@ flex_shard = pytest.importorskip("flex_shard")
 
 pytestmark = pytest.mark.multi_gpu
 
+# Tokens per cp rank: CP's flex attention needs a 128-token block on each.
 _SEQ_LEN = 128
 
 
@@ -115,16 +127,24 @@ class TestFlexShardDecoder(DTensorTestBase):
         parallelism_context: ParallelismContext,
     ):
         parallelism = ParallelismConfig(
-            data_parallel_shard_degree=self.world_size,
+            data_parallel_shard_degree=parallelism_context.dp_shard,
+            tensor_parallel_degree=parallelism_context.tp,
+            enable_sequence_parallel=parallelism_context.enable_sequence_parallel,
+            context_parallel_degree=parallelism_context.cp,
             expert_parallel_degree=parallelism_context.ep,
             storage_sharding=storage_sharding,
         )
         model_config = build_config(
             flavor,
             parallelism=parallelism,
-            seq_len=_SEQ_LEN,
+            seq_len=_SEQ_LEN * parallelism_context.cp,
             attn_backend="flex",
         )
+        if parallelism_context.cp_enabled:
+            # As the CP recipes convert it.
+            model_config = ContextParallelTransform(
+                inner_attention_map={FlexInnerAttention: AllGatherKVFlexInnerAttention}
+            ).transform(model_config)
         _use_storage_sharding(parallelism, parallelism_context)
         with parallelism_context.activate_spmd(), torch.device("meta"):
             model = model_config.build()
@@ -166,10 +186,13 @@ class TestFlexShardDecoder(DTensorTestBase):
             with torch.no_grad():
                 reference.init_weights(buffer_device=None)
         full_params = dict(reference.named_parameters())
+        # Ranks are laid out (dp_shard, cp, tp), and the buckets shard over
+        # dp_shard and cp flattened.
+        tp = parallelism_context.tp
+        tp_rank, bucket_rank = self.rank % tp, self.rank // tp
         for fqn, param in model.named_parameters():
             (placement,) = flex_shard.get_placements(param)
             expected = full_params[fqn]
-            mesh = parallelism_context.get_mesh("dp_shard")
             if parallelism_context.ep > 1 and ".routed_experts." in fqn:
                 # EP splits the experts, and edp_shard shards each EP rank's part.
                 # A parameter all experts share, e.g. output_postprocess's, is
@@ -177,12 +200,20 @@ class TestFlexShardDecoder(DTensorTestBase):
                 if ".output_postprocess." not in fqn:
                     ep_mesh = parallelism_context.get_mesh("ep")
                     expected = expected.chunk(ep_mesh.size())[ep_mesh.get_local_rank()]
-                mesh = parallelism_context.get_mesh("edp_shard")
-            expected = expected.chunk(mesh.size(), placement.dim)
-            self.assertTrue(
-                torch.equal(param, expected[mesh.get_local_rank()]),
-                msg=f"{context} init {fqn}",
-            )
+                edp_shard = parallelism_context.get_mesh("edp_shard")
+                expected = expected.chunk(edp_shard.size(), placement.dim)
+                expected = expected[edp_shard.get_local_rank()]
+            else:
+                # TP splits a parameter in the dim where its tp rank's shape
+                # differs, and the bucket shards that shard.
+                for dim, (full, local) in enumerate(
+                    zip(expected.shape, flex_shard.get_global_shape(param))
+                ):
+                    if full != local:
+                        expected = expected.chunk(tp, dim)[tp_rank]
+                expected = expected.chunk(self.world_size // tp, placement.dim)
+                expected = expected[bucket_rank]
+            self.assertTrue(torch.equal(param, expected), msg=f"{context} init {fqn}")
 
     def _train(
         self,
@@ -194,59 +225,116 @@ class TestFlexShardDecoder(DTensorTestBase):
         *,
         chunked_loss: bool = False,
         validate: bool = False,
+        accelerator_graph: Literal["step", "microbatch_group"] | None = None,
     ):
         _use_storage_sharding(parallelism, parallelism_context)
         gradient_clipper = GradientClipper.Config().build()
         optim = torch.optim.AdamW(model.parameters(), lr=1e-3, foreach=True)
+        # Vocab-parallel under TP, as in the recipes.
+        loss_config = CrossEntropyLoss.Config(global_vocab_size=model_config.vocab_size)
         if chunked_loss:
             # As the training engine sets it up.
-            loss_fn = ChunkedLossWrapper.Config().build()
+            loss_fn = ChunkedLossWrapper.Config(loss_fn=loss_config).build()
             loss_fn.set_lm_head(model.lm_head)
             model._skip_lm_head = True
-        # One packed sequence per microbatch, as the data loader produces.
-        positions = torch.arange(_SEQ_LEN, device=self.device_type)
-        history = []
-        for step in range(3):
+        else:
+            loss_fn = loss_config.build()
+        # Made outside the graphs: a host-to-device copy can't be captured.
+        global_loss_token_count = torch.tensor(_SEQ_LEN, device=self.device_type)
+
+        def forward_backward(prepared_microbatches) -> torch.Tensor:
             losses = []
+            for inputs, labels, model_kwargs in prepared_microbatches:
+                with parallelism_context.activate_spmd():
+                    output = model(inputs, **model_kwargs)
+                    loss, _ = loss_fn(output, labels, global_loss_token_count)
+                    with spmd.no_typecheck():
+                        loss.backward()
+                losses.append(loss.detach())
+            return torch.stack(losses)
+
+        @torch.no_grad()
+        def run_validation(inputs, labels, model_kwargs) -> torch.Tensor:
+            # As the validator runs it: without grad, then its cleanup.
+            with parallelism_context.activate_spmd():
+                output = model(inputs, **model_kwargs)
+                loss, _ = loss_fn(output, labels, global_loss_token_count)
+                post_validate_fsdp_for_accelerator_graph([model])
+            return loss
+
+        # As the training engine wraps it: eager warmup calls, one capture,
+        # then replays. "step" captures a step's microbatches, and validation
+        # in the training graphs' pool, before the training capture. With
+        # "microbatch_group", each microbatch is a group, and its graph is
+        # replayed for each, accumulating into the existing sharded grads.
+        run_forward_backward = forward_backward
+        if accelerator_graph == "step":
+            run_forward_backward = wrap_fwd_bwd_with_accelerator_graph(
+                forward_backward,
+                parameters=model.parameters(),
+                num_warmup_iterations=NUM_ACCELERATOR_GRAPH_WARMUP_STEPS,
+            )
+            run_validation = wrap_with_accelerator_graph(
+                run_validation, num_warmup_iterations=1
+            )
+        elif accelerator_graph == "microbatch_group":
+            run_group = wrap_with_accelerator_graph(
+                forward_backward,
+                num_warmup_iterations=NUM_ACCELERATOR_GRAPH_WARMUP_STEPS,
+            )
+
+            def run_forward_backward(prepared_microbatches) -> torch.Tensor:
+                # A replay overwrites the previous replay's outputs.
+                return torch.cat(
+                    [
+                        run_group([prepared]).clone()
+                        for prepared in prepared_microbatches
+                    ]
+                )
+
+        # One packed sequence per microbatch, as the data loader produces. CP
+        # shards it, and the tp and cp ranks of a data-parallel rank share it.
+        seq_len = _SEQ_LEN * parallelism_context.cp
+        positions = torch.arange(seq_len, device=self.device_type)
+        dp_rank = self.rank // (parallelism_context.cp * parallelism_context.tp)
+        history = []
+        # With graphs: the warmup calls, the capture and at least one replay.
+        num_steps = (
+            3 if accelerator_graph is None else NUM_ACCELERATOR_GRAPH_WARMUP_STEPS + 2
+        )
+        for step in range(num_steps):
+            losses, prepared_microbatches = [], []
             # A validation step before each training step, as the validator
             # runs it, without grad.
             for microbatch in range(-1 if validate else 0, microbatches):
                 generator = torch.Generator().manual_seed(
-                    1000 * step + 10 * microbatch + self.rank
+                    1000 * step + 10 * microbatch + dp_rank
                 )
                 tokens, labels = (
                     torch.randint(
-                        model_config.vocab_size, (_SEQ_LEN,), generator=generator
+                        model_config.vocab_size, (seq_len,), generator=generator
                     ).to(self.device_type)
                     for _ in range(2)
                 )
-                inputs, labels, model_kwargs, _ = model.preprocess_inputs(
-                    {"input": tokens, "labels": labels, "positions": positions},
-                    parallelism_context=parallelism_context,
-                    parallelism=parallelism,
-                    # The trainer's count for MoE load balancing, without padding.
-                    global_routing_token_counts=torch.tensor(
-                        [_SEQ_LEN * self.world_size * microbatches],
-                        device=self.device_type,
-                    ),
-                )
+                # In the SPMD context, as the trainer does, so that CP shards
+                # the inputs.
                 with parallelism_context.activate_spmd():
-                    with torch.no_grad() if microbatch < 0 else nullcontext():
-                        output = model(inputs, **model_kwargs)
-                        if chunked_loss:
-                            loss, _ = loss_fn(
-                                output,
-                                labels,
-                                torch.tensor(_SEQ_LEN, device=self.device_type),
-                            )
-                        else:
-                            loss = F.cross_entropy(output.float(), labels)
-                    if microbatch < 0:
-                        post_validate_fsdp_for_accelerator_graph([model])
-                    else:
-                        with spmd.no_typecheck():
-                            loss.backward()
-                losses.append(loss.detach())
+                    inputs, labels, model_kwargs, _ = model.preprocess_inputs(
+                        {"input": tokens, "labels": labels, "positions": positions},
+                        parallelism_context=parallelism_context,
+                        parallelism=parallelism,
+                        # The trainer's count for MoE load balancing, without
+                        # padding.
+                        global_routing_token_counts=torch.tensor(
+                            [seq_len * parallelism_context.dp_shard * microbatches],
+                            device=self.device_type,
+                        ),
+                    )
+                if microbatch < 0:
+                    losses.append(run_validation(inputs, labels, model_kwargs).clone())
+                else:
+                    prepared_microbatches.append((inputs, labels, model_kwargs))
+            losses += list(run_forward_backward(prepared_microbatches).clone())
             grad_norm = gradient_clipper.clip_grad_norm_(
                 list(model.parameters()), 1.0, parallelism_context=parallelism_context
             )
@@ -256,8 +344,12 @@ class TestFlexShardDecoder(DTensorTestBase):
                 if param.grad is not None
             }
             optim.step()
-            optim.zero_grad()
+            # As the training engine: the per-group graph accumulates into the
+            # grads that existed at capture.
+            optim.zero_grad(set_to_none=accelerator_graph != "microbatch_group")
             history.append((losses, grad_norm, grads, self._local_params(model)))
+        if accelerator_graph is not None:
+            accelerator_graph_teardown()
         return history
 
     def _local_params(self, model) -> dict[str, torch.Tensor]:
@@ -278,27 +370,32 @@ class TestFlexShardDecoder(DTensorTestBase):
         *,
         ep: int,
         cases,
+        tp: int = 1,
+        cp: int = 1,
+        sequence_parallel: bool = False,
         chunked_loss: bool = False,
         validate: bool = False,
         frozen_decoder: bool = False,
+        accelerator_graph: Literal["step", "microbatch_group"] | None = None,
     ) -> None:
         # One context, as in training: both backends shard over its meshes.
         parallelism_context = ParallelismContext(
             dp_replicate=1,
-            dp_shard=self.world_size,
-            cp=1,
-            tp=1,
+            dp_shard=self.world_size // (tp * cp),
+            cp=cp,
+            tp=tp,
             pp=1,
             ep=ep,
             world_size=self.world_size,
-            enable_sequence_parallel=False,
+            enable_sequence_parallel=sequence_parallel,
         )
         for (build_config, flavor), reshard_after_forward, microbatches in cases:
             context = (
                 f"{flavor} "
                 f"reshard_after_forward={reshard_after_forward} "
                 f"microbatches={microbatches} chunked_loss={chunked_loss} "
-                f"validate={validate} frozen_decoder={frozen_decoder}"
+                f"validate={validate} frozen_decoder={frozen_decoder} "
+                f"accelerator_graph={accelerator_graph}"
             )
             fsdp2, *fsdp2_setup = self._build(
                 build_config,
@@ -341,14 +438,17 @@ class TestFlexShardDecoder(DTensorTestBase):
                             microbatches,
                             chunked_loss=chunked_loss,
                             validate=validate,
+                            accelerator_graph=accelerator_graph,
                         )
                     )
                 num_reduce_scatters.append(reduce_scatter.call_count)
             # Grads are grouped into reduce-scatters as FSDP2 groups them, e.g.
             # ChunkedLossWrapper's lm_head grads of all chunks into one, which
             # values can't show when the sums are exact. The first check makes
-            # sure the patches see the reduce-scatters.
-            self.assertGreater(num_reduce_scatters[0], 0, msg=context)
+            # sure the patches see the reduce-scatters, which a shard group of
+            # one rank skips.
+            if self.world_size // tp > 1:
+                self.assertGreater(num_reduce_scatters[0], 0, msg=context)
             self.assertEqual(
                 num_reduce_scatters[0],
                 num_reduce_scatters[1],
@@ -475,6 +575,47 @@ class TestFlexShardDecoder(DTensorTestBase):
             self.assertEqual(param.grad, expected, msg=fqn)
 
     @with_comms
+    def test_matches_fsdp2_with_accelerator_graphs(self):
+        # As the recipes train by default: in accelerator graphs, with
+        # ChunkedLossWrapper, whose per-chunk backwards run inside the graph,
+        # and with a validation graph in the same pool. EP stays 1: graphs
+        # under EP need HybridEP, and FlexShard under EP supports only the
+        # all-to-all dispatcher.
+        self._check_matches_fsdp2(
+            ep=1,
+            cases=product(
+                (
+                    (build_llama3_config, "debugmodel"),
+                    (build_qwen3_config, "debugmodel_moe"),
+                ),
+                ("default",),
+                (1, 2),
+            ),
+            chunked_loss=True,
+            validate=True,
+            accelerator_graph="step",
+        )
+
+    @with_comms
+    def test_matches_fsdp2_with_accelerator_graph_per_microbatch_group(self):
+        # training.accelerator_graph_per_microbatch_group: each replay
+        # reduce-scatters its microbatch's grads and adds them to the sharded
+        # grads in place.
+        self._check_matches_fsdp2(
+            ep=1,
+            cases=product(
+                (
+                    (build_llama3_config, "debugmodel"),
+                    (build_qwen3_config, "debugmodel_moe"),
+                ),
+                ("default",),
+                (2,),
+            ),
+            chunked_loss=True,
+            accelerator_graph="microbatch_group",
+        )
+
+    @with_comms
     def test_matches_fsdp2_with_expert_parallelism(self):
         # Each MoE block's routed experts shard over edp_shard (dp_shard / ep
         # ranks) within each EP rank's experts, and the rest over dp_shard. The
@@ -496,5 +637,84 @@ class TestFlexShardDecoder(DTensorTestBase):
             ep=2,
             cases=product(
                 [(build_muse_spark_config, "debugmodel")], ["default"], (1, 2)
+            ),
+        )
+
+    @with_comms
+    def test_matches_fsdp2_for_deepseek_v3(self):
+        # DeepSeek V3 without MTP layers shards through Decoder._apply_fsdp, as
+        # the other decoders do. Its debug model adds MLA attention, a dense
+        # first block before the MoE blocks, and shared experts next to the
+        # routed ones. The loss is ChunkedLossWrapper's, as in its recipes.
+        self._check_matches_fsdp2(
+            ep=2,
+            cases=product(
+                [(build_deepseek_v3_config, "debugmodel")], ("default",), (1, 2)
+            ),
+            chunked_loss=True,
+        )
+
+    @with_comms
+    def test_matches_fsdp2_with_tensor_parallelism(self):
+        # TP splits a parameter in one dim, which the bucket shards within each
+        # tp rank's shard when it is the bucket's dim too. Under sequence
+        # parallelism, the norm weights are typed R on tp, as are Qwen3's QK
+        # norms and router: each tp rank's grad is partial, and both backends
+        # all-reduce it over tp before the reduce-scatter. The grad norm reduces
+        # over dp_shard, then tp. Qwen3 MoE needs ep >= tp, and the experts'
+        # norm reduces over edp_shard, then ep.
+        self._check_matches_fsdp2(
+            ep=2,
+            tp=2,
+            sequence_parallel=True,
+            cases=product(
+                (
+                    (build_llama3_config, "debugmodel"),
+                    (build_qwen3_config, "debugmodel_moe"),
+                ),
+                ("default",),
+                (1, 2),
+            ),
+            chunked_loss=True,
+        )
+
+    @with_comms
+    def test_matches_fsdp2_with_tensor_parallelism_without_sequence_parallelism(
+        self,
+    ):
+        # Without sequence parallelism, the norm weights are typed I on tp: each
+        # tp rank computes their whole grad, so neither backend all-reduces it.
+        self._check_matches_fsdp2(
+            ep=1,
+            tp=2,
+            cases=product([(build_llama3_config, "debugmodel")], ("default",), (1, 2)),
+        )
+
+    @with_comms
+    def test_matches_fsdp2_with_tensor_and_context_parallelism(self):
+        # Needs 4 ranks. The buckets shard over dp_shard and cp, flattened, and
+        # the grad norm of the dense parameters reduces over that mesh, then tp.
+        self._check_matches_fsdp2(
+            ep=1,
+            tp=2,
+            cp=2,
+            cases=product([(build_llama3_config, "debugmodel")], ("default",), (1,)),
+        )
+
+    @with_comms
+    def test_matches_fsdp2_with_context_parallelism(self):
+        # Each cp rank's grads cover its own tokens. FSDP2 sums them in its
+        # reduce-scatter over dp_shard and cp, flattened into one axis, and so
+        # do FlexShard's buckets. Qwen3's routed experts shard over it too.
+        self._check_matches_fsdp2(
+            ep=1,
+            cp=2,
+            cases=product(
+                (
+                    (build_llama3_config, "debugmodel"),
+                    (build_qwen3_config, "debugmodel_moe"),
+                ),
+                ("default",),
+                (1, 2),
             ),
         )
