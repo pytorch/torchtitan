@@ -29,7 +29,6 @@ from torchtitan.components.optim import GradientClipper, Optim
 from torchtitan.distributed.accelerator_graph import wrap_with_accelerator_graph
 from torchtitan.distributed.storage_sharding import FullyShardConfig
 from torchtitan.experiments.graph_trainer.trainer import GraphTrainingEngine
-from torchtitan.models.common.aux_loss import AuxLoss
 from torchtitan.observability.kernel_spans import KernelSpanRecorder
 from torchtitan.observability.metrics import compute_training_performance_metrics
 from torchtitan.observability.profiler import CuspyTraceProfiler, Profiler
@@ -945,21 +944,6 @@ def test_optim_step_waits_for_checkpoint() -> None:
     assert engine.num_completed_steps == 3
 
 
-@pytest.fixture
-def no_registered_aux_losses():
-    """Hide aux-loss metric groups registered by models built in earlier tests.
-
-    ``AuxLoss._group_counts`` is process-global and never shrinks, so groups from
-    an MoE model built elsewhere would make this mock-model step try to log
-    them.
-    """
-    saved_group_counts = dict(AuxLoss._group_counts)
-    AuxLoss._group_counts.clear()
-    yield
-    AuxLoss._group_counts.clear()
-    AuxLoss._group_counts.update(saved_group_counts)
-
-
 @pytest.mark.parametrize("failure_kind", ["none", "oom", "wrapped_oom"])
 def test_train_passes_failure_to_profiler_close(failure_kind: str) -> None:
     """train() passes the failure that ended it, or None, to the memory snapshot.
@@ -1024,7 +1008,6 @@ def fake_dp_mesh():
         (torch.tensor([1, 1]), torch.tensor([1, 1])),
     ),
 )
-@pytest.mark.usefixtures("no_registered_aux_losses")
 def test_trainer_accumulates_reused_accelerator_graph_losses(
     loss_token_counts, routing_token_counts, fake_dp, request
 ):

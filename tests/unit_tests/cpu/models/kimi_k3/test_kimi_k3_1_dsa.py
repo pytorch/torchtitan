@@ -5,14 +5,12 @@
 # LICENSE file in the root directory of this source tree.
 
 
-from unittest.mock import patch
 
 import torch
 import torch.nn.functional as F
 
 from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.models.common.attention import materialize_mla_kv
-from torchtitan.models.common.aux_loss import AuxLoss
 from torchtitan.models.deepseek_v4.compressor import InnerIndexer, SparseIndexerLoss
 from torchtitan.models.kimi_k3.dsa import AbsorbedKVProjection, KimiSparseAttention
 from torchtitan.models.kimi_k3_1 import build_model_config
@@ -70,69 +68,66 @@ def test_sparse_attention_and_indexer_loss_match_oracle() -> None:
     indexer = (idx_q_TIE, idx_k_TE, idx_w_TI)
     for tensor in main + indexer:
         tensor.requires_grad_()
-    with patch.dict(AuxLoss._group_counts, clear=True), patch.dict(
-        AuxLoss.group_acc, clear=True
+    config = KimiSparseAttention.Config(
+        wkv_b=AbsorbedKVProjection.Config(
+            kv_lora_rank=14, num_heads=2, qk_nope_head_dim=4, v_head_dim=5
+        ),
+        inner_indexer=InnerIndexer.Config(ratio=1, topk=3),
+        impl="reference",
+        aux_loss=SparseIndexerLoss.Config(
+            coeff=0.01,
+            reduce_mesh="loss",
+            softmax_scale=0.173,
+            num_heads=2,
+            compress_ratio=1,
+        ),
+    )
+    attention = config.build().train()
+    attention.wkv_b.double()
+    with torch.no_grad():
+        attention.wkv_b.weight.normal_()
+    positions = torch.cat([torch.arange(length) for length in lengths]).int()
+    actual = attention(
+        *main,
+        idx_q_TIE=idx_q_TIE,
+        idx_k_TE=idx_k_TE,
+        idx_w_TI=idx_w_TI,
+        attention_metadata=config.build_attention_metadata(
+            positions, padding_mask=padding_mask, max_context_length=10
+        ),
+        scale=0.173,
+        aux_loss_denominator=torch.tensor(8.0),
+        padding_mask=padding_mask,
+    )
+    kv_THP = F.linear(kv_c_normed_TL, attention.wkv_b.weight).unflatten(-1, (2, -1))
+    k_THK, v_THV = materialize_mla_kv(q_THK, kv_THP, k_shared_TR)
+    expected, expected_kl = _reference(
+        q_THK,
+        k_THK,
+        v_THV,
+        *indexer,
+        topk=3,
+        scale=0.173,
+        lengths=lengths,
+        padding_mask=padding_mask,
+    )
+
+    grad = torch.randn_like(actual)
+    main += (attention.wkv_b.weight,)
+    actual_grads = torch.autograd.grad(actual, main + indexer, grad)
+    expected_grads = torch.autograd.grad(
+        expected, main, grad, retain_graph=True
+    ) + torch.autograd.grad(expected_kl * (0.01 / 8.0), indexer)
+
+    torch.testing.assert_close(actual, expected)
+    for actual_grad, expected_grad in zip(
+        actual_grads, expected_grads, strict=True
     ):
-        config = KimiSparseAttention.Config(
-            wkv_b=AbsorbedKVProjection.Config(
-                kv_lora_rank=14, num_heads=2, qk_nope_head_dim=4, v_head_dim=5
-            ),
-            inner_indexer=InnerIndexer.Config(ratio=1, topk=3),
-            impl="reference",
-            aux_loss=SparseIndexerLoss.Config(
-                coeff=0.01,
-                reduce_mesh="loss",
-                softmax_scale=0.173,
-                num_heads=2,
-                compress_ratio=1,
-            ),
-        )
-        attention = config.build().train()
-        attention.wkv_b.double()
-        with torch.no_grad():
-            attention.wkv_b.weight.normal_()
-        positions = torch.cat([torch.arange(length) for length in lengths]).int()
-        actual = attention(
-            *main,
-            idx_q_TIE=idx_q_TIE,
-            idx_k_TE=idx_k_TE,
-            idx_w_TI=idx_w_TI,
-            attention_metadata=config.build_attention_metadata(
-                positions, padding_mask=padding_mask, max_context_length=10
-            ),
-            scale=0.173,
-            aux_loss_denominator=torch.tensor(8.0),
-            padding_mask=padding_mask,
-        )
-        kv_THP = F.linear(kv_c_normed_TL, attention.wkv_b.weight).unflatten(-1, (2, -1))
-        k_THK, v_THV = materialize_mla_kv(q_THK, kv_THP, k_shared_TR)
-        expected, expected_kl = _reference(
-            q_THK,
-            k_THK,
-            v_THV,
-            *indexer,
-            topk=3,
-            scale=0.173,
-            lengths=lengths,
-            padding_mask=padding_mask,
-        )
-
-        grad = torch.randn_like(actual)
-        main += (attention.wkv_b.weight,)
-        actual_grads = torch.autograd.grad(actual, main + indexer, grad)
-        expected_grads = torch.autograd.grad(
-            expected, main, grad, retain_graph=True
-        ) + torch.autograd.grad(expected_kl * (0.01 / 8.0), indexer)
-
-        torch.testing.assert_close(actual, expected)
-        for actual_grad, expected_grad in zip(
-            actual_grads, expected_grads, strict=True
-        ):
-            torch.testing.assert_close(actual_grad, expected_grad)
-        assert attention.aux_loss is not None
-        torch.testing.assert_close(
-            attention.aux_loss.instance_acc, (expected_kl.detach() / 8.0).float()
-        )
+        torch.testing.assert_close(actual_grad, expected_grad)
+    assert attention.aux_loss is not None
+    torch.testing.assert_close(
+        attention.aux_loss.instance_acc, (expected_kl.detach() / 8.0).float()
+    )
 
 
 def test_dsa_flops_index_every_key_and_attend_to_topk() -> None:

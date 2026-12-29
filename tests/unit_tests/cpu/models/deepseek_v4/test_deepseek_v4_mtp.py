@@ -13,7 +13,6 @@ import torch
 
 from torchtitan.components.loss import IGNORE_INDEX
 from torchtitan.config.parallelism import ParallelismConfig
-from torchtitan.models.common.aux_loss import AuxLoss
 from torchtitan.models.deepseek_v4 import build_model_config
 from torchtitan_recipes.tests.models.deepseek_v4 import (
     deepseek_v4_debugmodel,
@@ -65,10 +64,6 @@ def _preprocess(model, input_dict, **kwargs):
 
 
 class TestDeepSeekV4MTPInputs(unittest.TestCase):
-    def setUp(self):
-        self.enterContext(patch.dict(AuxLoss._group_counts, clear=True))
-        self.enterContext(patch.dict(AuxLoss.group_acc, clear=True))
-
     def test_preprocess_inputs_prepares_each_depth(self):
         num_mtp_layers = 4
         with torch.device("meta"):

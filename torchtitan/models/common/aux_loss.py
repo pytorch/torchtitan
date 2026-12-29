@@ -86,9 +86,10 @@ class AuxLoss(Module):
     ``torch_remat``-based checkpointing never re-runs the accumulation.
     """
 
-    # Metric groups are populated during model build, before PP splitting, so
-    # every pipeline stage participates with its own (zero) accumulators and
-    # every rank holds the same count.  That count is also the divisor in
+    # Metric groups are populated when optimizer hooks register on the
+    # post-split ``model_parts`` (and summed across PP stages via
+    # ``all_gather_object``), so every rank holds the same global count even
+    # when a stage hosts no local instances.  That count is also the divisor in
     # ``collect_aux_loss_metrics``: the per-rank sums are summed over the
     # reduce mesh and the pipeline stages, then divided by it, giving the mean
     # over all layers of the model.
@@ -132,7 +133,6 @@ class AuxLoss(Module):
         self.register_buffer(
             "instance_acc", torch.zeros((), dtype=torch.float32), persistent=False
         )
-        AuxLoss._group_counts[(self.reduce_mesh, self.metric_name)] += 1
 
     def _reset_accumulators(self) -> None:
         self.instance_acc.zero_()
@@ -288,8 +288,8 @@ def collect_aux_loss_metrics(
             # Sum: each coordinate contributes its own data, and every layer
             # lives on exactly one pipeline stage, so summing over the reduce
             # mesh and the stages counts every layer once.  Dividing by the
-            # build-time instance count below (identical on every rank) then
-            # gives the mean over all layers.
+            # instance count gathered in ``register_aux_loss_zero_hook`` below
+            # (identical on every rank) then gives the mean over all layers.
             total = all_reduce(total, reduceOp="sum", group=mesh)
         metrics[f"{tag}/mean"] = total.double() / AuxLoss._group_counts[key]
     return metrics
@@ -300,12 +300,35 @@ def register_aux_loss_zero_hook(
     model_parts: list[nn.Module],
     parallelism_context: ParallelismContext,
 ) -> None:
-    """Register the step pre-hook that rolls per-instance ``instance_acc``
-    into the ``group_acc`` registers and zeroes the instances.
+    """Reset the aux-loss metric registry, rebuild it from ``model_parts``,
+    and register the step pre-hook that rolls per-instance ``instance_acc``
+    into ``group_acc`` and zeroes the instances.
 
-    Same pattern as ``register_moe_load_balancing_hook``
-    (:func:`torchtitan.models.common.moe.moe.register_moe_load_balancing_hook`).
+    ``collect_aux_loss_metrics`` relies on the group counts populated here, so
+    the registry is only valid for an engine after this runs.  When pipeline
+    parallelism is enabled, all PP ranks must reach this call together because
+    it gathers local counts via ``all_gather_object``.
     """
-    optimizers.register_step_pre_hook(
-        lambda *args, **kwargs: _zero_aux_losses(model_parts)
-    )
+    AuxLoss._group_counts.clear()
+    AuxLoss.group_acc.clear()
+    local_counts: dict[tuple[str, str], int] = {}
+    for part in model_parts:
+        for module in part.modules():
+            if isinstance(module, AuxLoss):
+                key = (module.reduce_mesh, module.metric_name)
+                local_counts[key] = local_counts.get(key, 0) + 1
+    pp_mesh = parallelism_context.get_optional_mesh("pp")
+    if pp_mesh is not None:
+        pp_group = pp_mesh.get_group()
+        gathered: list[dict[tuple[str, str], int]] = [{} for _ in range(pp_mesh.size())]
+        torch.distributed.all_gather_object(gathered, local_counts, group=pp_group)
+        for rank_counts in gathered:
+            for key, count in rank_counts.items():
+                AuxLoss._group_counts[key] += count
+    else:
+        AuxLoss._group_counts.update(local_counts)
+
+    if AuxLoss._group_counts:
+        optimizers.register_step_pre_hook(
+            lambda *args, **kwargs: _zero_aux_losses(model_parts)
+        )
