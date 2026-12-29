@@ -428,8 +428,8 @@ class TrainingSampleBuilder(Configurable):
                 # Too few: the first new token equals prev's token at the same position, so the turn
                 # could reuse at least one more. E.g. prev = [0, 1, 2, 3], stored (0, [0, 1, 9, 3]):
                 # 0 == prev[0]; split_prompt gives (2, [9, 3]). Catches a full prompt stored as the delta.
-                # Not when a changed image starts the delta: `split_prompt` ends the prefix at
-                # it, and its placeholder tokens equal the previous image's.
+                # Not when a changed or removed image starts the delta: `split_prompt` ends the
+                # prefix at it even when the placeholder tokens equal the previous prompt's.
                 could_reuse_one_more = (
                     prompt_prefix_len < prev_len
                     and len(prompt_delta_token_ids) > 0
@@ -437,7 +437,10 @@ class TrainingSampleBuilder(Configurable):
                     == prev_prompt_and_completion[prompt_prefix_len]
                     and not any(
                         placeholder.offset == prompt_prefix_len
-                        for placeholder in rollout_turn.prompt_delta_image_placeholders
+                        for placeholder in (
+                            *rollout_turn.prompt_delta_image_placeholders,
+                            *prev_image_placeholders,
+                        )
                     )
                 )
                 if could_reuse_one_more:

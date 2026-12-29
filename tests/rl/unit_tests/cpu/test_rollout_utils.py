@@ -408,6 +408,57 @@ def test_split_prompt_ends_the_prefix_at_a_changed_image(
     assert (prompt_prefix_len, prompt_delta_token_ids.tolist()) == expected
 
 
+def test_split_prompt_and_builder_handle_removed_and_truncated_images() -> None:
+    image_a, image_b = _image("a"), _image("b")
+    at_1 = PlaceholderRange(offset=1, length=2)
+    at_4 = PlaceholderRange(offset=4, length=2)
+
+    # Removing an image from previous while keeping its tokens must not inherit it.
+    previous = Prompt(
+        token_ids=[0, 7, 7, 3, 7, 7],
+        images=(image_a, image_b),
+        image_placeholders=(at_1, at_4),
+    )
+    prompt_second_only = Prompt(
+        token_ids=[0, 7, 7, 3, 7, 7],
+        images=(image_b,),
+        image_placeholders=(at_4,),
+    )
+    prefix_len, delta = split_prompt(prompt_second_only, previous=previous)
+    assert (prefix_len, delta.tolist()) == (1, [7, 7, 3, 7, 7])
+
+    # Dropping all images while keeping identical tokens must also end before the first image.
+    prompt_no_images = Prompt(
+        token_ids=[0, 7, 7, 3, 7, 7], images=(), image_placeholders=()
+    )
+    prefix_len, delta = split_prompt(prompt_no_images, previous=previous)
+    assert (prefix_len, delta.tolist()) == (1, [7, 7, 3, 7, 7])
+
+    # Truncating mid-placeholder must end the prefix before the straddling image.
+    prompt_truncated = Prompt(token_ids=[0, 7, 9], images=(), image_placeholders=())
+    prefix_len, delta = split_prompt(prompt_truncated, previous=previous)
+    assert (prefix_len, delta.tolist()) == (1, [7, 9])
+
+    # End-to-end: turn 1 drops turn 0's image; the second sample must not inherit a phantom image.
+    turns = [
+        _turn(prompt_token_ids=[0, 7, 7, 3], completion_token_ids=[4], version=1),
+        _turn(prompt_token_ids=[0, 7, 9], completion_token_ids=[5], version=1),
+    ]
+    turns[0].prompt_delta_images = (image_a,)
+    turns[0].prompt_delta_image_placeholders = (at_1,)
+
+    rollout = _scored_rollout(turns, reward=0.5, advantage=0.1)
+    first, second = rollout_to_training_samples(rollout)
+
+    assert rollout.turns[1].prompt_prefix_len == 1
+    assert (first.images, first.image_placeholders) == ((image_a,), (at_1,))
+    assert (second.token_ids.tolist(), second.images, second.image_placeholders) == (
+        [0, 7, 9, 5],
+        (),
+        (),
+    )
+
+
 @pytest.mark.parametrize(
     "completions",
     [

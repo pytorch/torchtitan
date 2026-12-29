@@ -9,6 +9,7 @@ from __future__ import annotations
 import traceback
 from dataclasses import dataclass, field
 from enum import StrEnum
+from itertools import zip_longest
 from typing import Any, Protocol, TYPE_CHECKING
 
 import numpy as np
@@ -422,22 +423,34 @@ def split_prompt(
             if token != previous_token:
                 break
             prefix_len += 1
-    # Equal placeholder tokens can show another image: end the prefix at the first image in it
-    # that the previous prompt does not have at the same place.
-    for index, placeholder in enumerate(prompt.image_placeholders):
-        if placeholder.offset >= prefix_len:
+    # Equal placeholder tokens can show another image, or drop/truncate a previous one:
+    # end the prefix before the first image in either prompt that does not match completely
+    # within [0, prefix_len).
+    for (image, placeholder), (previous_image, previous_placeholder) in zip_longest(
+        zip(prompt.images, prompt.image_placeholders, strict=True),
+        zip(previous.images, previous.image_placeholders, strict=True),
+        fillvalue=(None, None),
+    ):
+        if (placeholder is None or placeholder.offset >= prefix_len) and (
+            previous_placeholder is None or previous_placeholder.offset >= prefix_len
+        ):
             break
         if (
-            index >= len(previous.images)
-            or prompt.images[index].hash_value != previous.images[index].hash_value
-            or (placeholder.offset, placeholder.length)
-            != (
-                previous.image_placeholders[index].offset,
-                previous.image_placeholders[index].length,
-            )
+            image is not None
+            and previous_image is not None
+            and placeholder is not None
+            and previous_placeholder is not None
+            and placeholder.offset + placeholder.length <= prefix_len
+            and (placeholder.offset, placeholder.length)
+            == (previous_placeholder.offset, previous_placeholder.length)
+            and image.hash_value == previous_image.hash_value
         ):
-            prefix_len = placeholder.offset
-            break
+            continue
+        offsets = [
+            p.offset for p in (placeholder, previous_placeholder) if p is not None
+        ]
+        prefix_len = min(offsets)
+        break
     return prefix_len, np.asarray(prompt_token_ids[prefix_len:], dtype=np.int32)
 
 
