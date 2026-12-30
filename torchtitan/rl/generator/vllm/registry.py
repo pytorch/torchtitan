@@ -307,6 +307,10 @@ def register_to_vllm(
         # Attention Gym's paged linear-attention kernels require channels to
         # be contiguous in vLLM's convolution state cache.
         os.environ["VLLM_SSM_CONV_STATE_LAYOUT"] = "SD"
+    # TorchTitan syncs weights itself and never calls vLLM's reload_weights. vLLM
+    # 0.36's default direct reload records every weight's storage at load time,
+    # which tensor subclasses without storage (Dist-MoE MXFP8 experts) reject.
+    os.environ["VLLM_RELOAD_MODE"] = "layerwise"
 
     from transformers import PretrainedConfig
     from vllm.model_executor.models.registry import ModelRegistry
