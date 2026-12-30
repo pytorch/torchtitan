@@ -276,10 +276,10 @@ class TestFlexShardDecoder(DTensorTestBase):
             with torch.no_grad():
                 for fqn, param in fsdp2.named_parameters():
                     flex_params[fqn].copy_(_local(param))
-                # V4 also initializes its hash routing tables from the RNG.
+                # Randomly initialized buffers (e.g. V4's hash routing tables)
+                # can also differ between the two backends.
                 for fqn, buffer in fsdp2.named_buffers():
-                    if fqn.endswith(".tid2eid"):
-                        flex.get_buffer(fqn).copy_(_local(buffer))
+                    flex.get_buffer(fqn).copy_(_local(buffer))
             expected_history = self._train(fsdp2, *fsdp2_setup, microbatches)
             actual_history = self._train(flex, *flex_setup, microbatches)
             for step, (expected, actual) in enumerate(
