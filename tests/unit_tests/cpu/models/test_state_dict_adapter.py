@@ -8,6 +8,7 @@ import json
 import tempfile
 import unittest
 from functools import partial
+from pathlib import Path
 
 import torch
 import torch.distributed as dist
@@ -157,6 +158,32 @@ class HuggingFaceStorageReaderTest(unittest.TestCase):
                     thread_count=3,
                 )
                 self.assertEqual(reader.thread_count, 3)
+
+    def test_deepseek_readers_reject_unscaled_fp8(self) -> None:
+        adapter = self.adapters[1]
+        key = "model.layers.0.self_attn.q_proj.weight"
+        weight = torch.ones(128, 128, dtype=torch.float8_e4m3fn)
+        with tempfile.TemporaryDirectory() as path:
+            writer = HuggingFaceStorageWriter(path)
+            dcp.save(
+                {key: weight, f"{key}_scale_inv": torch.ones(1, 1)},
+                storage_writer=writer,
+                no_dist=True,
+            )
+            adapter.get_hf_storage_reader(path, from_quantized=True)
+            with self.assertRaisesRegex(ValueError, "initial_load_in_hf_quantized"):
+                adapter.get_hf_storage_reader(path)
+
+            index_path = Path(path) / "model.safetensors.index.json"
+            index = json.loads(index_path.read_text())
+            del index["weight_map"][f"{key}_scale_inv"]
+            index_path.write_text(json.dumps(index))
+            with self.assertRaisesRegex(ValueError, r"q_proj\.weight_scale_inv"):
+                adapter.get_hf_storage_reader(path, from_quantized=True)
+
+            index_path.unlink()
+            with self.assertRaisesRegex(ValueError, r"requires .*index\.json"):
+                adapter.get_hf_storage_reader(path, from_quantized=True)
 
 
 def _small_kimi_k3_config(*, has_vision_encoder: bool = True) -> KimiK3Model.Config:

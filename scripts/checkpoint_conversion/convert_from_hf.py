@@ -5,12 +5,10 @@
 # LICENSE file in the root directory of this source tree.
 
 import argparse
-import json
 from pathlib import Path
 
 import torch
 import torch.distributed.checkpoint as dcp
-from safetensors import safe_open
 from torchtitan.components.checkpointer import ModelWrapper
 
 if __package__:
@@ -22,36 +20,9 @@ else:
 
 
 @torch.inference_mode()
-def convert_from_hf(input_dir, output_dir, model_name, model_flavor):
-    # DCP copies an unpaired FP8 weight as-is. Its scale may be in another shard.
-    scale_keys: set[str] = set()
-    required_scale_keys: set[str] = set()
-    for shard in Path(input_dir).glob("*.safetensors"):
-        with safe_open(shard, framework="pt") as tensors:
-            for key in tensors.keys():
-                if key.endswith(".weight_scale_inv"):
-                    scale_keys.add(key)
-                elif key.endswith(".weight"):
-                    dtype = tensors.get_slice(key).get_dtype()
-                    if dtype.startswith("F8_"):
-                        required_scale_keys.add(f"{key}_scale_inv")
-    if missing := required_scale_keys - scale_keys:
-        raise ValueError(f"Missing FP8 block scale {min(missing)}")
-
-    from_quantized = bool(scale_keys)
-    if from_quantized:
-        index_path = Path(input_dir) / "model.safetensors.index.json"
-        if not index_path.is_file():
-            raise ValueError(f"FP8 conversion requires {index_path}")
-        with index_path.open() as f:
-            weight_map = json.load(f)["weight_map"]
-        for scale_key in scale_keys:
-            weight_key = scale_key.removesuffix("_scale_inv")
-            if weight_key not in weight_map or scale_key not in weight_map:
-                raise ValueError(
-                    f"{index_path} must map both {weight_key} and {scale_key}"
-                )
-
+def convert_from_hf(
+    input_dir, output_dir, model_name, model_flavor, *, from_quantized=False
+):
     # initialize model to allocate memory for state dict
     model_config = build_model_config_for_conversion(model_name, model_flavor)
 
@@ -89,6 +60,11 @@ if __name__ == "__main__":
     parser.add_argument("output_dir", type=Path, help="Output directory for DCP.")
     parser.add_argument("--model_name", type=str, nargs="?", default="llama3")
     parser.add_argument("--model_flavor", type=str, nargs="?", default="8B")
+    parser.add_argument(
+        "--from_quantized",
+        action="store_true",
+        help="Dequantize the HF weights, like checkpointer.initial_load_in_hf_quantized.",
+    )
     args = parser.parse_args()
 
     convert_from_hf(
@@ -96,4 +72,5 @@ if __name__ == "__main__":
         args.output_dir,
         args.model_name,
         args.model_flavor,
+        from_quantized=args.from_quantized,
     )
