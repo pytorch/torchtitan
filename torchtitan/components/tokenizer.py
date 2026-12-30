@@ -208,10 +208,16 @@ class HuggingFaceTokenizer(BaseTokenizer):
         if os.path.exists(tokenizer_json_path):
             logger.info("Loading tokenizer from tokenizer.json")
             tokenizer = Tokenizer.from_file(tokenizer_json_path)
-            # tokenizer.json can retain settings from a previous batch.
-            # Packing needs the full, unpadded document.
-            tokenizer.no_padding()
-            tokenizer.no_truncation()
+            # encode() takes one document at a time and the packer needs all of it.
+            # Padding to the longest in the batch adds nothing to one document.
+            padding = tokenizer.padding
+            if tokenizer.truncation or (
+                padding and (padding["length"] or padding["pad_to_multiple_of"])
+            ):
+                raise ValueError(
+                    f"{tokenizer_json_path} would truncate or pad training documents. "
+                    'Set "truncation" and "padding" to null in it.'
+                )
             return tokenizer
         # Strategy 2: Load from vocab files (with or without merges.txt)
         elif os.path.exists(vocab_json_path) or os.path.exists(vocab_txt_path):
