@@ -356,8 +356,10 @@ class EngineLoop:
                     for load in pending_load_messages:
                         load.reply.set_result(None)
                     pending_load_messages.clear()
-                    # Releasing sessions can queue pending KV offload cleanup that needs
-                    # engine steps; recheck so rank 0 does not sleep on an empty queue.
+                    # LOAD skips the step burst, which is where has_unfinished_requests is
+                    # normally refreshed. Refresh it here so it reflects release_sessions above
+                    # (which can queue KV offload cleanup that needs steps) and the load; else
+                    # rank 0 sleeps on an empty queue. Collective: every rank takes this branch.
                     has_unfinished_requests = self._engine.has_unfinished_requests()
                     continue  # back to the start for the next decision
 
