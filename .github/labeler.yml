@@ -26,6 +26,8 @@
 "ciflow/rl":
   globs:
     - torchtitan/rl/**
+    - torchtitan_recipes/rl/**
+    - torchtitan_recipes/tests/rl/**
     - tests/rl/**
     - scripts/rl/**
     - scripts/install_rl_env.sh
