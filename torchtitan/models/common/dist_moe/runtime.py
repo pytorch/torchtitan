@@ -345,12 +345,6 @@ class DistMoeRuntime(Configurable):
             activation_slot_id_by_stage_and_microbatch = (
                 plan.activation_slot_id_by_stage_and_microbatch
             )
-            logger.info(
-                "Dist-MoE PP activation slots: policy=%s slots=%d depth=%d",
-                config.pp_activation_slot_policy,
-                max_live_activation_slots,
-                max_moe_layers_per_activation_slot,
-            )
 
         activation_slot_ids_S = torch.arange(
             max_live_activation_slots,
@@ -381,6 +375,18 @@ class DistMoeRuntime(Configurable):
             group=ep_pg,
             config=context_config,
             device=device,
+        )
+        logger.info(
+            "Dist-MoE runtime initialized: ep_size=%d num_local_moe_layers=%d "
+            "pp_activation_slot_policy=%s config=%s",
+            ep_pg.size(),
+            len(self._modules),
+            (
+                self.config.pp_activation_slot_policy
+                if parallelism_context.pp_enabled
+                else None
+            ),
+            context_config,
         )
         self.forward_context = _DistMoeForwardContext(
             self.context,
