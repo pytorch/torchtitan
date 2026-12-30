@@ -6,12 +6,9 @@
 
 from dataclasses import dataclass
 
-import spmd_types as spmd
 import torch
 import torch_remat as remat
 
-from torchtitan.distributed.parallelism_context import MeshAxisName
-from torchtitan.distributed.spmd_types import spmd_dense_sp_enabled, spmd_mesh_group
 from torchtitan.models.common.attention import (
     FlexAttentionMetadata,
     VarlenAttentionMetadata,
@@ -19,6 +16,7 @@ from torchtitan.models.common.attention import (
 from torchtitan.models.common.decoder import TransformerBlock
 from torchtitan.models.common.linear import Linear, maybe_gather_tp_input
 from torchtitan.models.common.moe import MoE
+from torchtitan.models.common.mtp import shard_mtp_valid_mask_across_tp
 from torchtitan.models.common.nn_modules import RMSNorm
 from torchtitan.models.common.norm import residual_sum_and_norm
 
@@ -72,7 +70,7 @@ class DeepSeekV3MTPBlock(TransformerBlock):
         # decoder or MTP block, while the validity mask arrives replicated.
         # The old module boundary implicitly sharded only this mask; do that
         # explicitly here. The MoE owns padding-mask sharding for its branch.
-        local_mtp_input_valid_mask_T = self._maybe_shard_mtp_valid_mask_across_tp(
+        local_mtp_input_valid_mask_T = shard_mtp_valid_mask_across_tp(
             mtp_input_valid_mask
         )
         prev_embed = prev_embed * local_mtp_input_valid_mask_T.unsqueeze(-1).to(
@@ -99,20 +97,3 @@ class DeepSeekV3MTPBlock(TransformerBlock):
         remat.recompute_needs_tensor(ffn_out)
         h = h + ffn_out
         return h, maybe_gather_tp_input(self.mtp_norm, self.mtp_norm(h))
-
-    def _maybe_shard_mtp_valid_mask_across_tp(
-        self, mtp_input_valid_mask_T: torch.Tensor
-    ) -> torch.Tensor:
-        """Shard the validity mask to match sequence-parallel MTP activations."""
-        if not spmd_dense_sp_enabled():
-            return mtp_input_valid_mask_T
-        tp_group = spmd_mesh_group(MeshAxisName.TP)
-        if tp_group is None:
-            return mtp_input_valid_mask_T
-        return spmd.redistribute(
-            mtp_input_valid_mask_T,
-            tp_group,
-            src=spmd.R,
-            dst=spmd.S(0),
-            backward_options={"op_dtype": mtp_input_valid_mask_T.dtype},
-        )

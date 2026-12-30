@@ -11,6 +11,7 @@ import torch
 import torch_remat as remat
 
 from torchtitan.models.common.linear import Linear, maybe_gather_tp_input
+from torchtitan.models.common.mtp import shard_mtp_valid_mask_across_tp
 from torchtitan.models.common.nn_modules import RMSNorm
 
 from .model import DeepSeekV4TransformerBlock
@@ -60,7 +61,12 @@ class DeepSeekV4MTPBlock(DeepSeekV4TransformerBlock):
                 f"{tuple(prev_hc_hidden.shape)}."
             )
 
-        prev_hc_hidden = prev_hc_hidden * mtp_input_valid_mask.view(-1, 1, 1).to(
+        # Under SP, prev_hc_hidden arrives sharded on tokens across TP while the
+        # mask arrives replicated. The MoE owns padding-mask sharding.
+        local_mtp_input_valid_mask = shard_mtp_valid_mask_across_tp(
+            mtp_input_valid_mask
+        )
+        prev_hc_hidden = prev_hc_hidden * local_mtp_input_valid_mask.view(-1, 1, 1).to(
             dtype=prev_hc_hidden.dtype
         )
 
