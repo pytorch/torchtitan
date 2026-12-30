@@ -499,12 +499,12 @@ def test_adapter_roundtrip_and_numeric_shard_order(config):
         adapter.from_hf(incomplete)
 
 
-def test_qsa_teacher_sums_tp_head_shards_and_scales_indexer_gradient():
-    """TP=2 sums both head shards before max pooling and halves the KL gradient.
+def test_qsa_teacher_sums_tp_head_shards_and_keeps_full_indexer_gradient():
+    """TP=2 sums both head shards before max pooling; each rank's KL is complete.
 
     The teacher must match the full-head teacher, since pooling each shard
-    first changes the target. The indexer scores are TP-replicated, so each
-    rank contributes half of the KL gradient while the loss value is unchanged.
+    first changes the target. The indexer is TP-invariant, so each rank
+    computes the full KL gradient and FSDP does not sum it over TP.
     """
     torch.manual_seed(42)
     T, R, B, H, H_kv, K = 37, 4, 3, 4, 2, 8
@@ -582,5 +582,5 @@ def test_qsa_teacher_sums_tp_head_shards_and_scales_indexer_gradient():
     expected_raw_sum = qsa.QSAIndexerLoss.block_kl(oracle_scores, tp_teacher)
     torch.testing.assert_close(captured[0], expected_raw_sum, atol=0, rtol=0)
     (gradient,) = torch.autograd.grad(captured[0], scores)
-    (expected_gradient,) = torch.autograd.grad(expected_raw_sum / 2, oracle_scores)
+    (expected_gradient,) = torch.autograd.grad(expected_raw_sum, oracle_scores)
     torch.testing.assert_close(gradient, expected_gradient, atol=0, rtol=0)

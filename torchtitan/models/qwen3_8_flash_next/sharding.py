@@ -13,6 +13,7 @@ from torchtitan.distributed.parallelism_context import MeshAxisName
 from torchtitan.models.base.sharding import ShardingConfig
 from torchtitan.models.common.decoder_sharding import (
     attention_activation_placement,
+    dense_activation_placement,
     dense_param_placement,
     replicated_activation_placement,
     residual_activation_placement,
@@ -119,10 +120,14 @@ def ple_sharding() -> ShardingConfig:
 
 
 def indexer_sharding() -> ShardingConfig:
-    replicated = replicated_activation_placement()
+    # TP-invariant features and scores: the indexer reads the detached gathered
+    # input and learns only from the KL loss, whose TP-summed teacher is the
+    # same on every rank. The selected token indices stay Replicate for the
+    # TP-sharded attention heads.
+    invariant = dense_activation_placement(tp=spmd.I, cp=spmd.S(0))
     return ShardingConfig(
-        input_shardings={"x_TD": replicated},
-        output_shardings=(replicated, replicated),
+        input_shardings={"x_TD": invariant},
+        output_shardings=(replicated_activation_placement(), invariant),
         # Local: block selection indexes the token axis with rank-local,
         # data-dependent positions, which global SPMD models as one
         # DP-partitioned axis.
