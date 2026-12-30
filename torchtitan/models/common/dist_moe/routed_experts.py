@@ -13,17 +13,24 @@ for model dimension.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Literal
+from typing import Any, Literal
 
+import spmd_types as spmd
 import torch
 import torch.nn.functional as F
 import torch_remat as remat
 
 from torchtitan.distributed.local_compile import local_compile
+from torchtitan.distributed.parallelism_context import ParallelismContext
 from torchtitan.models.base.module import Module
 
 from torchtitan.models.common.linear import GroupedLinear
+from torchtitan.quantization._fsdp_tensor import (
+    _ShardedFSDPTensor,
+    _UnshardedFSDPTensor,
+)
 
 from . import _dist_moe as dist_moe
 from .runtime import DistMoeRuntime
@@ -160,11 +167,28 @@ class DistMoeRoutedExperts(Module):
         """Leave communication and activation storage to the shared runtime."""
         del buffer_device
 
+    def _wrap_expert_weights(
+        self,
+        w13_factory: Callable[[torch.Tensor], _ShardedFSDPTensor],
+        w2_factory: Callable[[torch.Tensor], _ShardedFSDPTensor],
+    ) -> None:
+        """Wrap ``w13`` and ``w2`` in FSDP extension tensors, preserving SPMD types."""
+        for proj, factory in ((self.w13, w13_factory), (self.w2, w2_factory)):
+            if isinstance(proj.weight, _ShardedFSDPTensor):
+                continue
+            weight = proj.weight
+            wrapped = torch.nn.Parameter(
+                factory(weight.data),
+                requires_grad=weight.requires_grad,
+            )
+            spmd.assert_type_like(wrapped, weight)
+            proj.weight = wrapped
+
     def _weight_operands(
         self,
     ) -> tuple[
-        torch.Tensor | dist_moe.PreparedWeight,
-        torch.Tensor | dist_moe.PreparedWeight,
+        torch.Tensor | dist_moe.PreparedWeight | dist_moe.PreparedBf16Weight,
+        torch.Tensor | dist_moe.PreparedWeight | dist_moe.PreparedBf16Weight,
     ]:
         """Return W13 and W2 operands for the annex invocation."""
         w13_E2FD = self.w13.weight
@@ -249,3 +273,134 @@ class DistMoeRoutedExperts(Module):
         )
         remat.recompute_needs_tensor(out_TD)
         return out_TD[:num_tokens] if num_padded_tokens > 0 else out_TD
+
+
+_BF16_BLOCK_MAJOR_K_MULTIPLE = 64
+
+
+@dataclass(frozen=True, slots=True)
+class _DistMoeBf16Operands:
+    """Prepared BF16 block-major weight buffer owned by one FSDP unshard lifetime."""
+
+    block_major_data: torch.Tensor
+
+    def prepared(self, *, interleaved_fc13: bool) -> dist_moe.PreparedBf16Weight:
+        """Build a ``PreparedBf16Weight`` handle over ``block_major_data``."""
+        # TODO: switch to a public PreparedBf16Weight constructor once
+        # meta-pytorch/dist_moe exposes one.
+        return dist_moe.PreparedBf16Weight._create(
+            block_major_data=self.block_major_data,
+            interleaved_fc13=interleaved_fc13,
+        )
+
+
+def _prepare_bf16_weight(
+    logical_tensor: torch.Tensor,
+    *,
+    fuse_swiglu: bool,
+    out: _DistMoeBf16Operands | None = None,
+) -> _DistMoeBf16Operands:
+    """Pack a row-major BF16 expert weight into block-major layout, refilling ``out`` in place."""
+    row_major_EOI = (
+        logical_tensor.flatten(1, 2) if logical_tensor.ndim == 4 else logical_tensor
+    )
+    if out is None:
+        prepared = dist_moe.prepare_bf16_block_major_weight(
+            row_major_EOI.contiguous(), fuse_swiglu=fuse_swiglu
+        )
+        return _DistMoeBf16Operands(prepared.block_major_data)
+    dist_moe.prepare_bf16_block_major_weight(
+        row_major_EOI.contiguous(),
+        fuse_swiglu=fuse_swiglu,
+        out=out.prepared(interleaved_fc13=fuse_swiglu),
+    )
+    return out
+
+
+class _DistMoeBf16ShardedTensor(_ShardedFSDPTensor):
+    """FSDP extension tensor preparing BF16 expert weights in block-major layout on unshard."""
+
+    fuse_swiglu: bool
+
+    def __init__(
+        self,
+        tensor: torch.Tensor,
+        *,
+        fuse_swiglu: bool = False,
+        **logical_metadata,
+    ) -> None:
+        super().__init__(tensor, **logical_metadata)
+        self.fuse_swiglu = fuse_swiglu
+
+    def __tensor_flatten__(self) -> tuple[list[str], tuple[Any, ...]]:
+        return ["_tensor"], (self.dtype, self.fuse_swiglu)
+
+    @classmethod
+    def __tensor_unflatten__(cls, inner_tensors, metadata, outer_size, outer_stride):
+        del outer_size, outer_stride
+        _, fuse_swiglu = metadata
+        return cls(inner_tensors["_tensor"], fuse_swiglu=fuse_swiglu)
+
+    def _rewrap(self, tensor: torch.Tensor) -> "_DistMoeBf16ShardedTensor":
+        return _DistMoeBf16ShardedTensor(tensor, fuse_swiglu=self.fuse_swiglu)
+
+    def _build_operands(
+        self,
+        logical_tensor: torch.Tensor,
+        out: _DistMoeBf16Operands | None = None,
+    ) -> _DistMoeBf16Operands:
+        return _prepare_bf16_weight(
+            logical_tensor, fuse_swiglu=self.fuse_swiglu, out=out
+        )
+
+
+class BlockMajorBf16DistMoeRoutedExperts(DistMoeRoutedExperts):
+    """Inference-only BF16 Dist-MoE experts keeping block-major weights across FSDP unshards."""
+
+    @dataclass(kw_only=True, slots=True)
+    class Config(DistMoeRoutedExperts.Config):
+        def __post_init__(self) -> None:
+            DistMoeRoutedExperts.Config.__post_init__(self)
+            if (
+                self.w13.in_features % _BF16_BLOCK_MAJOR_K_MULTIPLE != 0
+                or self.w2.in_features % _BF16_BLOCK_MAJOR_K_MULTIPLE != 0
+            ):
+                raise ValueError(
+                    "BlockMajorBf16DistMoeRoutedExperts requires hidden_dim and "
+                    f"intermediate_dim to be multiples of {_BF16_BLOCK_MAJOR_K_MULTIPLE}"
+                )
+
+    def __init__(self, config: Config) -> None:
+        super().__init__(config)
+        self._fuse_swiglu = dist_moe.should_fuse_bf16_swiglu(
+            self.hidden_dim, config.activation
+        )
+        self._wrap_expert_weights(
+            lambda t: _DistMoeBf16ShardedTensor(t, fuse_swiglu=self._fuse_swiglu),
+            lambda t: _DistMoeBf16ShardedTensor(t, fuse_swiglu=False),
+        )
+
+    def _parallelize(self, parallelism_context: ParallelismContext) -> None:
+        super()._parallelize(parallelism_context)
+        self._wrap_expert_weights(
+            lambda t: _DistMoeBf16ShardedTensor(t, fuse_swiglu=self._fuse_swiglu),
+            lambda t: _DistMoeBf16ShardedTensor(t, fuse_swiglu=False),
+        )
+
+    def _weight_operands(
+        self,
+    ) -> tuple[dist_moe.PreparedBf16Weight, dist_moe.PreparedBf16Weight]:
+        w13_E2FD = self.w13.weight
+        w2_EDF = self.w2.weight
+        if not (
+            isinstance(w13_E2FD, _UnshardedFSDPTensor)
+            and isinstance(w2_EDF, _UnshardedFSDPTensor)
+        ):
+            raise RuntimeError(
+                "BlockMajorBf16DistMoeRoutedExperts requires FSDP-unsharded weights "
+                "(prepared during FSDP all-gather)."
+            )
+        return (
+            w13_E2FD.operands.prepared(interleaved_fc13=self._fuse_swiglu),
+            w2_EDF.operands.prepared(interleaved_fc13=False),
+        )

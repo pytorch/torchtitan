@@ -40,6 +40,7 @@ from torchtitan.models.common.attention import VarlenInnerAttention
 from torchtitan.models.common.config_utils import make_routed_experts_config
 from torchtitan.models.common.decoder_sharding import dense_param_placement
 from torchtitan.models.common.dist_moe import (
+    BlockMajorBf16DistMoeRoutedExperts,
     DistMoeRoutedExperts,
     DistMoeRuntime,
     MXFP8DistMoeRoutedExperts,
@@ -540,13 +541,26 @@ def test_dist_moe_lora_rejects_inplace_wgrad() -> None:
         )
 
 
-def test_dist_moe_lora_rejects_mxfp8_before_build() -> None:
-    """Prepared MXFP8 operands are rejected at config transformation time."""
-    with pytest.raises(ValueError, match="MXFP8DistMoeRoutedExperts"):
+@pytest.mark.parametrize(
+    ("expert_transform", "expected_match"),
+    [
+        (DistMoeTransform(expert_precision="mxfp8"), "MXFP8DistMoeRoutedExperts"),
+        (
+            DistMoeTransform(bf16_prepared_inference=True),
+            "BlockMajorBf16DistMoeRoutedExperts",
+        ),
+    ],
+)
+def test_dist_moe_lora_rejects_prepared_backends_before_build(
+    expert_transform,
+    expected_match,
+) -> None:
+    """Prepared expert backends are rejected by expert LoRA at transform time."""
+    with pytest.raises(ValueError, match=expected_match):
         transform_api.transform_model_config_(
-            _stock_config(),
+            _stock_config(dim=64),
             [
-                DistMoeTransform(expert_precision="mxfp8"),
+                expert_transform,
                 LoRATransform(target_modules=["w13"]),
             ],
         )
@@ -559,6 +573,10 @@ def test_dist_moe_lora_rejects_mxfp8_before_build() -> None:
         (
             DistMoeTransform(expert_precision="mxfp8"),
             MXFP8DistMoeRoutedExperts,
+        ),
+        (
+            DistMoeTransform(bf16_prepared_inference=True),
+            BlockMajorBf16DistMoeRoutedExperts,
         ),
     ],
 )
@@ -1118,3 +1136,51 @@ def test_dist_moe_671b_recipe_topology(factory, dp_degree, num_microbatches) -> 
     (optimizer_config,) = config.optim.optimizer.optimizers
     assert isinstance(optimizer_config, AdamW.Config)
     assert optimizer_config.moment_dtype == "bfloat16"
+
+
+def test_block_major_bf16_experts_refill_in_place_and_require_fsdp() -> None:
+    """BlockMajorBf16DistMoeRoutedExperts refills prepared operands in place across
+    FSDP unshards (fixed data_ptr for CUDA graphs) and rejects non-FSDP forward."""
+    from torchtitan.models.common.dist_moe.routed_experts import (
+        _DistMoeBf16ShardedTensor,
+    )
+    from torchtitan.models.common.linear import GroupedLinear
+
+    def _fake_prepare(row_major, *, fuse_swiglu=False, out=None):
+        packed = row_major.reshape(-1, 64).clone()
+        if out is not None:
+            out.block_major_data.copy_(packed)
+            return out
+        return dist_moe.PreparedBf16Weight._create(
+            block_major_data=packed, interleaved_fc13=fuse_swiglu
+        )
+
+    # 1. In-place refill keeps the exact same block-major storage data_ptr().
+    with patch.object(
+        dist_moe, "prepare_bf16_block_major_weight", side_effect=_fake_prepare
+    ):
+        w_sharded = _DistMoeBf16ShardedTensor(
+            torch.randn(2, 2, 64, 64, dtype=torch.bfloat16), fuse_swiglu=True
+        )
+        first = w_sharded._build_operands(w_sharded._tensor)
+        first_ptr = first.block_major_data.data_ptr()
+        updated = w_sharded._tensor + 1.0
+        second = w_sharded._build_operands(updated, out=first)
+        assert second is first
+        assert second.block_major_data.data_ptr() == first_ptr
+        torch.testing.assert_close(
+            second.block_major_data, updated.flatten(1, 2).reshape(-1, 64)
+        )
+
+    # 2. Forward without FSDP-unsharded weights raises instead of silently relayout-ing.
+    experts = BlockMajorBf16DistMoeRoutedExperts.Config(
+        w13=GroupedLinear.Config(
+            group_size=2, in_features=64, out_features=64, num_linears=2
+        ),
+        w2=GroupedLinear.Config(
+            group_size=2, in_features=64, out_features=64, num_linears=1
+        ),
+        top_k=1,
+    ).build()
+    with pytest.raises(RuntimeError, match="requires FSDP-unsharded weights"):
+        experts._weight_operands()

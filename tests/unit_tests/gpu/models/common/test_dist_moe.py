@@ -30,6 +30,7 @@ from torchtitan.distributed.spmd_types import (  # noqa: E402
 from torchtitan.models.base.module import Module  # noqa: E402
 from torchtitan.models.common.activation import SiTUGLU  # noqa: E402
 from torchtitan.models.common.dist_moe import (  # noqa: E402
+    BlockMajorBf16DistMoeRoutedExperts,
     DistMoeRoutedExperts,
     DistMoeRuntime,
     MXFP8DistMoeRoutedExperts,
@@ -475,6 +476,135 @@ class TestDistMoeNumerics(DTensorTestBase):
         torch.testing.assert_close(dynamic_TD, eager_TD, rtol=0, atol=0)
         torch.testing.assert_close(replay_TD, eager_TD, rtol=0, atol=0)
         torch.testing.assert_close(reload_replay_TD, reload_eager_TD, rtol=0, atol=0)
+
+    @with_comms
+    def test_bf16_prepared_inference_matches_row_major_under_cuda_graph(self) -> None:
+        for fuse_swiglu in (False, True):
+            with self.subTest(fuse_swiglu=fuse_swiglu):
+                self._check_bf16_prepared_inference(fuse_swiglu=fuse_swiglu)
+
+    def _check_bf16_prepared_inference(self, *, fuse_swiglu: bool) -> None:
+        """Prepared BF16 block-major (with fused SwiGLU) matches row-major BF16
+        bitwise eagerly, under CUDA-graph replay, and across in-place FSDP reloads."""
+        from unittest.mock import patch
+
+        (
+            _mesh,
+            num_experts,
+            device,
+            _,
+            x_TD,
+            w13_E2FD,
+            w2_EDF,
+            *routing,
+        ) = self._set_up_ep_inputs(gate_std=0.2)
+        reload_w13_E2FD = w13_E2FD.roll(1, dims=0)
+        reload_w2_EDF = w2_EDF.roll(1, dims=0)
+
+        context = dist_moe.create_context(
+            group=torch.distributed.group.WORLD,
+            config=dist_moe.Config(
+                max_num_local_input_tokens=_T,
+                hidden_dim=_D,
+                intermediate_dim=_F,
+                top_k=_K,
+                num_experts=num_experts,
+                max_moe_layers_per_activation_slot=1,
+                device_scratch_capacity_factor=1.0,
+                activation_slot_capacity_factor=None,
+                num_activation_slots=0,
+                inference=True,
+            ),
+            device=device,
+        )
+        graph = torch.cuda.CUDAGraph()
+        try:
+            with patch.object(dist_moe, "should_fuse_bf16_swiglu", return_value=fuse_swiglu):
+                experts = (
+                    BlockMajorBf16DistMoeRoutedExperts.Config(
+                        w13=GroupedLinear.Config(
+                            group_size=_E_LOCAL,
+                            in_features=_D,
+                            out_features=_F,
+                            num_linears=2,
+                        ),
+                        w2=GroupedLinear.Config(
+                            group_size=_E_LOCAL,
+                            in_features=_F,
+                            out_features=_D,
+                        ),
+                        top_k=_K,
+                    )
+                    .build()
+                    .to(device=device, dtype=torch.bfloat16)
+                )
+            assert experts._fuse_swiglu is fuse_swiglu
+            experts.requires_grad_(False)
+            with torch.no_grad():
+                experts.w13.weight.copy_(w13_E2FD)
+                experts.w2.weight.copy_(w2_EDF)
+            runtime = cast(DistMoeRuntime, object.__new__(DistMoeRuntime))
+            runtime.config = DistMoeRuntime.Config(inference=True)
+            runtime.context = context
+            runtime.set_num_local_input_tokens_per_call(_T)
+            experts._runtime = runtime
+
+            def forward() -> torch.Tensor:
+                with torch.no_grad():
+                    return experts(x_TD, *routing)
+
+            # Row-major reference via the same Dist-MoE context.
+            with torch.no_grad():
+                ref_TD = dist_moe.routed_experts(
+                    x_TD,
+                    routing[1],
+                    routing[0],
+                    w13_E2FD.flatten(1, 2),
+                    w2_EDF,
+                    context,
+                )
+                reload_ref_TD = dist_moe.routed_experts(
+                    x_TD,
+                    routing[1],
+                    routing[0],
+                    reload_w13_E2FD.flatten(1, 2),
+                    reload_w2_EDF,
+                    context,
+                )
+
+            fsdp_mesh = init_device_mesh(
+                self.device_type,
+                (self.world_size, 1),
+                mesh_dim_names=("ep", "dp_shard"),
+            )["dp_shard"]
+            fully_shard(experts, mesh=fsdp_mesh, reshard_after_forward=False)
+            experts.set_keep_unsharded_storage(True)
+            eager_TD = forward()
+            w13_ptr = experts.w13.weight.operands.block_major_data.data_ptr()
+            w2_ptr = experts.w2.weight.operands.block_major_data.data_ptr()
+            with torch.cuda.graph(graph):
+                graph_TD = forward()
+            graph.replay()
+            replay_TD = graph_TD.clone()
+
+            experts.reshard()
+            with torch.no_grad():
+                experts.w13.weight.to_local().copy_(reload_w13_E2FD)
+                experts.w2.weight.to_local().copy_(reload_w2_EDF)
+            experts.unshard()
+            assert experts.w13.weight.operands.block_major_data.data_ptr() == w13_ptr
+            assert experts.w2.weight.operands.block_major_data.data_ptr() == w2_ptr
+            graph.replay()
+            reload_replay_TD = graph_TD.clone()
+            reload_eager_TD = forward()
+        finally:
+            graph.reset()
+            context.close()
+
+        torch.testing.assert_close(eager_TD, ref_TD, rtol=0, atol=0)
+        torch.testing.assert_close(replay_TD, ref_TD, rtol=0, atol=0)
+        torch.testing.assert_close(reload_replay_TD, reload_ref_TD, rtol=0, atol=0)
+        torch.testing.assert_close(reload_eager_TD, reload_ref_TD, rtol=0, atol=0)
 
 
 def _blocked_scales_to_rows(scale: torch.Tensor) -> torch.Tensor:
