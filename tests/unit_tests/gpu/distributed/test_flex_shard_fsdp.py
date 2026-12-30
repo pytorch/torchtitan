@@ -12,7 +12,8 @@ import pytest
 import spmd_types as spmd
 import torch
 import torch.nn.functional as F
-from torch.distributed.tensor import DTensor
+from torch.distributed.device_mesh import init_device_mesh
+from torch.distributed.tensor import DTensor, Shard
 from torch.testing._internal.distributed._tensor.common_dtensor import (
     DTensorTestBase,
     with_comms,
@@ -70,6 +71,103 @@ class TestFlexShardDecoder(DTensorTestBase):
     def world_size(self) -> int:
         # Sums of four values make the reduction order observable.
         return 4
+
+    @with_comms
+    def test_low_precision_grad_norm_matches_dtensor(self):
+        """Catch low-precision power/reduction rounding and FP16 overflow."""
+        from flex_shard.custom_placements import Shard as FlexShard
+
+        mesh = init_device_mesh(
+            self.device_type, (2, 2), mesh_dim_names=("edp_shard", "ep")
+        )
+        mesh._flatten("loss_mesh")
+        for dtype in (torch.float16, torch.bfloat16, torch.float32, torch.float64):
+            model = torch.nn.ParameterList(
+                [
+                    torch.nn.Parameter(
+                        torch.zeros(2, size, device=self.device_type, dtype=dtype)
+                    )
+                    for size in (8, 6)
+                ]
+            )
+            for parameter in model:
+                flex_shard.set_global_layout(
+                    parameter,
+                    flex_shard.GlobalLayout(
+                        (4, parameter.shape[1]),
+                        ((2 * mesh.get_local_rank("ep"), 0),),
+                        ((0, 0),),
+                        (tuple(parameter.shape),),
+                    ),
+                )
+            flex_shard.flex_shard(
+                model,
+                buckets=[
+                    flex_shard.BucketSpec(
+                        ["*"],
+                        mesh=mesh["edp_shard"],
+                        placement_fn=lambda params, _: {
+                            name: (FlexShard(1),) for name, _ in params
+                        },
+                        mp_policy=flex_shard.MixedPrecisionPolicy(
+                            param_dtype=dtype, reduce_dtype=dtype
+                        ),
+                    )
+                ],
+            )
+            parameters = list(model.parameters())
+            generator = torch.Generator().manual_seed(41 + self.rank)
+            grads = [
+                (torch.randn(size, generator=generator).to(dtype) * 30)
+                .reshape(parameter.shape)
+                .to(self.device_type)
+                for size, parameter in zip((8, 6), parameters, strict=True)
+            ]
+            for foreach, norm_type, max_norm in product(
+                (False, True), (2.0, 3.0, float("inf")), (0.75, 1e9)
+            ):
+                reference = [
+                    torch.nn.Parameter(
+                        DTensor.from_local(
+                            torch.zeros_like(grad), mesh, [Shard(1), Shard(0)]
+                        )
+                    )
+                    for grad in grads
+                ]
+                for parameter, native_parameter, grad in zip(
+                    parameters, reference, grads, strict=True
+                ):
+                    parameter.grad = grad.clone()
+                    native_parameter.grad = DTensor.from_local(
+                        grad.clone(), mesh, [Shard(1), Shard(0)]
+                    )
+                expected = FullyShardConfig().clip_grad_norm_(
+                    reference,
+                    max_norm,
+                    norm_type=norm_type,
+                    foreach=foreach,
+                    edp_mesh=mesh,
+                    pp_mesh=None,
+                )
+                actual = FlexShardConfig().clip_grad_norm_(
+                    parameters,
+                    max_norm,
+                    norm_type=norm_type,
+                    foreach=foreach,
+                    edp_mesh=mesh,
+                    pp_mesh=None,
+                )
+                self.assertEqual(actual.dtype, expected.dtype)
+                torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+                for parameter, native_parameter in zip(
+                    parameters, reference, strict=True
+                ):
+                    torch.testing.assert_close(
+                        parameter.grad,
+                        native_parameter.grad.to_local(),
+                        rtol=0,
+                        atol=0,
+                    )
 
     def _build(
         self,
