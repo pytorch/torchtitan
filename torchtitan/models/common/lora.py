@@ -81,7 +81,10 @@ class _LoRALinearMixin(_LoRAMixin):
                 "weight": lambda w: nn.init.kaiming_uniform_(w, a=math.sqrt(5)),
             },
         ).build()
-        self.lora_b = Linear.Config(
+        # B follows the base projection's output layout, while A always
+        # maps each input independently into the shared rank space.
+        b_cls = getattr(self, "lora_b_cls", Linear)
+        self.lora_b = b_cls.Config(
             in_features=config.rank,
             out_features=config.out_features,
             num_linears=config.num_linears,

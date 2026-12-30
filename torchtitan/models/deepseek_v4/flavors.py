@@ -63,6 +63,7 @@ from torchtitan.models.common.rope import YaRNScalingConfig
 from .attention import (
     CompressedSparseAttention,
     DeepSeekV4Attention,
+    GroupedOutputLinear,
     HeavilyCompressedAttention,
     SlidingWindowAttention,
 )
@@ -374,7 +375,7 @@ def _make_v4_attn_config(
             param_init=_NORM_INIT,
             sharding_config=replicated_state_sharding_config("weight"),
         ),
-        wo_a=Linear.Config(
+        wo_a=GroupedOutputLinear.Config(
             in_features=per_group_in,
             out_features=per_group_out,
             bias=False,
