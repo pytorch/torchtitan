@@ -69,6 +69,15 @@ the same checkpoint. For an intentional rollback, point
 `checkpointer.initial_load_model_only=False` to restore training state, and
 use a fresh `checkpointer.folder` for output.
 
+With per-replica dataloader checkpointing enabled (the default), TorchFT
+looks for each replica's data position in the **output** folder. Before
+restarting, copy each replica's `ft-replicat-<id>/step-<N>/` directory for
+the rollback step, including `.metadata`, to the same relative path under
+the new folder. For example, to resume replica 0 at step 10, copy
+`ft-replicat-0/step-10/`. Without its checkpoint, a replica can replay
+data even when the training step is restored. If you use Grain, keep
+the same effective data-parallel degree and rank IDs.
+
 Before each scheduled shared save, TorchFT checks the destination for a
 completed checkpoint or final export. A conflict stops the save with
 `FileExistsError`. This check cannot serialize independent groups that
