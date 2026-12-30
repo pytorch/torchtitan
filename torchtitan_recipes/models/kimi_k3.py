@@ -393,9 +393,7 @@ def _kimi_k3_gb300(
         # DeepSeek-V3's dense MXFP8 policy with K3 module names, plus the latent
         # MoE projections (routed_down 7168 -> 3584, routed_up 3584 -> 7168).
         # Only single-consumer inputs (MLA wkv_b and the down projections) are
-        # saved in MXFP8 for backward. "attention." keeps the match off the
-        # 7168 -> 1 attention_res_proj; the router gate and the AttnRes
-        # projections keep their precision.
+        # saved in MXFP8 for backward. The router gate keeps its precision.
         MXFP8LinearTransform(
             fqns=[
                 "attention.",

@@ -62,11 +62,17 @@ class SplitLinear(Module):
 
     @dataclass(kw_only=True, slots=True)
     class Config(Module.Config):
-        in_features: int
-        out_features: int
         projection: Linear.Config
         gates: Linear.Config
         num_groups: int
+
+        @property
+        def in_features(self) -> int:
+            return self.projection.in_features
+
+        @property
+        def out_features(self) -> int:
+            return self.projection.out_features + self.gates.out_features
 
         def __post_init__(self) -> None:
             if any(
@@ -79,13 +85,8 @@ class SplitLinear(Module):
                 for linear in (self.projection, self.gates)
             ):
                 raise ValueError("SplitLinear projections must contain whole groups")
-            if any(
-                linear.in_features != self.in_features
-                for linear in (self.projection, self.gates)
-            ) or self.out_features != (
-                self.projection.out_features + self.gates.out_features
-            ):
-                raise ValueError("SplitLinear dimensions must match its projections")
+            if self.projection.in_features != self.gates.in_features:
+                raise ValueError("SplitLinear input widths must match")
 
     def __init__(self, config: Config):
         super().__init__()

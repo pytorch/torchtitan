@@ -391,7 +391,7 @@ def _make_v4_attn_config(
                 output_layout=residual_activation_placement(enable_sp=enable_sp)
             ),
         ),
-        # Keep the checkpoint's singleton dimension until the attention call.
+        # TorchTitan keeps (n_heads, 1) for native checkpoints. HF uses (n_heads,).
         attn_sink=Weight.Config(
             shape=(n_heads, 1),
             param_init=_LINEAR_INIT,

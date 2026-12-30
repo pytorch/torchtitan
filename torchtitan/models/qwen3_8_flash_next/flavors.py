@@ -244,8 +244,6 @@ def _shared_experts_config(*, dim, hidden_dim, layer_id, enable_sp):
 def _split_linear(config, *, num_groups, projection_features):
     assert config.sharding_config is not None
     return SplitLinear.Config(
-        in_features=config.in_features,
-        out_features=config.out_features,
         sharding_config=replace(config.sharding_config, state_shardings={}),
         projection=replace(
             config, out_features=projection_features, inplace_wgrad_accum=False

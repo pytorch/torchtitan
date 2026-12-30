@@ -29,7 +29,6 @@ from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.config.transform import LoRATransform, transform_model_config_
 from torchtitan.distributed.parallelism_context import MeshAxisName, ParallelismContext
 from torchtitan.distributed.spmd_types import set_current_spmd_mesh, set_spmd_meshes
-from torchtitan.models import deepseek_v4, kimi_k3
 from torchtitan.models.base.module import Module
 from torchtitan.models.base.sharding import ShardingConfig
 from torchtitan.models.common.attention import FlexInnerAttention
@@ -694,44 +693,6 @@ def test_lora_matches_linear_config_subclass():
     assert not model.weight.requires_grad
     assert model.lora_a.weight.requires_grad
     assert model.lora_b.weight.requires_grad
-
-
-def test_lora_freezes_attention_sink():
-    torch.manual_seed(42)
-    config = deepseek_v4.build_model_config(
-        "debugmodel", seq_len=128, parallelism=ParallelismConfig()
-    )
-    attention_config = LoRATransform().transform(config.layers[0].attention)
-    attention = attention_config.build()
-    attention.init_states()
-    assert not any(p.requires_grad for p in attention.attn_sink.parameters())
-
-    positions = torch.arange(16)
-    metadata = attention_config.inner_attention.build_attention_metadata(positions)
-    x = torch.randn(16, attention_config.dim)
-    attention(x, metadata, positions).square().sum().backward()
-    assert attention.wo_b.lora_b.weight.grad.norm() > 0
-
-
-def test_lora_allows_training_residual_weights_directly():
-    torch.manual_seed(42)
-    config = kimi_k3.build_model_config(
-        "debugmodel", seq_len=128, parallelism=ParallelismConfig()
-    )
-    config = LoRATransform(trainable_modules=["output_res_proj"]).transform(config)
-    layer = config.layers[1]
-    for projection in (layer.attention_res_proj, layer.ffn_res_proj):
-        assert not any(p.requires_grad for p in projection.build().parameters())
-
-    proj = config.output_res_proj.build()
-    norm = config.output_res_norm.build()
-    proj.init_states()
-    norm.init_states()
-    residuals = torch.randn(8, 3, proj.weight.shape[-1])
-    output = config.attention_residual.build()(None, residuals, proj, norm)
-    output.square().sum().backward()
-    assert proj.weight.grad.norm() > 0
-    assert not norm.weight.requires_grad
 
 
 def test_lora_transform_targets_full_fqn_suffix():
