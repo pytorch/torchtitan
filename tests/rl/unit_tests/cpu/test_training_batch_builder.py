@@ -697,3 +697,50 @@ def test_microbatch_ships_topk_rows_for_loss_tokens_only() -> None:
     # The loss drops a token with a non-finite generator logprob, so its row is not checked.
     second.logprobs[3] = np.nan
     training_batch_builder._pack_training_samples([first, second])
+
+
+def test_packing_metrics_dp_rank_token_skew_respects_pp_step_boundary() -> None:
+    """Alternating skew across separate steps must not cancel out, while opposing
+    rows inside the same PP step (num_pp_microbatches=2) sum before taking max."""
+    long_a, long_b, short_a, short_b = _make_samples([9, 9, 3, 3])
+    assignments = [[[long_a], [short_a]], [[short_b], [long_b]]]
+    samples = [long_a, long_b, short_a, short_b]
+
+    def _build(num_pp_microbatches: int) -> TrainingBatchBuilder:
+        return TrainingBatchBuilder.Config(rdma_min_tensor_bytes=None).build(
+            num_tokens_per_microbatch_per_dp_rank=10,
+            max_context_length=10,
+            num_prompts_per_train_step=2,
+            dp_degree=2,
+            num_pp_microbatches=num_pp_microbatches,
+            pad_id=0,
+            temperature=1.0,
+            num_topk_logprobs=0,
+            replays_kept_sets=False,
+        )
+
+    builder_pp1 = _build(num_pp_microbatches=1)
+    metrics_pp1 = {
+        metric.key: metric.value.value
+        for metric in builder_pp1._packing_metrics(
+            assignments=assignments,
+            training_samples=samples,
+            num_rollout_groups=2,
+            num_metric_only_groups=0,
+        )
+    }
+    # Separate steps ([9, 3] and [3, 9]): (9 + 9) * 2 / 24 = 1.5.
+    assert metrics_pp1["train_batch/dp_rank_token_skew"] == pytest.approx(1.5)
+
+    builder_pp2 = _build(num_pp_microbatches=2)
+    metrics_pp2 = {
+        metric.key: metric.value.value
+        for metric in builder_pp2._packing_metrics(
+            assignments=assignments,
+            training_samples=samples,
+            num_rollout_groups=2,
+            num_metric_only_groups=0,
+        )
+    }
+    # One PP step of 2 rows sums to [12, 12] -> 12 * 2 / 24 = 1.0.
+    assert metrics_pp2["train_batch/dp_rank_token_skew"] == pytest.approx(1.0)
