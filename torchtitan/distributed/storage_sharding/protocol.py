@@ -228,8 +228,8 @@ class StorageShardingConfig(ABC):
                         layouts[param] = state_shardings[name]
         return layouts
 
-    @staticmethod
     def _clip_grads_with_mesh_norms_(
+        self,
         param_groups: list[list[torch.Tensor]],
         norms: list[torch.Tensor],
         *,
@@ -242,10 +242,18 @@ class StorageShardingConfig(ABC):
         total norm, reduce it across PP stages, clip every group's grads by it, and
         return it.
 
-        ``norms`` holds each group's norm, already reduced over its own mesh, or a
-        single norm of nothing (``tensor(0.)``) when there are no groups.
+        ``norms`` holds each group's norm, already reduced over its own mesh.
         """
-        if len(norms) == 1:
+        if not norms:
+            if pp_mesh is None:
+                return torch.nn.utils.get_total_norm([], norm_type, foreach=foreach)
+            # A stage without gradients must still join the PP collective.
+            total_norm = torch.zeros(
+                (),
+                device="cpu" if self.enable_cpu_offloading else pp_mesh.device_type,
+                dtype=torch.float32,
+            )
+        elif len(norms) == 1:
             total_norm = norms[0]
         elif math.isinf(norm_type):
             total_norm = torch.stack(norms).amax()
@@ -253,6 +261,8 @@ class StorageShardingConfig(ABC):
             total_norm = sum(norm**norm_type for norm in norms) ** (1.0 / norm_type)
 
         if pp_mesh is not None:
+            # Use the same reduction dtype on all stages, including empty ones.
+            total_norm = total_norm.float()
             if math.isinf(norm_type):
                 dist.all_reduce(
                     total_norm, op=dist.ReduceOp.MAX, group=pp_mesh.get_group()

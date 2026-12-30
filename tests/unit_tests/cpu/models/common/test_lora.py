@@ -732,7 +732,7 @@ def test_lora_transform_targets_shared_fqn_suffix():
     [
         (["blocks.0.projections.0"], None),
         (["projections.0"], True),
-        ([], False),
+        (["projections.1"], False),
     ],
 )
 def test_lora_requires_consistent_targets_for_shared_projection_config(
@@ -749,7 +749,7 @@ def test_lora_requires_consistent_targets_for_shared_projection_config(
             blocks: list[ProjectionGroup.Config]
 
     shared_group = ProjectionGroup.Config(
-        projections=[Linear.Config(in_features=4, out_features=4)]
+        projections=[Linear.Config(in_features=4, out_features=4) for _ in range(2)]
     )
     model_config = Root.Config(blocks=[shared_group, shared_group])
     original_projection = shared_group.projections[0]
@@ -799,6 +799,11 @@ def test_lora_allows_other_targets_with_weight_tying():
 @pytest.mark.parametrize(
     ("target_modules", "trainable_modules", "share_feed_forward", "tie", "error"),
     [
+        (["layer.0.attention.wo"], [], False, False, "no trainable parameters"),
+        ([], [], False, False, "no trainable parameters"),
+        (["wo", "missing"], [], False, False, None),
+        ([], ["tok_embeddings"], False, False, None),
+        (["missing"], ["tok_embeddings"], False, False, None),
         (["wo"], ["layers.0.attention"], False, False, "inside trainable module"),
         (None, ["layers.0"], False, False, "target_modules=None targets every"),
         (["wo"], ["layers.0.attn"], False, False, "match no module config"),

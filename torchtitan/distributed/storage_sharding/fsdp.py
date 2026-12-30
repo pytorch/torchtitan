@@ -242,8 +242,7 @@ class FullyShardConfig(StorageShardingConfig):
                 params_by_mesh[mesh].append(p)
 
         norms = []
-        # An empty list yields tensor(0.), e.g. on a PP rank without gradients.
-        for params in params_by_mesh.values() or [[]]:
+        for params in params_by_mesh.values():
             norm = torch.nn.utils.get_total_norm(
                 [p.grad for p in params if p.grad is not None],
                 norm_type,
