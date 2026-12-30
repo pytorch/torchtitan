@@ -99,6 +99,20 @@ def system_one_answer(p: torch.Tensor, row: dict) -> dict:
     return {"type": "choice", "choice": row["keys"][best], "probabilities": probs}
 
 
+def load_letter_model(hf_assets, checkpoint=None):
+    tokenizer = AutoTokenizer.from_pretrained(hf_assets, padding_side="left")
+    model = AutoModelForCausalLM.from_pretrained(hf_assets, dtype=torch.bfloat16)
+    if checkpoint:
+        state_dict = {}
+        for path in Path(checkpoint).glob("*.safetensors"):
+            state_dict.update(load_file(path))
+        # Qwen3-1.7B ties lm_head to embed_tokens, so lm_head is not saved.
+        missing, unexpected = model.load_state_dict(state_dict, strict=False)
+        if unexpected or set(missing) - {"lm_head.weight"}:
+            raise ValueError(f"missing={missing} unexpected={unexpected}")
+    return model.cuda().eval(), tokenizer
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--hf-assets", required=True)
@@ -109,17 +123,7 @@ def main() -> None:
     parser.add_argument("--num-examples", type=int, default=6)
     args = parser.parse_args()
 
-    tokenizer = AutoTokenizer.from_pretrained(args.hf_assets, padding_side="left")
-    model = AutoModelForCausalLM.from_pretrained(args.hf_assets, dtype=torch.bfloat16)
-    if args.checkpoint:
-        state_dict = {}
-        for path in Path(args.checkpoint).glob("*.safetensors"):
-            state_dict.update(load_file(path))
-        # Qwen3-1.7B ties lm_head to embed_tokens, so lm_head is not saved.
-        missing, unexpected = model.load_state_dict(state_dict, strict=False)
-        if unexpected or set(missing) - {"lm_head.weight"}:
-            raise ValueError(f"missing={missing} unexpected={unexpected}")
-    model = model.cuda().eval()
+    model, tokenizer = load_letter_model(args.hf_assets, args.checkpoint)
 
     def load(name):
         return [

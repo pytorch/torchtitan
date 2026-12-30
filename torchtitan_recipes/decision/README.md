@@ -69,3 +69,38 @@ base -> fine-tuned.
 "Answered" is the largest fraction of questions, taken most-confident first,
 whose error rate stays at or below 5%. These are in-distribution results: test
 questions come from the same source datasets as training.
+
+## Calibrating candidate probabilities against annotator votes
+
+ChaosNLI-SNLI provides 100 judgments per question. For example, its first
+question has 70 neutral and 30 entailment votes. The evaluator compares fitting
+one temperature to the majority labels with fitting it to the vote fractions,
+using exactly the same frozen outputs in both fits. GS1 uses its native
+compiler and cross-attention decision head to predict probabilities keyed by
+candidate ID. A Jev checkpoint uses the recipe's shuffled letter-slot prompts.
+Both are scored against individual annotators using mean NLL and multiclass
+Brier (expected squared error against an annotator's one-hot label).
+
+From the repository root, download the pinned public assets. Run evaluation
+in a separate environment with the GS1 snapshot's requirements and
+`datasets` (tested with 4.8.5). The snapshot includes executable model code.
+
+```sh
+hf download earino/chaosnli --repo-type dataset --revision eb7cc18dbfa0f161d93a2b22c7856ca0faafcf2b raw/chaosNLI_snli.jsonl --local-dir ./assets/chaosnli
+hf download bigai/GS1-2B --revision 75a6585c091abd1ebf7d6f7785f8721cb773e158 --local-dir ./assets/hf/GS1-2B
+hf download Qwen/Qwen3-1.7B-Base --revision ea980cb0a6c2ae4b936e82123acc929f1cec04c1 --local-dir ./assets/hf/Qwen3-1.7B-Base
+pip install -r ./assets/hf/GS1-2B/requirements.txt 'datasets==4.8.5'
+data=./assets/chaosnli/raw/chaosNLI_snli.jsonl
+python -m torchtitan_recipes.decision.chaosnli "$data" --gs1 ./assets/hf/GS1-2B
+python -m torchtitan_recipes.decision.chaosnli "$data" --hf-assets ./assets/hf/Qwen3-1.7B-Base
+```
+
+Pass `--checkpoint` with `--hf-assets` to evaluate a Jev training export.
+One A100 per model, 297 calibration and 1,217 held-out questions, grouped by
+SNLI source image. Each cell gives held-out NLL / expected Brier (lower is
+better). Positive temperature scaling preserves the predicted choice.
+
+| Frozen checkpoint | Unscaled | Majority fit | Vote fit |
+| --- | --- | --- | --- |
+| GS1-2B | 0.8493 / 0.4816 | 0.7687 / 0.4598 | 0.7250 / 0.4409 |
+| Qwen3-1.7B-Base, Jev readout | 1.0475 / 0.6361 | 1.0071 / 0.6112 | 1.0033 / 0.6081 |
