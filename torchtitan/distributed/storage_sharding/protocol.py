@@ -193,7 +193,9 @@ class StorageShardingConfig(ABC):
         With explicit prefetching, each unit prefetches the next one in forward and
         the previous one in backward.
         """
-        order: list[torch.nn.Module] = list(model.layers.values())
+        from torchtitan.distributed.fsdp import decoder_blocks
+
+        order = decoder_blocks(model)
         if not order:
             return []
         if model.tok_embeddings is not None:

@@ -388,11 +388,12 @@ def test_flex_shard_rejects_models_it_cannot_shard_or_initialize() -> None:
         )
 
     validate(llama3_debugmodel())
+    validate(deepseek_v4_debugmodel())
     with pytest.raises(
         ValueError,
-        match=r"models that override Decoder._apply_fsdp \(DeepSeekV4Model\)",
+        match=r"models that override Decoder._apply_fsdp \(FluxModel\)",
     ):
-        validate(deepseek_v4_debugmodel())
+        validate(flux_debugmodel())
 
     # Without param_init, a module falls back to reset_parameters(), which would
     # give every rank the same shard.

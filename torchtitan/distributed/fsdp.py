@@ -36,6 +36,7 @@ from torchtitan.models.common.moe import MoE
 __all__ = [
     "StorageShardingUnit",
     "apply_fsdp_to_multimodal_encoder",
+    "decoder_blocks",
     "decoder_storage_sharding_units",
     "disable_fsdp_gradient_division",
     "enable_fsdp_symm_mem",
@@ -109,7 +110,7 @@ def linear_param_shard_placements(
 
 class StorageShardingUnit(NamedTuple):
     """Modules that a ``StorageShardingConfig`` shards together: one ``fully_shard``
-    call with FSDP2, or one bucket with FlexShard.
+    call with FSDP2, or one bucket per mesh and all-gather dtype with FlexShard.
 
     ``placements`` holds every parameter whose placement isn't ``Shard(0)``,
     plus all routed-expert parameters. ``routed_experts`` is the block's routed
@@ -121,6 +122,11 @@ class StorageShardingUnit(NamedTuple):
     reshard_after_forward: bool
     placements: dict[nn.Parameter, Shard]
     routed_experts: nn.Module | None = None
+
+
+def decoder_blocks(model: "Decoder") -> list[nn.Module]:
+    """Return the trunk and any MTP layers in forward order."""
+    return [*model.layers.values(), *(getattr(model, "mtp_layers", None) or ())]
 
 
 def decoder_storage_sharding_units(
@@ -139,8 +145,8 @@ def decoder_storage_sharding_units(
 
     The embedding unit also holds the norm and output projection when weights
     are tied, and there is no ``norm_and_lm_head`` unit then. Each transformer
-    block is a unit. The root unit, ``fully_shard(model)``, takes the parameters
-    left over and doesn't reshard after forward.
+    block, including each MTP layer, is a unit. The root unit takes the
+    remaining parameters and doesn't reshard after forward.
 
     Args:
         model: The decoder.
@@ -182,7 +188,7 @@ def decoder_storage_sharding_units(
             )
 
     blocks = []
-    for transformer_block in model.layers.values():
+    for transformer_block in decoder_blocks(model):
         # A stacked Linear keeps W1/W3 separate from the matrix-row dimension.
         # Shard matrix rows so every rank retains both projections.
         placements = linear_param_shard_placements(transformer_block)
