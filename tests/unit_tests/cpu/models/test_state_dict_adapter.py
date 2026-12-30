@@ -8,6 +8,7 @@ import json
 import tempfile
 import unittest
 from functools import partial
+from unittest.mock import patch
 
 import torch
 import torch.distributed as dist
@@ -230,6 +231,22 @@ class NativeFusedLinearStateDictAdapterTest(unittest.TestCase):
 
         self.assertEqual(set(state_dict), {"experts.w13"})
         torch.testing.assert_close(state_dict["experts.w13"], fused)
+
+    def test_fused_linear_traversal_is_cached_across_calls(self) -> None:
+        build_config, max_context_length = LLAMA3_MODEL_FLAVORS["debugmodel"]
+        config = build_config(
+            attn_backend="flex",
+            seq_len=max_context_length,
+            parallelism=ParallelismConfig(),
+        )
+        adapter = Llama3StateDictAdapter(config, hf_assets_path=None)
+
+        adapter._native_fused_linears_to_hf({}, split_routed_experts=True)
+        adapter._native_fused_linears_from_hf({}, fuse_routed_experts=True)
+        with patch.object(type(config), "traverse") as traverse:
+            adapter._native_fused_linears_to_hf({}, split_routed_experts=True)
+            adapter._native_fused_linears_from_hf({}, fuse_routed_experts=True)
+            traverse.assert_not_called()
 
 
 class Llama3FusedLinearStateDictAdapterTest(unittest.TestCase):

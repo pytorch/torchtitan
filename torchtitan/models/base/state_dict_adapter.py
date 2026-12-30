@@ -146,6 +146,7 @@ class StateDictAdapter(BaseStateDictAdapter):
         hf_assets_path: str | None,
     ):
         self.model_config = model_config
+        self._prefixed_configs_cache: dict[type, tuple[tuple[str, Any], ...]] = {}
         self.hf_assets_path = hf_assets_path
         # HF load calls to_hf on the destination state dict before from_hf.
         # Remember each native QKV (and GDN in_proj) layout so the rebuilt tensor
@@ -373,6 +374,15 @@ class StateDictAdapter(BaseStateDictAdapter):
             fused = fused.redistribute(mesh, placements)
         state_dict[fused_key] = fused
 
+    def _prefixed_configs(self, cls: type) -> tuple[tuple[str, Any], ...]:
+        """Cache each traversal per adapter for callers converting one key at a time."""
+        if cls not in self._prefixed_configs_cache:
+            self._prefixed_configs_cache[cls] = tuple(
+                (f"{fqn}." if fqn else "", config)
+                for fqn, config, _, _ in self.model_config.traverse(cls)
+            )
+        return self._prefixed_configs_cache[cls]
+
     def _native_fused_linears_to_hf(
         self,
         state_dict: dict[str, Any],
@@ -396,10 +406,7 @@ class StateDictAdapter(BaseStateDictAdapter):
         from torchtitan.models.common.moe import RoutedExperts
 
         result = dict(state_dict)
-        for fqn, _config, _parent, _ in self.model_config.traverse(
-            DenseFeedForward.Config
-        ):
-            prefix = f"{fqn}." if fqn else ""
+        for prefix, _ in self._prefixed_configs(DenseFeedForward.Config):
             for name in ("weight", "bias"):
                 self._split_stacked_linear(
                     result,
@@ -411,8 +418,7 @@ class StateDictAdapter(BaseStateDictAdapter):
                     dim=0,
                 )
 
-        for fqn, config, _parent, _ in self.model_config.traverse(QKVLinear.Config):
-            prefix = f"{fqn}." if fqn else ""
+        for prefix, config in self._prefixed_configs(QKVLinear.Config):
             self._split_qkv_linear(
                 result,
                 prefix=prefix,
@@ -420,20 +426,18 @@ class StateDictAdapter(BaseStateDictAdapter):
                 heads_per_kv=config.n_heads // config.n_kv_heads,
             )
 
-        for fqn, config, _parent, _ in self.model_config.traverse(GDN.Config):
+        for prefix, config in self._prefixed_configs(GDN.Config):
             self._split_gdn_in_proj(
                 result,
-                prefix=f"{fqn}." if fqn else "",
+                prefix=prefix,
                 split_sizes=config.in_proj_split_sizes,
             )
 
         if split_routed_experts:
-            expert_configs = [
-                *self.model_config.traverse(RoutedExperts.Config),
-                *self.model_config.traverse(DistMoeRoutedExperts.Config),
-            ]
-            for fqn, _config, _parent, _ in expert_configs:
-                prefix = f"{fqn}." if fqn else ""
+            for prefix, _ in (
+                *self._prefixed_configs(RoutedExperts.Config),
+                *self._prefixed_configs(DistMoeRoutedExperts.Config),
+            ):
                 self._split_stacked_linear(
                     result,
                     fused_key=f"{prefix}w13.weight",
@@ -466,10 +470,7 @@ class StateDictAdapter(BaseStateDictAdapter):
         from torchtitan.models.common.moe import RoutedExperts
 
         result = dict(state_dict)
-        for fqn, _config, _parent, _ in self.model_config.traverse(
-            DenseFeedForward.Config
-        ):
-            prefix = f"{fqn}." if fqn else ""
+        for prefix, _ in self._prefixed_configs(DenseFeedForward.Config):
             for name in ("weight", "bias"):
                 self._stack_logical_linears(
                     result,
@@ -481,8 +482,7 @@ class StateDictAdapter(BaseStateDictAdapter):
                     dim=0,
                 )
 
-        for fqn, config, _parent, _ in self.model_config.traverse(QKVLinear.Config):
-            prefix = f"{fqn}." if fqn else ""
+        for prefix, config in self._prefixed_configs(QKVLinear.Config):
             self._merge_qkv_linear(
                 result,
                 prefix=prefix,
@@ -490,20 +490,18 @@ class StateDictAdapter(BaseStateDictAdapter):
                 heads_per_kv=config.n_heads // config.n_kv_heads,
             )
 
-        for fqn, config, _parent, _ in self.model_config.traverse(GDN.Config):
+        for prefix, config in self._prefixed_configs(GDN.Config):
             self._merge_gdn_in_proj(
                 result,
-                prefix=f"{fqn}." if fqn else "",
+                prefix=prefix,
                 n_key_heads=config.n_key_heads,
             )
 
         if fuse_routed_experts:
-            expert_configs = [
-                *self.model_config.traverse(RoutedExperts.Config),
-                *self.model_config.traverse(DistMoeRoutedExperts.Config),
-            ]
-            for fqn, _config, _parent, _ in expert_configs:
-                prefix = f"{fqn}." if fqn else ""
+            for prefix, _ in (
+                *self._prefixed_configs(RoutedExperts.Config),
+                *self._prefixed_configs(DistMoeRoutedExperts.Config),
+            ):
                 self._stack_logical_linears(
                     result,
                     fused_key=f"{prefix}w13.weight",
