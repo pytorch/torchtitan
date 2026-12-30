@@ -1100,7 +1100,32 @@ def _packed_causal_block_mask(
     compute_dq_write_order: bool,
     window_size: int | None = None,
 ) -> BlockMask:
-    """Classify blocks before CP permutation, when tokens are in document order."""
+    """Build the packed causal mask before CP permutes the tokens.
+
+    Queries before the first document see no keys. Each subsequent query
+    sees a contiguous range of keys ending at itself. Document boundaries
+    and the sliding window can only move the first visible key to the right.
+
+    In a block below the diagonal, all keys precede all queries. If any
+    query sees a key in the block, the first query sees the last key (A).
+    If the last query sees the first key (B), every pair is visible.
+
+                     keys ->
+        first query [ . . . A ]    A masked  -> empty
+                    [ . . . . ]    B visible -> full
+                    [ . . . . ]    otherwise -> partial
+        last query  [ B . . . ]
+
+    Above the diagonal all keys are in the future. On the diagonal the
+    first query cannot see the last key, but the last query sees itself
+    unless the whole block precedes the first document.
+
+    Keeping just the first and last token on each axis turns each aligned
+    square block into a 2x2 block with the same classification.
+
+        tokens (block size 4)    0 1 2 3 | 4 5 6 7 | ...
+        corners (block size 2)   0     3 | 4     7 | ...
+    """
     mods = [
         get_causal_mask_mod(),
         get_efficient_causal_mask_mod_for_packed_document(positions),
@@ -1112,53 +1137,47 @@ def _packed_causal_block_mask(
     q_size, kv_size = (
         (block_size, block_size) if isinstance(block_size, int) else block_size
     )
-    # Sampling two endpoints per axis only saves work for tiles larger than 2.
-    use_corners = q_size == kv_size and q_size > 2 and seq_len % q_size == 0
+    mask_options = {
+        "device": positions.device,
+        "separate_full_blocks": separate_full_blocks,
+        "compute_dq_write_order": compute_dq_write_order,
+    }
+    # Corners require aligned square blocks and save no work at width 1 or 2.
+    if q_size != kv_size or q_size <= 2 or seq_len % q_size != 0:
+        return create_attention_mask(
+            mask_mod, 1, None, seq_len, seq_len, BLOCK_SIZE=block_size, **mask_options
+        )
 
-    # Each row sees [max(document start, window start), query]. Both ends
-    # are nondecreasing. Below the diagonal, the top-right corner tells us
-    # if any entry is visible and the bottom-left if all are. Diagonal
-    # tiles contain self attention and a masked future corner. Tiles above
-    # the diagonal are empty. This argument requires aligned square tiles.
-    def corners(b, h, q, kv):
-        def endpoint(i):
-            return (i // 2) * q_size + (i % 2) * (q_size - 1)
+    def corner_token(i):
+        # Indices 2j and 2j + 1 map to the first and last token in block j.
+        return (i // 2) * q_size + (i % 2) * (q_size - 1)
 
-        return mask_mod(b, h, endpoint(q), endpoint(kv))
+    def corner_mask_mod(b, h, q, kv):
+        return mask_mod(b, h, corner_token(q), corner_token(kv))
 
-    length = 2 * (seq_len // q_size) if use_corners else seq_len
-    result = create_attention_mask(
-        corners if use_corners else mask_mod,
-        1,
-        None,
-        length,
-        length,
-        device=positions.device,
-        BLOCK_SIZE=2 if use_corners else block_size,
-        separate_full_blocks=separate_full_blocks,
-        compute_dq_write_order=compute_dq_write_order,
+    corner_len = 2 * (seq_len // q_size)
+    corner_block_mask = create_attention_mask(
+        corner_mask_mod, 1, None, corner_len, corner_len, BLOCK_SIZE=2, **mask_options
     )
-    if not use_corners:
-        return result
 
-    # The block grid and ordering are unchanged, so the dQ schedule still
-    # applies. Partial blocks need the original token-level predicate.
+    # The block grid is unchanged. Reuse its indices and dQ schedule, but
+    # evaluate the original predicate on individual tokens in partial blocks.
     return BlockMask(
         seq_lengths=(seq_len, seq_len),
-        kv_num_blocks=result.kv_num_blocks,
-        kv_indices=result.kv_indices,
-        full_kv_num_blocks=result.full_kv_num_blocks,
-        full_kv_indices=result.full_kv_indices,
-        q_num_blocks=result.q_num_blocks,
-        q_indices=result.q_indices,
-        full_q_num_blocks=result.full_q_num_blocks,
-        full_q_indices=result.full_q_indices,
+        kv_num_blocks=corner_block_mask.kv_num_blocks,
+        kv_indices=corner_block_mask.kv_indices,
+        full_kv_num_blocks=corner_block_mask.full_kv_num_blocks,
+        full_kv_indices=corner_block_mask.full_kv_indices,
+        q_num_blocks=corner_block_mask.q_num_blocks,
+        q_indices=corner_block_mask.q_indices,
+        full_q_num_blocks=corner_block_mask.full_q_num_blocks,
+        full_q_indices=corner_block_mask.full_q_indices,
         BLOCK_SIZE=(q_size, kv_size),
         mask_mod=mask_mod,
-        dq_write_order=result.dq_write_order,
-        dq_write_order_full=result.dq_write_order_full,
-        dq_kv_order=result.dq_kv_order,
-        dq_kv_order_spt=result.dq_kv_order_spt,
+        dq_write_order=corner_block_mask.dq_write_order,
+        dq_write_order_full=corner_block_mask.dq_write_order_full,
+        dq_kv_order=corner_block_mask.dq_kv_order,
+        dq_kv_order_spt=corner_block_mask.dq_kv_order_spt,
     )
 
 
