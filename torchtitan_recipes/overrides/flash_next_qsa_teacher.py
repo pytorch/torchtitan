@@ -342,10 +342,6 @@ class FusedTeacherQSAInnerAttention(QSAInnerAttention):
             raw_sum = self.indexer_loss.block_kl(scores_TB, teacher_TB)
         else:
             raw_sum = scores_TB.sum()
-        tp_degree = spmd_mesh_size("tp")
-        if tp_degree > 1:
-            # As in the parent: TP ranks share the replicated indexer.
-            raw_sum = raw_sum.detach() + (raw_sum - raw_sum.detach()) / tp_degree
         return self.indexer_loss.inject(
             raw_sum, carrier=output_THV, denominator=aux_loss_denominator
         )

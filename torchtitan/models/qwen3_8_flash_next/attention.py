@@ -439,7 +439,16 @@ class QSAIndexer(Module):
                     preserve_rng_state=False,
                 )
             )
-        return selected_indices_TJ, torch.cat(selected_scores)
+        scores_TB = torch.cat(selected_scores)
+        if (
+            spmd_mesh_group("tp") is not None
+            and spmd.is_type_checking()
+            and not torch.is_grad_enabled()
+        ):
+            # Without grad, mixing I with the R metadata indices collapses to R.
+            # Restore the invariant type expected by the selection boundary.
+            scores_TB = spmd.reinterpret_no_grad(scores_TB, "tp", dst=spmd.I)
+        return selected_indices_TJ, scores_TB
 
     def _select_blocks(self, query_THK, key_GK, metadata, *, num_selected):
         """Top-k complete blocks per valid query with Attention Gym's lightning_indexer.
@@ -677,13 +686,6 @@ class QSAInnerAttention(InnerAttention):
             # keeps the graph edge. (A rank with slots but no complete blocks
             # takes the branch above: all -inf scores give a zero KL.)
             raw_sum = scores_TB.sum()
-        tp_degree = spmd_mesh_size("tp")
-        if tp_degree > 1:
-            # Indexer parameters and scores are TP-replicated, and their
-            # gradients are summed over TP ranks, so each rank contributes
-            # 1/TP of the global KL gradient (DeepSeek V4's compressor does
-            # the same). TODO: move this scale into the shared AuxLoss.
-            raw_sum = raw_sum.detach() + (raw_sum - raw_sum.detach()) / tp_degree
         return self.indexer_loss.inject(
             raw_sum, carrier=output_THV, denominator=aux_loss_denominator
         )
@@ -762,14 +764,18 @@ class QSAAttention(Qwen35Attention):
         if positions is None:
             raise ValueError("QSA requires explicit rotary positions")
         x_TD = maybe_gather_tp_input(self, x_TD)
+        # Only the explicit KL objective updates the indexer, so it reads the
+        # input detached. It is TP-invariant: every rank computes the same KL.
+        indexer_x_TD = x_TD.detach()
+        if spmd_mesh_group("tp") is not None and spmd.is_type_checking():
+            indexer_x_TD = spmd.reinterpret_no_grad(indexer_x_TD, "tp", dst=spmd.I)
         with torch.set_grad_enabled(
             torch.is_grad_enabled()
             and self.training
             and self.inner_attention.indexer_loss is not None
         ):
             selected_indices_TJ, scores_TB = self.indexer(
-                # Only the explicit KL objective updates the indexer.
-                x_TD.detach(),
+                indexer_x_TD,
                 positions=positions,
                 metadata=attention_metadata,
             )

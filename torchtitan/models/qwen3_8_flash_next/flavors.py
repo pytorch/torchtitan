@@ -35,6 +35,7 @@ from torchtitan.models.common.config_utils import (
     make_shared_expert_down_proj_config,
 )
 from torchtitan.models.common.decoder_sharding import (
+    dense_activation_placement,
     dense_param_placement,
     head_norm_sharding_config,
     lm_head_sharding_config,
@@ -273,8 +274,6 @@ def _qsa_config(
     enable_sp,
     indexer_loss,
 ):
-    replicated = replicated_activation_placement()
-
     def norm():
         return OffsetRMSNorm.Config(
             dim=head_dim,
@@ -289,7 +288,7 @@ def _qsa_config(
             eps=1e-6,
             param_init=_OFFSET_NORM_INIT,
             sharding_config=ShardingConfig(
-                state_shardings={"weight": dense_param_placement(tp=spmd.R)}
+                state_shardings={"weight": dense_param_placement(tp=spmd.I)}
             ),
         )
 
@@ -356,7 +355,9 @@ def _qsa_config(
                 in_features=dim,
                 out_features=5 * index_head_dim,
                 param_init=_LINEAR_INIT,
-                sharding_config=unsharded_linear_sharding(replicated),
+                sharding_config=unsharded_linear_sharding(
+                    dense_activation_placement(tp=spmd.I, cp=spmd.S(0))
+                ),
             ),
             q_layernorm=norm_index(),
             k_layernorm=norm_index(),
