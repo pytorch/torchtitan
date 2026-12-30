@@ -11,7 +11,8 @@ CI's Transformers predates Inkling 2, so these checks run offline:
 
 - decoder: BF16 logits and every parameter gradient of the Small and Mini debug
   decoders, and of Mini with a third recurrent pass. CPU uses the dense eager
-  attention reference; --device cuda uses compiled FlexAttention.
+  attention and PyTorch short convolution references; --device cuda uses
+  compiled FlexAttention and Attention Gym's short convolution kernel.
 - attention: one sliding and one full FP32 attention layer on packed
   documents vs HF on each document, with all gradients (CPU).
 - checkpoint: HF import/export of every tensor, and conversion of a synthetic
@@ -24,8 +25,10 @@ from __future__ import annotations
 import argparse
 import json
 import tempfile
-from contextlib import AbstractContextManager, nullcontext
+from collections.abc import Iterator
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import replace
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING
 from unittest.mock import patch
@@ -36,6 +39,7 @@ import torch.nn.functional as F
 from safetensors.torch import save_file
 from torch.nn.attention.flex_attention import BlockMask, create_mask
 from torchtitan.config.parallelism import ParallelismConfig
+from torchtitan.models.common.attention import create_varlen_metadata_for_document
 from torchtitan.models.inkling2 import attention, build_model_config, MODEL_FLAVORS
 from torchtitan.models.inkling2.state_dict_adapter import Inkling2StateDictAdapter
 from torchtitan.tools.utils import set_default_dtype
@@ -85,6 +89,20 @@ def use_eager_reference_attention() -> AbstractContextManager:
         "torchtitan.models.inkling2.attention.relative_attention",
         eager_relative_attention,
     )
+
+
+def use_reference_short_convolution() -> AbstractContextManager:
+    # Attention Gym's fused short convolution requires CUDA tensors.
+    return patch(
+        "torchtitan.models.inkling2.attention.causal_conv1d",
+        partial(attention.causal_conv1d, impl="reference"),
+    )
+
+
+@contextmanager
+def use_cpu_references() -> Iterator[None]:
+    with use_eager_reference_attention(), use_reference_short_convolution():
+        yield
 
 
 def _hf_config(flavor: str) -> PreTrainedConfig:
@@ -161,7 +179,7 @@ def _check_decoder_parity(flavor: str, *, device: str) -> dict[str, float | int 
     model.to(device)
     if device == "cpu":
         attention = "eager test reference (CPU)"
-        attention_context = use_eager_reference_attention
+        attention_context = use_cpu_references
     else:
         attention = "compiled FlexAttention (GPU)"
         attention_context = nullcontext
@@ -186,8 +204,8 @@ def _check_decoder_parity(flavor: str, *, device: str) -> dict[str, float | int 
         # GB200 logit rel-L2: 0.72% (debug-Small), 0.84% (debug-Mini).
         assert relative_l2 <= 0.016, f"Logit relative L2 error: {relative_l2:.2%}"
         assert top1_matches == tokens.numel(), f"Top-1: {top1_matches}/{tokens.numel()}"
-        # Flex softmax rounding also propagates into the decoder gradients.
-        # Three cold GB200 autotunes peaked at 2.90%; leave room for other reductions.
+        # Flex softmax rounding also propagates into the decoder gradients; leave
+        # room for autotune choices and other reductions.
         grad_rtol = 8 * eps  # 6.25%
     F.cross_entropy(actual, labels).backward()
     F.cross_entropy(expected, labels).backward()
@@ -280,15 +298,16 @@ def _check_packed_attention_parity(*, full: bool) -> dict[str, float | str]:
     inputs = [torch.randn(sum(lengths), width, requires_grad=True) for _ in range(3)]
     ref_inputs = [t.detach().clone().requires_grad_() for t in inputs]
     metadata = c.inner_attention.build_attention_metadata(positions)
+    cu_seqlens = create_varlen_metadata_for_document(positions).cu_seq_q
     # CPU Inductor doesn't return LSE: run public Flex without the outer compile.
-    with torch.no_grad(), patch.object(
+    with torch.no_grad(), use_reference_short_convolution(), patch.object(
         attention,
         "_compiled_projected_flex_attention",
         attention._projected_flex_attention,
     ):
-        flex_output = native(*inputs, positions, metadata)
-    with use_eager_reference_attention():
-        y = native(*inputs, positions, metadata)
+        flex_output = native(*inputs, positions, metadata, conv_cu_seqlens=cu_seqlens)
+    with use_cpu_references():
+        y = native(*inputs, positions, metadata, conv_cu_seqlens=cu_seqlens)
     expected = []
     for q, k, v in zip(*(t.split(lengths) for t in ref_inputs), strict=True):
         pos = torch.arange(len(q))

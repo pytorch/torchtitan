@@ -74,8 +74,10 @@ def test_env_passes_tools_to_render_parse_and_bridge() -> None:
     # Tool schemas are part of the chat template, and XML-style tool parsers need them
     # to type the arguments; every renderer call must see the same list.
     renderer = _RecordingRenderer()
-    env = TokenEnv.Config(max_rollout_tokens=1024).build(
-        message_env=_ToolMessageEnv(), renderer=renderer
+    env = TokenEnv.Config().build(
+        message_env=_ToolMessageEnv(),
+        renderer=renderer,
+        max_context_length=1024,
     )
 
     async def run():
@@ -111,8 +113,10 @@ class _ScriptedRenderer(_RecordingRenderer):
 
 def test_env_returns_each_next_prompt_as_a_delta() -> None:
     renderer = _ScriptedRenderer(prompts=[[1, 2, 3], [1, 2, 3, 4, 7], [1, 2, 3, 4, 9]])
-    env = TokenEnv.Config(max_rollout_tokens=1024).build(
-        message_env=_ToolMessageEnv(), renderer=renderer
+    env = TokenEnv.Config().build(
+        message_env=_ToolMessageEnv(),
+        renderer=renderer,
+        max_context_length=1024,
     )
 
     def completion(token_ids: list[int]) -> Completion:
@@ -240,8 +244,10 @@ def test_env_carries_rendered_images_across_turns(monkeypatch) -> None:
         lambda path, image_hash: files[(path, image_hash)],
     )
     renderer = _ImageRenderer()
-    env = TokenEnv.Config(max_rollout_tokens=1024).build(
-        message_env=_ImageMessageEnv(), renderer=renderer
+    env = TokenEnv.Config().build(
+        message_env=_ImageMessageEnv(),
+        renderer=renderer,
+        max_context_length=1024,
     )
 
     async def run():
@@ -298,8 +304,10 @@ def _init_prompt(multi_modal_data: MultiModalData | None, messages: list) -> Non
         async def init(self) -> MessageEnvInitOutput:
             return MessageEnvInitOutput(init_prompt_messages=messages)
 
-    env = TokenEnv.Config(max_rollout_tokens=1024).build(
-        message_env=_MessageEnv(), renderer=_Renderer()
+    env = TokenEnv.Config().build(
+        message_env=_MessageEnv(),
+        renderer=_Renderer(),
+        max_context_length=1024,
     )
     asyncio.run(env.init())
 
@@ -362,8 +370,10 @@ class _SlowOrFailingMessageEnv(_ToolMessageEnv):
 @pytest.mark.parametrize("env_raises", [False, True])
 def test_only_the_step_deadline_is_error_timeout(env_raises: bool) -> None:
     # A TimeoutError from the env's own code is an env failure: it must reach `MessageEnvRolloutWorker`.
-    env = TokenEnv.Config(max_rollout_tokens=1024, step_timeout_s=0.01).build(
-        message_env=_SlowOrFailingMessageEnv(env_raises), renderer=_RecordingRenderer()
+    env = TokenEnv.Config(step_timeout_s=0.01).build(
+        message_env=_SlowOrFailingMessageEnv(env_raises),
+        renderer=_RecordingRenderer(),
+        max_context_length=1024,
     )
 
     async def run():
@@ -406,8 +416,10 @@ class _FailingParseRenderer(_RecordingRenderer):
 def test_a_response_that_fails_to_parse_is_error_parse_unless_the_generator_cut_it_short(
     finish_reason: str, token_ids: list[int], status: RolloutStatus, error_type: str
 ) -> None:
-    env = TokenEnv.Config(max_rollout_tokens=1024).build(
-        message_env=_ToolMessageEnv(), renderer=_FailingParseRenderer()
+    env = TokenEnv.Config().build(
+        message_env=_ToolMessageEnv(),
+        renderer=_FailingParseRenderer(),
+        max_context_length=1024,
     )
 
     async def run():
@@ -440,11 +452,13 @@ def test_a_response_that_fails_to_parse_is_error_parse_unless_the_generator_cut_
         ),
     ],
 )
-def test_a_prompt_that_reaches_max_rollout_tokens_ends_the_rollout(
+def test_a_prompt_that_reaches_max_context_length_ends_the_rollout(
     prompts: list[list[int]], expected: list[RolloutStatus]
 ) -> None:
-    env = TokenEnv.Config(max_rollout_tokens=4).build(
-        message_env=_ToolMessageEnv(), renderer=_ScriptedRenderer(prompts)
+    env = TokenEnv.Config().build(
+        message_env=_ToolMessageEnv(),
+        renderer=_ScriptedRenderer(prompts),
+        max_context_length=4,
     )
 
     async def run() -> list[RolloutStatus]:
