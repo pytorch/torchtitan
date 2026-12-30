@@ -391,6 +391,61 @@ class TestFTCheckpointManager(unittest.TestCase):
             checkpoint=checkpoint,
         )
 
+    def test_late_owner_cannot_replace_shared_checkpoint(self):
+        first = self._build_replica(replica_id=0)
+        late = self._build_replica(replica_id=1)
+        late.checkpoint.folder = first.checkpoint.folder
+        with torch.no_grad():
+            first.model.weight.fill_(1)
+            late.model.weight.fill_(2)
+
+        for step, final, model_only in (
+            (20, False, False),
+            (90, True, False),
+            (100, True, True),
+        ):
+            with self.subTest(step=step):
+                first.checkpoint.last_save_model_only = model_only
+                late.checkpoint.last_save_model_only = model_only
+                self.assertTrue(first.checkpoint.save(curr_step=step, last_step=final))
+                with self.assertRaisesRegex(FileExistsError, f"step-{step}"):
+                    late.checkpoint.save(curr_step=step, last_step=final)
+
+                # A successful load at the expected step can still hide new weights.
+                saved = {"weight": torch.zeros_like(first.model.weight)}
+                dist_checkpoint.load(
+                    saved, checkpoint_id=first.checkpoint._create_last_step_id(step)
+                )
+                torch.testing.assert_close(saved["weight"], first.model.weight)
+
+    def test_conflict_stops_before_cursor_save_and_retention(self):
+        manager = self._manager(participating_rank=0)
+        self.addCleanup(manager.close)
+        manager.last_save_model_only = True
+        manager.last_save_in_hf = True
+        checkpoint_id = manager._create_last_step_id(5)
+        os.makedirs(checkpoint_id)
+        open(os.path.join(checkpoint_id, "model.safetensors.index.json"), "w").close()
+        with (
+            mock.patch.object(manager, "_ft_save") as cursor,
+            mock.patch.object(manager, "_purge_stale_checkpoints") as purge,
+            mock.patch.object(manager, "_save_last_step"),
+        ):
+            with self.assertRaisesRegex(FileExistsError, "exports/step-5"):
+                manager.save(curr_step=5, last_step=True)
+            cursor.assert_not_called()
+            purge.assert_not_called()
+
+    def test_incomplete_checkpoint_can_be_retried(self):
+        manager = self._manager(participating_rank=0, cursor_enabled=False)
+        self.addCleanup(manager.close)
+        checkpoint_id = manager._create_checkpoint_id(5)
+        os.makedirs(checkpoint_id)
+        open(os.path.join(checkpoint_id, "__0_0.distcp"), "wb").close()
+        self.assertEqual(manager._find_load_step(), -1)
+        self.assertTrue(manager.save(curr_step=5))
+        self.assertEqual(manager._find_load_step(), 5)
+
     def test_resume_restores_the_torchft_step(self):
         """A persistent checkpoint holds TorchFT's Manager state, so a resumed
         replica group reports the checkpoint's step to the lighthouse, which
