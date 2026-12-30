@@ -4,6 +4,10 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
+# GroupedOutputLinear shape suffixes:
+# T = tokens, G = local head groups, D = input width per group,
+# R = output width per group, L = LoRA rank (input width for B).
+
 from dataclasses import dataclass, replace
 
 import spmd_types as spmd
@@ -11,6 +15,7 @@ import torch
 import torch_remat as remat
 from torch.export import register_dataclass
 
+import torchtitan.models.common.linear.inplace_wgrad_accum as wgrad
 from torchtitan.distributed.parallelism_context import MeshAxisName
 from torchtitan.distributed.spmd_types import spmd_dense_sp_enabled, spmd_mesh_group
 from torchtitan.models.common.attention import (
@@ -305,7 +310,6 @@ class CompressedSparseAttention(DSV4InnerAttention):
         )
 
 
-# T = tokens, G = head groups, D = input width, R = output width per group.
 class GroupedOutputLinear(Linear):
     """Apply one projection per local head group, keeping flat checkpoint rows.
 
@@ -318,13 +322,9 @@ class GroupedOutputLinear(Linear):
         inplace_wgrad_accum: bool = False
 
         def __post_init__(self) -> None:
-            from torchtitan.models.common.linear.inplace_wgrad_accum import (
-                reject_inplace_wgrad_accum,
-            )
-
             if self.bias or self.num_linears != 1:
                 raise ValueError("GroupedOutputLinear requires one bias-free weight")
-            reject_inplace_wgrad_accum(self, "grouped einsum uses autograd")
+            wgrad.reject_inplace_wgrad_accum(self, "grouped einsum uses autograd")
 
     @property
     def lora_b_cls(self) -> type[Linear]:
@@ -379,7 +379,7 @@ class DeepSeekV4Attention(Attention):
         wq_b: Linear.Config
         wkv: Linear.Config
         kv_norm: RMSNorm.Config
-        wo_a: Linear.Config
+        wo_a: GroupedOutputLinear.Config
         wo_b: Linear.Config
         attn_sink: Linear.Config
 
