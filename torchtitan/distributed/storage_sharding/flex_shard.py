@@ -399,7 +399,6 @@ class FlexShardConfig(StorageShardingConfig):
         foreach: bool | None,
         edp_mesh: DeviceMesh | None,
         pp_mesh: DeviceMesh | None,
-        pp_norm_dtype: torch.dtype | None = None,
     ) -> torch.Tensor:
         # validate_model has checked that flex_shard is installed.
         # pyrefly: ignore [missing-import]
@@ -440,8 +439,6 @@ class FlexShardConfig(StorageShardingConfig):
             norms,
             max_norm=max_norm,
             norm_type=norm_type,
-            parameters=parameters,
-            pp_norm_dtype=pp_norm_dtype,
             foreach=foreach,
             pp_mesh=pp_mesh,
         )

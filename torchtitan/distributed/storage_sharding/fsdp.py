@@ -220,7 +220,6 @@ class FullyShardConfig(StorageShardingConfig):
         foreach: bool | None,
         edp_mesh: DeviceMesh | None,
         pp_mesh: DeviceMesh | None,
-        pp_norm_dtype: torch.dtype | None = None,
     ) -> torch.Tensor:
         # FSDP2's grads are DTensors, which carry their meshes, edp_mesh included.
         del edp_mesh
@@ -270,8 +269,6 @@ class FullyShardConfig(StorageShardingConfig):
             norms,
             max_norm=max_norm,
             norm_type=norm_type,
-            parameters=parameters,
-            pp_norm_dtype=pp_norm_dtype,
             foreach=foreach,
             pp_mesh=pp_mesh,
         )

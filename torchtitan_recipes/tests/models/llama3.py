@@ -194,7 +194,10 @@ def llama3_debugmodel_lora(
                 rank=8,
                 alpha=16.0,
                 # Leave the other PP rank frozen so it must contribute a zero norm.
-                target_modules=["layers.0.attention.wo"],
+                target_modules=[
+                    "layers.0.attention.qkv_linear.wqkv",
+                    "layers.0.attention.wo",
+                ],
             )
         ],
     )

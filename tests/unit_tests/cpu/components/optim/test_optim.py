@@ -10,8 +10,6 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
-import torch.distributed as dist
-from torch.distributed.device_mesh import init_device_mesh
 
 from torchtitan.components.optim import GradientClipper, Optim
 from torchtitan.distributed.storage_sharding import FullyShardConfig
@@ -75,49 +73,8 @@ def test_default_gradient_clipper_uses_distributed_clip_grad_norm() -> None:
         foreach=True,
         edp_mesh=None,
         pp_mesh=parallelism_context.get_optional_mesh("pp"),
-        pp_norm_dtype=None,
     )
     assert grad_norm is expected_grad_norm
-
-
-def test_optim_negotiates_pipeline_norm_dtype_only_at_init(tmp_path) -> None:
-    dist.init_process_group(
-        "gloo", init_method=f"file://{tmp_path}/rendezvous", rank=0, world_size=1
-    )
-    try:
-        pp_mesh = init_device_mesh("cpu", (1,), mesh_dim_names=("pp",))
-        context = MagicMock(pp_enabled=True, ep_enabled=False)
-        context.storage_sharding = FullyShardConfig()
-        context.get_mesh.return_value = pp_mesh
-        context.get_optional_mesh.return_value = pp_mesh
-        model = torch.nn.Linear(1, 1, bias=False, dtype=torch.float64)
-        config = Optim.Config()
-        with (
-            patch.object(type(config.optimizer), "build"),
-            patch.object(type(config.lr_scheduler), "build"),
-            patch("torch.distributed.all_reduce", wraps=dist.all_reduce) as reduce,
-        ):
-            optim = Optim(
-                config,
-                model_parts=[model],
-                parallelism_context=context,
-                training_steps=10,
-                pp_has_last_stage=True,
-            )
-            for value in (None, 1e20):
-                if value is not None:
-                    model.weight.grad = model.weight.new_tensor([[value]])
-                norm = optim.gradient_clipper.clip_grad_norm_(
-                    optim.parameters, 2.0, parallelism_context=context
-                )
-                torch.testing.assert_close(norm, model.weight.new_tensor(value or 0.0))
-            assert [call.args[0].dtype for call in reduce.call_args_list] == [
-                torch.uint8,
-                torch.float64,
-                torch.float64,
-            ]
-    finally:
-        dist.destroy_process_group()
 
 
 def test_optim_config_rejects_negative_max_norm() -> None:
