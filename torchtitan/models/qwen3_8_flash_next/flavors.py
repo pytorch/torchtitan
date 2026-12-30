@@ -247,7 +247,6 @@ def _split_linear(config, *, num_groups, projection_features):
         in_features=config.in_features,
         out_features=config.out_features,
         sharding_config=replace(config.sharding_config, state_shardings={}),
-        inplace_wgrad_accum=False,
         projection=replace(
             config, out_features=projection_features, inplace_wgrad_accum=False
         ),

@@ -6,7 +6,7 @@
 
 """Configurable wrappers around standard ``torch.nn`` modules.
 
-Each class uses diamond inheritance (``nn.X`` + ``Module``) so that:
+The standard layers use diamond inheritance (``nn.X`` + ``Module``) so that:
 - The module hierarchy stays flat (no extra wrapper layer).
 - All ``nn.X`` logic (forward, state_dict, etc.) is reused as-is.
 - The ``Module`` protocol is satisfied and ``build()`` is inherited
@@ -22,6 +22,18 @@ import torch
 import torch.nn as nn
 
 from torchtitan.models.base.module import Module
+
+
+class Weight(Module):
+    """A parameter read directly by its consumer, with its own init and sharding."""
+
+    @dataclass(kw_only=True, slots=True)
+    class Config(Module.Config):
+        shape: tuple[int, ...]
+
+    def __init__(self, config: Config):
+        super().__init__()
+        self.weight = nn.Parameter(torch.empty(config.shape))
 
 
 class Conv1d(nn.Conv1d, Module):

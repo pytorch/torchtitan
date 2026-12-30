@@ -22,7 +22,6 @@ from torchtitan.distributed.spmd_types import (
     invariant_to_replicate,
     spmd_local_context,
 )
-from torchtitan.models.common import Linear
 from torchtitan.models.common.attention import AttentionMetadata, AttentionMetadataMap
 from torchtitan.models.common.decoder import Decoder, TransformerBlock
 from torchtitan.models.common.decoder_sharding import (
@@ -41,7 +40,7 @@ from torchtitan.models.common.multimodal import (
     replicate_to_residual,
     scatter_vision_embeds,
 )
-from torchtitan.models.common.nn_modules import RMSNorm
+from torchtitan.models.common.nn_modules import RMSNorm, Weight
 from torchtitan.models.common.vision_encoder_sharding import multimodal_input_sharding
 
 # Registers the local-compile regions in common/attention/sparse_indexer.py.
@@ -77,7 +76,7 @@ class AttentionResidual(Function[torch.Tensor]):
         self,
         partial_block_TD: torch.Tensor | None,
         block_residual_TND: torch.Tensor,
-        projection: Linear,
+        projection: Weight,
         norm: RMSNorm,
     ) -> torch.Tensor:
         """Apply Kimi's block-level attention residual in FP32."""
@@ -106,9 +105,9 @@ class KimiK3TransformerBlock(TransformerBlock):
         layer_id: int
         attn_res_block_size: int
         attention_res_norm: RMSNorm.Config | None
-        attention_res_proj: Linear.Config | None
+        attention_res_proj: Weight.Config | None
         ffn_res_norm: RMSNorm.Config
-        ffn_res_proj: Linear.Config
+        ffn_res_proj: Weight.Config
         attention_residual: AttentionResidual.Config
 
     def __init__(self, config: Config):
@@ -229,7 +228,7 @@ class KimiK3Model(Decoder):
         # pyrefly: ignore [bad-override]
         layers: list[KimiK3TransformerBlock.Config]
         output_res_norm: RMSNorm.Config
-        output_res_proj: Linear.Config
+        output_res_proj: Weight.Config
         attention_residual: AttentionResidual.Config = field(
             default_factory=AttentionResidual.Config
         )

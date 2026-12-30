@@ -22,7 +22,7 @@ from torchtitan.models.common.attention import (
 from torchtitan.models.common.attention.sparse_indexer import SparseIndexerLoss
 from torchtitan.models.common.attn_gym import AuxRequest, gather_attn
 from torchtitan.models.common.linear import Linear
-from torchtitan.models.common.nn_modules import RMSNorm
+from torchtitan.models.common.nn_modules import RMSNorm, Weight
 from torchtitan.models.common.rope import RoPE
 
 from .compressor import compressed_cu_seqlens, Compressor, Indexer
@@ -340,7 +340,7 @@ class DeepSeekV4Attention(Attention):
         kv_norm: RMSNorm.Config
         wo_a: Linear.Config
         wo_b: Linear.Config
-        attn_sink: Linear.Config
+        attn_sink: Weight.Config
 
         # Compressor/indexer are conditional, so keep them here too.
         compressor: Compressor.Config | None = None

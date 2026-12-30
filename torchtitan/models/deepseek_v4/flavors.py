@@ -57,6 +57,7 @@ from torchtitan.models.common.moe.sharding import (
     moe_sharding_config,
     router_gate_sharding_config,
 )
+from torchtitan.models.common.nn_modules import Weight
 from torchtitan.models.common.param_init import depth_scaled_std
 from torchtitan.models.common.rope import YaRNScalingConfig
 
@@ -390,13 +391,9 @@ def _make_v4_attn_config(
                 output_layout=residual_activation_placement(enable_sp=enable_sp)
             ),
         ),
-        # attn_sink uses a Linear wrapper to hold a (n_heads, 1) weight; the
-        # forward path squeezes it back to (n_heads,) to match the original
-        # parameter semantics.
-        attn_sink=Linear.Config(
-            in_features=1,
-            out_features=n_heads,
-            bias=False,
+        # Keep the checkpoint's singleton dimension until the attention call.
+        attn_sink=Weight.Config(
+            shape=(n_heads, 1),
             param_init=_LINEAR_INIT,
             preserve_dtype_params=("weight",),
             sharding_config=attn_sink_sharding_config(),

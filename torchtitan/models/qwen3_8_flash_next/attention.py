@@ -6,8 +6,7 @@
 
 """Qwen Sparse Attention with complete-block selection and indexer distillation."""
 
-from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import cast, NamedTuple
 
 import spmd_types as spmd
@@ -48,7 +47,7 @@ from .embedding import document_starts
 # F = rotary features.
 
 
-class SplitLinear(Linear):
+class SplitLinear(Module):
     """Keep projection and gate parameters separate, with grouped output order.
 
     ``forward`` returns one fused ``Linear``'s layout, interleaved per group.
@@ -57,20 +56,22 @@ class SplitLinear(Linear):
         projection [p0 | p1]    gates [g0 | g1]    forward [p0 g0 | p1 g1]
 
     The interleave is a ``torch.cat`` copy. A caller that uses the parts
-    separately calls ``projection`` and ``gates`` directly.
+    separately calls ``projection`` and ``gates`` directly. Only these children
+    own weights, so transforms such as LoRA must target them individually.
     """
 
     @dataclass(kw_only=True, slots=True)
-    class Config(Linear.Config):
+    class Config(Module.Config):
+        in_features: int
+        out_features: int
         projection: Linear.Config
         gates: Linear.Config
         num_groups: int
-        param_init: dict[str, Callable] | None = field(default_factory=dict)
 
         def __post_init__(self) -> None:
             if any(
                 linear.bias or linear.num_linears != 1
-                for linear in (self, self.projection, self.gates)
+                for linear in (self.projection, self.gates)
             ):
                 raise ValueError("SplitLinear requires one bias-free projection")
             if self.num_groups < 1 or any(
@@ -87,8 +88,7 @@ class SplitLinear(Linear):
                 raise ValueError("SplitLinear dimensions must match its projections")
 
     def __init__(self, config: Config):
-        super().__init__(config)
-        del self.weight
+        super().__init__()
         self.projection = config.projection.build()
         self.gates = config.gates.build()
         self.projection_channels_per_group = (
@@ -694,6 +694,7 @@ class QSAAttention(Qwen35Attention):
 
     @dataclass(kw_only=True, slots=True)
     class Config(Qwen35Attention.Config):
+        wq: SplitLinear.Config  # pyrefly: ignore [bad-override]
         inner_attention: QSAInnerAttention.Config  # pyrefly: ignore [bad-override]
         indexer: QSAIndexer.Config
 
