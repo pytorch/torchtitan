@@ -19,7 +19,7 @@ from typing import Any
 import torch
 import torch.distributed as dist
 
-from torchtitan.components.checkpointer import CheckpointManager
+from torchtitan.components.checkpointer import BaseCheckpointManager
 from torchtitan.components.data.multimodal.vision_processor import VisionProcessor
 from torchtitan.config import Configurable, DebugConfig, PrecisionConfig
 from torchtitan.distributed.batch_invariant import set_batch_invariance
@@ -154,7 +154,7 @@ class Generator(Configurable):
         and pages hold 256 tokens on GPUs older than SM90 (PyTorch's FA2 paged KV requires
         it, see ``VLLMEngine``)."""
 
-        checkpointer: CheckpointManager.Config | None = None
+        checkpointer: BaseCheckpointManager.Config | None = None
         """Optional initial-weight loader for the engine's model.
 
         In the RL loop this stays ``None`` because weights arrive from

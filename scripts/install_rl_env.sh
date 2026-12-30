@@ -34,7 +34,7 @@ set -euo pipefail
 
 cuda="cu132"
 # Also set VLLM_VERSION in .github/workflows/validate_release_gpu.yml (2 places).
-vllm_version="0.35.0"
+vllm_version="0.36.0"
 skip_base=0
 flash_attn="auto"
 install_nvcc=0
@@ -162,7 +162,7 @@ fi
 if [[ "$install_sglang" == "1" ]]; then
   # The SGLang engine uses private SGLang APIs and is verified only at this
   # commit, which no SGLang release contains yet.
-  sglang_commit="de1b14f361557916285f0a147c5b05032f0b6b0a"
+  sglang_commit="d3ab8e3ffb85788a6d5c7360d9c38723c1fdddf4"
   overrides="$(mktemp)"
   # Keep this environment's PyTorch, Monarch and openai (vLLM needs a newer one
   # than SGLang pins).

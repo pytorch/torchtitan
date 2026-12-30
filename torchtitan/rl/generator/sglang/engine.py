@@ -48,7 +48,7 @@ from sglang.srt.sampling.sampling_mask import SamplingMaskChunk
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.server_args import PortArgs, ServerArgs
 
-from torchtitan.components.checkpointer import CheckpointManager
+from torchtitan.components.checkpointer import BaseCheckpointManager
 from torchtitan.components.data.multimodal.vision_processor import VisionProcessor
 from torchtitan.config import DebugConfig, PrecisionConfig
 from torchtitan.models.common.attention.kda import KDA
@@ -226,7 +226,7 @@ class SGLangEngine(GenerationEngine):
         precision: PrecisionConfig,
         gpu_memory_limit: float,
         max_num_batched_tokens: int | None,
-        checkpointer: CheckpointManager.Config | None,
+        checkpointer: BaseCheckpointManager.Config | None,
         dist_moe_runtime: DistMoeRuntime.Config | None,
         debug: DebugConfig,
         reset_kv_cache_on_model_state_dict_load: bool,
@@ -495,9 +495,6 @@ class SGLangEngine(GenerationEngine):
         # Full-vocabulary batches skip both (`Sampler._sample_from_probs`), but a batch that
         # mixes a greedy request (SGLang samples it as top_k=1) with sampled ones sorts the
         # vocabulary.
-        # TODO(https://github.com/sgl-project/sglang/issues/54904): SGLang's PyTorch sampler
-        # sorts the whole vocabulary when it captures the sampling mask (~4x FlashInfer);
-        # its torch.topk(max_top_k) shortcut would do.
         server_kwargs["sampling_backend"] = "pytorch"
         if debug.seed is not None:
             server_kwargs["random_seed"] = debug.seed
