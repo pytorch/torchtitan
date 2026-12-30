@@ -495,9 +495,6 @@ class SGLangEngine(GenerationEngine):
         # Full-vocabulary batches skip both (`Sampler._sample_from_probs`), but a batch that
         # mixes a greedy request (SGLang samples it as top_k=1) with sampled ones sorts the
         # vocabulary.
-        # TODO(https://github.com/sgl-project/sglang/issues/54904): SGLang's PyTorch sampler
-        # sorts the whole vocabulary when it captures the sampling mask (~4x FlashInfer);
-        # its torch.topk(max_top_k) shortcut would do.
         server_kwargs["sampling_backend"] = "pytorch"
         if debug.seed is not None:
             server_kwargs["random_seed"] = debug.seed
