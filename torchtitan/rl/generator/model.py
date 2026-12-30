@@ -27,8 +27,8 @@ from torchtitan.components.checkpointer.utils import canonical_fqn
 from torchtitan.config import PrecisionConfig, TORCH_DTYPE_MAP
 from torchtitan.distributed.fsdp import maybe_store_frozen_params_in_param_dtype_
 from torchtitan.distributed.fsdp_lifecycle import complete_fsdp_grouped_forward
-from torchtitan.distributed.parallelism_context import ParallelismContext
-from torchtitan.distributed.spmd_types import current_spmd_mesh
+from torchtitan.distributed.parallelism_context import MeshAxisName, ParallelismContext
+from torchtitan.distributed.spmd_types import current_spmd_mesh, spmd_mesh_group
 from torchtitan.models.common.decoder import Decoder
 from torchtitan.models.common.dist_moe import DistMoeRoutedExperts, DistMoeRuntime
 from torchtitan.models.common.moe.token_dispatcher import (
@@ -190,15 +190,21 @@ def compute_logits(
     return logits
 
 
-# The engine TP all-reduce that route_tp_all_reduce's op swaps call. Process-global:
-# the swaps are installed once, and a later call (e.g. a rebuilt engine) replaces it.
+# The engine TP collectives that route_tp_all_reduce's op swaps call. Process-global:
+# the swaps are installed once, and a later call (e.g. a rebuilt engine) replaces them.
 _tp_all_reduce: Callable[[torch.Tensor], torch.Tensor] | None = None
+_tp_all_gather: Callable[[torch.Tensor], torch.Tensor] | None = None
 
 
-def route_tp_all_reduce(all_reduce: Callable[[torch.Tensor], torch.Tensor]) -> None:
-    """Route the model's tensor-parallel sum all-reduces through an engine's TP
-    all-reduce (e.g. its custom one-shot all-reduce) instead of NCCL's ring, for
-    the steps outside batch-invariant mode.
+def route_tp_all_reduce(
+    all_reduce: Callable[[torch.Tensor], torch.Tensor],
+    *,
+    all_gather: Callable[[torch.Tensor], torch.Tensor] | None = None,
+) -> None:
+    """Route the model's tensor-parallel sum all-reduces (and optionally dim-0
+    all-gathers) through an engine's TP communicator (e.g. vLLM's custom one-shot
+    all-reduce and ``tensor_model_parallel_all_gather``) for steps outside
+    batch-invariant mode.
 
     ``all_reduce`` sums a tensor over the engine's TP group: the same ranks as the
     model's TP mesh axis, in the group that owns the engine's communicator buffers.
@@ -218,14 +224,18 @@ def route_tp_all_reduce(all_reduce: Callable[[torch.Tensor], torch.Tensor]) -> N
        Its all-reduce reaches the first swap too (through funcol), but calling
        ``all_reduce`` directly skips spmd's autograd Function and funcol's
        wrapping: about 2-3% of a vLLM decode step at TP 2 (Qwen3-0.6B, GB300).
-       Under grad, spmd.redistribute keeps its dst-dependent backward.
+       When ``all_gather`` is provided, ``Shard(0) -> Replicate/Invariant`` over
+       the TP group is likewise routed directly through ``all_gather`` (contract:
+       dim-0 concat of equal-sized local shards in TP rank order, CUDA-graph
+       capturable). Under grad, spmd.redistribute keeps its dst-dependent backward.
 
-    TODO: this is a stopgap to close the generator's TP all-reduce perf gap.
-    Improve our native (DTensor) all-reduce path and remove this patch.
+    TODO: this is a stopgap to close the generator's TP collective perf gap.
+    Improve our native (DTensor) collective path and remove this patch.
     """
-    global _tp_all_reduce
+    global _tp_all_reduce, _tp_all_gather
     installed = _tp_all_reduce is not None
     _tp_all_reduce = all_reduce
+    _tp_all_gather = all_gather
     if installed:
         return
 
@@ -243,12 +253,19 @@ def route_tp_all_reduce(all_reduce: Callable[[torch.Tensor], torch.Tensor]) -> N
     original_redistribute = spmd.redistribute
 
     def redistribute(x, group, *, src, dst, **kwargs):
-        if src == spmd.P and dst in (spmd.R, spmd.I) and not torch.is_grad_enabled():
-            return _tp_all_reduce(x)
+        if dst in (spmd.R, spmd.I) and not torch.is_grad_enabled():
+            if src == spmd.P:
+                return _tp_all_reduce(x)
+            if (
+                _tp_all_gather is not None
+                and src == spmd.S(0)
+                and group is spmd_mesh_group(MeshAxisName.TP)
+            ):
+                return _tp_all_gather(x)
         return original_redistribute(x, group, src=src, dst=dst, **kwargs)
 
     spmd.redistribute = redistribute
-    logger.info("Routed the model's TP sum all-reduces through the engine's all-reduce")
+    logger.info("Routed the model's TP collectives through the engine's collectives")
 
 
 def build_dist_moe_runtime(
