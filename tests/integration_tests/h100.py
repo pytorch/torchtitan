@@ -142,7 +142,7 @@ def kimi_k3_debugmodel_mm_ulysses_cp2() -> Trainer.Config:
     )
 
 
-def kimi_k3_1_debugmodel_allgather_kv_cp2() -> Trainer.Config:
+def kimi_k3_1_debugmodel_mm_allgather_kv_cp2() -> Trainer.Config:
     from torchtitan.config.transform import apply_transforms, ContextParallelTransform
     from torchtitan.models.common.attention.cp_kda import ContextParallelInnerKDA
     from torchtitan.models.common.attention.kda import InnerKDA
@@ -288,7 +288,7 @@ def build_h100_tests_list() -> list[IntegrationTestDefinition]:
         IntegrationTestDefinition(
             configs=[
                 kimi_k3_debugmodel_mm_allgather_kv_cp2,
-                kimi_k3_1_debugmodel_allgather_kv_cp2,
+                kimi_k3_1_debugmodel_mm_allgather_kv_cp2,
             ],
             test_descr="Kimi K3 and K3.1 multimodal K/V all-gather context parallelism",
             test_name="kimi_k3_mm_allgather_kv_cp",

@@ -35,7 +35,7 @@ Sparse attention runs Attention Gym `gather_attn` with `(latent, rope)` pairs.
 Set `context_parallel_load_balancer=None` and use `ContextParallelTransform`
 with both `KimiSparseAttention -> AllGatherKVKimiSparseAttention` and
 `InnerKDA -> ContextParallelInnerKDA`. See the H100 integration recipe
-`kimi_k3_1_debugmodel_allgather_kv_cp2`.
+`kimi_k3_1_debugmodel_mm_allgather_kv_cp2`.
 
 DSA shards queries and gathers the KV latent, shared key and indexer key.
 For example, splitting two documents of lengths 3 and 5 across two ranks
