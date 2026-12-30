@@ -524,7 +524,8 @@ class BaseRolloutWorker(Configurable, ABC):
             advantages  [0.5,                   None,                    -0.5]
 
         A rollout that isn't `is_trainable()` gets no reward or advantage, and isn't trained.
-        A rollout whose scoring raises becomes ERROR_INFRA, so it is left out the same way.
+        A rollout whose scoring raises, or whose reward is NaN or infinite, becomes ERROR_INFRA,
+        so it is left out the same way.
 
         Args:
             rollouts: one per sibling, in rollout-id order.
@@ -546,6 +547,14 @@ class BaseRolloutWorker(Configurable, ABC):
         for rollout, rubric_output in zip(
             rollouts_to_score, rubric_outputs, strict=True
         ):
+            # One NaN or infinite reward would make its siblings' advantages non-finite too.
+            if isinstance(rubric_output, RubricOutput) and not math.isfinite(
+                rubric_output.reward
+            ):
+                rubric_output = ValueError(
+                    f"reward must be finite; got {rubric_output.reward} "
+                    f"from {rubric_output.reward_breakdown}"
+                )
             if isinstance(rubric_output, BaseException):
                 rollout.status = RolloutStatus.ERROR_INFRA
                 rollout.logs.setdefault("errors", []).append(error_entry(rubric_output))
