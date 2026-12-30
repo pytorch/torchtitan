@@ -52,7 +52,7 @@ from .token_dispatcher import (
 # (https://medium.com/@NoamShazeer/shape-suffixes-good-coding-style-f836e72e24fd):
 #   T = num tokens, D = model dimension,
 #   F = hidden (FFN intermediate) dimension, E = num experts,
-#   B = histogram bins,
+#   B = histogram bins, C = blocks of bins, L = MoE layers,
 #   e = num local experts (E / EP, used in token dispatcher for
 #       per-local-expert token counts after EP dispatch /_permute),
 #   K = top-k, N = routed tokens (T*K),
@@ -509,16 +509,30 @@ class QuantileBalancer(Module):
                 histogram_updates_ET,
             )
 
+    def _target_count(self, counts_E: torch.Tensor) -> torch.Tensor:
+        return counts_E.float() * (self.top_k / self.num_experts)
+
     def estimate_expert_bias(
         self,
         histogram_EB: torch.Tensor,
         expert_bias_E: torch.Tensor,
+        *,
+        block: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
     ) -> torch.Tensor:
-        """Estimate the next mean-centered expert bias from the histogram."""
-        counts_E = histogram_EB.sum(dim=-1, dtype=torch.int64)
-        has_counts = (counts_E > 0).all()
-        target_count_E = counts_E.float() * (self.top_k / self.num_experts)
+        """Estimate the next mean-centered expert bias from the histogram.
+
+        For a selected block, carry the full counts, number of observations
+        before the block, and its first bin index, each per expert.
+        """
         cumulative_counts_EB = histogram_EB.cumsum(dim=-1, dtype=torch.int64)
+        if block is None:
+            counts_E = cumulative_counts_EB[:, -1]
+            offset_E = None
+        else:
+            counts_E, prefix_E, offset_E = block
+            cumulative_counts_EB.add_(prefix_E.unsqueeze(-1))
+        has_counts = (counts_E > 0).all()
+        target_count_E = self._target_count(counts_E)
         target_rank_E = target_count_E.ceil().to(torch.int64)
         target_bin_E = (cumulative_counts_EB < target_rank_E.unsqueeze(-1)).sum(dim=-1)
 
@@ -532,6 +546,8 @@ class QuantileBalancer(Module):
         ) / counts_in_bin_E.float()
 
         bin_width = (expert_bias_E.max() - expert_bias_E.min() + 2.0) / self.num_bins
+        if offset_E is not None:
+            target_bin_E = target_bin_E + offset_E
         quantile_position_E = target_bin_E.float() + fraction_E
         next_expert_bias_E = (
             quantile_position_E - quantile_position_E.mean()
@@ -1168,6 +1184,44 @@ def register_moe_quantile_balancing_hook(
             router.quantile_balancer.required_bias_histogram_EB
             for _moe, router in moe_layers
         ]
+        blocks = []
+        # Kimi K3 has 1000 int32 bins per expert. First sum 20 int64
+        # block counts, then only the 50 bins containing the global rank.
+        # Keep one collective for small routers where latency dominates.
+        width = 50
+        if (
+            reduction_groups
+            and histograms[0].size(1) == 1000
+            and histograms[0].size(0) >= 128
+        ):
+            counts_LEC = torch.stack(
+                [
+                    h.unflatten(-1, (-1, width)).sum(-1, dtype=torch.int64)
+                    for h in histograms
+                ]
+            )
+            for group in reduction_groups:
+                torch.distributed.all_reduce(counts_LEC, group=group)
+
+            for i, (counts_EC, (_, router)) in enumerate(
+                zip(counts_LEC, moe_layers, strict=True)
+            ):
+                cumulative_EC = counts_EC.cumsum(-1)
+                total_E = cumulative_EC[:, -1]
+                target_E = router.quantile_balancer._target_count(total_E)
+                # Strict comparison keeps an exact boundary in the earlier
+                # block, including when several empty blocks follow it.
+                rank_E = target_E.ceil().to(torch.int64)
+                index_E1 = (cumulative_EC < rank_E[:, None]).sum(-1, keepdim=True)
+                prefix_E = (cumulative_EC - counts_EC).gather(1, index_E1).squeeze(1)
+                blocks.append((total_E, prefix_E, index_E1.squeeze(1) * width))
+                histograms[i] = (
+                    histograms[i]
+                    .unflatten(-1, (-1, width))
+                    .gather(1, index_E1.unsqueeze(-1).expand(-1, 1, width))
+                    .squeeze(1)
+                )
+
         if reduction_groups:
             reduced_histograms_LEB = torch.stack(histograms)
             for group in reduction_groups:
@@ -1178,10 +1232,8 @@ def register_moe_quantile_balancing_hook(
                 )
             histograms = list(reduced_histograms_LEB.unbind())
 
-        for histogram_EB, (moe, router) in zip(
-            histograms,
-            moe_layers,
-            strict=True,
+        for i, (histogram_EB, (moe, router)) in enumerate(
+            zip(histograms, moe_layers, strict=True)
         ):
             expert_bias_E = moe.expert_bias_E
             assert expert_bias_E is not None
@@ -1189,6 +1241,7 @@ def register_moe_quantile_balancing_hook(
             next_expert_bias_E = quantile_balancer.estimate_expert_bias(
                 histogram_EB,
                 expert_bias_E,
+                block=blocks[i] if blocks else None,
             )
             expert_bias_E.copy_(next_expert_bias_E)
             quantile_balancer.required_bias_histogram_EB.zero_()
