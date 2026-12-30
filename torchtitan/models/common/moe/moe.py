@@ -1192,7 +1192,7 @@ def register_moe_quantile_balancing_hook(
         if (
             reduction_groups
             and histograms[0].size(1) == 1000
-            and histograms[0].size(0) >= 128
+            and histograms[0].size(0) >= 512
         ):
             counts_LEC = torch.stack(
                 [

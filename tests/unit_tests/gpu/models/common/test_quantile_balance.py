@@ -221,31 +221,31 @@ class TestQuantileBalancingDistributed(DTensorTestBase):
             self.assertEqual(histogram_EB.count_nonzero().item(), 0)
             self.assertEqual(moe.router.tokens_per_expert_E.count_nonzero().item(), 0)
 
-        # A large histogram takes the two-stage path. The second observation
+        # A large histogram takes the two-stage path. The target (64 * 16 / 512)
         # ends block 0 for even experts and falls halfway through bin 50 for
         # odd experts. Neither rank alone sees the global distribution.
         moe = MoE.__new__(MoE)
         nn.Module.__init__(moe)
         moe.router = QuantileBalancedTopKRouter.Config(
-            num_experts=128,
+            num_experts=512,
             top_k=16,
-            gate=HiMidLoLinear.Config(in_features=4, out_features=128, bias=False),
+            gate=HiMidLoLinear.Config(in_features=4, out_features=512, bias=False),
             score_func=Sigmoid.Config(),
             num_bins=1000,
         ).build()
         moe.freeze_expert_bias = False
-        moe.register_buffer("expert_bias_E", torch.zeros(128))
+        moe.register_buffer("expert_bias_E", torch.zeros(512))
         moe.to(device)
         balancer = moe.router.quantile_balancer
         histogram_EB = balancer.required_bias_histogram_EB
         if self.rank == 0:
             histogram_EB[:, 49] = 1
-            histogram_EB[:, 999] = 7
+            histogram_EB[:, 999] = 31
         else:
             histogram_EB[::2, 49] = 1
-            histogram_EB[::2, 999] = 7
+            histogram_EB[::2, 999] = 31
             histogram_EB[1::2, 50] = 2
-            histogram_EB[1::2, 999] = 6
+            histogram_EB[1::2, 999] = 30
         full_EB = histogram_EB.clone()
         torch.distributed.all_reduce(full_EB)
         expected_E = balancer.estimate_expert_bias(full_EB, moe.expert_bias_E)
