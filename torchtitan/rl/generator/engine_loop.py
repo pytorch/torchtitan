@@ -216,20 +216,21 @@ class EngineLoop:
         await asyncio.wrap_future(reply)
 
     def release_groups(self, group_ids: list[int]) -> None:
-        """RANK 0: drop the pinned cache salts of finished rollout groups."""
+        """RANK 0: drop the pinned cache salts and held KV of finished rollout groups (a no-op
+        for held KV once closed)."""
         # A pop can land partway through `_decide_next_action`'s stamping loop, so requests of a
         # released group in one batch can get different versions. If every batch must see one
         # consistent snapshot of the pins, send releases through the queue instead.
         for group_id in group_ids:
             self._group_min_policy_versions.pop(group_id, None)
         if self._holds_session_kv and self._rank == 0:
-            self._queue.put(SessionReleaseMessage(group_ids=group_ids))
+            self._queue.put_if_open(SessionReleaseMessage(group_ids=group_ids))
 
     def release_sessions(self, session_ids: list[str]) -> None:
         """RANK 0: release the held KV of sessions whose rollout ended (a no-op unless the
-        engine holds session KV)."""
+        engine holds session KV and the loop is open)."""
         if self._holds_session_kv and self._rank == 0:
-            self._queue.put(SessionReleaseMessage(session_ids=session_ids))
+            self._queue.put_if_open(SessionReleaseMessage(session_ids=session_ids))
 
     def log_engine_stats(self, step: int) -> None:
         """Log the engine's per-step stats, if it has any (rank 0)."""
@@ -660,8 +661,8 @@ EngineLoopMessage = (
 class EngineLoopQueue:
     """Rank 0's queue of `EngineLoopMessage`s for the engine loop.
 
-    `put`, `close` and `closed` may run on any thread. The other methods must run on `event_loop`,
-    which owns the queue.
+    `put`, `put_if_open`, `close` and `closed` may run on any thread. The other methods must run on
+    `event_loop`, which owns the queue.
 
     Args:
         event_loop: The engine loop thread's event loop.
@@ -685,6 +686,13 @@ class EngineLoopQueue:
             if self._closed_reason is not None:
                 raise RuntimeError(self._closed_reason)
             # asyncio.Queue is not thread-safe, so hand the put to the loop that owns it.
+            self._event_loop.call_soon_threadsafe(self._queue.put_nowait, message)
+
+    def put_if_open(self, message: EngineLoopMessage) -> None:
+        """Enqueue `message` if open; no-op once closed."""
+        with self._lock:
+            if self._closed_reason is not None:
+                return
             self._event_loop.call_soon_threadsafe(self._queue.put_nowait, message)
 
     def close(self, last_message: EngineLoopMessage, reason: str) -> None:
