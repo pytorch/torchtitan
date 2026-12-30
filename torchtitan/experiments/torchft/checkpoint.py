@@ -253,7 +253,11 @@ class TorchFTCheckpointManager(CheckpointManager):
     @property
     def writes_checkpoints(self) -> bool:
         """Whether this manager writes a checkpoint of any kind: a full
-        checkpoint, or the per-replica dataloader checkpoint."""
+        checkpoint, or the per-replica dataloader checkpoint.
+
+        A semi-sync recovery's step is taken only when this is False; a
+        subclass whose save() writes nothing overrides it.
+        """
         return not self.load_only or bool(self.enable_ft_dataloader_checkpoints)
 
     def _should_purge(self) -> bool:

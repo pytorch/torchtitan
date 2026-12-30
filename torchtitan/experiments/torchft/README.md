@@ -64,6 +64,19 @@ In a real-world scenario, `torchft_lighthouse` would likely be on a different ma
 TorchFT provides algorithms that do not require per-step synchronization and
 the replica groups can synchronize weights every N steps.
 
+A replica group that recovers (a group that was restarted, or one that joins
+late) loads the state of a healthy group in its next sync. When no checkpoint
+is written, it then also takes that group's step count, and logs and stops
+with it: with DiLoCo and no checkpointer, or with a load-only checkpointer
+(`checkpointer.load_only=True` and `enable_ft_dataloader_checkpoints=False`).
+The ranks of the group take the count only together: when a recovery reaches
+some ranks only, or the ranks get different steps, the group keeps its own
+count. With a checkpointer that writes checkpoints, the group always keeps its
+own count. Without a checkpointer the state of a recovery is the step, the
+token count, the LR schedule and what DiLoCo gives TorchFT (the global
+parameters and the outer optimizer). LocalSGD needs a checkpointer for a
+recovery.
+
 **Note on Token Counts**: For DiLoCo, there is an important distinction in token-count terminology:
 
 `training.num_tokens_per_train_step` controls the global token budget. The
