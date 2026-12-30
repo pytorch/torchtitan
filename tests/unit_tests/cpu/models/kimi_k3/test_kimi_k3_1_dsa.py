@@ -13,7 +13,8 @@ import torch
 import torch.nn.functional as F
 
 from torchtitan.config.parallelism import ParallelismConfig
-from torchtitan.models.common.attention import materialize_mla_kv
+from torchtitan.distributed.parallelism_context import MeshAxisName
+from torchtitan.models.common.attention import materialize_mla_kv, sparse_indexer
 from torchtitan.models.common.attention.sparse_indexer import (
     InnerIndexer,
     SparseIndexerLoss,
@@ -113,11 +114,17 @@ def test_sparse_attention_and_indexer_loss_match_oracle(cp_size: int) -> None:
         for cp_rank in range(cp_size):
             local = slice(cp_rank * local_len, (cp_rank + 1) * local_len)
             with patch.object(
-                dsa,
+                sparse_indexer,
                 "spmd_mesh_group",
-                return_value=SimpleNamespace(size=lambda: cp_size),
-            ), patch.object(dsa.dist, "get_rank", return_value=cp_rank), patch.object(
-                dsa, "_KEYS_PER_PAGE", 2
+                side_effect=lambda axis: (
+                    SimpleNamespace(size=lambda: cp_size)
+                    if axis == MeshAxisName.CP
+                    else None
+                ),
+            ), patch.object(
+                sparse_indexer.dist, "get_rank", return_value=cp_rank
+            ), patch.object(
+                sparse_indexer, "_KEYS_PER_PAGE", 2
             ), patch.object(
                 dsa,
                 "cp_all_gather_tensors",
