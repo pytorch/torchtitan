@@ -356,7 +356,7 @@ class Qwen35StateDictAdapter(StateDictAdapter):
                     continue
 
                 # Vision fused QKV → split into wq/wk/wv
-                if hf_abstract_key in (
+                if hf_abstract_key in self.from_hf_map and hf_abstract_key in (
                     "model.visual.blocks.{}.attn.qkv.weight",
                     "model.visual.blocks.{}.attn.qkv.bias",
                 ):
