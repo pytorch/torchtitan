@@ -27,7 +27,7 @@ optional-dependencies.vlm = {file = [".ci/docker/requirements-vlm.txt"]}
 optional-dependencies.flux = {file = [".ci/docker/requirements-flux.txt"]}
 
 [tool.codespell]
-skip = ["*.json"]
+skip = ["*.json", "*.j2"]
 ignore-words-list = ["assertin", "datas" ,"indx", "inpt", "nd", "socio-economic"]
 
 # ---- Explicit project build information ---- #
