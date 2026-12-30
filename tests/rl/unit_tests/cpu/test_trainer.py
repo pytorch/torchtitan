@@ -17,6 +17,7 @@ from torchtitan.config.transform import LoRATransform
 from torchtitan.models.base.module import Module
 from torchtitan.models.common.linear import Linear
 from torchtitan.models.common.nn_modules import RMSNorm
+from torchtitan.rl.observability.metrics.processor import MetricsProcessor
 from torchtitan.rl.trainer.trainer import MirroredState, Trainer
 from torchtitan.rl.trainer.training_batch_builder import TrainingMicrobatch
 from torchtitan.rl.transport.model_state_dict import ModelStateDictTransport
@@ -414,7 +415,9 @@ def _rl_microbatch(token: int) -> TrainingMicrobatch:
 def test_forward_backward_preprocesses_images_before_training() -> None:
     async def run() -> None:
         trainer = object.__new__(Trainer)
-        engine = SimpleNamespace(num_completed_steps=0, pp_has_last_stage=False)
+        engine = SimpleNamespace(
+            num_completed_steps=0, pp_has_last_stage=False, device=torch.device("cpu")
+        )
         engine.forward_backward = MagicMock(
             return_value=ForwardBackwardResult(
                 loss=torch.tensor(-1.0), loss_metrics=[[{}]], num_flops=0
@@ -441,7 +444,9 @@ def test_forward_backward_without_last_pipeline_stage_returns_no_metrics() -> No
     async def run() -> None:
         trainer = object.__new__(Trainer)
         trainer._model_state_dict_transport = None
-        engine = SimpleNamespace(num_completed_steps=0, pp_has_last_stage=False)
+        engine = SimpleNamespace(
+            num_completed_steps=0, pp_has_last_stage=False, device=torch.device("cpu")
+        )
         engine.forward_backward = MagicMock(
             return_value=ForwardBackwardResult(
                 loss=torch.tensor(-1.0), loss_metrics=[[{}, {}], [{}, {}]], num_flops=0
@@ -525,6 +530,10 @@ def test_optim_step_advances_profiler_and_reports_aux_loss_metrics() -> None:
         trainer._step_compute_start = 0.0
         trainer._step_num_tokens_per_dp_rank = 10
         trainer._num_flops = 2000
+        start_event = MagicMock()
+        start_event.elapsed_time.return_value = 500.0  # milliseconds
+        end_event = MagicMock()
+        trainer._fwd_bwd_events = (start_event, end_event)
         trainer._push_model_state_dict_stream = MagicMock()
         compute_stream = MagicMock()
 
@@ -572,6 +581,22 @@ def test_optim_step_advances_profiler_and_reports_aux_loss_metrics() -> None:
             "trainer/mfu_percent": 50.0,
             "aux_loss/mean": 0.5,
         }
+        assert MetricsProcessor._aggregate_metrics(result.per_rank_metrics) == {
+            "trainer/memory/max_active_gib/min": 3.0,
+            "trainer/memory/max_active_gib/max": 3.0,
+            "trainer/memory/max_reserved_gib/min": 5.0,
+            "trainer/memory/max_reserved_gib/max": 5.0,
+            "trainer/memory/num_alloc_retries/max": 0.0,
+            "trainer/memory/num_alloc_retries/sum": 0.0,
+            "trainer/memory/num_ooms/max": 0.0,
+            "trainer/memory/num_ooms/sum": 0.0,
+            "timing/trainer/device_forward_backward/min": 0.5,
+            "timing/trainer/device_forward_backward/max": 0.5,
+            "timing/trainer/device_forward_backward/mean": 0.5,
+        }
+        end_event.synchronize.assert_called_once_with()
+        start_event.elapsed_time.assert_called_once_with(end_event)
+        assert trainer._fwd_bwd_events is None
         engine.optim_step.assert_called_once_with()
         assert trainer._resume_state.value == {"next_index": 3}
         engine.save_checkpoint.assert_called_once_with(last_step=False)

@@ -24,6 +24,7 @@ from torchtitan.observability import structured_logger as sl
 from torchtitan.observability.logging import init_logger
 from torchtitan.observability.metrics import compute_training_performance_metrics
 from torchtitan.rl.controller.metrics import combine_microbatch_metrics
+from torchtitan.rl.observability import metrics as m
 from torchtitan.rl.trainer.training_batch_builder import TrainingMicrobatch
 from torchtitan.rl.transport.model_state_dict import (
     ModelStateDictTransport,
@@ -66,6 +67,7 @@ class OptimizerStepOutput:
 
     policy_version: int
     metrics: dict[str, float]
+    per_rank_metrics: list[m.Metric]
 
 
 class Trainer(Configurable):
@@ -155,6 +157,9 @@ class Trainer(Configurable):
         )
 
         engine.load_checkpoint()
+        # (start, end) device events of the step's forward_backward; optim_step
+        # reads them once the stream has passed them.
+        self._fwd_bwd_events: tuple[torch.Event, torch.Event] | None = None
         if engine.device.type == "cpu":
             self._push_model_state_dict_stream = None
         else:
@@ -327,11 +332,22 @@ class Trainer(Configurable):
                 [microbatch.preprocess_images() for microbatch in group]
                 for group in microbatch_groups
             ]
+        # Device time without a hot-path sync. Includes host gaps and FSDP/TP
+        # collective waits, so cross-rank max - min is a lower bound on skew.
+        if engine.device.type != "cpu":
+            start_event = torch.Event(device=engine.device, enable_timing=True)
+            end_event = torch.Event(device=engine.device, enable_timing=True)
+            start_event.record()
+        else:
+            start_event = end_event = None
         result = engine.forward_backward(
             microbatch_groups=microbatch_groups,
             global_loss_token_counts=global_loss_token_counts,
             global_routing_token_counts=global_routing_token_counts,
         )
+        if start_event is not None:
+            end_event.record()
+            self._fwd_bwd_events = (start_event, end_event)
         self._num_flops = result.num_flops
         if not engine.pp_has_last_stage:
             return None
@@ -414,6 +430,67 @@ class Trainer(Configurable):
             f"policy_version={self.policy_version}"
         )
 
+        per_rank_metrics: list[m.Metric] = [
+            m.Metric(
+                "trainer/memory/max_active_gib",
+                m.Min(device_mem_stats.max_active_gib),
+            ),
+            m.Metric(
+                "trainer/memory/max_active_gib",
+                m.Max(device_mem_stats.max_active_gib),
+            ),
+            m.Metric(
+                "trainer/memory/max_reserved_gib",
+                m.Min(device_mem_stats.max_reserved_gib),
+            ),
+            m.Metric(
+                "trainer/memory/max_reserved_gib",
+                m.Max(device_mem_stats.max_reserved_gib),
+            ),
+        ]
+        # `get_peak_stats` reports -1 when the backend lacks allocator stats.
+        if device_mem_stats.num_alloc_retries >= 0:
+            retries = float(device_mem_stats.num_alloc_retries)
+            per_rank_metrics.extend(
+                [
+                    m.Metric("trainer/memory/num_alloc_retries", m.Max(retries)),
+                    m.Metric("trainer/memory/num_alloc_retries", m.Sum(retries)),
+                ]
+            )
+        if device_mem_stats.num_ooms >= 0:
+            ooms = float(device_mem_stats.num_ooms)
+            per_rank_metrics.extend(
+                [
+                    m.Metric("trainer/memory/num_ooms", m.Max(ooms)),
+                    m.Metric("trainer/memory/num_ooms", m.Sum(ooms)),
+                ]
+            )
+
+        # TODO: report per-rank GPU clock/power and slowest rank id for full
+        # straggler attribution even when FSDP/TP barriers couple rank times.
+        fwd_bwd_events = self._fwd_bwd_events
+        self._fwd_bwd_events = None
+        if fwd_bwd_events is not None:
+            start_event, end_event = fwd_bwd_events
+            end_event.synchronize()
+            device_fwd_bwd_s = start_event.elapsed_time(end_event) / 1000.0
+            per_rank_metrics.extend(
+                [
+                    m.Metric(
+                        "timing/trainer/device_forward_backward",
+                        m.Min(device_fwd_bwd_s),
+                    ),
+                    m.Metric(
+                        "timing/trainer/device_forward_backward",
+                        m.Max(device_fwd_bwd_s),
+                    ),
+                    m.Metric(
+                        "timing/trainer/device_forward_backward",
+                        m.Mean(device_fwd_bwd_s),
+                    ),
+                ]
+            )
+
         return OptimizerStepOutput(
             policy_version=self.policy_version,
             metrics={
@@ -444,6 +521,7 @@ class Trainer(Configurable):
                     else {}
                 ),
             },
+            per_rank_metrics=per_rank_metrics,
         )
 
     @sl.log_trace_span("push_model_state_dict")
