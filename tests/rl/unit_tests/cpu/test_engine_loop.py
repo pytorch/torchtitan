@@ -1521,6 +1521,20 @@ def test_peer_results_resolve_on_the_engine_thread(
             engine_loop_module.dist, "broadcast_object_list", broadcast_object_list
         )
         engine_loop.policy_version = 3  # rank 0 stamps it at admission
+        queued_loads: list[ModelStateDictLoadMessage] = []
+        if peer_result == "unknown":
+            orig_drain = dispatcher.rank0_drain_ready_results
+
+            def drain_with_queued_load() -> None:
+                if dispatcher._rank0_ready_results and not queued_loads:
+                    msg = _load(4, drain=False)
+                    queued_loads.append(msg)
+                    engine_loop._queue._queue.put_nowait(msg)
+                orig_drain()
+
+            monkeypatch.setattr(
+                dispatcher, "rank0_drain_ready_results", drain_with_queued_load
+            )
         engine_loop.start()
 
         if peer_result == "rejected":
@@ -1533,6 +1547,10 @@ def test_peer_results_resolve_on_the_engine_thread(
             with pytest.raises(KeyError, match="unknown"):
                 await asyncio.wait_for(engine_loop.wait(), _TIMEOUT_S)
             assert broadcast_actions[-1] is LoopAction.CLOSE
+            assert LoopAction.LOAD_MODEL_STATE_DICT not in broadcast_actions
+            assert queued_loads
+            with pytest.raises(KeyError, match="unknown"):
+                queued_loads[0].reply.result(timeout=_TIMEOUT_S)
             assert any(
                 record.name == "torchtitan.rl.generator.dispatcher"
                 and record.levelno == logging.ERROR
@@ -1633,3 +1651,40 @@ def test_session_release_coalesced_with_load_still_steps_pending_work(
             await asyncio.wait_for(engine_loop.close(), _TIMEOUT_S)
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    "queued_kind",
+    ["load", "load_after_draining_last_outstanding"],
+)
+def test_decide_next_action_broadcasts_close_immediately_on_drain_failure(
+    runner, queued_kind: str
+) -> None:
+    """A failure raised inside ``rank0_drain_ready_results()`` must be visible to
+    the same ``_decide_next_action()`` call instead of executing a queued load
+    before CLOSE."""
+    dispatcher = _dispatcher(dp_size=2)
+    engine_loop = _bare_loop(
+        event_loop=runner.get_loop(), request_dispatcher=dispatcher
+    )
+    dispatcher._rank0_on_result_drain_failure = engine_loop._rank0_result_drain_failed
+
+    inflight_req = _request("r0")
+    inflight_req.min_policy_version = 3
+    inflight_reply: concurrent.futures.Future = concurrent.futures.Future()
+    dispatcher.rank0_register_generation("r0", inflight_reply)
+    routed = dispatcher.rank0_route([inflight_req])
+    dispatcher.rank0_stamp_min_policy_version(routed)
+    finished = (
+        [_finished("r0"), _finished("unknown")]
+        if queued_kind == "load_after_draining_last_outstanding"
+        else [_finished("unknown")]
+    )
+    dispatcher._rank0_ready_results.append(
+        _FinishedRequests(requests=finished, policy_version=5)
+    )
+
+    decision = _decide(runner, engine_loop, [], _load(4, drain=False))
+    assert decision.action is LoopAction.CLOSE
+    assert isinstance(engine_loop._rank0_result_drain_failure, KeyError)
+    assert engine_loop._rank0_result_drain_failure.args == ("unknown",)
