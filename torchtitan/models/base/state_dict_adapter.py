@@ -146,7 +146,7 @@ class StateDictAdapter(BaseStateDictAdapter):
         hf_assets_path: str | None,
     ):
         self.model_config = model_config
-        self._fused_linear_cache: dict[type, tuple[tuple[str, Any], ...]] = {}
+        self._prefixed_configs_cache: dict[type, tuple[tuple[str, Any], ...]] = {}
         self.hf_assets_path = hf_assets_path
         # HF load calls to_hf on the destination state dict before from_hf.
         # Remember each native QKV (and GDN in_proj) layout so the rebuilt tensor
@@ -376,12 +376,12 @@ class StateDictAdapter(BaseStateDictAdapter):
 
     def _prefixed_configs(self, cls: type) -> tuple[tuple[str, Any], ...]:
         """Cache each traversal per adapter for callers converting one key at a time."""
-        if cls not in self._fused_linear_cache:
-            self._fused_linear_cache[cls] = tuple(
+        if cls not in self._prefixed_configs_cache:
+            self._prefixed_configs_cache[cls] = tuple(
                 (f"{fqn}." if fqn else "", config)
                 for fqn, config, _, _ in self.model_config.traverse(cls)
             )
-        return self._fused_linear_cache[cls]
+        return self._prefixed_configs_cache[cls]
 
     def _native_fused_linears_to_hf(
         self,
