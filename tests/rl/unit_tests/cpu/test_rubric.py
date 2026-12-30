@@ -63,14 +63,3 @@ def test_truncation_penalty_leaves_finished_and_errored_rollouts_alone() -> None
 def test_truncation_penalty_must_not_be_negative() -> None:
     with pytest.raises(ValueError, match="truncation_penalty"):
         Rubric.Config(reward_fns=[_PartialCredit.Config()], truncation_penalty=-0.2)
-
-
-@pytest.mark.parametrize("bad_reward", [float("nan"), float("inf"), float("-inf")])
-def test_a_non_finite_reward_fails_only_its_rollout(bad_reward: float) -> None:
-    rubric = Rubric.Config(reward_fns=[_PartialCredit.Config()]).build()
-    good, bad = asyncio.run(
-        rubric.score_group([_rollout(0.5), _rollout(bad_reward)], env_input=None)
-    )
-    assert good.reward == 0.5
-    assert isinstance(bad, ValueError)
-    assert "_PartialCredit" in str(bad)

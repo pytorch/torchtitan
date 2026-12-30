@@ -339,31 +339,37 @@ def test_a_failed_rollout_is_kept_logged_once_and_left_out_of_the_advantage(
 
 
 class _RewardFailsFor(RewardFn):
-    """Rewards rollout_id, but raises `error` for the rollouts in `failing_ids`."""
+    """Rewards rollout_id, but raises or returns `failure` for the rollouts in `failing_ids`."""
 
     @dataclass(kw_only=True, slots=True)
     class Config(RewardFn.Config):
         failing_ids: tuple[int, ...]
-        error: BaseException
+        failure: BaseException | float
 
     def __init__(self, config: Config) -> None:
         super().__init__(config)
         self._failing_ids = config.failing_ids
-        self._error = config.error
+        self._failure = config.failure
 
     async def __call__(self, rollout, env_input) -> float:
         if rollout.rollout_id in self._failing_ids:
-            raise self._error
+            if isinstance(self._failure, BaseException):
+                raise self._failure
+            return self._failure
         return float(rollout.rollout_id)
 
 
 @pytest.mark.parametrize(
-    "failing_ids, error, rewards, advantages",
+    "failing_ids, failure, rewards, advantages",
     [
         # Rewards 0 and 2, centered on their mean 1. Rollout 0's reward of 0.0 still counts.
         ((1,), ConnectionError("judge is down"), [0.0, None, 2.0], [-1.0, None, 1.0]),
         # A cancelled judge call: CancelledError is a BaseException, not an Exception.
         ((1,), asyncio.CancelledError(), [0.0, None, 2.0], [-1.0, None, 1.0]),
+        # Returned, not raised: each would make every advantage in the group non-finite.
+        ((1,), float("nan"), [0.0, None, 2.0], [-1.0, None, 1.0]),
+        ((1,), float("inf"), [0.0, None, 2.0], [-1.0, None, 1.0]),
+        ((1,), float("-inf"), [0.0, None, 2.0], [-1.0, None, 1.0]),
         # Nothing left to center.
         (
             (0, 1, 2),
@@ -375,7 +381,7 @@ class _RewardFailsFor(RewardFn):
 )
 def test_a_reward_fn_that_raises_fails_only_its_rollout(
     failing_ids: tuple[int, ...],
-    error: BaseException,
+    failure: BaseException | float,
     rewards: list[float | None],
     advantages: list[float | None],
     caplog,
@@ -384,7 +390,7 @@ def test_a_reward_fn_that_raises_fails_only_its_rollout(
         SimpleNamespace(
             rubric=Rubric.Config(
                 reward_fns=[
-                    _RewardFailsFor.Config(failing_ids=failing_ids, error=error)
+                    _RewardFailsFor.Config(failing_ids=failing_ids, failure=failure)
                 ]
             ),
             message_env=_MessageEnvConfig(),
@@ -402,6 +408,11 @@ def test_a_reward_fn_that_raises_fails_only_its_rollout(
             worker.make_scored_group(rollouts=rollouts, sample="sample", group_id=7)
         )
 
+    error = failure
+    if not isinstance(failure, BaseException):
+        error = ValueError(
+            f"reward must be finite; got {failure} from {{'_RewardFailsFor': {failure}}}"
+        )
     assert [rollout.reward for rollout in group.rollouts] == rewards
     assert [rollout.advantage for rollout in group.rollouts] == advantages
     for rollout in group.rollouts:

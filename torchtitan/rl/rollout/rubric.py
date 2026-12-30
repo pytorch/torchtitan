@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import abc
 import asyncio
-import math
 from dataclasses import dataclass, field
 
 from torchtitan.config import Configurable
@@ -162,12 +161,6 @@ class Rubric(Configurable):
         if cfg.truncation_penalty > 0 and rollout.status.is_truncated():
             reward_breakdown["truncation_penalty"] = cfg.truncation_penalty
             total_reward -= cfg.truncation_penalty
-
-        # One NaN or infinite reward would make its siblings' advantages non-finite too.
-        if not math.isfinite(total_reward):
-            raise ValueError(
-                f"reward must be finite; got {total_reward} from {reward_breakdown}"
-            )
 
         return RubricOutput(reward=total_reward, reward_breakdown=reward_breakdown)
 
