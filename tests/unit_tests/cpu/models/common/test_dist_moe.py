@@ -286,9 +286,9 @@ def test_bf16_transform_preserves_parameter_layout() -> None:
         torch.testing.assert_close(value, stock.state_dict()[key], rtol=0, atol=0)
 
 
-@pytest.mark.parametrize("expert_precision", ["bf16", "mxfp8"])
+@pytest.mark.parametrize("expert_precision", ["bf16", "mxfp8", "nvfp4_w4a16"])
 def test_transform_propagates_clamped_swiglu_to_annex_config(
-    expert_precision: Literal["bf16", "mxfp8"],
+    expert_precision: Literal["bf16", "mxfp8", "nvfp4_w4a16"],
 ) -> None:
     """The source expert activation reaches the shared annex context."""
     source = replace(
@@ -662,6 +662,59 @@ def test_runtime_passes_inference_to_annex() -> None:
     assert context_config.device_scratch_capacity_factor == 4.0
 
 
+@pytest.mark.parametrize("expert_precision", ["mxfp8", "nvfp4_w4a16"])
+def test_runtime_matches_mega_fused_inference_to_inference(
+    expert_precision: Literal["mxfp8", "nvfp4_w4a16"],
+) -> None:
+    """Mega experts need an inference runtime; W4A16 inference needs Mega."""
+    block_scaled_config = (
+        dist_moe.BlockScaledConfig(pipeline="mega")
+        if expert_precision == "mxfp8"
+        else None
+    )
+
+    def resolve(mega_fused_inference: bool, inference: bool) -> dist_moe.Config:
+        module = cast(
+            DistMoeRoutedExperts,
+            DistMoeTransform(
+                expert_precision=expert_precision,
+                block_scaled_config=block_scaled_config,
+                mega_fused_inference=mega_fused_inference,
+            )
+            .transform(
+                make_routed_experts_config(
+                    dim=256,
+                    hidden_dim=256,
+                    num_experts=4,
+                    top_k=2,
+                    param_init=_parameter_initializers(),
+                    enable_ep=False,
+                )
+            )
+            .build(),
+        )
+        runtime = _runtime()
+        runtime.config = DistMoeRuntime.Config(
+            scratch_capacity_factor=4.0, inference=inference
+        )
+        return runtime._resolve_context_config(
+            module,
+            max_num_local_input_tokens=128,
+            max_live_activation_slots=0 if inference else 1,
+            max_moe_layers_per_activation_slot=1,
+        )
+
+    assert resolve(mega_fused_inference=True, inference=True).inference
+    assert not resolve(mega_fused_inference=False, inference=False).inference
+    with pytest.raises(ValueError, match="DistMoeRuntime.Config.inference"):
+        resolve(mega_fused_inference=True, inference=False)
+    if expert_precision == "nvfp4_w4a16":
+        with pytest.raises(ValueError, match="mega_fused_inference"):
+            resolve(mega_fused_inference=False, inference=True)
+    else:
+        assert resolve(mega_fused_inference=False, inference=True).inference
+
+
 def test_mxfp8_transform_is_independent_and_uses_prepared_weights() -> None:
     """MXFP8 transforms stock experts directly and installs prepared weights."""
     transformed = DistMoeTransform(expert_precision="mxfp8").transform(_stock_config())
@@ -680,7 +733,7 @@ def test_mxfp8_mega_fused_inference_builds_inference_weights() -> None:
         DistMoeTransform(
             expert_precision="mxfp8",
             block_scaled_config=dist_moe.BlockScaledConfig(pipeline="mega"),
-            mxfp8_mega_fused_inference=True,
+            mega_fused_inference=True,
         )
         .transform(_stock_config())
         .build()
@@ -691,15 +744,69 @@ def test_mxfp8_mega_fused_inference_builds_inference_weights() -> None:
     assert module.w2.weight.mega_fused_inference
 
 
-def test_mxfp8_mega_fused_inference_requires_mxfp8_mega() -> None:
-    """Mega fused inference needs MXFP8 experts on the Mega pipeline."""
+def test_mega_fused_inference_requires_quantized_mega() -> None:
+    """Mega fused inference needs quantized experts, MXFP8 on the Mega pipeline."""
     with pytest.raises(ValueError, match="expert_precision='mxfp8'"):
-        DistMoeTransform(mxfp8_mega_fused_inference=True)
+        DistMoeTransform(mega_fused_inference=True)
     with pytest.raises(
         ValueError,
-        match="mxfp8_mega_fused_inference requires block_scaled_config",
+        match="mega_fused_inference requires block_scaled_config",
     ):
-        DistMoeTransform(expert_precision="mxfp8", mxfp8_mega_fused_inference=True)
+        DistMoeTransform(expert_precision="mxfp8", mega_fused_inference=True)
+    with pytest.raises(ValueError, match="bf16_grouped_gemm_preset"):
+        DistMoeTransform(
+            expert_precision="nvfp4_w4a16",
+            mega_fused_inference=True,
+            bf16_grouped_gemm_preset="default",
+        )
+    with pytest.raises(ValueError, match="block_scaled_config"):
+        DistMoeTransform(
+            expert_precision="nvfp4_w4a16",
+            block_scaled_config=dist_moe.BlockScaledConfig(pipeline="mega"),
+        )
+
+
+def test_nvfp4_w4a16_transform_config_validation_and_wrappers() -> None:
+    """NVFP4 W4A16 transform validates precision/activation and wraps weights."""
+    from torchtitan.models.common.dist_moe.nvfp4_w4a16 import (
+        _NVFP4MegaShardedTensor,
+        _NVFP4QDQShardedTensor,
+        NVFP4W4A16DistMoeRoutedExperts,
+    )
+
+    trainer_cfg = DistMoeTransform(
+        expert_precision="nvfp4_w4a16",
+        bf16_grouped_gemm_preset="default",
+    ).transform(_stock_config())
+    assert isinstance(trainer_cfg, NVFP4W4A16DistMoeRoutedExperts.Config)
+    assert trainer_cfg.bf16_grouped_gemm_preset == "default"
+    trainer_mod = trainer_cfg.build()
+    assert isinstance(trainer_mod.w13.weight, _NVFP4QDQShardedTensor)
+    assert isinstance(trainer_mod.w2.weight, _NVFP4QDQShardedTensor)
+
+    mega_mod = (
+        DistMoeTransform(expert_precision="nvfp4_w4a16", mega_fused_inference=True)
+        .transform(_stock_config())
+        .build()
+    )
+    assert isinstance(mega_mod.w13.weight, _NVFP4MegaShardedTensor)
+    assert isinstance(mega_mod.w2.weight, _NVFP4MegaShardedTensor)
+
+    with pytest.raises(ValueError, match="SiTU-GLU"):
+        NVFP4W4A16DistMoeRoutedExperts.Config(
+            w13=trainer_cfg.w13,
+            w2=trainer_cfg.w2,
+            top_k=trainer_cfg.top_k,
+            activation="situ_glu",
+            situ_glu_gate_beta=4.0,
+            situ_glu_up_beta=25.0,
+        )
+    with pytest.raises(ValueError, match="divisible by 16"):
+        NVFP4W4A16DistMoeRoutedExperts.Config(
+            w13=replace(trainer_cfg.w13, in_features=24),
+            w2=replace(trainer_cfg.w2, out_features=24),
+            top_k=trainer_cfg.top_k,
+        )
 
 
 @pytest.mark.parametrize(

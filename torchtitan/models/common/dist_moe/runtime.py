@@ -431,6 +431,23 @@ class DistMoeRuntime(Configurable):
         wgrad_dtype: torch.dtype | None = None,
     ) -> dist_moe.Config:
         """Build the annex context configuration for one local expert module."""
+        # Mega operands are inference-only, and W4A16 inference has no other
+        # operands: its QDQ BF16 weights belong to the training context.
+        mega_fused_inference = getattr(module, "mega_fused_inference", False)
+        policy = module.block_scaled_config
+        if mega_fused_inference and not self.config.inference:
+            raise ValueError(
+                "mega_fused_inference experts need DistMoeRuntime.Config.inference"
+            )
+        if (
+            policy is not None
+            and policy.weight_only
+            and self.config.inference
+            and not mega_fused_inference
+        ):
+            raise ValueError(
+                "NVFP4 W4A16 inference needs DistMoeTransform.mega_fused_inference"
+            )
         vmm = (
             None
             if self.config.vmm_capacity_factor is None
