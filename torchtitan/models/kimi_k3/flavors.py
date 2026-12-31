@@ -59,7 +59,7 @@ from torchtitan.models.common.moe.sharding import (
     router_gate_sharding_config,
     router_sharding_config,
 )
-from torchtitan.models.common.nn_modules import GELU, RMSNorm, Weight
+from torchtitan.models.common.nn_modules import GELU, RMSNorm
 from torchtitan.models.common.rope import ComplexVisionRoPE
 from torchtitan.models.common.vision_encoder import (
     VisionAttention,
@@ -85,6 +85,7 @@ from .model import (
     KimiK3Model,
     KimiK3MultimodalModel,
     KimiK3TransformerBlock,
+    ResidualScoreWeight,
 )
 from .moe import KimiLatentMoE
 from .sharding import (
@@ -653,9 +654,9 @@ def kimi_k3_config(
             ),
         )
 
-    def residual_proj() -> Weight.Config:
-        return Weight.Config(
-            shape=(1, dim),
+    def residual_proj() -> ResidualScoreWeight.Config:
+        return ResidualScoreWeight.Config(
+            dim=dim,
             param_init=_RES_PROJ_INIT,
             sharding_config=tp_unsharded_weight_sharding_config(
                 token_sharded=enable_sp

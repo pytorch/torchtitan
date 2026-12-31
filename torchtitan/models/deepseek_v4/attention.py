@@ -9,10 +9,12 @@ from dataclasses import dataclass, replace
 import spmd_types as spmd
 import torch
 import torch_remat as remat
+from torch import nn
 from torch.export import register_dataclass
 
 from torchtitan.distributed.parallelism_context import MeshAxisName
 from torchtitan.distributed.spmd_types import spmd_dense_sp_enabled, spmd_mesh_group
+from torchtitan.models.base.module import Module
 from torchtitan.models.common.attention import (
     Attention,
     create_varlen_metadata_for_document,
@@ -22,10 +24,22 @@ from torchtitan.models.common.attention import (
 from torchtitan.models.common.attention.sparse_indexer import SparseIndexerLoss
 from torchtitan.models.common.attn_gym import AuxRequest, gather_attn
 from torchtitan.models.common.linear import Linear
-from torchtitan.models.common.nn_modules import RMSNorm, Weight
+from torchtitan.models.common.nn_modules import RMSNorm
 from torchtitan.models.common.rope import RoPE
 
 from .compressor import compressed_cu_seqlens, Compressor, Indexer
+
+
+class AttentionSink(Module):
+    """Per-head logits for sparse attention, stored as a column for native checkpoints."""
+
+    @dataclass(kw_only=True, slots=True)
+    class Config(Module.Config):
+        n_heads: int
+
+    def __init__(self, config: Config) -> None:
+        super().__init__()
+        self.weight = nn.Parameter(torch.empty(config.n_heads, 1))
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -340,7 +354,7 @@ class DeepSeekV4Attention(Attention):
         kv_norm: RMSNorm.Config
         wo_a: Linear.Config
         wo_b: Linear.Config
-        attn_sink: Weight.Config
+        attn_sink: AttentionSink.Config
 
         # Compressor/indexer are conditional, so keep them here too.
         compressor: Compressor.Config | None = None

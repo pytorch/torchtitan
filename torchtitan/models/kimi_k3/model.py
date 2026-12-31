@@ -12,6 +12,7 @@ from typing import Any
 import spmd_types as spmd
 import torch
 import torch_remat as remat
+from torch import nn
 
 from torchtitan.config.function import Function
 from torchtitan.config.parallelism import ParallelismConfig
@@ -22,6 +23,7 @@ from torchtitan.distributed.spmd_types import (
     invariant_to_replicate,
     spmd_local_context,
 )
+from torchtitan.models.base.module import Module
 from torchtitan.models.common.attention import AttentionMetadata, AttentionMetadataMap
 from torchtitan.models.common.decoder import Decoder, TransformerBlock
 from torchtitan.models.common.decoder_sharding import (
@@ -40,7 +42,7 @@ from torchtitan.models.common.multimodal import (
     replicate_to_residual,
     scatter_vision_embeds,
 )
-from torchtitan.models.common.nn_modules import RMSNorm, Weight
+from torchtitan.models.common.nn_modules import RMSNorm
 from torchtitan.models.common.vision_encoder_sharding import multimodal_input_sharding
 
 # Registers the local-compile regions in common/attention/sparse_indexer.py.
@@ -56,6 +58,20 @@ from .vision_encoder import KimiK3VisionEncoder
 # T = packed tokens, D = model dimension, C = projection channels, H = heads,
 # K = query/key head dimension, V = value head dimension,
 # N = attention-residual entries.
+
+
+class ResidualScoreWeight(Module):
+    """AttentionResidual combines this vector with the RMSNorm weight to score
+    residual blocks without a separate linear projection.
+    """
+
+    @dataclass(kw_only=True, slots=True)
+    class Config(Module.Config):
+        dim: int
+
+    def __init__(self, config: Config) -> None:
+        super().__init__()
+        self.weight = nn.Parameter(torch.empty(1, config.dim))
 
 
 class AttentionResidual(Function[torch.Tensor]):
@@ -76,7 +92,7 @@ class AttentionResidual(Function[torch.Tensor]):
         self,
         partial_block_TD: torch.Tensor | None,
         block_residual_TND: torch.Tensor,
-        projection: Weight,
+        projection: ResidualScoreWeight,
         norm: RMSNorm,
     ) -> torch.Tensor:
         """Apply Kimi's block-level attention residual in FP32."""
@@ -105,9 +121,9 @@ class KimiK3TransformerBlock(TransformerBlock):
         layer_id: int
         attn_res_block_size: int
         attention_res_norm: RMSNorm.Config | None
-        attention_res_proj: Weight.Config | None
+        attention_res_proj: ResidualScoreWeight.Config | None
         ffn_res_norm: RMSNorm.Config
-        ffn_res_proj: Weight.Config
+        ffn_res_proj: ResidualScoreWeight.Config
         attention_residual: AttentionResidual.Config
 
     def __init__(self, config: Config):
@@ -228,7 +244,7 @@ class KimiK3Model(Decoder):
         # pyrefly: ignore [bad-override]
         layers: list[KimiK3TransformerBlock.Config]
         output_res_norm: RMSNorm.Config
-        output_res_proj: Weight.Config
+        output_res_proj: ResidualScoreWeight.Config
         attention_residual: AttentionResidual.Config = field(
             default_factory=AttentionResidual.Config
         )

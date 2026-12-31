@@ -57,11 +57,11 @@ from torchtitan.models.common.moe.sharding import (
     moe_sharding_config,
     router_gate_sharding_config,
 )
-from torchtitan.models.common.nn_modules import Weight
 from torchtitan.models.common.param_init import depth_scaled_std
 from torchtitan.models.common.rope import YaRNScalingConfig
 
 from .attention import (
+    AttentionSink,
     CompressedSparseAttention,
     DeepSeekV4Attention,
     HeavilyCompressedAttention,
@@ -391,9 +391,8 @@ def _make_v4_attn_config(
                 output_layout=residual_activation_placement(enable_sp=enable_sp)
             ),
         ),
-        # TorchTitan keeps (n_heads, 1) for native checkpoints. HF uses (n_heads,).
-        attn_sink=Weight.Config(
-            shape=(n_heads, 1),
+        attn_sink=AttentionSink.Config(
+            n_heads=n_heads,
             param_init=_LINEAR_INIT,
             preserve_dtype_params=("weight",),
             sharding_config=attn_sink_sharding_config(),
