@@ -25,7 +25,6 @@ from torchtitan.distributed.pipeline_parallel import (
     _unsupported_static_split,
     build_decoder_stage_io,
     validate_module_fqns_per_model_part,
-    validate_pipeline_split_layers,
 )
 from torchtitan_recipes.tests.models.llama3 import build_model_config
 
@@ -664,41 +663,87 @@ def _decoder_like_model() -> nn.Module:
     return model
 
 
-def test_module_split_accepts_a_module_on_several_stages():
-    # A tok_embeddings replica on the last stage, as MTP under PP places it.
-    validate_module_fqns_per_model_part(
-        _decoder_like_model(),
+@pytest.mark.parametrize(
+    "split",
+    [
+        # A tok_embeddings replica on the last stage, as MTP under PP places it.
         [
             ["tok_embeddings", "layers.0", "layers.1"],
             ["layers.2", "layers.3", "norm", "lm_head", "tok_embeddings"],
         ],
-    )
+        # Embedding-only and head-only stages list no container entries.
+        [
+            ["tok_embeddings"],
+            ["layers.0", "layers.1", "layers.2", "layers.3"],
+            ["norm", "lm_head"],
+        ],
+    ],
+    ids=["replicated_tok_embeddings", "stages_without_layers"],
+)
+def test_module_split_accepts_valid_splits(split):
+    validate_module_fqns_per_model_part(_decoder_like_model(), split)
+
+
+_FIRST_STAGE = ["tok_embeddings", "layers.0", "layers.1"]
 
 
 @pytest.mark.parametrize(
-    ("last_stage", "unknown", "unassigned"),
+    ("split", "problems"),
     [
-        (["layers.2", "layers.3", "lm_head"], [], ["norm"]),
-        (["layers.2", "layers.3", "final_norm", "lm_head"], ["final_norm"], ["norm"]),
-        (["layers.2", "layer.3", "norm", "lm_head"], ["layer.3"], ["layers.3"]),
         (
-            ["layers.2", "layers.3.attention", "norm", "lm_head"],
-            ["layers.3.attention"],
-            ["layers.3"],
+            [_FIRST_STAGE, ["layers.2", "layers.3", "lm_head"]],
+            "modules with parameters on no stage: ['norm']",
+        ),
+        (
+            [_FIRST_STAGE, ["layers.2", "layers.3", "final_norm", "lm_head"]],
+            "names that match no module: ['final_norm']; "
+            "modules with parameters on no stage: ['norm']",
+        ),
+        (
+            [_FIRST_STAGE, ["layers.2", "layer.3", "norm", "lm_head"]],
+            "names that match no module: ['layer.3']; "
+            "modules with parameters on no stage: ['layers.3']",
+        ),
+        (
+            [_FIRST_STAGE, ["layers.2", "layers.3.attention", "norm", "lm_head"]],
+            "names that match no module: ['layers.3.attention']; "
+            "modules with parameters on no stage: ['layers.3']",
+        ),
+        (
+            [_FIRST_STAGE, ["layers.1", "layers.2", "layers.3", "norm", "lm_head"]],
+            "container entries on several stages: ['layers.1']",
+        ),
+        (
+            [
+                ["tok_embeddings", "layers.0", "layers.2"],
+                ["layers.1", "layers.3", "norm", "lm_head"],
+            ],
+            "container entries out of stage order: ['layers.2']",
+        ),
+        (
+            [
+                ["tok_embeddings", "layers.2", "layers.3"],
+                ["layers.0", "layers.1", "norm", "lm_head"],
+            ],
+            "container entries out of stage order: ['layers.2']",
         ),
     ],
-    ids=["omitted", "misspelled", "bad_prefix", "nested"],
+    ids=[
+        "omitted",
+        "misspelled",
+        "bad_prefix",
+        "nested",
+        "duplicated",
+        "interleaved_out_of_order",
+        "reversed_stages",
+    ],
 )
-def test_module_split_rejects_names_that_drop_modules(last_stage, unknown, unassigned):
-    # split_module would build these stages without the unassigned module.
+def test_module_split_rejects_splits_that_drop_copy_or_reorder_modules(split, problems):
+    # split_module would build these stages without a module, with two
+    # independent copies of layers.1, or with blocks that run out of order.
     with pytest.raises(ValueError) as error:
-        validate_module_fqns_per_model_part(
-            _decoder_like_model(),
-            [["tok_embeddings", "layers.0", "layers.1"], last_stage],
-        )
-    message = str(error.value)
-    assert f"names that match no module: {unknown}" in message
-    assert f"modules with parameters on no stage: {unassigned}" in message
+        validate_module_fqns_per_model_part(_decoder_like_model(), split)
+    assert f"Invalid pipeline split: {problems}. " in str(error.value)
 
 
 @pytest.mark.parametrize(
@@ -765,54 +810,3 @@ def test_build_pipeline_schedule_forwards_max_outstanding_sends(monkeypatch):
     )
 
     assert schedule_kwargs["max_outstanding_sends"] == 2
-
-
-def test_validate_pipeline_split_layers_rejects_duplicate_across_stages():
-    # split_module would otherwise build two independent copies of layers.1.
-    with pytest.raises(ValueError, match=r"layers\.1.*stage 0.*stage 1"):
-        validate_pipeline_split_layers(
-            [
-                ["tok_embeddings", "layers.0", "layers.1"],
-                ["layers.1", "layers.2", "norm", "lm_head"],
-            ]
-        )
-
-
-@pytest.mark.parametrize(
-    "split",
-    [
-        [
-            ["tok_embeddings", "layers.0", "layers.2"],
-            ["layers.1", "norm", "lm_head"],
-        ],
-        [
-            ["tok_embeddings", "layers.2", "layers.3"],
-            ["layers.0", "layers.1", "norm", "lm_head"],
-        ],
-    ],
-    ids=["interleaved_out_of_order", "reversed_stages"],
-)
-def test_validate_pipeline_split_layers_rejects_out_of_order_layers(split):
-    with pytest.raises(ValueError, match="non-decreasing"):
-        validate_pipeline_split_layers(split)
-
-
-@pytest.mark.parametrize(
-    "split",
-    [
-        # MTP + PP intentionally replicates tok_embeddings on the last stage.
-        [
-            ["tok_embeddings", "layers.0", "layers.1"],
-            ["layers.2", "layers.3", "norm", "lm_head", "tok_embeddings"],
-        ],
-        # Embedding-only and head-only stages have no layers.* entries.
-        [
-            ["tok_embeddings"],
-            ["layers.0", "layers.1"],
-            ["norm", "lm_head"],
-        ],
-    ],
-    ids=["replicated_tok_embeddings", "stages_without_layers"],
-)
-def test_validate_pipeline_split_layers_allows_valid_splits(split):
-    validate_pipeline_split_layers(split)

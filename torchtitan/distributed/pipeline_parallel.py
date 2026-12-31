@@ -51,7 +51,6 @@ __all__ = [
     "pipeline_with_first_last_stage_modules",
     "split_module",
     "validate_module_fqns_per_model_part",
-    "validate_pipeline_split_layers",
 ]
 
 
@@ -108,7 +107,6 @@ def pipeline_llm(
             num_virtual_stages, num_layers, input_weight, output_weight
         )
     validate_module_fqns_per_model_part(model, module_names_per_stage)
-    validate_pipeline_split_layers(module_names_per_stage)
     for i, stage_ms in enumerate(module_names_per_stage):
         logger.debug(f"Stage {i}: {stage_ms}")
 
@@ -735,80 +733,72 @@ def validate_module_fqns_per_model_part(
     model: nn.Module,
     module_fqns_per_model_part: Sequence[Sequence[str]],
 ) -> None:
-    """Raise if a pipeline split would silently drop part of ``model``.
+    """Raise if a pipeline split would silently drop, copy or reorder modules.
 
     ``split_module`` keeps only the listed modules and ignores names that match
     nothing, so a misspelled, nested or omitted name builds stages without that
-    module. Each name must be a top-level module or an entry of a top-level
-    module container (e.g. ``layers.0``), and every such module that holds
-    parameters must be on at least one stage. A module may be on several stages.
+    module, and a name listed on two stages builds two independent copies.
+    Each name must be a top-level module or an entry of a top-level module
+    container (e.g. ``layers.0``), and every such module that holds parameters
+    must be on at least one stage. A container entry must be on one stage, and
+    the entries of a container, which run in container order, must be on
+    non-decreasing stages. Any other top-level module may be on several stages,
+    as a ``tok_embeddings`` replica on the last stage is for MTP + PP.
     """
     has_params_by_fqn = {}
+    entry_fqns_per_container = []
     for name, child in model.named_children():
         if isinstance(child, (nn.ModuleDict, nn.ModuleList)):
             entries = [
                 (f"{name}.{key}", entry) for key, entry in child.named_children()
             ]
+            entry_fqns_per_container.append([fqn for fqn, _ in entries])
         else:
             entries = [(name, child)]
         for fqn, module in entries:
             has_params_by_fqn[fqn] = next(module.parameters(), None) is not None
-    assigned = {fqn for fqns in module_fqns_per_model_part for fqn in fqns}
-    unknown = sorted(assigned - has_params_by_fqn.keys())
+    stages_by_fqn: dict[str, set[int]] = {}
+    for stage_idx, fqns in enumerate(module_fqns_per_model_part):
+        for fqn in fqns:
+            stages_by_fqn.setdefault(fqn, set()).add(stage_idx)
+    unknown = sorted(stages_by_fqn.keys() - has_params_by_fqn.keys())
     unassigned = [
         fqn
         for fqn, has_params in has_params_by_fqn.items()
-        if has_params and fqn not in assigned
+        if has_params and fqn not in stages_by_fqn
     ]
-    if unknown or unassigned:
+    on_several_stages = []
+    out_of_order = []
+    for entry_fqns in entry_fqns_per_container:
+        prev_stage = 0
+        for fqn in entry_fqns:
+            stages = stages_by_fqn.get(fqn, set())
+            if len(stages) > 1:
+                on_several_stages.append(fqn)
+            elif stages:
+                (stage,) = stages
+                if stage < prev_stage:
+                    out_of_order.append(fqn)
+                prev_stage = stage
+    problems = {
+        "names that match no module": unknown,
+        "modules with parameters on no stage": unassigned,
+        "container entries on several stages": on_several_stages,
+        "container entries out of stage order": out_of_order,
+    }
+    if any(problems.values()):
+        details = "; ".join(
+            f"{what}: {fqns}" for what, fqns in problems.items() if fqns
+        )
         raise ValueError(
-            f"Invalid pipeline split: names that match no module: {unknown}; "
-            f"modules with parameters on no stage: {unassigned}. A name must be "
-            "a top-level module or a module container entry such as 'layers.0'. "
-            "Check parallelism.pipeline_parallel_module_fqns_per_model_part, or "
-            "the model's pipeline_first_stage_module_fqns and "
+            f"Invalid pipeline split: {details}. A name must be a top-level "
+            "module or a module container entry such as 'layers.0', and the "
+            "entries of a container must each be on one stage, in non-decreasing "
+            "stage order. Check "
+            "parallelism.pipeline_parallel_module_fqns_per_model_part, or the "
+            "model's pipeline_first_stage_module_fqns and "
             "pipeline_last_stage_module_fqns when the split is derived."
         )
-
-
-def validate_pipeline_split_layers(
-    module_fqns_per_model_part: Sequence[Sequence[str]],
-) -> None:
-    """Raise if a pipeline split duplicates or reorders ``layers.<int>`` across stages.
-
-    ``split_module`` builds independent stage copies for whatever names each
-    stage lists, so listing a ``layers.N`` entry on multiple stages or out of
-    ascending order silently trains the wrong model. Non-layer FQNs (such as a
-    ``tok_embeddings`` replica on the last stage for MTP + PP) may appear on
-    multiple stages.
-    """
-    layer_to_stage: dict[int, int] = {}
-    for stage_idx, fqns in enumerate(module_fqns_per_model_part):
-        for fqn in fqns:
-            prefix, _, idx = fqn.partition(".")
-            if prefix != "layers" or not idx.isdigit():
-                continue
-            layer_idx = int(idx)
-            prev_stage = layer_to_stage.get(layer_idx)
-            if prev_stage is not None and prev_stage != stage_idx:
-                raise ValueError(
-                    f"Invalid pipeline split: layers.{layer_idx} is assigned to "
-                    f"both stage {prev_stage} and stage {stage_idx}."
-                )
-            layer_to_stage[layer_idx] = stage_idx
-
-    prev_layer = -1
-    prev_stage = -1
-    for layer_idx in sorted(layer_to_stage):
-        stage_idx = layer_to_stage[layer_idx]
-        if stage_idx < prev_stage:
-            raise ValueError(
-                f"Invalid pipeline split: layers.{layer_idx} is on stage "
-                f"{stage_idx} after layers.{prev_layer} on stage {prev_stage}. "
-                "Layer indices must be non-decreasing across stages."
-            )
-        prev_layer = layer_idx
-        prev_stage = stage_idx
 
 
 def _get_pp_rank_to_stage_indices_mapping(
