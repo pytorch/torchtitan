@@ -234,10 +234,7 @@ class GraphTrainerStageGraphs(SplitStageGraphs):
 
     @property
     def supports_backward_input_weight_split(self) -> bool:
-        return (
-            self.modules.bw_di is not None
-            and self.modules.bw_dw is not None
-        )
+        return self.modules.bw_di is not None and self.modules.bw_dw is not None
 
     def unshard_params(
         self,

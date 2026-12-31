@@ -21,7 +21,7 @@ from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.runner_utils.forward_batch import set_forward_batch
 from sglang.srt.runtime_context import get_parallel, get_schedule
 
-from torchtitan.components.checkpointer import CheckpointManager
+from torchtitan.components.checkpointer import BaseCheckpointManager
 from torchtitan.config import PrecisionConfig
 from torchtitan.distributed import maybe_apply_numa_binding
 from torchtitan.distributed.batch_invariant import is_in_batch_invariant_mode
@@ -230,23 +230,21 @@ class _DecoderBody(Module):
         self._parallelism_context = parallelism_context
         self._token_multiple = token_multiple
         self._dist_moe_runtime = dist_moe_runtime
-        # TODO(https://github.com/sgl-project/sglang/issues/48475): SGLang finds each
-        # layer's RadixAttention or RadixLinearAttention by attribute path
-        # (``layers[i].attention.attn`` among others); alias it there, unregistered so
-        # the state dict is unchanged.
-        for layer in decoder.layers.values():
+
+    def get_attention_layers(self) -> list[torch.nn.Module]:
+        """Each layer's ``RadixAttention`` or ``RadixLinearAttention``, which SGLang's
+        prefill CUDA graphs look up."""
+        attention_layers = []
+        for layer in self.decoder.layers.values():
             inner = layer.attention.inner_attention
             if isinstance(inner, MLAAttention):
                 inner = inner.inner_attention
-            object.__setattr__(
-                layer.attention,
-                "attn",
-                (
-                    inner.linear_attention
-                    if isinstance(inner, (SGLangInnerGDN, SGLangInnerKDA))
-                    else inner.radix_attention
-                ),
+            attention_layers.append(
+                inner.linear_attention
+                if isinstance(inner, (SGLangInnerGDN, SGLangInnerKDA))
+                else inner.radix_attention
             )
+        return attention_layers
 
     @property
     def layers(self):
@@ -336,7 +334,7 @@ class SGLangModelWrapper(Module):
         model_config: Decoder.Config,
         parallelism: InferenceParallelismConfig,
         precision: PrecisionConfig,
-        checkpointer_config: CheckpointManager.Config | None,
+        checkpointer_config: BaseCheckpointManager.Config | None,
         dist_moe_runtime: DistMoeRuntime.Config | None,
         model_state_dict_load_mode: ModelStateDictLoadMode,
         hf_assets_path: str,

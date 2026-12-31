@@ -451,6 +451,6 @@ def test_terminal_cleanup_preserves_block_identity(late_receive, finished_status
     # Non-cached blocks are reused LIFO: canonical A-then-B cleanup puts B first.
     assert manager.get_block_ids("next-C")[0] == original_b_blocks[::-1]
     affected, _, _ = scheduler._update_requests_with_invalid_blocks(
-        following, {original_b_blocks[-1]}, {}, evict_blocks=False
+        following, {original_b_blocks[-1]}, evict_blocks=False
     )
     assert affected == {"next-C"}

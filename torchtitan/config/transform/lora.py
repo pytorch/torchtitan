@@ -310,7 +310,7 @@ class LoRATransform(ModelConfigTransform):
     - ``"*.w2"``: no matches; glob patterns are not supported.
 
     ``None`` means all supported projection layers. An empty list means no
-    layers.
+    layers and requires a nonempty ``trainable_modules`` list.
     """
 
     trainable_modules: list[str] = field(default_factory=list)
@@ -431,6 +431,16 @@ class LoRATransform(ModelConfigTransform):
             else:
                 assert isinstance(attr, str)
                 setattr(parent, attr, new_cfg)
+
+        if (
+            target_module_names is not None
+            and not matched_targets
+            and not self.trainable_modules
+        ):
+            raise ValueError(
+                f"LoRA target_modules {sorted(target_module_names)} match no projection "
+                "and trainable_modules is empty, leaving no trainable parameters."
+            )
 
         unmatched_targets = (target_module_names or set()) - matched_targets
         if unmatched_targets:

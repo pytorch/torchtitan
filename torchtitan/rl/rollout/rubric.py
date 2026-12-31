@@ -44,6 +44,9 @@ class RewardFn(Configurable, abc.ABC):
     async def __call__(self, rollout: Rollout, env_input: object) -> float:
         """Return this fn's score for one rollout.
 
+        Raise only for a failure outside the policy, e.g. an unreachable judge: the rollout is
+        then left out of training. For bad output, e.g. a malformed answer, return a low score.
+
         Args:
             rollout: Rollout to score.
             env_input: Dataset payload used to build the env (target/metadata).
@@ -166,7 +169,7 @@ class Rubric(Configurable):
         self,
         rollouts: list[Rollout],
         env_input: object,
-    ) -> list[RubricOutput]:
+    ) -> list[RubricOutput | BaseException]:
         """Score every rollout in one prompt group.
 
         Override for cross-rollout rewards (pairwise comparison, diversity,
@@ -177,8 +180,9 @@ class Rubric(Configurable):
             env_input: Dataset payload originally used to construct the rollout env.
 
         Returns:
-            One `RubricOutput` per rollout, in input order.
+            One `RubricOutput` per rollout, in input order, or the exception its scoring raised.
         """
         return await asyncio.gather(
-            *(self._score_single_rollout(r, env_input) for r in rollouts)
+            *(self._score_single_rollout(r, env_input) for r in rollouts),
+            return_exceptions=True,
         )
