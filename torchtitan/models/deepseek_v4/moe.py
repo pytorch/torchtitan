@@ -79,6 +79,8 @@ class DeepSeekV4Router(TokenChoiceTopKRouter):
             # offloading), which gives each rank a different RNG stream. Sync
             # the table after building it so every rank routes the same token
             # ids to the same experts.
+            # TODO: Remove this broadcast once #6536 (shard-invariant init)
+            # lands.
             dp_group = spmd_mesh_group(MeshAxisName.DP)
             if dp_group is not None:
                 dist.broadcast(
