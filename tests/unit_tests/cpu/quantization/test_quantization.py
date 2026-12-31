@@ -1070,6 +1070,9 @@ def test_deepseek_nvfp4_recipes_preserve_quantization_and_routing(
     for fqn, routed, _, _ in config.model.traverse(RoutedExperts.Config):
         if int(fqn.split(".")[1]) < num_nvfp4_layers:
             assert routed.token_dispatcher.pad_multiple == 128
+        if recipe == "deepseek_v3_671b_nvfp4_ffn_mxfp8_attn":
+            # Sized from the recipe's microbatch, not the base recipe's.
+            assert routed.token_dispatcher.num_max_tokens_per_rank == 8 * 4096
         if recipe != "deepseek_v3_debugmodel_nvfp4_ffn_mxfp8_attn":
             assert routed.token_dispatcher.non_blocking_capacity_factor == (
                 0.1875 if recipe == "deepseek_v3_16b_nvfp4_ffn_mxfp8_attn" else 0.0375
