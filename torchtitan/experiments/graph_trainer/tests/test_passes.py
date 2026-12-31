@@ -10,7 +10,7 @@ import sys
 from collections import Counter, defaultdict
 from copy import deepcopy
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import torch
 from torch._decomp import get_decompositions
@@ -6001,6 +6001,32 @@ class TestStandaloneInductorCompilationPass(TestCase):
         self.assertIs(wrapped_call.target.__wrapped__, seen["compiled_fn"])
 
         torch.testing.assert_close(wrapped(x, y, unused), x - y)
+
+
+class TestAsyncTensorParallelConfig(TestCase):
+    @torch._dynamo.config.patch(capture_scalar_outputs=True)
+    @torch._inductor.config.patch(
+        _micro_pipeline_tp=False, reorder_for_peak_memory=False
+    )
+    def test_async_tp_does_not_register_symmetric_memory(self):
+        from torchtitan.experiments.graph_trainer.compile import apply_compile
+
+        with patch(
+            "torch.distributed._symmetric_memory.enable_symm_mem_for_group",
+            create=True,
+        ) as register:
+            for enabled, tp in ((False, True), (True, False), (True, True)):
+                apply_compile(
+                    torch.nn.Identity(),
+                    compile_config=GraphTrainerCompileConfig(
+                        enable_async_tensor_parallel=enabled
+                    ),
+                    parallelism_context=MagicMock(tp_enabled=tp),
+                )
+                self.assertEqual(
+                    torch._inductor.config._micro_pipeline_tp, enabled and tp
+                )
+            register.assert_not_called()
 
 
 class TestAsyncTensorParallelPass(FSDPTest):

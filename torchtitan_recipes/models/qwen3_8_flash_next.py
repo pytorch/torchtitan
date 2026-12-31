@@ -57,12 +57,18 @@ _POLAR_EXPRESS_COEFFICIENTS = (
 )
 
 
+def _dense_compute_layout(
+    placement: Owned | BlockShard | Shard, *, parallelism: ParallelismConfig
+) -> ComputeLayout:
+    shardings = {MeshAxisName.DP_SHARD.value: placement}
+    if parallelism.tensor_parallel_degree > 1:
+        shardings[MeshAxisName.TP.value] = placement
+    return ComputeLayout(shardings_by_mesh_axis=shardings, compute_dtype=torch.bfloat16)
+
+
 def _per_expert_compute_layout(parallelism: ParallelismConfig) -> ComputeLayout:
     if parallelism.expert_parallel_degree == 1:
-        return ComputeLayout(
-            shardings_by_mesh_axis={MeshAxisName.DP_SHARD.value: Shard(0)},
-            compute_dtype=torch.bfloat16,
-        )
+        return _dense_compute_layout(Shard(0), parallelism=parallelism)
     # EP owns an expert range first; edp_shard splits that local range, which
     # reverses the storage mesh's physical axis order.
     return ComputeLayout(
@@ -84,32 +90,17 @@ def make_dist_muon_optimizer(
     lr: float,
 ) -> OptimizersContainer.Config:
     """Build the report's decoder optimizer assignment for this parallelism."""
-    if parallelism.tensor_parallel_degree > 1:
-        # TODO: remove once DistMuon supports TP storage layouts:
-        # https://github.com/pytorch/torchtitan/pull/5678
-        raise ValueError(
-            "The Flash-Next DistMuon policy does not support tensor parallelism yet"
-        )
-    owned = ComputeLayout(
-        shardings_by_mesh_axis={MeshAxisName.DP_SHARD.value: Owned()},
-        compute_dtype=torch.bfloat16,
-    )
+    owned = _dense_compute_layout(Owned(), parallelism=parallelism)
 
     def blocks_of(*num_rows: int) -> ComputeLayout:
-        return ComputeLayout(
-            shardings_by_mesh_axis={
-                MeshAxisName.DP_SHARD.value: BlockShard(dim=0, block_sizes=num_rows)
-            },
-            compute_dtype=torch.bfloat16,
+        return _dense_compute_layout(
+            BlockShard(dim=0, block_sizes=num_rows), parallelism=parallelism
         )
 
     per_expert = _per_expert_compute_layout(parallelism)
     # Native [2, I, D] and [E, 2, I, D] weights already separate fc1's gate/up
     # matrices. DistMuon orthogonalizes each pair of trailing matrix dimensions.
-    shared_gate_up = ComputeLayout(
-        shardings_by_mesh_axis={MeshAxisName.DP_SHARD.value: Shard(0)},
-        compute_dtype=torch.bfloat16,
-    )
+    shared_gate_up = _dense_compute_layout(Shard(0), parallelism=parallelism)
     compute_sharding_by_fqn = {}
     buckets = []
     for layer_id, layer in enumerate(model_config.layers):
