@@ -156,26 +156,15 @@ class TestTokenizerIntegration(unittest.TestCase):
             self.assertTrue(added_tokens[tok.eos_id].special)
 
     def test_rejects_saved_truncation_and_padding(self):
-        path = os.path.join(self.temp_dir, "tokenizer.json")
-
-        def new_backend():
-            backend = Tokenizer(WordLevel({"[PAD]": 0, "hello": 1}))
-            backend.pre_tokenizer = WhitespaceSplit()
-            return backend
-
-        truncated, fixed, multiple, longest = (new_backend() for _ in range(4))
+        truncated = Tokenizer(WordLevel({"[PAD]": 0, "hello": 1}))
         truncated.enable_truncation(max_length=2)
-        fixed.enable_padding(length=2)
-        multiple.enable_padding(pad_to_multiple_of=2)
-        for backend in (truncated, fixed, multiple):
-            backend.save(path)
-            with self.assertRaisesRegex(ValueError, "truncate or pad"):
-                HuggingFaceTokenizer(tokenizer_path=self.temp_dir)
+        padded = Tokenizer(WordLevel({"[PAD]": 0, "hello": 1}))
+        padded.enable_padding()
 
-        longest.enable_padding()
-        longest.save(path)
-        tok = HuggingFaceTokenizer(tokenizer_path=self.temp_dir)
-        self.assertEqual(tok.encode("hello"), [1])
+        for backend in (truncated, padded):
+            backend.save(os.path.join(self.temp_dir, "tokenizer.json"))
+            with self.assertRaisesRegex(ValueError, "enables truncation or padding"):
+                HuggingFaceTokenizer(tokenizer_path=self.temp_dir)
 
     def _compare_tokenizers(self, our_tokenizer, reference_tokenizer, test_repo_id):
         """

@@ -208,14 +208,10 @@ class HuggingFaceTokenizer(BaseTokenizer):
         if os.path.exists(tokenizer_json_path):
             logger.info("Loading tokenizer from tokenizer.json")
             tokenizer = Tokenizer.from_file(tokenizer_json_path)
-            # encode() takes one document at a time and the packer needs all of it.
-            # Padding to the longest in the batch adds nothing to one document.
-            padding = tokenizer.padding
-            if tokenizer.truncation or (
-                padding and (padding["length"] or padding["pad_to_multiple_of"])
-            ):
+            # The packer needs each document whole and unpadded.
+            if tokenizer.truncation or tokenizer.padding:
                 raise ValueError(
-                    f"{tokenizer_json_path} would truncate or pad training documents. "
+                    f"{tokenizer_json_path} enables truncation or padding. "
                     'Set "truncation" and "padding" to null in it.'
                 )
             return tokenizer
