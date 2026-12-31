@@ -315,10 +315,6 @@ class FlexShardConfig(StorageShardingConfig):
             for module in model.modules()
             if MXFP8Linear is not None and isinstance(module, MXFP8Linear)
         }
-        mp_policy = MixedPrecisionPolicy(
-            param_dtype=TORCH_DTYPE_MAP[precision.param_dtype],
-            reduce_dtype=TORCH_DTYPE_MAP[precision.reduce_dtype],
-        )
         embedding, norm_and_lm_head, blocks = decoder_storage_sharding_units(
             model,
             dp_mesh=dp_mesh,
@@ -338,6 +334,10 @@ class FlexShardConfig(StorageShardingConfig):
             self._declare_expert_parallelism(
                 model, expert_param_layouts, edp_mesh=edp_mesh
             )
+        mp_policy = MixedPrecisionPolicy(
+            param_dtype=TORCH_DTYPE_MAP[precision.param_dtype],
+            reduce_dtype=TORCH_DTYPE_MAP[precision.reduce_dtype],
+        )
         # Shard dims other than 0, which FSDP2 gets from shard_placement_fn.
         shard_dims = {
             param: placement.dim

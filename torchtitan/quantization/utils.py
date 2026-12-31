@@ -147,8 +147,8 @@ def missing_mxfp8_cutedsl_packages() -> tuple[str, ...]:
     ):
         try:
             spec = find_spec(module)
-        except ModuleNotFoundError:
-            # A dotted lookup raises if its parent package is absent.
+        except (ModuleNotFoundError, ValueError):
+            # A dotted lookup raises if its parent package is absent or broken.
             spec = None
         if spec is None:
             missing.append(package)

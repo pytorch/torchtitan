@@ -95,6 +95,7 @@ def test_flex_shard_grad_norm_handles_empty_local_shards(
     flex_shard = pytest.importorskip("flex_shard")
     import torch.distributed as dist
     from torch.distributed.device_mesh import init_device_mesh
+    from torch.testing._internal.distributed.fake_pg import FakeStore
 
     dist.init_process_group(
         "gloo", init_method=f"file://{tmp_path}/rendezvous", rank=0, world_size=1
@@ -109,8 +110,9 @@ def test_flex_shard_grad_norm_handles_empty_local_shards(
         empty.grad = torch.empty(0, 4)
         empty_second.grad = torch.empty(0, 4)
 
+        # Place an empty shard first so index scattering is exercised.
         total_norm = FlexShardConfig().clip_grad_norm_(
-            [nonempty, empty, empty_second],
+            [empty, nonempty, empty_second],
             max_norm=1e6,
             norm_type=norm_type,
             error_if_nonfinite=True,
@@ -131,5 +133,48 @@ def test_flex_shard_grad_norm_handles_empty_local_shards(
             pp_mesh=None,
         )
         assert torch.equal(empty_only_norm, empty.grad.new_zeros(()))
+    finally:
+        dist.destroy_process_group()
+
+    # Verify norm_list stays aligned with replicated flags when copies > 1
+    # (e.g. EP with edp_shard < loss_mesh) and empty shards are interspersed.
+    dist.init_process_group("fake", store=FakeStore(), rank=0, world_size=2)
+    try:
+        edp_mesh = init_device_mesh("cpu", (1, 2), mesh_dim_names=("edp_shard", "ep"))
+        bucket_mesh = edp_mesh["edp_shard"]
+        monkeypatch.setattr(flex_shard, "get_mesh", lambda _p: bucket_mesh)
+        empty_sharded = torch.nn.Parameter(torch.zeros(0, 4))
+        nonempty_replicated = torch.nn.Parameter(torch.zeros(4, 4))
+        empty_replicated = torch.nn.Parameter(torch.zeros(0, 4))
+        nonempty_sharded = torch.nn.Parameter(torch.zeros(4, 4))
+        empty_sharded.grad = torch.empty(0, 4)
+        nonempty_replicated.grad = torch.full((4, 4), 2.0)
+        empty_replicated.grad = torch.empty(0, 4)
+        nonempty_sharded.grad = torch.full((4, 4), 6.0)
+        sharded_params = {empty_sharded, nonempty_sharded}
+        monkeypatch.setattr(
+            flex_shard,
+            "get_outer_layout",
+            lambda p: object() if p in sharded_params else None,
+        )
+        aligned_norm = FlexShardConfig().clip_grad_norm_(
+            [empty_sharded, nonempty_replicated, empty_replicated, nonempty_sharded],
+            max_norm=1e6,
+            norm_type=norm_type,
+            error_if_nonfinite=True,
+            foreach=foreach,
+            edp_mesh=edp_mesh,
+            pp_mesh=None,
+        )
+        rep_norm = torch.linalg.vector_norm(nonempty_replicated.grad, norm_type)
+        sharded_norm = torch.linalg.vector_norm(nonempty_sharded.grad, norm_type)
+        if norm_type == float("inf"):
+            expected_aligned = torch.maximum(rep_norm, sharded_norm)
+        else:
+            scaled_rep = rep_norm / (2 ** (1.0 / norm_type))
+            expected_aligned = torch.linalg.vector_norm(
+                torch.stack([scaled_rep, sharded_norm]), norm_type
+            )
+        torch.testing.assert_close(aligned_norm, expected_aligned)
     finally:
         dist.destroy_process_group()

@@ -51,6 +51,7 @@ class _MXFP8LinearOperands:
 
 
 def make_mxfp8_operands(
+    *,
     fp8_data: torch.Tensor,
     fwd_scale: torch.Tensor,
     dgrad_scale: torch.Tensor,
