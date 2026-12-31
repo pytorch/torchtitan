@@ -332,6 +332,7 @@ class Qwen35Model(Decoder):
                     "gdn_gate",
                     "score_scale",
                     "residual_sum_and_norm",
+                    "moe_router_topk",
                 ]
             )
         )

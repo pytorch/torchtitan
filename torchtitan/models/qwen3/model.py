@@ -109,6 +109,7 @@ class Qwen3Model(Decoder):
                     "fp32_to_bf16_split",
                     "score_scale",
                     "residual_sum_and_norm",
+                    "moe_router_topk",
                 ]
             )
         )

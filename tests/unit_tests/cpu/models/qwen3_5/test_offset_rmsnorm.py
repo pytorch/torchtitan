@@ -25,4 +25,5 @@ def test_qwen35_architecture_enables_offset_rmsnorm_local_compile() -> None:
             "gdn_gate",
             "score_scale",
             "residual_sum_and_norm",
+            "moe_router_topk",
         ]

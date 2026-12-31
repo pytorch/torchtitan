@@ -238,6 +238,9 @@ class GptOssModel(Decoder):
                     "fp32_to_bf16_split",
                     "score_scale",
                     "residual_sum_and_norm",
+                    # TODO: enable moe_router_topk on ROCm once non-deterministic
+                    # step-1 grad norms on MI350X are root-caused (likely gate bias).
+                    *(["moe_router_topk"] if torch.version.hip is None else []),
                 ]
             )
         )
