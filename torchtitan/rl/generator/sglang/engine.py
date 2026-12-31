@@ -65,6 +65,13 @@ from torchtitan.rl.generator.sglang.attention.attention import (
 from torchtitan.rl.generator.sglang.batch_invariance import (
     force_trainer_logprobs_for_batch_invariance,
 )
+from torchtitan.rl.generator.sglang.dspine2 import (
+    DSPINE2_SGLANG_SERVER_ARG_KEYS,
+    DSpine2Config,
+    DSpine2StaticVerifier,
+    validate_dspine2_draft_dir,
+    VerificationResult,
+)
 from torchtitan.rl.generator.sglang.registry import (
     CONTEXT_LENGTH_MARGIN,
     register_to_sglang,
@@ -119,6 +126,7 @@ _TORCHTITAN_SERVER_ARGS = frozenset(
         "max_queued_requests",
         "enable_unified_memory",
     }
+    | DSPINE2_SGLANG_SERVER_ARG_KEYS
 )
 
 
@@ -158,6 +166,9 @@ class SGLangEngine(GenerationEngine):
         """Additional keyword arguments passed to SGLang's ``ServerArgs``, for options
         without a dedicated field (e.g. SGLang's hierarchical cache). Keys that
         TorchTitan sets itself, CUDA-graph keys included, raise a ``ValueError``."""
+
+        dspine2: DSpine2Config | None = None
+        """Optional DSpine2 parallel speculative decoding config (``None`` disables)."""
 
         def __post_init__(self) -> None:
             # cuda_graph owns SGLang's CUDA-graph settings: SGLang applies its
@@ -275,6 +286,27 @@ class SGLangEngine(GenerationEngine):
                 "SGLangEngine does not support SGLang's hierarchical cache "
                 "(enable_hierarchical_cache) for KDA models yet"
             )
+        if config.dspine2 is not None:
+            if any(
+                isinstance(ly.attention, LinearAttention.Config) for ly in model.layers
+            ):
+                raise ValueError(
+                    "DSpine2 speculative decoding is not supported for GDN/KDA models"
+                )
+            if config.dspine2.pad_token_id >= model.vocab_size:
+                raise ValueError(
+                    f"DSpine2Config.pad_token_id must be < vocab_size ({model.vocab_size})"
+                )
+            validate_dspine2_draft_dir(
+                config.dspine2.draft_model_path,
+                expected_num_proposals=config.dspine2.num_proposals,
+                expected_vocab_size=model.vocab_size,
+            )
+        self._dspine2_verifier = (
+            DSpine2StaticVerifier(config.dspine2)
+            if config.dspine2 is not None
+            else None
+        )
         validate_ep_token_dispatchers(
             model,
             parallelism=parallelism,
@@ -504,6 +536,8 @@ class SGLangEngine(GenerationEngine):
         if debug.batch_invariant:
             # SGLang's custom all-reduce picks its algorithm by message size.
             server_kwargs["disable_custom_all_reduce"] = True
+        if self.config.dspine2 is not None:
+            server_kwargs.update(self.config.dspine2.to_sglang_server_kwargs())
         assert server_kwargs.keys() <= _TORCHTITAN_SERVER_ARGS, (
             server_kwargs.keys() - _TORCHTITAN_SERVER_ARGS
         )
@@ -550,6 +584,22 @@ class SGLangEngine(GenerationEngine):
     @property
     def model_state_dict_load_groups(self) -> list[dict[str, TensorShard]]:
         return self._get_model().model_state_dict_loader.model_state_dict_load_groups
+
+    def verify_dspine2_static(
+        self,
+        token_ids_BW: torch.Tensor,
+        parent_ids_BW: torch.Tensor,
+        valid_mask_BW: torch.Tensor,
+        target_logits_BWV: torch.Tensor,
+    ) -> VerificationResult:
+        """Run the fixed-width DSpine2 static verifier on pre-padded ``[B, W]`` inputs."""
+        if self._dspine2_verifier is None:
+            raise RuntimeError(
+                "verify_dspine2_static requires SGLangEngine.Config.dspine2 to be set"
+            )
+        return self._dspine2_verifier(
+            token_ids_BW, parent_ids_BW, valid_mask_BW, target_logits_BWV
+        )
 
     def add_requests(
         self, requests: list[EngineRequest]
