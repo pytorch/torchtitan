@@ -97,19 +97,6 @@ class TorchTitanVarlenInnerAttentionBackend(
             # as their own FA4 call.
             reorder_batch_threshold = 1
 
-            def __init__(self, kv_cache_spec, layer_names, vllm_config, device):
-                # Off while vLLM's builder runs: it would register a JIT warmup of vLLM's own
-                # FA4 kernel (20-40 s per engine start on Blackwell), and
-                # TorchTitanVarlenInnerAttentionImpl.forward runs PyTorch's kernel.
-                # TODO(https://github.com/vllm-project/vllm/pull/63139): drop once the pinned vLLM has
-                # that change. Its builder reads the FA version from each layer's impl, so
-                # TorchTitanVarlenInnerAttentionImpl can report that it does not run vLLM's FA4.
-                kernel_config = vllm_config.kernel_config
-                enable_jit_warmup = kernel_config.enable_jit_warmup
-                kernel_config.enable_jit_warmup = False
-                super().__init__(kv_cache_spec, layer_names, vllm_config, device)
-                kernel_config.enable_jit_warmup = enable_jit_warmup
-
         return TorchTitanVarlenInnerAttentionMetadataBuilder
 
 
@@ -151,6 +138,7 @@ class TorchTitanVarlenInnerAttentionImpl(FlashAttentionImpl):
 
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
+        self.vllm_flash_attn_version = None
 
         # optional post-attention epilogue transform (out, lse) -> out
         # set by VLLMModelWrapper in vllm_wrapper.py
@@ -187,9 +175,6 @@ class TorchTitanVarlenInnerAttentionImpl(FlashAttentionImpl):
             shape = [num_tokens, num_heads * head_size]
         """
         assert output is not None, "Output tensor must be provided."
-        assert (
-            self.vllm_flash_attn_version is not None
-        ), "FlashAttention version not detected."
 
         if output_scale is not None or output_block_scale is not None:
             raise NotImplementedError(

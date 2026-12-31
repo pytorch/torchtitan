@@ -26,12 +26,12 @@ from sglang.srt.runtime_context import get_parallel, linear_attn_tp_size
 
 from torchtitan.distributed.batch_invariant import is_in_batch_invariant_mode
 from torchtitan.models.common.attention import InnerAttention
-from torchtitan.models.common.attn_gym import causal_conv1d_decode, recurrent_kda_decode
-from torchtitan.rl.generator.attention.kda import (
-    paged_kda,
-    REPLAY_STATE_DTYPES,
-    replay_state_shapes,
+from torchtitan.models.common.attn_gym import (
+    causal_conv1d_decode,
+    recurrent_kda_decode,
+    ReplayState,
 )
+from torchtitan.rl.generator.attention.kda import paged_kda
 from torchtitan.rl.generator.sglang.attention.linear_attention import (
     linear_attention_weights,
     run_linear_attention,
@@ -78,12 +78,8 @@ class TorchTitanKDAConfig(TorchTitanLinearAttentionConfig):
         if is_in_batch_invariant_mode():
             replay_shapes = [
                 _flat_shape_in_dtype(replay_shape, replay_dtype, conv_dtype)
-                for replay_shape, replay_dtype in zip(
-                    replay_state_shapes(
-                        self.kda_num_heads // tp_size, self.kda_head_dim
-                    ),
-                    REPLAY_STATE_DTYPES,
-                    strict=True,
+                for replay_shape, replay_dtype in ReplayState.slot_layout(
+                    self.kda_num_heads // tp_size, self.kda_head_dim
                 )
             ]
             shape = dataclasses.replace(shape, conv=[*shape.conv, *replay_shapes])
@@ -142,13 +138,13 @@ class TorchTitanKDAAttnBackend(TorchTitanLinearAttnBackend):
         if not is_in_batch_invariant_mode():
             return conv_state, layer_cache.temporal, None
         # The recurrent state pool is [N, H, K, K].
-        replay_shapes = replay_state_shapes(
+        replay_layout = ReplayState.slot_layout(
             layer_cache.temporal.shape[1], layer.head_k_dim
         )
         replay_state = tuple(
             _unflatten_state_entry(storage, shape, dtype)
-            for storage, shape, dtype in zip(
-                replay_storage, replay_shapes, REPLAY_STATE_DTYPES, strict=True
+            for storage, (shape, dtype) in zip(
+                replay_storage, replay_layout, strict=True
             )
         )
         return conv_state, layer_cache.temporal, replay_state

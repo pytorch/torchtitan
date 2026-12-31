@@ -26,13 +26,10 @@ from torchtitan.models.common.attn_gym import (
     causal_conv1d_decode,
     paged_causal_conv1d,
     recurrent_kda_decode,
+    ReplayState,
 )
 from torchtitan.models.common.decoder import Decoder
-from torchtitan.rl.generator.attention.kda import (
-    paged_kda,
-    REPLAY_STATE_DTYPES,
-    replay_state_shapes,
-)
+from torchtitan.rl.generator.attention.kda import paged_kda
 from torchtitan.rl.generator.vllm.attention.linear_attention import (
     configure_hybrid_state,
     get_linear_attention_metadata,
@@ -79,6 +76,11 @@ class VLLMInnerKDA(InnerAttention, MambaBase):
         self.conv_kernel_size = config.conv_kernel_size
         self.lower_bound = config.lower_bound
         self.use_chunk_replay = is_in_batch_invariant_mode()
+        self.replay_layout = (
+            ReplayState.slot_layout(self.local_num_heads, self.head_dim)
+            if self.use_chunk_replay
+            else ()
+        )
 
         self.model_config = vllm_config.model_config
         self.cache_config = vllm_config.cache_config
@@ -96,8 +98,7 @@ class VLLMInnerKDA(InnerAttention, MambaBase):
 
         # vLLM replaces these placeholders after allocating its paged state cache.
         self.kv_cache = tuple(
-            torch.tensor([])
-            for _ in range(2 + len(REPLAY_STATE_DTYPES) if self.use_chunk_replay else 2)
+            torch.tensor([]) for _ in range(2 + len(self.replay_layout))
         )
 
         # vLLM keys per-layer metadata and the state cache by this name.
@@ -123,18 +124,14 @@ class VLLMInnerKDA(InnerAttention, MambaBase):
             conv_kernel_size=self.conv_kernel_size,
             num_spec=self.num_spec,
         )
-        if not self.use_chunk_replay:
-            return shapes
-        return (*shapes, *replay_state_shapes(self.local_num_heads, self.head_dim))
+        return (*shapes, *(shape for shape, _ in self.replay_layout))
 
     def get_state_dtype(self) -> tuple[torch.dtype, ...]:
         dtypes = MambaStateDtypeCalculator.kda_state_dtype(
             self.model_config.dtype,
             self.cache_config.mamba_cache_dtype,
         )
-        if not self.use_chunk_replay:
-            return dtypes
-        return (*dtypes, *REPLAY_STATE_DTYPES)
+        return (*dtypes, *(dtype for _, dtype in self.replay_layout))
 
     def forward(
         self,
@@ -305,7 +302,8 @@ def maybe_configure_kda_hybrid_model(
         if not is_in_batch_invariant_mode():
             return shapes
         local_num_heads = num_heads // vllm_config.parallel_config.tensor_parallel_size
-        return (*shapes, *replay_state_shapes(local_num_heads, head_dim))
+        layout = ReplayState.slot_layout(local_num_heads, head_dim)
+        return (*shapes, *(shape for shape, _ in layout))
 
     def get_state_dtype(vllm_config):
         dtypes = MambaStateDtypeCalculator.kda_state_dtype(
@@ -314,13 +312,15 @@ def maybe_configure_kda_hybrid_model(
         )
         if not is_in_batch_invariant_mode():
             return dtypes
-        return (*dtypes, *REPLAY_STATE_DTYPES)
+        layout = ReplayState.slot_layout(num_heads, head_dim)
+        return (*dtypes, *(dtype for _, dtype in layout))
 
     def get_state_copy_func():
         copy_funcs = MambaStateCopyFuncCalculator.kda_state_copy_func()
         if not is_in_batch_invariant_mode():
             return copy_funcs
-        return (*copy_funcs, *(copy_funcs[1] for _ in REPLAY_STATE_DTYPES))
+        layout = ReplayState.slot_layout(num_heads, head_dim)
+        return (*copy_funcs, *(copy_funcs[1] for _ in layout))
 
     configure_hybrid_state(
         model_cls,
