@@ -10,7 +10,6 @@ import unittest
 from unittest.mock import patch
 
 import pytest
-import spmd_types as spmd
 import torch
 import torch_remat as remat
 from torch.distributed.device_mesh import init_device_mesh
@@ -129,7 +128,7 @@ def _run_forward_backward(
     return output.detach(), input_TD.grad.detach().clone(), parameter_grads
 
 
-@unittest.skipUnless(torch.cuda.device_count() >= 2, "requires two CUDA devices")
+@unittest.skipUnless(torch.accelerator.device_count() >= 2, "requires 2 accelerators")
 class TestAllToAllRematRegions(DTensorTestBase):
     @property
     def world_size(self) -> int:
@@ -144,6 +143,9 @@ class TestAllToAllRematRegions(DTensorTestBase):
 
     @with_comms
     def test_collective_replay_follows_region_policy(self):
+        # Keep the spmd alias local so torch initializes device backends before spmd_types.
+        import spmd_types as spmd
+
         mesh = init_device_mesh(
             self.device_type,
             (self.world_size,),

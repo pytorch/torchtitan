@@ -38,6 +38,7 @@ from torchtitan.models.qwen3_8_flash_next import (
 )
 from torchtitan.models.qwen3_8_flash_next.embedding import NGramEmbedding
 from torchtitan.models.qwen3_8_flash_next.gdn import SplitInProjGDN
+from torchtitan.tools.utils import device_type
 
 
 @dataclasses.dataclass
@@ -56,17 +57,17 @@ class _Case:
     """The decorated function as defined (``Class.method`` for methods)."""
     region: str
     make_calls: Callable[[torch.Generator], list[_Call]]
-    """Builds the calls from a CUDA generator; called once per run, so every run
+    """Builds the calls from a seeded generator once per run so every run
     sees bit-identical inputs."""
 
 
 def _randn(generator, *shape, dtype=torch.bfloat16, requires_grad=True):
-    values = torch.randn(*shape, device="cuda", generator=generator)
+    values = torch.randn(*shape, device=device_type, generator=generator)
     return values.to(dtype).requires_grad_(requires_grad)
 
 
 def _randint(generator, low: int, high: int, *shape: int) -> torch.Tensor:
-    return torch.randint(low, high, shape, device="cuda", generator=generator)
+    return torch.randint(low, high, shape, device=device_type, generator=generator)
 
 
 # Qwen3.5-397B GDN: 16 key heads, and per key head the projection packs
@@ -144,8 +145,8 @@ def _flash_next_gdn_split_calls(
 
 def _gradient_like(generator, num_rows: int, num_cols: int) -> torch.Tensor:
     """fp32 values over 60 decades, with signed zeros and bf16 rounding ties."""
-    exponents = torch.rand(num_rows, num_cols, device="cuda", generator=generator)
-    values = torch.randn(num_rows, num_cols, device="cuda", generator=generator)
+    exponents = torch.rand(num_rows, num_cols, device=device_type, generator=generator)
+    values = torch.randn(num_rows, num_cols, device=device_type, generator=generator)
     values *= torch.pow(10.0, 60 * exponents - 30)
     # 1 + 2^-8 sits halfway between two bf16 values.
     values[:, :4] = torch.tensor([0.0, -0.0, 1 + 2**-8, -(1 + 2**-8)])
@@ -194,7 +195,9 @@ def _make_mask_padded_routes(generator) -> list[_Call]:
         (37, 64, 8, torch.bfloat16),
         (1, 64, 8, torch.float32),
     ):
-        padding_mask = torch.rand(num_tokens, device="cuda", generator=generator) < 0.3
+        padding_mask = (
+            torch.rand(num_tokens, device=device_type, generator=generator) < 0.3
+        )
         padding_mask[-1] = True
         calls.append(
             _Call(
@@ -217,7 +220,7 @@ def _make_ple_hash_ids(generator) -> list[_Call]:
         config,
         ngram_embedding=dataclasses.replace(config.ngram_embedding, num_embeddings=128),
     )
-    with torch.device("cuda"):
+    with torch.device(device_type):
         embedding = config.build()
     calls = []
     # TP-replicated: a training microbatch, an odd one, and a decode step.
@@ -226,10 +229,10 @@ def _make_ple_hash_ids(generator) -> list[_Call]:
         input_ids[::997] = embedding.eos_token_id
         # Packed documents: positions restart at 0 at each document start.
         document_ends = _randint(generator, 1, 4097, num_tokens).cumsum(0)
-        starts = torch.zeros(num_tokens, dtype=torch.bool, device="cuda")
+        starts = torch.zeros(num_tokens, dtype=torch.bool, device=device_type)
         starts[document_ends[document_ends < num_tokens]] = True
         starts[0] = True
-        indices = torch.arange(num_tokens, device="cuda")
+        indices = torch.arange(num_tokens, device=device_type)
         positions = indices - torch.where(starts, indices, 0).cummax(0).values
         calls.append(
             _Call(
@@ -345,9 +348,9 @@ def _run(fn: Callable[..., Any], call: _Call, seed: int):
             for value in tree_flatten((call.args, call.kwargs))[0]
             if isinstance(value, torch.Tensor) and value.requires_grad
         ]
-        generator = torch.Generator(device="cuda").manual_seed(seed)
+        generator = torch.Generator(device=device_type).manual_seed(seed)
         grad_outputs = [
-            torch.randn(o.shape, dtype=o.dtype, device="cuda", generator=generator)
+            torch.randn(o.shape, dtype=o.dtype, device=device_type, generator=generator)
             for o in differentiable
         ]
         grads = torch.autograd.grad(differentiable, inputs, grad_outputs)
@@ -388,7 +391,7 @@ def _compile(region: str) -> None:
     LocalCompileConfig(regions=[region], bitwise_only=True).apply()
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.skipif(not torch.accelerator.is_available(), reason="accelerator required")
 @pytest.mark.parametrize("compile_per_shape", [True, False], ids=["static", "dynamic"])
 @pytest.mark.parametrize(
     "case", _CASES, ids=[case.function.__qualname__ for case in _CASES]
@@ -397,8 +400,8 @@ def test_compiled_matches_eager_bitwise(case, compile_per_shape, deterministic):
     _compile(case.region)
     # A compile per shape dominates the cost, so that mode runs one seed.
     for seed in (0,) if compile_per_shape else (0, 1):
-        eager_calls = case.make_calls(torch.Generator("cuda").manual_seed(seed))
-        compiled_calls = case.make_calls(torch.Generator("cuda").manual_seed(seed))
+        eager_calls = case.make_calls(torch.Generator(device_type).manual_seed(seed))
+        compiled_calls = case.make_calls(torch.Generator(device_type).manual_seed(seed))
         for index, (eager_call, compiled_call) in enumerate(
             zip(eager_calls, compiled_calls, strict=True)
         ):

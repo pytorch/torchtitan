@@ -93,7 +93,7 @@ class TestOffsetRMSNormCompile(unittest.TestCase):
         torch.testing.assert_close(grad_weight, reference_grad_weight)
 
 
-@unittest.skipUnless(torch.cuda.device_count() >= 2, "requires two CUDA devices")
+@unittest.skipUnless(torch.accelerator.device_count() >= 2, "requires 2 accelerators")
 class TestOffsetRMSNormTensorParallel(DTensorTestBase):
     @property
     def world_size(self) -> int:

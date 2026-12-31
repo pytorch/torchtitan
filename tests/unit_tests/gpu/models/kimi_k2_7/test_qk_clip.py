@@ -177,15 +177,11 @@ class QKClipTest(unittest.TestCase):
 
 
 @pytest.mark.multi_gpu
-@unittest.skipUnless(torch.cuda.device_count() >= 2, "requires two CUDA devices")
+@unittest.skipUnless(torch.accelerator.device_count() >= 2, "requires 2 accelerators")
 class QKClipDistributedTest(DTensorTestBase):
     @property
     def world_size(self) -> int:
         return 2
-
-    @property
-    def device_type(self) -> str:
-        return "cuda"
 
     @with_comms
     def test_reduces_head_maxima_and_clips_local_dtensor_weights(self) -> None:
@@ -376,17 +372,13 @@ class QKClipDistributedTest(DTensorTestBase):
 
 
 @pytest.mark.multi_gpu
-@unittest.skipUnless(torch.cuda.device_count() >= 4, "requires four CUDA devices")
+@unittest.skipUnless(torch.accelerator.device_count() >= 4, "requires 4 accelerators")
 class QKClipTensorParallelTest(DTensorTestBase):
     mesh_shape = (2, 2)
 
     @property
     def world_size(self) -> int:
         return 4
-
-    @property
-    def device_type(self) -> str:
-        return "cuda"
 
     @with_comms
     def test_qk_clip_uses_tp_local_heads_with_fsdp_split_rows(self) -> None:
