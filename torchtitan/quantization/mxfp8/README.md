@@ -26,7 +26,7 @@ MXFP8 training can provide substantial training speedups for models where the ma
 
 - NVIDIA B200 (SM100 or SM100a)
 - PyTorch nightly
-- TorchAO 0.18.0 or later, with `nvidia-cutlass-dsl` and `apache-tvm-ffi`
+- TorchAO nightly (see `.github/requirements-torchao.txt`; dense MXFP8 32x32 swizzled cast kernels are not in releases up to v0.18.0), with `nvidia-cutlass-dsl` and `apache-tvm-ffi`
 
 ### How MXFP8 Works
 
@@ -339,7 +339,10 @@ Use SM 10.x with CUDA 12.8 or newer, the FlexShard revision pinned in
 `checkpointer=None`, and use a non-chunked loss. For layers traced by
 `torch.compile`, set `inplace_wgrad_accum=False`
 on their linears. Leave a tied output projection unquantized. Quantized grouped
-experts and NVFP4 weights are unsupported with FlexShard.
+experts and NVFP4 weights are unsupported with FlexShard. FlexShard requires a
+uniform parameter storage dtype per bucket, so models with frozen or LoRA
+parameters must set `precision.dtype == precision.param_dtype` (for MXFP8,
+`precision.dtype="bfloat16"`).
 
 ### Known Limitations
 - Currently in prototype stage - no BC guarantees.

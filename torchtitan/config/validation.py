@@ -166,7 +166,7 @@ def validate_model_training_config(
     debug: DebugConfig,
     activation_remat: ActivationRematConfig | None,
     max_num_documents: int | None,
-    precision: PrecisionConfig | None = None,
+    precision: PrecisionConfig,
 ) -> None:
     """Validate compatibility between a model and its training configuration."""
     from torchtitan.distributed.accelerator_graph import accelerator_graphs_supported

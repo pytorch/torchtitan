@@ -87,8 +87,10 @@ class FlexShardConfig(StorageShardingConfig):
         parallelism: "ParallelismConfig",
         training: "TrainingConfig",
         debug: "DebugConfig",
-        precision: "PrecisionConfig | None" = None,
+        precision: "PrecisionConfig",
     ) -> None:
+        from torchtitan.config import TORCH_DTYPE_MAP
+        from torchtitan.config.transform.lora import has_frozen_or_lora_configs
         from torchtitan.distributed.accelerator_graph import (
             accelerator_graphs_supported,
         )
@@ -152,6 +154,27 @@ class FlexShardConfig(StorageShardingConfig):
             )
         ):
             unsupported.append("preserve_dtype_params")
+        # maybe_store_frozen_params_in_param_dtype_ stores frozen parameters in
+        # precision.param_dtype when it is narrower than precision.dtype, while
+        # trainable parameters stay in precision.dtype. Every FlexShard bucket
+        # storage requires one dtype across all of its parameters.
+        if TORCH_DTYPE_MAP[precision.param_dtype].itemsize < TORCH_DTYPE_MAP[
+            precision.dtype
+        ].itemsize and (
+            has_frozen_or_lora_configs(model_config)
+            or any(
+                getattr(module_config, "freeze_gate", False)
+                for _, module_config, _, _ in model_config.traverse(
+                    Module.Config, recurse=True
+                )
+            )
+        ):
+            unsupported.append(
+                "frozen/LoRA parameters with narrower "
+                f"precision.param_dtype={precision.param_dtype!r} than "
+                f"precision.dtype={precision.dtype!r} "
+                "(set precision.dtype=precision.param_dtype for uniform bucket dtypes)"
+            )
         # FlexShard parameters are plain local shards, and only param_init
         # initializes them as one device would: apply_to_decoder wraps it with
         # init_from_full. reset_parameters() would draw every rank's shard as the
@@ -177,7 +200,7 @@ class FlexShardConfig(StorageShardingConfig):
             assert MXFP8Linear is not None
             if not has_cuda_capability(10, 0) or has_cuda_capability(11, 0):
                 unsupported.append("MXFP8 on architectures outside SM 10.x")
-            if precision is not None and precision.param_dtype != "bfloat16":
+            if precision.param_dtype != "bfloat16":
                 unsupported.append(
                     f"MXFP8 with precision.param_dtype={precision.param_dtype!r} "
                     "(requires 'bfloat16')"
@@ -314,21 +337,9 @@ class FlexShardConfig(StorageShardingConfig):
                 f"got {precision.param_dtype!r}."
             )
 
-        # flex_shard is an optional dependency, needed only for FlexShardConfig.
-        # pyrefly: ignore [missing-import]
-        from flex_shard import (
-            BucketSpec,
-            custom_placements,
-            flex_shard,
-            MixedPrecisionPolicy,
-        )
-
         dense_mesh, expert_mesh = self._resolve_meshes(
             dp_mesh=dp_mesh, edp_mesh=edp_mesh
         )
-        # FlexShard shards plain parameters and builds the quantized wrapper
-        # only for the lifetime of the gathered weight.
-        mxfp8_weights = {module.unwrap_fsdp_weight_() for module in mxfp8_modules}
         embedding, norm_and_lm_head, blocks = decoder_storage_sharding_units(
             model,
             dp_mesh=dp_mesh,
@@ -345,6 +356,78 @@ class FlexShardConfig(StorageShardingConfig):
             for unit in units:
                 if unit.routed_experts is not None:
                     expert_param_layouts |= self._expert_param_layouts(unit.modules)
+
+        def _partition_unit_params(
+            unit,
+        ) -> tuple[list[torch.nn.Parameter], list[torch.nn.Parameter]]:
+            unit_params = [
+                param for module in unit.modules for param in module.parameters()
+            ]
+            if not unit_params:
+                return [], []
+            if expert_mesh is None or unit.routed_experts is None:
+                return unit_params, []
+            return (
+                [param for param in unit_params if param not in expert_param_layouts],
+                [param for param in unit_params if param in expert_param_layouts],
+            )
+
+        # Reject mixed storage dtypes per bucket before mutating any parameters
+        # (e.g. unwrapping MXFP8 weights or declaring EP layouts).
+        pre_params_in_units = {
+            param
+            for unit in units
+            for module in unit.modules
+            for param in module.parameters()
+        }
+        pre_bucket_param_lists: list[list[torch.nn.Parameter]] = []
+        for unit in units:
+            dense_p, expert_p = _partition_unit_params(unit)
+            if dense_p:
+                pre_bucket_param_lists.append(dense_p)
+            if expert_p:
+                pre_bucket_param_lists.append(expert_p)
+        pre_root_params = [
+            param
+            for _, param in model.named_parameters()
+            if param not in pre_params_in_units
+        ]
+        if pre_root_params:
+            pre_bucket_param_lists.append(pre_root_params)
+        for bucket_params in pre_bucket_param_lists:
+            dtypes = {param.dtype for param in bucket_params}
+            if len(dtypes) > 1:
+                dtype_names = ", ".join(sorted(str(d) for d in dtypes))
+                raise ValueError(
+                    "parallelism.storage_sharding=FlexShardConfig() requires "
+                    "every parameter in a bucket to share one storage dtype; "
+                    f"got mixed dtypes ({dtype_names})."
+                )
+
+        # flex_shard is an optional dependency, needed only for FlexShardConfig.
+        # pyrefly: ignore [missing-import]
+        from flex_shard import (
+            BucketSpec,
+            custom_placements,
+            flex_shard,
+            MixedPrecisionPolicy,
+        )
+
+        # FlexShard shards plain parameters and builds the quantized wrapper
+        # only for the lifetime of the gathered weight.
+        unwrapped_by_old: dict[torch.nn.Parameter, torch.nn.Parameter] = {}
+        for module in mxfp8_modules:
+            old_weight = module.weight
+            new_weight = module.unwrap_fsdp_weight_()
+            assert isinstance(old_weight, torch.nn.Parameter)
+            assert isinstance(new_weight, torch.nn.Parameter)
+            unwrapped_by_old[old_weight] = new_weight
+        mxfp8_weights = set(unwrapped_by_old.values())
+        if edp_mesh is not None:
+            expert_param_layouts = {
+                unwrapped_by_old.get(param, param): layout
+                for param, layout in expert_param_layouts.items()
+            }
             self._declare_expert_parallelism(
                 model, expert_param_layouts, edp_mesh=edp_mesh
             )
@@ -354,7 +437,7 @@ class FlexShardConfig(StorageShardingConfig):
         )
         # Shard dims other than 0, which FSDP2 gets from shard_placement_fn.
         shard_dims = {
-            param: placement.dim
+            unwrapped_by_old.get(param, param): placement.dim
             for unit in units
             for param, placement in unit.placements.items()
         }

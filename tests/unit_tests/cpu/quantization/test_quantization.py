@@ -1079,15 +1079,20 @@ def test_flex_shard_validates_mxfp8_and_rejects_unsupported_quantization(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from dataclasses import replace
+    from importlib.util import find_spec
     from typing import cast
 
+    import torch.distributed as dist
     from torch.distributed.device_mesh import DeviceMesh
 
     from torchtitan.components.loss import ChunkedLossWrapper
     from torchtitan.config import PrecisionConfig
+    from torchtitan.config.transform import LoRATransform
     from torchtitan.config.validation import validate_model_training_config
+    from torchtitan.distributed.fsdp import maybe_store_frozen_params_in_param_dtype_
     from torchtitan.distributed.storage_sharding import FlexShardConfig
     from torchtitan.models.common.param_init import skip_param_init
+    from torchtitan.tools import utils
     from torchtitan_recipes.tests.models.deepseek_v3 import deepseek_v3_debugmodel
     from torchtitan_recipes.tests.models.llama3 import (
         llama3_debugmodel_mxfp8,
@@ -1161,6 +1166,88 @@ def test_flex_shard_validates_mxfp8_and_rejects_unsupported_quantization(
             checkpointer=None,
             precision=PrecisionConfig(dtype="float32", param_dtype="float32"),
         )
+
+    # LoRA freezes base weights while keeping adapters trainable. When
+    # param_dtype is narrower than dtype, maybe_store_frozen_params_in_param_dtype_
+    # creates mixed storage dtypes inside a FlexShard bucket; reject at config
+    # time while still allowing homogeneous buckets (dtype == param_dtype).
+    lora_mxfp8_model = LoRATransform(target_modules=["wo"]).transform(
+        llama3_debugmodel_mxfp8().model
+    )
+    with pytest.raises(ValueError, match="frozen/LoRA parameters with narrower"):
+        replace(
+            mxfp8_cfg,
+            model=lora_mxfp8_model,
+            parallelism=flex_parallelism,
+            training=flex_training,
+            loss=base_loss,
+            checkpointer=None,
+            precision=PrecisionConfig(dtype="float32", param_dtype="bfloat16"),
+        )
+    replace(
+        mxfp8_cfg,
+        model=lora_mxfp8_model,
+        parallelism=flex_parallelism,
+        training=flex_training,
+        loss=base_loss,
+        checkpointer=None,
+        precision=PrecisionConfig(dtype="bfloat16", param_dtype="bfloat16"),
+    )
+
+    # Direct apply_to_decoder also rejects mixed bucket dtypes before unwrapping
+    # any MXFP8 weight, while succeeding on a homogeneous BF16 LoRA bucket.
+    dist.init_process_group(
+        "gloo",
+        store=dist.TCPStore("127.0.0.1", 0, 1, True),
+        world_size=1,
+        rank=0,
+    )
+    try:
+        mesh = DeviceMesh.from_group(
+            dist.group.WORLD, "cuda", mesh_dim_names=("dp_shard",)
+        )
+        with torch.device("meta"):
+            mixed_lora_model = lora_mxfp8_model.build()
+        maybe_store_frozen_params_in_param_dtype_(
+            mixed_lora_model,
+            PrecisionConfig(dtype="float32", param_dtype="bfloat16"),
+        )
+        orig_weights = {fqn: p for fqn, p in mixed_lora_model.named_parameters()}
+        with pytest.raises(ValueError, match="share one storage dtype"):
+            FlexShardConfig().apply_to_decoder(
+                mixed_lora_model,
+                dp_mesh=mesh,
+                dp_mesh_dims=None,
+                edp_mesh=None,
+                edp_mesh_dims=None,
+                pp_enabled=False,
+                precision=PrecisionConfig(dtype="float32", param_dtype="bfloat16"),
+            )
+        assert all(
+            p is orig_weights[fqn] for fqn, p in mixed_lora_model.named_parameters()
+        )
+        assert any(
+            type(p) is not torch.nn.Parameter for p in mixed_lora_model.parameters()
+        )
+
+        if find_spec("flex_shard") is not None:
+            with torch.device("meta"), utils.set_default_dtype(torch.bfloat16):
+                bf16_lora_model = lora_mxfp8_model.build()
+            maybe_store_frozen_params_in_param_dtype_(
+                bf16_lora_model,
+                PrecisionConfig(dtype="bfloat16", param_dtype="bfloat16"),
+            )
+            FlexShardConfig().apply_to_decoder(
+                bf16_lora_model,
+                dp_mesh=mesh,
+                dp_mesh_dims=None,
+                edp_mesh=None,
+                edp_mesh_dims=None,
+                pp_enabled=False,
+                precision=PrecisionConfig(dtype="bfloat16", param_dtype="bfloat16"),
+            )
+    finally:
+        dist.destroy_process_group()
 
     def missing_runtime(name):
         if name == "cutlass.cute":

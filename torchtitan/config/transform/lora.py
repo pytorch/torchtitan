@@ -17,6 +17,7 @@ from torchtitan.models.common.lora import (
     get_lora_dist_moe_routed_experts,
     get_lora_grouped_linear,
     get_lora_linear,
+    is_lora_config,
 )
 from torchtitan.models.common.moe import RoutedExperts
 
@@ -27,6 +28,7 @@ logger = logging.getLogger(__name__)
 
 
 _frozen_config_class_cache: dict[type, type] = {}
+_frozen_config_classes: set[type] = set()
 
 
 def _matches_fqn(fqn: str, target: str) -> bool:
@@ -153,7 +155,16 @@ def _get_frozen_config_cls(
     FrozenConfig.__name__ = f"Frozen{config_cls.__name__}"
     FrozenConfig.__qualname__ = f"Frozen{config_cls.__qualname__}"
     _frozen_config_class_cache[config_cls] = FrozenConfig
+    _frozen_config_classes.add(FrozenConfig)
     return FrozenConfig
+
+
+def has_frozen_or_lora_configs(model_config: Module.Config) -> bool:
+    """Return whether ``model_config`` contains frozen or LoRA module configs."""
+    return any(
+        type(module_config) in _frozen_config_classes or is_lora_config(module_config)
+        for _, module_config, _, _ in model_config.traverse(Module.Config, recurse=True)
+    )
 
 
 def _make_frozen_config(cfg: Module.Config) -> Module.Config:
