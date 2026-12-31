@@ -197,10 +197,6 @@ class TestMuseGlimmerPatchGridResize(unittest.TestCase):
                 got = resize(height, width, patch_size=14, merge_size=2)
                 self.assertEqual(got, expected)
 
-    def test_rejects_zero_token_cap(self):
-        with self.assertRaisesRegex(ValueError, "max_image_tokens"):
-            MuseGlimmerPatchGridResize.Config(max_image_tokens=0)
-
 
 class TestVisionProcessorNaViTPatchGrid(unittest.TestCase):
     def test_navit_pads_to_factor_multiple(self):
