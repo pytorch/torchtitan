@@ -155,6 +155,17 @@ class TestTokenizerIntegration(unittest.TestCase):
             self.assertFalse(added_tokens[tok.token_to_id("<domain>")].special)
             self.assertTrue(added_tokens[tok.eos_id].special)
 
+    def test_rejects_saved_truncation_and_padding(self):
+        truncated = Tokenizer(WordLevel({"[PAD]": 0, "hello": 1}))
+        truncated.enable_truncation(max_length=2)
+        padded = Tokenizer(WordLevel({"[PAD]": 0, "hello": 1}))
+        padded.enable_padding()
+
+        for backend in (truncated, padded):
+            backend.save(os.path.join(self.temp_dir, "tokenizer.json"))
+            with self.assertRaisesRegex(ValueError, "enables truncation or padding"):
+                HuggingFaceTokenizer(tokenizer_path=self.temp_dir)
+
     def _compare_tokenizers(self, our_tokenizer, reference_tokenizer, test_repo_id):
         """
         Comprehensive comparison between our tokenizer and a reference tokenizer.

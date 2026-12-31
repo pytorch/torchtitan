@@ -9,7 +9,7 @@
 from __future__ import annotations
 
 import abc
-from collections.abc import Callable, Iterable
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Literal, TYPE_CHECKING
 
@@ -120,14 +120,14 @@ class GenerationEngine(Configurable, abc.ABC):
 
     @abc.abstractmethod
     def load_model_state_dict(
-        self, fetch: Callable[[dict[str, torch.Tensor]], Iterable[str]]
+        self, fetch: Callable[[dict[str, torch.Tensor]], None]
     ) -> None:
         """Load a model state dict by having ``fetch`` fill the model's weights in place, and
         reset the KV cache when configured.
 
         Args:
             fetch: Fills each tensor of the given subset of the model state dict in place
-                with the new weights and returns the keys it filled.
+                with the new weights.
         """
 
     @property

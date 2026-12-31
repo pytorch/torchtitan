@@ -24,10 +24,12 @@ from torch.utils.checkpoint import checkpoint
 from torchtitan.distributed.local_compile import compile
 from torchtitan.models.common.attention import (
     Attention,
+    create_varlen_metadata_for_document,
     FlexAttentionMetadata,
     FlexInnerAttention,
     SlidingWindowFlexInnerAttention,
 )
+from torchtitan.models.common.attn_gym import causal_conv1d
 from torchtitan.models.common.flops import quadratic_attention_flops
 from torchtitan.models.common.linear import Linear
 
@@ -57,13 +59,50 @@ def _causal_windows(
     return windows_TDK.masked_fill(lags_K > positions_T[:, None, None], 0)
 
 
-def short_convolution(
-    x_TD: torch.Tensor, weight_DCK: torch.Tensor, positions_T: torch.Tensor
+@spmd.local_map(
+    in_types=(_LOCAL_TOKENS, {"dp": spmd.R}, {"dp": spmd.V}), out_types=_LOCAL_TOKENS
+)
+def _attn_gym_short_conv(
+    x_TD: torch.Tensor, weight_DCK: torch.Tensor, cu_seqlens: torch.Tensor
 ) -> torch.Tensor:
-    """Apply residual depthwise causal convolution to packed, zero-based documents."""
+    remat.recompute_needs_tensor(x_TD)
+    conv_1TD = causal_conv1d(
+        x_TD.float().unsqueeze(0), weight_DCK[:, 0].float(), cu_seqlens=cu_seqlens
+    )
+    assert isinstance(conv_1TD, torch.Tensor)
+    return conv_1TD.squeeze(0)
+
+
+# create_varlen_metadata_for_document expects untyped inputs from preprocessing.
+@spmd.no_typecheck(out_types={"dp": spmd.V})
+def short_conv_offsets(
+    positions_T: torch.Tensor,
+    padding_mask_T: torch.Tensor | None,
+    max_context_length: int,
+) -> torch.Tensor:
+    """Build one DP rank's packed document offsets for short_convolution.
+
+    T document slots keep the shape fixed for graph capture.
+    """
+    return create_varlen_metadata_for_document(
+        positions_T,
+        padding_mask=padding_mask_T,
+        max_num_documents=positions_T.numel(),
+        max_context_length=max_context_length,
+    ).cu_seq_q
+
+
+def short_convolution(
+    x_TD: torch.Tensor, weight_DCK: torch.Tensor, *, cu_seqlens: torch.Tensor
+) -> torch.Tensor:
+    """Apply residual depthwise causal convolution to packed documents.
+
+    Attention Gym's packed causal_conv1d reads the document boundaries from
+    cu_seqlens.
+    """
     kernel_size = weight_DCK.size(-1)
-    windows_TDK = _causal_windows(x_TD, kernel_size, positions_T)
-    conv_TD = (windows_TDK * weight_DCK[:, 0, :].float()).sum(-1)
+    conv_TD = _attn_gym_short_conv(x_TD, weight_DCK, cu_seqlens)
+    # Cast the residual separately: both input gradients round to x.dtype first.
     return ((conv_TD + x_TD.float()) / math.sqrt(kernel_size + 1)).to(x_TD.dtype)
 
 
@@ -262,6 +301,8 @@ class Inkling2Attention(Attention):
         v_TD: torch.Tensor,
         positions: torch.Tensor,
         attention_metadata: FlexAttentionMetadata,
+        *,
+        conv_cu_seqlens: torch.Tensor,
     ) -> torch.Tensor:
         c = self.config
         q_THN = self.wq(q_TD).unflatten(-1, (c.n_heads, c.head_dim))
@@ -297,8 +338,12 @@ class Inkling2Attention(Attention):
                 positions,
             )
         else:
-            k_proj_TD = short_convolution(k_proj_TD, self.k_conv_weight, positions)
-            v_proj_TD = short_convolution(v_proj_TD, self.v_conv_weight, positions)
+            k_proj_TD = short_convolution(
+                k_proj_TD, self.k_conv_weight, cu_seqlens=conv_cu_seqlens
+            )
+            v_proj_TD = short_convolution(
+                v_proj_TD, self.v_conv_weight, cu_seqlens=conv_cu_seqlens
+            )
         k_TJN = k_proj_TD.unflatten(-1, (c.n_kv_heads, c.head_dim))
         k_TJN = _clip(k_TJN.float(), c.qk_l2_clip_threshold).to(k_TJN.dtype)
         v_TJN = F.rms_norm(

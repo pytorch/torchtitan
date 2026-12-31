@@ -22,7 +22,7 @@ from torch.distributed.tensor import DTensor
 # Registers the "loss" local-compile region. The generator shares the trainer's
 # model config, whose local_compile.regions may name it, but never builds a loss.
 from torchtitan.components import loss as _loss  # noqa: F401
-from torchtitan.components.checkpointer import CheckpointManager
+from torchtitan.components.checkpointer import BaseCheckpointManager
 from torchtitan.components.checkpointer.utils import canonical_fqn
 from torchtitan.config import PrecisionConfig, TORCH_DTYPE_MAP
 from torchtitan.distributed.fsdp import maybe_store_frozen_params_in_param_dtype_
@@ -397,11 +397,11 @@ def validate_ep_token_dispatcher_capacity(
 
 def _load_initial_weights(
     model: Decoder,
-    checkpointer_config: CheckpointManager.Config,
+    checkpointer_config: BaseCheckpointManager.Config,
     *,
     hf_assets_path: str,
 ) -> None:
-    """Load the initial weights of ``model`` with a model-only ``CheckpointManager``."""
+    """Load the initial weights of ``model`` with a model-only checkpoint manager."""
     adapter_cls = type(model).state_dict_adapter_cls
     sd_adapter = None
     if adapter_cls is not None:
@@ -411,7 +411,7 @@ def _load_initial_weights(
             hf_assets_path=checkpointer_config.initial_load_path or hf_assets_path,
         )
 
-    # Model-only CheckpointManager: initial_load_model_only=True (default)
+    # Model-only checkpoint manager: initial_load_model_only=True (default)
     # ensures only MODEL state is loaded, so None optimizer/lr_scheduler
     # are never accessed.
     checkpointer = checkpointer_config.build(
@@ -459,7 +459,7 @@ class ModelStateDictLoader:
         self,
         model: Decoder,
         *,
-        checkpointer_config: CheckpointManager.Config | None,
+        checkpointer_config: BaseCheckpointManager.Config | None,
         model_state_dict_load_mode: ModelStateDictLoadMode,
         frozen_param_keys: frozenset[str],
         hf_assets_path: str,
@@ -523,8 +523,8 @@ class ModelStateDictLoader:
         ``model_state_dict_load_mode="gpu_fetch"``."""
         if model_state_dict_load_mode == "cpu_prefetch":
             # Built while the model is still sharded. The sharded state dict has the
-            # dtypes the trainer sends (see `Trainer._put_model_state_dict`);
-            # torchstore's RDMA transport copies bytes and asserts matching dtypes.
+            # dtypes the trainer sends (see `Trainer.register_model_state_dict_source`);
+            # `ModelStateDictTransport` copies bytes and rejects mismatched dtypes.
             # No buffers for the frozen parameters: they would pin a second
             # copy of them in host memory (~100 GB per GPU for an 816B model on 16
             # GPUs) that no load fills.
@@ -539,7 +539,7 @@ class ModelStateDictLoader:
             if isinstance(module, FSDPModule):
                 _unshard_and_free_sharded_params(module)
 
-    def load(self, fetch: Callable[[dict[str, torch.Tensor]], Iterable[str]]) -> None:
+    def load(self, fetch: Callable[[dict[str, torch.Tensor]], None]) -> None:
         """Fetch new weights into the model, allocating one FSDP group's sharded buffers at a time.
 
         Each group is allocated, filled by `fetch`, then unsharded and freed:
@@ -565,8 +565,8 @@ class ModelStateDictLoader:
         Args:
             fetch: Fills each tensor of the given subset of the model's state dict
                 (each in its own dtype, as the trainer sends it) in place with the
-                new weights and returns the keys it filled, e.g. a
-                copy from the generator's pinned CPU buffers or a TorchStore read. Each
+                new weights, e.g. a
+                copy from the generator's pinned CPU buffers or an RDMA read. Each
                 group's sharded storage is reallocated just before its fetch, so a
                 fetch writing outside the current stream (e.g. RDMA) must first wait
                 for queued device work, and must finish writing before it returns.
@@ -589,14 +589,7 @@ class ModelStateDictLoader:
                         key: fsdp_param.sharded_param
                         for key, fsdp_param in trainable_params
                     }
-                    # An unfilled parameter would load its just-reallocated,
-                    # uninitialized storage.
-                    missing = params.keys() - fetch(params)
-                    if missing:
-                        raise RuntimeError(
-                            f"fetch did not fill {len(missing)} weights, e.g. "
-                            f"{sorted(missing)[:5]}"
-                        )
+                    fetch(params)
                 except Exception as e:
                     error = e
             _unshard_and_free_sharded_params(module)
@@ -609,13 +602,9 @@ class ModelStateDictLoader:
                 key: self._model.get_parameter(key)
                 for key in self._persistent_param_keys
             }
-            missing = params.keys() - fetch(params)
-            if missing:
-                raise RuntimeError(
-                    f"fetch did not fill {len(missing)} weights, e.g. {sorted(missing)[:5]}"
-                )
+            fetch(params)
         # Buffers load after every FSDP collective, so a failure here cannot hang
-        # peers. A fetch that skips unpublished keys (gpu_fetch) leaves them as is.
+        # peers.
         if self._buffer_keys:
             fetch({key: self._model.get_buffer(key) for key in self._buffer_keys})
 

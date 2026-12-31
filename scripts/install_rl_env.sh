@@ -34,7 +34,7 @@ set -euo pipefail
 
 cuda="cu132"
 # Also set VLLM_VERSION in .github/workflows/validate_release_gpu.yml (2 places).
-vllm_version="0.35.0"
+vllm_version="0.36.0"
 skip_base=0
 flash_attn="auto"
 install_nvcc=0
@@ -112,9 +112,8 @@ if not all(
     sys.exit(f"Expected {sys.argv[1]} nightlies of torch and torchvision, got {wheels}")
 PY
 
-# Not on PyPI; --no-deps keeps them from replacing the nightly torch.
+# Not on PyPI; --no-deps keeps it from replacing the nightly torch.
 uv pip install --no-deps \
-  "git+https://github.com/meta-pytorch/torchstore.git@main" \
   "git+https://github.com/thinking-machines-lab/batch_invariant_ops.git@main"
 
 # Mooncake and NIXL backends of torch.distributed._transport, for
@@ -163,7 +162,7 @@ fi
 if [[ "$install_sglang" == "1" ]]; then
   # The SGLang engine uses private SGLang APIs and is verified only at this
   # commit, which no SGLang release contains yet.
-  sglang_commit="851642ade7d02002cf6c73a43a22987ba7511a4b"
+  sglang_commit="d3ab8e3ffb85788a6d5c7360d9c38723c1fdddf4"
   overrides="$(mktemp)"
   # Keep this environment's PyTorch, Monarch and openai (vLLM needs a newer one
   # than SGLang pins).

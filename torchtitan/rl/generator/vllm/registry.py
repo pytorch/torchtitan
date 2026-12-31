@@ -30,7 +30,7 @@ import logging
 import os
 from typing import Any, TYPE_CHECKING
 
-from torchtitan.components.checkpointer import CheckpointManager
+from torchtitan.components.checkpointer import BaseCheckpointManager
 from torchtitan.config import PrecisionConfig
 from torchtitan.distributed.batch_invariant import is_in_batch_invariant_mode
 from torchtitan.models.common.attention import (
@@ -245,7 +245,7 @@ def register_to_vllm(
     *,
     parallelism: InferenceParallelismConfig,
     precision: PrecisionConfig,
-    checkpointer_config: CheckpointManager.Config | None,
+    checkpointer_config: BaseCheckpointManager.Config | None,
     dist_moe_runtime: DistMoeRuntime.Config | None = None,
     model_state_dict_load_mode: ModelStateDictLoadMode,
     vision_processor: VisionProcessor.Config | None = None,
@@ -285,9 +285,9 @@ def register_to_vllm(
             layout matches.
         precision: The trainer's dtypes, which the wrapper's model mirrors. The
             caller passes ``precision.param_dtype`` as ``EngineArgs.dtype``.
-        checkpointer_config: Optional CheckpointManager configuration for
+        checkpointer_config: Optional checkpoint manager configuration for
             initial weight loading. Pass ``None`` for the RL loop, where
-            weights arrive from TorchStore.
+            weights arrive from the trainer.
         dist_moe_runtime: ``DistMoeRuntime.Config(inference=True)`` for models
             with Dist-MoE routed experts; ``None`` otherwise.
         model_state_dict_load_mode: ``Generator.Config``'s field; ``"cpu_prefetch"``
@@ -307,6 +307,10 @@ def register_to_vllm(
         # Attention Gym's paged linear-attention kernels require channels to
         # be contiguous in vLLM's convolution state cache.
         os.environ["VLLM_SSM_CONV_STATE_LAYOUT"] = "SD"
+    # TorchTitan syncs weights itself and never calls vLLM's reload_weights. vLLM
+    # 0.36's default direct reload records every weight's storage at load time,
+    # which tensor subclasses without storage (Dist-MoE MXFP8 experts) reject.
+    os.environ["VLLM_RELOAD_MODE"] = "layerwise"
 
     from transformers import PretrainedConfig
     from vllm.model_executor.models.registry import ModelRegistry

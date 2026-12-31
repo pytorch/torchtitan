@@ -729,23 +729,10 @@ class FlexInnerAttention(InnerAttention):
         ) -> FlexAttentionMetadata:
             """Build the standard document-causal FlexAttention BlockMask."""
             del padding_mask, max_num_documents, max_context_length
-            seq_len = positions.shape[0]
-            return create_attention_mask(
-                and_masks(
-                    get_causal_mask_mod(),
-                    get_efficient_causal_mask_mod_for_packed_document(positions),
-                ),
-                1,
-                None,
-                seq_len,
-                seq_len,
-                device=positions.device,
-                BLOCK_SIZE=self.block_size,
-                # when separate_full_blocks = True, kernel iterates through
-                # full blocks first (blocks where all elements are unmasked)
-                # but which blocks are "full" vs "partial" changes depending
-                # on the particular batch
-                # for batch invariance, we disable this optimization
+            return _packed_causal_block_mask(
+                positions,
+                block_size=self.block_size,
+                # Separating full blocks changes iteration order across batches.
                 separate_full_blocks=not is_in_batch_invariant_mode(),
                 compute_dq_write_order=_needs_dq_write_order(self.kernel_options),
             )
@@ -911,24 +898,11 @@ class SlidingWindowFlexInnerAttention(FlexInnerAttention):
         ) -> FlexAttentionMetadata:
             """Build the document-causal sliding-window FlexAttention BlockMask."""
             del padding_mask, max_num_documents, max_context_length
-            seq_len = positions.shape[0]
-            return create_attention_mask(
-                and_masks(
-                    get_causal_mask_mod(),
-                    get_efficient_causal_mask_mod_for_packed_document(positions),
-                    get_sliding_window_mask_mod(self.sliding_window_size),
-                ),
-                1,
-                None,
-                seq_len,
-                seq_len,
-                device=positions.device,
-                BLOCK_SIZE=self.block_size,
-                # when separate_full_blocks = True, kernel iterates through
-                # full blocks first (blocks where all elements are unmasked)
-                # but which blocks are "full" vs "partial" changes depending
-                # on the particular batch
-                # for batch invariance, we disable this optimization
+            return _packed_causal_block_mask(
+                positions,
+                window_size=self.sliding_window_size,
+                block_size=self.block_size,
+                # Separating full blocks changes iteration order across batches.
                 separate_full_blocks=not is_in_batch_invariant_mode(),
                 compute_dq_write_order=_needs_dq_write_order(self.kernel_options),
             )
@@ -1116,6 +1090,95 @@ _compiled_create_block_mask = compile(create_block_mask)
 def create_attention_mask(*args, **kwargs):
     """Create an attention mask using compiled create_block_mask."""
     return _compiled_create_block_mask(*args, **kwargs)
+
+
+def _packed_causal_block_mask(
+    positions: torch.Tensor,
+    *,
+    block_size: int | tuple[int, int],
+    separate_full_blocks: bool,
+    compute_dq_write_order: bool,
+    window_size: int | None = None,
+) -> BlockMask:
+    """Build the packed causal mask before CP permutes the tokens.
+
+    Queries before the first document see no keys. Each subsequent query
+    sees a contiguous range of keys ending at itself. Document boundaries
+    and the sliding window can only move the first visible key to the right.
+
+    In a block below the diagonal, all keys precede all queries. If any
+    query sees a key in the block, the first query sees the last key (A).
+    If the last query sees the first key (B), every pair is visible.
+
+                     keys ->
+        first query [ . . . A ]    A masked  -> empty
+                    [ . . . . ]    B visible -> full
+                    [ . . . . ]    otherwise -> partial
+        last query  [ B . . . ]
+
+    Above the diagonal all keys are in the future. On the diagonal the
+    first query cannot see the last key, but the last query sees itself
+    unless the whole block precedes the first document.
+
+    Keeping just the first and last token on each axis turns each aligned
+    square block into a 2x2 block with the same classification.
+
+        tokens (block size 4)    0 1 2 3 | 4 5 6 7 | ...
+        corners (block size 2)   0     3 | 4     7 | ...
+    """
+    mods = [
+        get_causal_mask_mod(),
+        get_efficient_causal_mask_mod_for_packed_document(positions),
+    ]
+    if window_size is not None:
+        mods.append(get_sliding_window_mask_mod(window_size))
+    mask_mod = and_masks(*mods)
+    seq_len = positions.shape[0]
+    q_size, kv_size = (
+        (block_size, block_size) if isinstance(block_size, int) else block_size
+    )
+    mask_options = {
+        "device": positions.device,
+        "separate_full_blocks": separate_full_blocks,
+        "compute_dq_write_order": compute_dq_write_order,
+    }
+    # Corners require aligned square blocks and save no work at width 1 or 2.
+    if q_size != kv_size or q_size <= 2 or seq_len % q_size != 0:
+        return create_attention_mask(
+            mask_mod, 1, None, seq_len, seq_len, BLOCK_SIZE=block_size, **mask_options
+        )
+
+    def corner_token(i):
+        # Indices 2j and 2j + 1 map to the first and last token in block j.
+        return (i // 2) * q_size + (i % 2) * (q_size - 1)
+
+    def corner_mask_mod(b, h, q, kv):
+        return mask_mod(b, h, corner_token(q), corner_token(kv))
+
+    corner_len = 2 * (seq_len // q_size)
+    corner_block_mask = create_attention_mask(
+        corner_mask_mod, 1, None, corner_len, corner_len, BLOCK_SIZE=2, **mask_options
+    )
+
+    # The block grid is unchanged. Reuse its indices and dQ schedule, but
+    # evaluate the original predicate on individual tokens in partial blocks.
+    return BlockMask(
+        seq_lengths=(seq_len, seq_len),
+        kv_num_blocks=corner_block_mask.kv_num_blocks,
+        kv_indices=corner_block_mask.kv_indices,
+        full_kv_num_blocks=corner_block_mask.full_kv_num_blocks,
+        full_kv_indices=corner_block_mask.full_kv_indices,
+        q_num_blocks=corner_block_mask.q_num_blocks,
+        q_indices=corner_block_mask.q_indices,
+        full_q_num_blocks=corner_block_mask.full_q_num_blocks,
+        full_q_indices=corner_block_mask.full_q_indices,
+        BLOCK_SIZE=(q_size, kv_size),
+        mask_mod=mask_mod,
+        dq_write_order=corner_block_mask.dq_write_order,
+        dq_write_order_full=corner_block_mask.dq_write_order_full,
+        dq_kv_order=corner_block_mask.dq_kv_order,
+        dq_kv_order_spt=corner_block_mask.dq_kv_order_spt,
+    )
 
 
 def create_varlen_metadata_for_document(

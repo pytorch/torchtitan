@@ -50,9 +50,7 @@ from torchtitan.experiments.graph_trainer.precompile import (
 )
 from torchtitan.experiments.graph_trainer.registry import PASS_PIPELINE_REGISTRY
 from torchtitan.experiments.graph_trainer.storage import DiskStorageAdapter
-from torchtitan.experiments.graph_trainer.traced_optimizer import (
-    TracedOptimizerStep,
-)
+from torchtitan.experiments.graph_trainer.traced_optimizer import TracedOptimizerStep
 
 
 if TYPE_CHECKING:
@@ -270,9 +268,7 @@ def _trace_joint_stage_graph(
     traced = minimal_fx_tracer(
         full_forward_backward_step,
         module=stage.submod,
-        optimizers=(
-            optimizer_step.optimizers if optimizer_step is not None else ()
-        ),
+        optimizers=(optimizer_step.optimizers if optimizer_step is not None else ()),
     )(*runtime_args)
     return traced, runtime_meshes
 
