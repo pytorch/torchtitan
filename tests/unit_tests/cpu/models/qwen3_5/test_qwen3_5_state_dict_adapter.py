@@ -5,10 +5,29 @@
 # LICENSE file in the root directory of this source tree.
 
 import json
+import os
+import shutil
+import tempfile
 from typing import cast
 
 import pytest
+import safetensors.torch
 import torch
+import torch.distributed as dist
+import torch.distributed.checkpoint as dcp
+from torch.distributed.checkpoint import (
+    HuggingFaceStorageReader,
+    HuggingFaceStorageWriter,
+)
+from torch.distributed.checkpoint._consolidate_hf_safetensors import (
+    consolidate_safetensors_files_on_every_rank,
+)
+from torch.distributed.device_mesh import init_device_mesh
+from torch.distributed.tensor import distribute_tensor, DTensor, Shard
+from torch.testing._internal.distributed._tensor.common_dtensor import (
+    DTensorTestBase,
+    with_comms,
+)
 
 pytest.importorskip("attn_gym")
 
@@ -150,3 +169,104 @@ def test_from_hf_pipeline_middle_stage_without_embed_or_lm_head() -> None:
     assert torch.equal(tied_restored["lm_head.weight"], embed)
     with pytest.raises(ValueError, match="missing both 'lm_head.weight'"):
         tied_adapter.from_hf(dict(hf_state_dict))
+
+
+class Qwen35FeatureShardedW13Test(DTensorTestBase):
+    @property
+    def world_size(self) -> int:
+        return 4
+
+    @with_comms
+    def test_feature_sharded_routed_w13_hf_save_and_load(self) -> None:
+        config = build_model_config("debugmodel", parallelism=ParallelismConfig())
+        tt_key = "layers.0.feed_forward.routed_experts.w13.weight"
+        hf_key = "model.layers.0.mlp.experts.gate_up_proj"
+
+        # Cover both 2D (EP + feature-sharded FSDP, divisible hidden dim -> column
+        # reshard to Shard(3)) and 1D uneven hidden dim (fallback to Replicate).
+        cases = (
+            (
+                init_device_mesh(
+                    self.device_type, (2, 2), mesh_dim_names=("ep", "edp_shard")
+                ),
+                (Shard(0), Shard(2)),
+                (4, 2, 4, 8),
+                (Shard(0), Shard(2)),
+            ),
+            (
+                init_device_mesh(
+                    self.device_type, (self.world_size,), mesh_dim_names=("edp_shard",)
+                ),
+                (Shard(2),),
+                (2, 2, 8, 3),
+                None,
+            ),
+        )
+
+        for mesh, placements, shape, expected_hf_placements in cases:
+            full = torch.arange(
+                shape[0] * shape[1] * shape[2] * shape[3],
+                dtype=torch.float32,
+                device=self.device_type,
+            ).reshape(shape)
+            sharded_w13 = distribute_tensor(full, mesh, placements)
+            save_adapter = Qwen35StateDictAdapter(config, hf_assets_path=None)
+            exported = save_adapter.to_hf({tt_key: sharded_w13})
+            hf_tensor = exported[hf_key]
+            self.assertIsInstance(hf_tensor, DTensor)
+            if expected_hf_placements is not None:
+                self.assertEqual(hf_tensor.placements, expected_hf_placements)
+
+            root_dir = [
+                tempfile.mkdtemp() if dist.get_rank() == 0 else None,
+            ]
+            dist.broadcast_object_list(root_dir, src=0)
+            assert root_dir[0] is not None
+            sharded_dir = f"{root_dir[0]}/sharded"
+            consolidated_dir = f"{root_dir[0]}/hf"
+
+            if dist.get_rank() == 0:
+                os.makedirs(sharded_dir, exist_ok=True)
+                os.makedirs(consolidated_dir, exist_ok=True)
+            dist.barrier()
+
+            try:
+                dcp.save(
+                    exported,
+                    storage_writer=HuggingFaceStorageWriter(
+                        path=sharded_dir,
+                        save_distributed=True,
+                        enable_consolidation=False,
+                        fqn_to_index_mapping={hf_key: 1},
+                    ),
+                )
+                consolidate_safetensors_files_on_every_rank(
+                    input_dir=sharded_dir,
+                    output_dir=consolidated_dir,
+                    fqn_to_index_mapping={hf_key: 1},
+                )
+                dist.barrier()
+
+                saved = safetensors.torch.load_file(
+                    f"{consolidated_dir}/model-00001-of-00001.safetensors"
+                )
+                torch.testing.assert_close(
+                    saved[hf_key], full.flatten(1, 2), rtol=0, atol=0
+                )
+
+                load_adapter = Qwen35StateDictAdapter(config, hf_assets_path=None)
+                dst_w13 = distribute_tensor(torch.zeros_like(full), mesh, placements)
+                hf_target = load_adapter.to_hf({tt_key: dst_w13})
+                dcp.load(
+                    hf_target,
+                    storage_reader=HuggingFaceStorageReader(consolidated_dir),
+                )
+                restored = load_adapter.from_hf(hf_target)[tt_key]
+                self.assertIsInstance(restored, DTensor)
+                self.assertEqual(restored.placements, placements)
+                torch.testing.assert_close(restored.full_tensor(), full, rtol=0, atol=0)
+            finally:
+                dist.barrier()
+                if dist.get_rank() == 0:
+                    shutil.rmtree(root_dir[0], ignore_errors=True)
+                dist.barrier()

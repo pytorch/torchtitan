@@ -30,6 +30,7 @@ import re
 from typing import Any, TYPE_CHECKING
 
 import torch
+from torch.distributed.tensor import DTensor, Placement, Replicate, Shard
 
 from torchtitan.models.base.state_dict_adapter import StateDictAdapter
 from torchtitan.models.common.multimodal import MultimodalModel
@@ -164,6 +165,36 @@ class Qwen35StateDictAdapter(StateDictAdapter):
                     tt_abstract_key
                     == "layers.{}.feed_forward.routed_experts.w13.weight"
                 ):
+                    # w13 is [E, 2, F, D]; flattening dims (1, 2) on a feature shard
+                    # (Shard(1) or Shard(2)) gives each rank disjoint [gate, up] row
+                    # slices (_StridedShard), which HF safetensors I/O reads/writes as
+                    # one contiguous chunk. Move only feature-sharded mesh axes onto
+                    # column shards Shard(3) (or Replicate when D is not divisible).
+                    if isinstance(value, DTensor) and any(
+                        p.is_shard(1) or p.is_shard(2) for p in value.placements
+                    ):
+                        self._qkv_linear_sharding[tt_key] = (
+                            value.device_mesh,
+                            value.placements,
+                        )
+                        col_degree = 1
+                        for mesh_dim, placement in enumerate(value.placements):
+                            if placement.is_shard(3):
+                                col_degree *= value.device_mesh.size(mesh_dim)
+                        target_placements: list[Placement] = []
+                        for mesh_dim, placement in enumerate(value.placements):
+                            if placement.is_shard(1) or placement.is_shard(2):
+                                axis_size = value.device_mesh.size(mesh_dim)
+                                if value.shape[3] % (col_degree * axis_size) == 0:
+                                    col_degree *= axis_size
+                                    target_placements.append(Shard(3))
+                                else:
+                                    target_placements.append(Replicate())
+                            else:
+                                target_placements.append(placement)
+                        value = value.redistribute(value.device_mesh, target_placements)
+                    else:
+                        self._qkv_linear_sharding.pop(tt_key, None)
                     hf_state_dict[
                         f"{self.hf_language_model_prefix}.layers."
                         f"{layer_num}.mlp.experts.gate_up_proj"
@@ -310,9 +341,12 @@ class Qwen35StateDictAdapter(StateDictAdapter):
                     hf_abstract_key
                     == f"{self.hf_language_model_prefix}.layers.{{}}.mlp.experts.gate_up_proj"
                 ):
-                    tt_state_dict[
-                        f"layers.{idx}.feed_forward.routed_experts.w13.weight"
-                    ] = value.unflatten(1, (2, -1))
+                    tt_key = f"layers.{idx}.feed_forward.routed_experts.w13.weight"
+                    w13 = value.unflatten(1, (2, -1))
+                    if isinstance(w13, DTensor) and tt_key in self._qkv_linear_sharding:
+                        mesh, placements = self._qkv_linear_sharding[tt_key]
+                        w13 = w13.redistribute(mesh, placements)
+                    tt_state_dict[tt_key] = w13
                     continue
 
                 # MoE down_proj has the same layout as TT w2
