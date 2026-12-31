@@ -1078,6 +1078,13 @@ def test_deepseek_nvfp4_recipes_preserve_quantization_and_routing(
 def test_flex_shard_validates_mxfp8_and_rejects_unsupported_quantization(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from dataclasses import replace
+    from typing import cast
+
+    from torch.distributed.device_mesh import DeviceMesh
+
+    from torchtitan.components.loss import ChunkedLossWrapper
+    from torchtitan.config import PrecisionConfig
     from torchtitan.config.validation import validate_model_training_config
     from torchtitan.distributed.storage_sharding import FlexShardConfig
     from torchtitan.models.common.param_init import skip_param_init
@@ -1103,6 +1110,7 @@ def test_flex_shard_validates_mxfp8_and_rejects_unsupported_quantization(
             debug=config.debug,
             activation_remat=config.activation_remat,
             max_num_documents=config.dataloader.max_num_documents,
+            precision=config.precision,
         )
 
     monkeypatch.setattr("torchtitan.quantization.utils.find_spec", lambda _: object())
@@ -1118,6 +1126,42 @@ def test_flex_shard_validates_mxfp8_and_rejects_unsupported_quantization(
     monkeypatch.setattr(capability, lambda m, n: (10, 0) >= (m, n))
     validate(mxfp8_cfg)
 
+    # FP32 and BF16 master weights with BF16 compute pass Trainer.Config
+    # validation, while FP32 compute is rejected before model sharding.
+    base_loss = (
+        mxfp8_cfg.loss.loss_fn
+        if isinstance(mxfp8_cfg.loss, ChunkedLossWrapper.Config)
+        else mxfp8_cfg.loss
+    )
+    flex_parallelism = replace(
+        mxfp8_cfg.parallelism, storage_sharding=FlexShardConfig()
+    )
+    flex_training = replace(mxfp8_cfg.training, disable_accelerator_graphs=True)
+    for valid_precision in (
+        PrecisionConfig(dtype="float32", param_dtype="bfloat16"),
+        PrecisionConfig(dtype="bfloat16", param_dtype="bfloat16"),
+    ):
+        replace(
+            mxfp8_cfg,
+            parallelism=flex_parallelism,
+            training=flex_training,
+            loss=base_loss,
+            checkpointer=None,
+            precision=valid_precision,
+        )
+    with pytest.raises(
+        ValueError,
+        match=r"MXFP8 with precision\.param_dtype='float32' \(requires 'bfloat16'\)",
+    ):
+        replace(
+            mxfp8_cfg,
+            parallelism=flex_parallelism,
+            training=flex_training,
+            loss=base_loss,
+            checkpointer=None,
+            precision=PrecisionConfig(dtype="float32", param_dtype="float32"),
+        )
+
     def missing_runtime(name):
         if name == "cutlass.cute":
             raise ModuleNotFoundError("No module named 'cutlass'")
@@ -1131,6 +1175,18 @@ def test_flex_shard_validates_mxfp8_and_rejects_unsupported_quantization(
     # Unwrapping replaces FSDP sharded parameter subclasses with plain parameters.
     with torch.device("meta"):
         model = mxfp8_cfg.model.build()
+    assert any(type(p) is not torch.nn.Parameter for p in model.parameters())
+    # Direct apply_to_decoder rejects FP32 compute before unwrapping weights.
+    with pytest.raises(ValueError, match="requires precision.param_dtype='bfloat16'"):
+        FlexShardConfig().apply_to_decoder(
+            model,
+            dp_mesh=cast(DeviceMesh, None),
+            dp_mesh_dims=None,
+            edp_mesh=None,
+            edp_mesh_dims=None,
+            pp_enabled=False,
+            precision=PrecisionConfig(dtype="float32", param_dtype="float32"),
+        )
     assert any(type(p) is not torch.nn.Parameter for p in model.parameters())
     unwrapped = [
         module.unwrap_fsdp_weight_()

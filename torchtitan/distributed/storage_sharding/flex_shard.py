@@ -87,6 +87,7 @@ class FlexShardConfig(StorageShardingConfig):
         parallelism: "ParallelismConfig",
         training: "TrainingConfig",
         debug: "DebugConfig",
+        precision: "PrecisionConfig | None" = None,
     ) -> None:
         from torchtitan.distributed.accelerator_graph import (
             accelerator_graphs_supported,
@@ -176,6 +177,11 @@ class FlexShardConfig(StorageShardingConfig):
             assert MXFP8Linear is not None
             if not has_cuda_capability(10, 0) or has_cuda_capability(11, 0):
                 unsupported.append("MXFP8 on architectures outside SM 10.x")
+            if precision is not None and precision.param_dtype != "bfloat16":
+                unsupported.append(
+                    f"MXFP8 with precision.param_dtype={precision.param_dtype!r} "
+                    "(requires 'bfloat16')"
+                )
             if (
                 isinstance(model_config, Decoder.Config)
                 and model_config.enable_weight_tying
@@ -290,6 +296,24 @@ class FlexShardConfig(StorageShardingConfig):
         ``dp_mesh``. The buckets prefetch as ``FullyShardConfig.apply_to_decoder``
         sets FSDP2's groups to.
         """
+        from torchtitan.config import TORCH_DTYPE_MAP
+        from torchtitan.distributed.fsdp import decoder_storage_sharding_units
+        from torchtitan.quantization.mxfp8 import MXFP8Linear
+
+        # FlexShard's buckets are 1D: validate_model allows only dp_shard and ep.
+        del dp_mesh_dims, edp_mesh_dims
+        mxfp8_modules = [
+            module
+            for module in model.modules()
+            if MXFP8Linear is not None and isinstance(module, MXFP8Linear)
+        ]
+        if mxfp8_modules and precision.param_dtype != "bfloat16":
+            raise ValueError(
+                "parallelism.storage_sharding=FlexShardConfig() with MXFP8Linear "
+                "requires precision.param_dtype='bfloat16'; "
+                f"got {precision.param_dtype!r}."
+            )
+
         # flex_shard is an optional dependency, needed only for FlexShardConfig.
         # pyrefly: ignore [missing-import]
         from flex_shard import (
@@ -299,22 +323,12 @@ class FlexShardConfig(StorageShardingConfig):
             MixedPrecisionPolicy,
         )
 
-        from torchtitan.config import TORCH_DTYPE_MAP
-        from torchtitan.distributed.fsdp import decoder_storage_sharding_units
-        from torchtitan.quantization.mxfp8 import MXFP8Linear
-
-        # FlexShard's buckets are 1D: validate_model allows only dp_shard and ep.
-        del dp_mesh_dims, edp_mesh_dims
         dense_mesh, expert_mesh = self._resolve_meshes(
             dp_mesh=dp_mesh, edp_mesh=edp_mesh
         )
         # FlexShard shards plain parameters and builds the quantized wrapper
         # only for the lifetime of the gathered weight.
-        mxfp8_weights = {
-            module.unwrap_fsdp_weight_()
-            for module in model.modules()
-            if MXFP8Linear is not None and isinstance(module, MXFP8Linear)
-        }
+        mxfp8_weights = {module.unwrap_fsdp_weight_() for module in mxfp8_modules}
         embedding, norm_and_lm_head, blocks = decoder_storage_sharding_units(
             model,
             dp_mesh=dp_mesh,
