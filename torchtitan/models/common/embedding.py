@@ -15,7 +15,11 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from torchtitan.distributed.parallelism_context import MeshAxisName
-from torchtitan.distributed.spmd_types import spmd_dense_sp_enabled, spmd_mesh_group
+from torchtitan.distributed.spmd_types import (
+    spmd_dense_sp_enabled,
+    spmd_mesh_group,
+    spmd_mesh_rank,
+)
 from torchtitan.models.base.module import Module
 from torchtitan.models.common.decoder_sharding import (
     dense_activation_placement,
@@ -82,28 +86,33 @@ class VocabParallelEmbedding(nn.Embedding, Module):
         """Return this rank's TP-partial lookup: the embeddings of the tokens in
         its vocab shard, and zeros for every other token."""
         tp_group = spmd_mesh_group(MeshAxisName.TP)
-        assert tp_group is not None
+        tp_rank = spmd_mesh_rank(MeshAxisName.TP)
+        assert tp_group is not None and tp_rank is not None
         tp_size = dist.get_world_size(tp_group)
         chunk_size = (self.num_embeddings + tp_size - 1) // tp_size
-        offset = dist.get_rank(tp_group) * chunk_size
+        # Under compile-on-one-rank the offset is symbolic in the TP coordinate,
+        # so one graph traced on one rank looks up each rank's own shard.
+        offset = tp_rank * chunk_size
         mask = (input >= offset) & (input < offset + self.weight.shape[0])
+        # pyrefly: ignore[unsupported-operation]
         local_input = (input - offset).clamp(0, self.weight.shape[0] - 1)
-        # padding_idx is global; only its owning shard should suppress gradients.
-        local_padding_idx = None
-        if (
-            self.padding_idx is not None
-            and offset <= self.padding_idx < offset + self.weight.shape[0]
-        ):
-            local_padding_idx = self.padding_idx - offset
         out = F.embedding(
             local_input,
             self.weight,
-            local_padding_idx,
+            None,
             self.max_norm,
             self.norm_type,
             self.scale_grad_by_freq,
             self.sparse,
         )
+        if self.padding_idx is not None:
+            # padding_idx is global and which shard owns it is rank-dependent, so
+            # detach its rows rather than branch on the offset: F.embedding's
+            # padding_idx only zeroes that row's gradient, which detaching the
+            # tokens that read it does on whichever shard holds it.
+            out = torch.where(
+                input.eq(self.padding_idx).unsqueeze(-1), out.detach(), out
+            )
         return out * mask.unsqueeze(-1).to(out.dtype)
 
 

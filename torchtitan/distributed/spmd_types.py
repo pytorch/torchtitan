@@ -36,6 +36,7 @@ __all__ = [
     "spmd_dense_mesh",
     "spmd_dense_sp_enabled",
     "spmd_mesh_group",
+    "spmd_mesh_rank",
     "spmd_sparse_mesh",
     "spmd_mesh_size",
     "spmd_distribute_tensor",
@@ -143,6 +144,26 @@ def spmd_mesh_group(axis_name: str) -> torch.distributed.ProcessGroup | None:
         return None
     group = mesh.get_group(axis_name)
     return group if group.size() > 1 else None
+
+
+def spmd_mesh_rank(axis_name: str) -> torch.types.IntLikeType | None:
+    """Return this rank's coordinate on a mesh axis of the current SPMD mesh.
+
+    ``None`` when no mesh is set or it has no such axis, as `spmd_mesh_group`.
+
+    Under compile-on-one-rank the coordinate is symbolic: one graph traced on
+    one rank runs on every rank, so a coordinate read at trace time would be
+    constant-folded to the tracing rank's.
+    """
+    mesh = current_spmd_mesh()
+    if mesh is None:
+        return None
+    names = mesh.mesh_dim_names or ()
+    if axis_name not in names:
+        return None
+    # TODO: use a public coordinate API once DeviceMesh exposes one; the
+    # public get_local_rank() is a Python int and bakes into a CooR graph.
+    return mesh._sym_get_coordinate(names.index(axis_name))
 
 
 def spmd_local_context(
