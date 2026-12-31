@@ -216,11 +216,9 @@ class FluxStateDictAdapter(StateDictAdapter):
                     "single_blocks.{}.linear1.weight",
                 ]:
                     # pyrefly: ignore [missing-attribute]
-                    hidden_size = self.model_config.hidden_size
-                    mlp_hidden_dim = int(
-                        hidden_size
-                        * self.model_config.mlp_ratio  # pyrefly: ignore [missing-attribute]
-                    )
+                    block_config = self.model_config.single_blocks[0]
+                    hidden_size = block_config.hidden_size
+                    mlp_hidden_dim = int(hidden_size * block_config.mlp_ratio)
                     split_plan = [
                         hidden_size,
                         hidden_size,
@@ -235,9 +233,11 @@ class FluxStateDictAdapter(StateDictAdapter):
                     )
                 else:
                     # split into q, k, v
+                    # pyrefly: ignore [missing-attribute]
+                    block_config = self.model_config.double_blocks[0]
                     split_vals = torch.split(
                         value,
-                        self.model_config.hidden_size,  # pyrefly: ignore [missing-attribute]
+                        block_config.hidden_size,
                         dim=0,
                     )
 
