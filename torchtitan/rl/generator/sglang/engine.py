@@ -8,7 +8,6 @@
 
 from __future__ import annotations
 
-import dataclasses
 import gc
 import json
 import logging
@@ -49,7 +48,7 @@ from sglang.srt.sampling.sampling_mask import SamplingMaskChunk
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.server_args import PortArgs, ServerArgs
 
-from torchtitan.components.checkpointer import CheckpointManager
+from torchtitan.components.checkpointer import BaseCheckpointManager
 from torchtitan.components.data.multimodal.vision_processor import VisionProcessor
 from torchtitan.config import DebugConfig, PrecisionConfig
 from torchtitan.models.common.attention.kda import KDA
@@ -227,7 +226,7 @@ class SGLangEngine(GenerationEngine):
         precision: PrecisionConfig,
         gpu_memory_limit: float,
         max_num_batched_tokens: int | None,
-        checkpointer: CheckpointManager.Config | None,
+        checkpointer: BaseCheckpointManager.Config | None,
         dist_moe_runtime: DistMoeRuntime.Config | None,
         debug: DebugConfig,
         reset_kv_cache_on_model_state_dict_load: bool,
@@ -347,19 +346,16 @@ class SGLangEngine(GenerationEngine):
         # verifies that this rank's request slice matches its attention-TP group.
         self._dp_rank = get_parallel().attn_dp_rank
         logger.info("Building the SGLang scheduler...")
-        self._scheduler = Scheduler(server_args, PortArgs.init_new(server_args))
+        self._output_collector = _OutputCollector()
+        self._scheduler = Scheduler(
+            server_args,
+            PortArgs.init_new(server_args),
+            output_sink=self._output_collector.send_output,
+        )
         # TODO(https://github.com/sgl-project/sglang/issues/48474): SGLang has no option
         # to drop the checkpoint generation config's EOS ids it adds to every request's
         # stops; the renderer's stop tokens (EOS included) are the only stops.
         self._scheduler.model_config.hf_eos_token_id = set()
-        # TODO(https://github.com/sgl-project/sglang/issues/48473): SGLang has no
-        # in-process output sink; stand in for the sockets to its detokenizer and
-        # tokenizer processes, so results and aborts come here.
-        self._output_collector = _OutputCollector()
-        self._scheduler.output_streamer.send_to_detokenizer = self._output_collector
-        self._scheduler.ipc_channels = dataclasses.replace(
-            self._scheduler.ipc_channels, send_to_tokenizer=self._output_collector
-        )
         # Requests that finished outside `step()` (e.g. retracted during a model state
         # dict load), returned by the next `step()`.
         self._finished: list[FinishedRequest] = []
@@ -499,9 +495,6 @@ class SGLangEngine(GenerationEngine):
         # Full-vocabulary batches skip both (`Sampler._sample_from_probs`), but a batch that
         # mixes a greedy request (SGLang samples it as top_k=1) with sampled ones sorts the
         # vocabulary.
-        # TODO(https://github.com/sgl-project/sglang/issues/54904): SGLang's PyTorch sampler
-        # sorts the whole vocabulary when it captures the sampling mask (~4x FlashInfer);
-        # its torch.topk(max_top_k) shortcut would do.
         server_kwargs["sampling_backend"] = "pytorch"
         if debug.seed is not None:
             server_kwargs["random_seed"] = debug.seed
@@ -837,11 +830,8 @@ class SGLangEngine(GenerationEngine):
 
 
 class _OutputCollector:
-    """Stands in for the scheduler's sockets to the tokenizer and detokenizer processes.
-
-    No tokenization or detokenization runs (``skip_tokenizer_init``): the scheduler
-    still sends its token ids and aborts to those processes, and this object receives
-    them instead.
+    """The scheduler's ``output_sink``: receives the outputs SGLang would send to its
+    tokenizer and detokenizer processes, which do not run (``skip_tokenizer_init``).
 
     SGLang sends a request's tokens and logprobs in increments: every
     ``SGLANG_FORCE_STREAM_INTERVAL`` tokens even without streaming, and the rest when it
@@ -872,8 +862,8 @@ class _OutputCollector:
                 kept_set_width=kept_set_width
             )
 
-    def send_output(self, output: Any, recv_obj: Any = None) -> None:
-        """The sockets' send: token increments (``BatchTokenIDOutput``) and aborts."""
+    def send_output(self, output: Any) -> None:
+        """Token increments (``BatchTokenIDOutput``) and aborts."""
         if isinstance(output, BatchTokenIDOutput):
             self._receive_tokens(output)
         elif isinstance(output, AbortReq):

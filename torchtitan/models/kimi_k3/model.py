@@ -44,7 +44,7 @@ from torchtitan.models.common.multimodal import (
 from torchtitan.models.common.nn_modules import RMSNorm
 from torchtitan.models.common.vision_encoder_sharding import multimodal_input_sharding
 
-# Registers the DSA indexer local-compile regions (from deepseek_v4/compressor.py).
+# Registers the local-compile regions in common/attention/sparse_indexer.py.
 # Kimi K3.1 shares KimiK3Model.Config, whose defaults list them, while Kimi K3 never builds DSA.
 from . import dsa as _dsa  # noqa: F401
 

@@ -14,23 +14,23 @@ import torch
 import torch.nn as nn
 import torch_remat as remat
 
+from torchtitan.distributed.spmd_types import spmd_mesh_group
+
 from torchtitan.models.base.module import Module
 from torchtitan.models.common.attention import (
     Attention,
     create_varlen_metadata_for_document,
     InnerAttention,
     local_head_split,
+    VarlenAttentionMetadata,
+)
+from torchtitan.models.common.attention.sparse_indexer import (
+    InnerIndexer,
+    SparseIndexerLoss,
 )
 from torchtitan.models.common.attn_gym import AuxRequest, gather_attn
 from torchtitan.models.common.linear import Linear, maybe_gather_tp_input
 from torchtitan.models.common.nn_modules import LayerNorm
-
-# TODO: move InnerIndexer, SparseIndexerLoss and their metadata to models/common/
-# after #5863 lands; Kimi K3.1 is their second user.
-from torchtitan.models.deepseek_v4.attention import (
-    DeepSeekV4CompressedSparseAttentionMetadata,
-)
-from torchtitan.models.deepseek_v4.compressor import InnerIndexer, SparseIndexerLoss
 
 from .attention import KimiMLAAttention
 
@@ -119,6 +119,11 @@ class KimiDSAIndexer(Module):
     def forward(
         self, q_TC: torch.Tensor, x_TD: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        if spmd.is_type_checking() and spmd_mesh_group("tp") is not None:
+            # The indexer is TP-invariant: its params only receive the aux-loss
+            # gradient, which is identical on every rank.
+            q_TC = spmd.reinterpret_no_grad(q_TC, "tp", dst=spmd.I)
+            x_TD = spmd.reinterpret_no_grad(x_TD, "tp", dst=spmd.I)
         idx_q_TJ = self.wq_b(q_TC)
         remat.recompute_needs_tensor(idx_q_TJ)
         idx_q_TIE = idx_q_TJ.view(
@@ -164,23 +169,12 @@ class KimiSparseAttention(InnerAttention):
             padding_mask: torch.Tensor | None = None,
             max_num_documents: int | None = None,
             max_context_length: int | None = None,
-        ) -> DeepSeekV4CompressedSparseAttentionMetadata:
-            varlen = create_varlen_metadata_for_document(
+        ) -> VarlenAttentionMetadata:
+            return create_varlen_metadata_for_document(
                 positions,
                 padding_mask=padding_mask,
                 max_num_documents=max_num_documents,
                 max_context_length=max_context_length,
-            )
-            empty = torch.empty(0, dtype=torch.int32, device=positions.device)
-            return DeepSeekV4CompressedSparseAttentionMetadata(
-                cu_seq_q=varlen.cu_seq_q,
-                cu_seq_k=varlen.cu_seq_k,
-                max_q=varlen.max_q,
-                max_k=varlen.max_k,
-                window_size=varlen.window_size,
-                cu_seq_compressed=varlen.cu_seq_q,
-                group_start=empty,
-                group_first=torch.empty(0, dtype=torch.bool, device=positions.device),
             )
 
     def __init__(self, config: Config) -> None:
@@ -199,13 +193,12 @@ class KimiSparseAttention(InnerAttention):
         idx_q_TIE: torch.Tensor,
         idx_k_TE: torch.Tensor,
         idx_w_TI: torch.Tensor,
-        attention_metadata: DeepSeekV4CompressedSparseAttentionMetadata,
+        attention_metadata: VarlenAttentionMetadata,
         scale: float,
         aux_loss_denominator: torch.Tensor | None = None,
         padding_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
         aux_loss = self.aux_loss if self.training else None
-        cu_seqlens = attention_metadata.cu_seq_q
         topk_indices_TS, topk_scores_TS = self.inner_indexer(
             idx_q_TIE,
             idx_k_TE,
@@ -234,8 +227,8 @@ class KimiSparseAttention(InnerAttention):
                 (kv_c_normed_TL[None, None], k_shared_TR[None, None]),
                 topk_indices_TS.unsqueeze(0),
                 sliding_window_size=0,
-                cu_seqlens=cu_seqlens,
-                cu_seqlens_k=cu_seqlens,
+                cu_seqlens=attention_metadata.cu_seq_q,
+                cu_seqlens_k=attention_metadata.cu_seq_k,
                 scale=scale,
                 impl=self.impl,
                 return_aux=AuxRequest(lse=aux_loss is not None),
@@ -324,7 +317,7 @@ class KimiDSAAttention(KimiMLAAttention):
     def forward(  # pyrefly: ignore[bad-override]
         self,
         x_TD: torch.Tensor,
-        attention_metadata: DeepSeekV4CompressedSparseAttentionMetadata,
+        attention_metadata: VarlenAttentionMetadata,
         positions: torch.Tensor | None = None,
         *,
         aux_loss_denominator: torch.Tensor | None = None,

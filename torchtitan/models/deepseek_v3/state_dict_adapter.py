@@ -6,10 +6,13 @@
 
 from __future__ import annotations
 
+import json
 import re
+from pathlib import Path
 from typing import Any, TYPE_CHECKING
 
 import torch
+from safetensors import safe_open
 from torch.distributed.checkpoint import HuggingFaceStorageReader
 from torch.distributed.tensor import DTensor
 
@@ -148,7 +151,40 @@ class DeepSeekV3StateDictAdapter(MoEStateDictAdapter):
     ) -> HuggingFaceStorageReader:
         """
         Override default get_hf_storage_reader function to return QuantizedHFStorageReader.
+
+        Raises:
+            ValueError: If an FP8 weight would load without its block scale.
         """
+        # TODO(https://github.com/pytorch/pytorch/issues/212057): drop the scale
+        # check once QuantizedHuggingFaceStorageReader raises on an FP8 weight
+        # without a scale. It copies the raw FP8 values today.
+        fp8_weights: set[str] = set()
+        for shard in Path(path).glob("*.safetensors"):
+            with safe_open(shard, framework="pt") as tensors:
+                fp8_weights.update(
+                    key
+                    for key in tensors.keys()
+                    if tensors.get_slice(key).get_dtype() == "F8_E4M3"
+                )
+        if fp8_weights and not from_quantized:
+            raise ValueError(
+                f"{path} has FP8 weights. Load it as quantized to apply the block "
+                "scales: checkpointer.initial_load_in_hf_quantized for training, "
+                "--from_quantized for convert_from_hf.py."
+            )
+        if fp8_weights:
+            # The reader pairs weights with scales by the index, not the shard headers.
+            index_path = Path(path) / "model.safetensors.index.json"
+            if not index_path.is_file():
+                raise ValueError(f"Loading FP8 weights requires {index_path}")
+            with index_path.open() as f:
+                weight_map = json.load(f)["weight_map"]
+            for key in sorted(fp8_weights):
+                if key not in weight_map or f"{key}_scale_inv" not in weight_map:
+                    raise ValueError(
+                        f"{index_path} must map both {key} and {key}_scale_inv"
+                    )
+
         if from_quantized:
             from torch.distributed.checkpoint.quantized_hf_storage import (
                 QuantizedHuggingFaceStorageReader,

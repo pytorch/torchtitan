@@ -141,13 +141,13 @@ class RoutedExperts(Module):
         When parallelized, ``local_spmd`` (from ``sharding_config``) establishes
         the local SPMD types for the forward body.
 
-        ``padding_mask_T`` is unused: padding rows are dispatched and computed
-        like real tokens, and the router already leaves them out of the
-        load-balancing statistics.
+        ``padding_mask_T`` is forwarded to ``self.token_dispatcher.dispatch()``
+        (stock dispatchers currently ignore it and compute padding rows like
+        real tokens, while the router already leaves them out of load-balancing
+        statistics).
         """
         # TODO(acisseJZhong): skip padding rows' dispatch, expert compute and
         # combine in the stock token dispatchers too, as Dist-MoE does.
-        del padding_mask_T
         (
             routed_input_RD,
             num_global_tokens_per_local_expert_e,
@@ -157,6 +157,7 @@ class RoutedExperts(Module):
             topk_scores_TK,
             topk_expert_ids_TK,
             routing_map_TE,
+            padding_mask_T=padding_mask_T,
         )
         offsets_E = torch.cumsum(
             num_global_tokens_per_local_expert_e,
@@ -515,6 +516,7 @@ class QuantileBalancer(Module):
     ) -> torch.Tensor:
         """Estimate the next mean-centered expert bias from the histogram."""
         counts_E = histogram_EB.sum(dim=-1, dtype=torch.int64)
+        has_counts = (counts_E > 0).all()
         target_count_E = counts_E.float() * (self.top_k / self.num_experts)
         cumulative_counts_EB = histogram_EB.cumsum(dim=-1, dtype=torch.int64)
         target_rank_E = target_count_E.ceil().to(torch.int64)
@@ -531,7 +533,12 @@ class QuantileBalancer(Module):
 
         bin_width = (expert_bias_E.max() - expert_bias_E.min() + 2.0) / self.num_bins
         quantile_position_E = target_bin_E.float() + fraction_E
-        return (quantile_position_E - quantile_position_E.mean()) * bin_width
+        next_expert_bias_E = (
+            quantile_position_E - quantile_position_E.mean()
+        ) * bin_width
+        # No unmasked tokens in this optimizer step (summed over the loss mesh):
+        # keep the previous bias instead of the 0/0 NaN estimate.
+        return torch.where(has_counts, next_expert_bias_E, expert_bias_E)
 
     def _init_self_buffers(self, *, buffer_device: torch.device | None = None) -> None:
         if buffer_device is None:

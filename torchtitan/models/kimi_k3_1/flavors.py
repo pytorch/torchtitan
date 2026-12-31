@@ -14,13 +14,15 @@ import torch.nn as nn
 
 from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.models.base.sharding import ShardingConfig
+from torchtitan.models.common.attention.sparse_indexer import (
+    InnerIndexer,
+    SparseIndexerLoss,
+)
 from torchtitan.models.common.decoder_sharding import (
     dense_param_placement,
     mla_attention_local_spmd_sharding_config,
-    replicated_state_sharding_config,
 )
 from torchtitan.models.common.nn_modules import LayerNorm
-from torchtitan.models.deepseek_v4.compressor import InnerIndexer, SparseIndexerLoss
 from torchtitan.models.kimi_k3.attention import KimiMLAAttention
 
 from torchtitan.models.kimi_k3.dsa import (
@@ -58,6 +60,15 @@ def _dsa_config(
     index_head_dim: int,
     indexer_loss_coeff: float,
 ) -> KimiMLAAttention.Config:
+    indexer_linear_sharding = ShardingConfig(
+        state_shardings={"weight": dense_param_placement(tp=spmd.I)}
+    )
+    indexer_norm_sharding = ShardingConfig(
+        state_shardings={
+            "weight": dense_param_placement(tp=spmd.I),
+            "bias": dense_param_placement(tp=spmd.I),
+        }
+    )
     return mla_attention_config(
         config_factory=partial(
             KimiDSAAttention.Config,
@@ -67,21 +78,21 @@ def _dsa_config(
                 wq_b=linear(
                     q_lora_rank,
                     num_index_heads * index_head_dim,
-                    sharding_config=replicated_state_sharding_config("weight"),
+                    sharding_config=indexer_linear_sharding,
                 ),
                 wk=linear(
                     dim,
                     index_head_dim,
-                    sharding_config=replicated_state_sharding_config("weight"),
+                    sharding_config=indexer_linear_sharding,
                 ),
                 k_norm=LayerNorm.Config(
                     normalized_shape=index_head_dim,
-                    sharding_config=replicated_state_sharding_config("weight", "bias"),
+                    sharding_config=indexer_norm_sharding,
                 ),
                 weights_proj=linear(
                     dim,
                     num_index_heads,
-                    sharding_config=replicated_state_sharding_config("weight"),
+                    sharding_config=indexer_linear_sharding,
                 ),
             ),
         ),
@@ -103,7 +114,6 @@ def _dsa_config(
                     reduce_mesh="loss",
                     softmax_scale=(qk_nope_head_dim + qk_rope_head_dim) ** -0.5,
                     num_heads=num_heads,
-                    compress_ratio=1,
                 )
                 if indexer_loss_coeff > 0
                 else None

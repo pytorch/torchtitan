@@ -57,23 +57,24 @@ def _dist_muon_optimizer(
     muon_ns_steps: int,
     muon_ns_coefficients: _NSCoefficientSchedule,
 ) -> OptimizersContainer.Config:
-    dp_axis = MeshAxisName.DP_SHARD.value
-    owned = ComputeLayout(
-        shardings_by_mesh_axis={dp_axis: Owned()},
-        compute_dtype=torch.bfloat16,
-    )
-
-    def blocks(*sizes: int) -> ComputeLayout:
+    def dense_layout(placement: Owned | BlockShard | Shard) -> ComputeLayout:
+        # Reconstruct each logical matrix across both storage axes. DistMuon
+        # ignores axes absent from the parameter mesh, including tp at TP=1.
         return ComputeLayout(
-            shardings_by_mesh_axis={dp_axis: BlockShard(dim=0, block_sizes=sizes)},
+            shardings_by_mesh_axis={
+                MeshAxisName.DP_SHARD.value: placement,
+                MeshAxisName.TP.value: placement,
+            },
             compute_dtype=torch.bfloat16,
         )
 
+    owned = dense_layout(Owned())
+
+    def blocks(*sizes: int) -> ComputeLayout:
+        return dense_layout(BlockShard(dim=0, block_sizes=sizes))
+
     shared_expert_shardings = {
-        "w13": ComputeLayout(
-            shardings_by_mesh_axis={dp_axis: Shard(0)},
-            compute_dtype=torch.bfloat16,
-        ),
+        "w13": dense_layout(Shard(0)),
         "w2": owned,
     }
     attention_shardings = {"wq_a": owned, "wo_b": owned}
@@ -274,18 +275,25 @@ def _dist_muon_optimizer(
 class _DeepSeekV4TrainerConfig(Trainer.Config):
     def __post_init__(self) -> None:
         Trainer.Config.__post_init__(self)
-        if (
-            self.parallelism.tensor_parallel_degree > 1
-            or self.parallelism.pipeline_parallel_degree > 1
-        ) and any(
+        if not any(
             isinstance(config, DistMuon.Config)
             for config in self.optim.optimizer.optimizers
         ):
+            return
+        if self.parallelism.pipeline_parallel_degree > 1:
             raise ValueError(
-                "DeepSeek V4 DistMuon requires tensor_parallel_degree=1 and "
-                "pipeline_parallel_degree=1: its compute layouts do not declare "
-                "the tp axis, and PP stage-local parameter groups are not "
-                "supported yet."
+                "DeepSeek V4 DistMuon requires pipeline_parallel_degree=1: "
+                "PP stage-local parameter groups are not supported yet."
+            )
+        # TODO(#6896, #6897): Lift this guard once MTP gathers before lm_head
+        # for correct TP gradients and shards its mask for sequence parallelism.
+        if (
+            self.parallelism.tensor_parallel_degree > 1
+            and isinstance(self.model, DeepSeekV4Model.Config)
+            and self.model.mtp_layers
+        ):
+            raise ValueError(
+                "DeepSeek V4 DistMuon with MTP requires tensor_parallel_degree=1."
             )
 
 

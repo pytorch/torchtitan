@@ -6,6 +6,9 @@
 [Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini) are text-only MoE
 decoders. Five sliding-window attention layers alternate with one global layer.
 They use learned relative position bias and short convolutions instead of RoPE.
+The fixed-filter short convolutions (after attention and the MLP, and on
+sliding-window keys and values) run Attention Gym's packed `causal_conv1d`, which
+avoids saving expanded `[T, D, K]` windows for backward.
 Block Attention Residuals mix snapshots from six-layer blocks. Mini visits its
 middle 12 layers three times, sharing their weights across passes. Attention runs
 on FlexAttention: the relative bias is gathered inside the kernel, and the kernel's

@@ -143,7 +143,7 @@ def rl_grpo_muse_glimmer1_5_30b_terminal_bench(
     )
 
 
-def _geometry3k_rollouter(*, max_rollout_tokens: int) -> Rollouter.Config:
+def _geometry3k_rollouter() -> Rollouter.Config:
     """Geometry3K rollouts graded by Math-Verify; imported here because Math-Verify
     (``torchtitan/rl/examples/dapo_math/requirements.txt``) is an example dependency."""
     from torchtitan.rl.examples.dapo_math import RewardMathVerify
@@ -163,7 +163,7 @@ def _geometry3k_rollouter(*, max_rollout_tokens: int) -> Rollouter.Config:
         worker=MessageEnvRolloutWorker.Config(
             rubric=Rubric.Config(reward_fns=[RewardMathVerify.Config(weight=1.0)]),
             message_env=Geometry3kEnv.Config(),
-            token_env=TokenEnv.Config(max_rollout_tokens=max_rollout_tokens),
+            token_env=TokenEnv.Config(),
         ),
     )
 
@@ -176,8 +176,9 @@ def rl_grpo_muse_glimmer1_5_30b_mm_geometry3k(
     6 trainer (FSDP=3 x TP=2) + 2 generator (TP=2, <= the 2 KV heads); the vision tower
     trains with the rest of the model. Diagrams resize to the released processor's grid
     (the closest-aspect-ratio multiple of the merged patch size, each side rounded up or
-    down, at most 4096 tokens; Geometry3K's are a few hundred), plus a short problem and up to 3072 response tokens at medium reasoning
-    effort. Validation runs all 601 test problems at the start and the end.
+    down, at most 4096 tokens; Geometry3K's are a few hundred), plus a short problem and
+    up to 3072 response tokens at medium reasoning effort. Validation runs all 601 test
+    problems at the start and the end.
     """
     seq_len = 4096
     trainer_parallelism = ParallelismConfig(
@@ -203,7 +204,7 @@ def rl_grpo_muse_glimmer1_5_30b_mm_geometry3k(
             num_samples_per_prompt=8,
             validation=ValidationConfig(steps=601),
         ),
-        rollouter=_geometry3k_rollouter(max_rollout_tokens=seq_len),
+        rollouter=_geometry3k_rollouter(),
         vision_processor=VisionProcessor.Config(
             **MUSE_GLIMMER1_5_30B_VISION_PROCESSOR_KWARGS
         ),
