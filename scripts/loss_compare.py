@@ -217,8 +217,15 @@ def extract_scalar_from_tensorboard(
             f"Available tags: {available_tags}"
         )
 
-    scalars = event_acc.Scalars(scalar_tag)
-    values = {scalar.step: scalar.value for scalar in scalars}
+    # TensorBoard's float32 simple_value can overflow even for a finite loss.
+    values = {}
+    for scalar in event_acc.Scalars(scalar_tag):
+        if not math.isfinite(scalar.value):
+            raise ValueError(
+                f"Non-finite TensorBoard scalar '{scalar_tag}' at step {scalar.step} "
+                f"in {event_dir}: {scalar.value!r}"
+            )
+        values[scalar.step] = scalar.value
 
     log_print(
         f"Extracted {len(values)} steps for '{scalar_tag}' from TensorBoard events"
@@ -950,10 +957,6 @@ def assert_losses_equal(
             # Check that losses are equal for each step
             for step in sorted(baseline_steps):
                 baseline_loss = baseline_losses[step]
-                self.assertTrue(
-                    math.isfinite(baseline_loss),
-                    f"Non-finite baseline {metric_name} at step {step}: {baseline_loss!r}",
-                )
 
                 # Compare baseline vs test (if test exists)
                 if test_losses is not None:
