@@ -180,9 +180,9 @@ class TestMuseGlimmerConditionalVision(unittest.TestCase):
 class TestMuseGlimmerVisionPositions(unittest.TestCase):
     def test_non_square_grid_samples_the_released_position_layout(self):
         """The released 1.0 checkpoint reads its learned position table with `xy`
-        sampling: patch (i, j) of an h x w grid reads the table where raster
-        sampling of a w x h grid reads it. Square grids cannot tell the two
-        layouts apart, so a raster default passes every square-image test."""
+        sampling: the k-th patch of an h x w grid reads the table where the k-th
+        patch of a raster-sampled w x h grid reads it. Square grids cannot tell
+        the two layouts apart, so a raster default passes every square-image test."""
         encoder_config, _ = muse_glimmer_vision_configs()
         with torch.device("meta"):
             encoder = encoder_config.build()
