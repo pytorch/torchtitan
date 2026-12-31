@@ -58,7 +58,7 @@ class IndexedJsonlSource(Configurable):
         patterns: tuple[str, ...]
 
     def __init__(self, config: Config) -> None:
-        self._paths = _file_patterns_to_paths(config.patterns)
+        self._paths = file_patterns_to_paths(config.patterns)
         self._path_ids = array("I")
         self._byte_offsets = array("Q")
         # TODO(data-jsonl-sidecar): Startup rescans every JSONL file per rank and
@@ -205,7 +205,7 @@ class _HuggingFaceIterDataset(grain.IterDataset):
         )
 
 
-def _file_patterns_to_paths(patterns: tuple[str, ...]) -> tuple[str, ...]:
+def file_patterns_to_paths(patterns: tuple[str, ...]) -> tuple[str, ...]:
     """Return sorted, unique absolute paths matched by file patterns.
 
     Every pattern must match at least one file. Duplicate resolved paths are
