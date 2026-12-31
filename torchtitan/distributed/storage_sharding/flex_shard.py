@@ -90,12 +90,12 @@ class FlexShardConfig(StorageShardingConfig):
         precision: "PrecisionConfig",
     ) -> None:
         from torchtitan.config import TORCH_DTYPE_MAP
-        from torchtitan.config.transform.lora import has_frozen_or_lora_configs
         from torchtitan.distributed.accelerator_graph import (
             accelerator_graphs_supported,
         )
         from torchtitan.models.base.module import Module
         from torchtitan.models.common.decoder import Decoder
+        from torchtitan.models.common.lora import is_lora_config
         from torchtitan.quantization.mxfp8 import MXFP8Linear
         from torchtitan.quantization.utils import (
             has_mxfp8_grouped_linear,
@@ -156,21 +156,19 @@ class FlexShardConfig(StorageShardingConfig):
             unsupported.append("preserve_dtype_params")
         # maybe_store_frozen_params_in_param_dtype_ stores frozen parameters in
         # precision.param_dtype when it is narrower than precision.dtype, while
-        # trainable parameters stay in precision.dtype. Every FlexShard bucket
-        # storage requires one dtype across all of its parameters.
+        # trainable parameters stay in precision.dtype. A LoRA projection owns
+        # both a frozen base weight and trainable adapters in the same bucket,
+        # and FlexShard requires one storage dtype per bucket.
         if TORCH_DTYPE_MAP[precision.param_dtype].itemsize < TORCH_DTYPE_MAP[
             precision.dtype
-        ].itemsize and (
-            has_frozen_or_lora_configs(model_config)
-            or any(
-                getattr(module_config, "freeze_gate", False)
-                for _, module_config, _, _ in model_config.traverse(
-                    Module.Config, recurse=True
-                )
+        ].itemsize and any(
+            is_lora_config(module_config)
+            for _, module_config, _, _ in model_config.traverse(
+                Module.Config, recurse=True
             )
         ):
             unsupported.append(
-                "frozen/LoRA parameters with narrower "
+                "LoRA adapters with narrower "
                 f"precision.param_dtype={precision.param_dtype!r} than "
                 f"precision.dtype={precision.dtype!r} "
                 "(set precision.dtype=precision.param_dtype for uniform bucket dtypes)"
@@ -357,44 +355,40 @@ class FlexShardConfig(StorageShardingConfig):
                 if unit.routed_experts is not None:
                     expert_param_layouts |= self._expert_param_layouts(unit.modules)
 
-        def _partition_unit_params(
-            unit,
-        ) -> tuple[list[torch.nn.Parameter], list[torch.nn.Parameter]]:
+        # Partition unit and root parameters once before mutating the model
+        # (unwrapping MXFP8 weights or declaring EP layouts), and validate that
+        # every bucket shares a single storage dtype.
+        unit_partitions: list[
+            tuple[list[torch.nn.Parameter], list[torch.nn.Parameter]]
+        ] = []
+        params_in_units: set[torch.nn.Parameter] = set()
+        for unit in units:
             unit_params = [
                 param for module in unit.modules for param in module.parameters()
             ]
-            if not unit_params:
-                return [], []
+            params_in_units.update(unit_params)
             if expert_mesh is None or unit.routed_experts is None:
-                return unit_params, []
-            return (
-                [param for param in unit_params if param not in expert_param_layouts],
-                [param for param in unit_params if param in expert_param_layouts],
-            )
-
-        # Reject mixed storage dtypes per bucket before mutating any parameters
-        # (e.g. unwrapping MXFP8 weights or declaring EP layouts).
-        pre_params_in_units = {
-            param
-            for unit in units
-            for module in unit.modules
-            for param in module.parameters()
-        }
-        pre_bucket_param_lists: list[list[torch.nn.Parameter]] = []
-        for unit in units:
-            dense_p, expert_p = _partition_unit_params(unit)
-            if dense_p:
-                pre_bucket_param_lists.append(dense_p)
-            if expert_p:
-                pre_bucket_param_lists.append(expert_p)
-        pre_root_params = [
+                unit_partitions.append((unit_params, []))
+            else:
+                unit_partitions.append(
+                    (
+                        [p for p in unit_params if p not in expert_param_layouts],
+                        [p for p in unit_params if p in expert_param_layouts],
+                    )
+                )
+        root_params = [
             param
             for _, param in model.named_parameters()
-            if param not in pre_params_in_units
+            if param not in params_in_units
         ]
-        if pre_root_params:
-            pre_bucket_param_lists.append(pre_root_params)
-        for bucket_params in pre_bucket_param_lists:
+        for bucket_params in (
+            *(
+                params
+                for dense_params, expert_params in unit_partitions
+                for params in (dense_params, expert_params)
+            ),
+            root_params,
+        ):
             dtypes = {param.dtype for param in bucket_params}
             if len(dtypes) > 1:
                 dtype_names = ", ".join(sorted(str(d) for d in dtypes))
@@ -512,10 +506,10 @@ class FlexShardConfig(StorageShardingConfig):
         module_fqns = {module: fqn for fqn, module in model.named_modules()}
         param_fqns = {param: fqn for fqn, param in model.named_parameters()}
         unit_buckets: list[list[BucketSpec]] = []
-        for unit in units:
-            unit_params = [
-                param for module in unit.modules for param in module.parameters()
-            ]
+        for unit, (pre_dense_params, pre_expert_params) in zip(
+            units, unit_partitions, strict=True
+        ):
+            dense_params = [unwrapped_by_old.get(p, p) for p in pre_dense_params]
             if expert_mesh is None or unit.routed_experts is None:
                 patterns = [module_fqns[module] for module in unit.modules]
                 unit_buckets.append(
@@ -523,7 +517,7 @@ class FlexShardConfig(StorageShardingConfig):
                         bucket(
                             patterns,
                             unit.reshard_after_forward,
-                            has_mxfp8=any(p in mxfp8_weights for p in unit_params),
+                            has_mxfp8=any(p in mxfp8_weights for p in dense_params),
                         )
                     ]
                 )
@@ -531,12 +525,7 @@ class FlexShardConfig(StorageShardingConfig):
             # Each bucket hooks the deepest common module of the parameters it
             # names: the routed experts for the expert bucket, and the block for
             # the other.
-            expert_params = [
-                param for param in unit_params if param in expert_param_layouts
-            ]
-            dense_params = [
-                param for param in unit_params if param not in expert_param_layouts
-            ]
+            expert_params = [unwrapped_by_old.get(p, p) for p in pre_expert_params]
             expert_fqns = [param_fqns[param] for param in expert_params]
             dense_fqns = [param_fqns[param] for param in dense_params]
             unit_buckets.append(
@@ -557,24 +546,14 @@ class FlexShardConfig(StorageShardingConfig):
         buckets = [spec for specs in unit_buckets for spec in specs]
         # fully_shard(model) puts the remaining parameters in the root unit, which
         # FSDP2 does not reshard after forward.
-        params_in_units = {
-            param
-            for unit in units
-            for module in unit.modules
-            for param in module.parameters()
-        }
-        root_params = [
-            (fqn, param)
-            for fqn, param in model.named_parameters()
-            if param not in params_in_units
-        ]
-        root_fqns = [fqn for fqn, _ in root_params]
+        unwrapped_root_params = [unwrapped_by_old.get(p, p) for p in root_params]
+        root_fqns = [param_fqns[param] for param in unwrapped_root_params]
         if root_fqns:
             buckets.append(
                 bucket(
                     root_fqns,
                     reshard_after_forward=False,
-                    has_mxfp8=any(p in mxfp8_weights for _, p in root_params),
+                    has_mxfp8=any(p in mxfp8_weights for p in unwrapped_root_params),
                 )
             )
 

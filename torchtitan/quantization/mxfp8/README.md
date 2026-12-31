@@ -340,8 +340,9 @@ Use SM 10.x with CUDA 12.8 or newer, the FlexShard revision pinned in
 `torch.compile`, set `inplace_wgrad_accum=False`
 on their linears. Leave a tied output projection unquantized. Quantized grouped
 experts and NVFP4 weights are unsupported with FlexShard. FlexShard requires a
-uniform parameter storage dtype per bucket, so models with frozen or LoRA
-parameters must set `precision.dtype == precision.param_dtype` (for MXFP8,
+uniform parameter storage dtype per bucket, so LoRA adapters and other models
+that mix frozen and trainable parameters in one bucket must set
+`precision.dtype == precision.param_dtype` (for MXFP8,
 `precision.dtype="bfloat16"`).
 
 ### Known Limitations

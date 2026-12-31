@@ -1095,6 +1095,7 @@ def test_flex_shard_validates_mxfp8_and_rejects_unsupported_quantization(
     from torchtitan.tools import utils
     from torchtitan_recipes.tests.models.deepseek_v3 import deepseek_v3_debugmodel
     from torchtitan_recipes.tests.models.llama3 import (
+        llama3_debugmodel,
         llama3_debugmodel_mxfp8,
         llama3_debugmodel_nvfp4,
     )
@@ -1174,7 +1175,7 @@ def test_flex_shard_validates_mxfp8_and_rejects_unsupported_quantization(
     lora_mxfp8_model = LoRATransform(target_modules=["wo"]).transform(
         llama3_debugmodel_mxfp8().model
     )
-    with pytest.raises(ValueError, match="frozen/LoRA parameters with narrower"):
+    with pytest.raises(ValueError, match="LoRA adapters with narrower"):
         replace(
             mxfp8_cfg,
             model=lora_mxfp8_model,
@@ -1194,8 +1195,35 @@ def test_flex_shard_validates_mxfp8_and_rejects_unsupported_quantization(
         precision=PrecisionConfig(dtype="bfloat16", param_dtype="bfloat16"),
     )
 
+    # Homogeneous frozen/trainable configurations without mixed LoRA adapters
+    # (e.g. all modules trainable, or only the untied embedding bucket
+    # trainable) remain valid with FP32 masters + BF16 compute.
+    base_cfg = llama3_debugmodel()
+    all_trainable_model = LoRATransform(
+        target_modules=[],
+        trainable_modules=["tok_embeddings", "layers", "norm", "lm_head"],
+    ).transform(llama3_debugmodel().model)
+    untied_emb_only_model = LoRATransform(
+        target_modules=[],
+        trainable_modules=["tok_embeddings"],
+    ).transform(llama3_debugmodel().model)
+    mixed_block_model = LoRATransform(
+        target_modules=[],
+        trainable_modules=["layers.0.attention"],
+    ).transform(llama3_debugmodel().model)
+    for homogeneous_model in (all_trainable_model, untied_emb_only_model):
+        replace(
+            base_cfg,
+            model=homogeneous_model,
+            parallelism=flex_parallelism,
+            training=flex_training,
+            loss=base_loss,
+            checkpointer=None,
+            precision=PrecisionConfig(dtype="float32", param_dtype="bfloat16"),
+        )
+
     # Direct apply_to_decoder also rejects mixed bucket dtypes before unwrapping
-    # any MXFP8 weight, while succeeding on a homogeneous BF16 LoRA bucket.
+    # any MXFP8 weight, while succeeding on homogeneous buckets.
     dist.init_process_group(
         "gloo",
         store=dist.TCPStore("127.0.0.1", 0, 1, True),
@@ -1229,6 +1257,22 @@ def test_flex_shard_validates_mxfp8_and_rejects_unsupported_quantization(
         assert any(
             type(p) is not torch.nn.Parameter for p in mixed_lora_model.parameters()
         )
+        with torch.device("meta"):
+            mixed_block = mixed_block_model.build()
+        maybe_store_frozen_params_in_param_dtype_(
+            mixed_block,
+            PrecisionConfig(dtype="float32", param_dtype="bfloat16"),
+        )
+        with pytest.raises(ValueError, match="share one storage dtype"):
+            FlexShardConfig().apply_to_decoder(
+                mixed_block,
+                dp_mesh=mesh,
+                dp_mesh_dims=None,
+                edp_mesh=None,
+                edp_mesh_dims=None,
+                pp_enabled=False,
+                precision=PrecisionConfig(dtype="float32", param_dtype="bfloat16"),
+            )
 
         if find_spec("flex_shard") is not None:
             with torch.device("meta"), utils.set_default_dtype(torch.bfloat16):
@@ -1246,6 +1290,22 @@ def test_flex_shard_validates_mxfp8_and_rejects_unsupported_quantization(
                 pp_enabled=False,
                 precision=PrecisionConfig(dtype="bfloat16", param_dtype="bfloat16"),
             )
+            for homogeneous_model in (all_trainable_model, untied_emb_only_model):
+                with torch.device("meta"):
+                    built_homogeneous = homogeneous_model.build()
+                maybe_store_frozen_params_in_param_dtype_(
+                    built_homogeneous,
+                    PrecisionConfig(dtype="float32", param_dtype="bfloat16"),
+                )
+                FlexShardConfig().apply_to_decoder(
+                    built_homogeneous,
+                    dp_mesh=mesh,
+                    dp_mesh_dims=None,
+                    edp_mesh=None,
+                    edp_mesh_dims=None,
+                    pp_enabled=False,
+                    precision=PrecisionConfig(dtype="float32", param_dtype="bfloat16"),
+                )
     finally:
         dist.destroy_process_group()
 

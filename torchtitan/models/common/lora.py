@@ -532,8 +532,6 @@ def get_lora_dist_moe_routed_experts() -> type[DistMoeRoutedExperts]:
 
 
 def is_lora_config(config: Module.Config) -> bool:
-    """Return whether ``config`` builds a LoRA-adapted module."""
+    """Return whether ``config`` builds a LoRA-adapted projection."""
     owner = config._owner
-    return isinstance(owner, type) and issubclass(
-        owner, (_LoRAMixin, _LoRADistMoeRoutedExpertsMixin)
-    )
+    return isinstance(owner, type) and issubclass(owner, _LoRAMixin)
