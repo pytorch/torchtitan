@@ -967,9 +967,7 @@ class TestDistMuonTensorParallelCudaGraph(DTensorTestBase):
             ).to(values[fqn].dtype)
             expected.add_(
                 expected_direction,
-                alpha=-_adjust_muon_learning_rate(
-                    lr, None, compute_shapes[fqn], 0.2
-                ),
+                alpha=-_adjust_muon_learning_rate(lr, None, compute_shapes[fqn], 0.2),
             )
             torch.testing.assert_close(
                 parameter.full_tensor(),
