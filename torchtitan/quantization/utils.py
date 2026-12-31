@@ -129,7 +129,16 @@ def has_quantization(model_config) -> bool:
 
 
 def missing_mxfp8_cutedsl_packages() -> tuple[str, ...]:
-    """Report missing dependencies of the 3D MXFP8 weight quantizer."""
+    """Report CuTeDSL packages missing for FlexShard's MXFP8 all-gather quantizer.
+
+    ``FlexShardConfig`` routes dense ``MXFP8Linear`` weights through
+    ``flex_shard.custom_placements.Mxfp8BucketedBlockShard``, which quantizes
+    local shards via
+    ``torchao.prototype.moe_training.kernels.mxfp8.quant.mxfp8_quantize_cuda_3d``.
+
+    TODO: Replace with torchao's public CuTeDSL availability check once one is
+    exported (see https://github.com/pytorch/ao/issues/5162).
+    """
     missing = []
     for module, package in (
         ("cuda.bindings.driver", "cuda-python"),

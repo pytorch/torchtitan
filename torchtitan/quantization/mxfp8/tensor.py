@@ -19,7 +19,7 @@ from torchao.prototype.mx_formats.kernels import (
 from .._fsdp_tensor import _ShardedFSDPTensor
 
 
-__all__ = ["MXFP8LinearOperands"]
+__all__ = ["make_mxfp8_operands"]
 
 # One E8M0 scale per 32 elements along the scaled axis, per the OCP
 # microscaling spec. Weight quantization uses a *square* 32x32 tile --
@@ -30,8 +30,8 @@ _MXFP8_BLOCK_SIZE = 32
 
 
 @dataclass(frozen=True, slots=True)
-class MXFP8LinearOperands:
-    """MXFP8 operands for one unshard, separate in FSDP or packed in FlexShard.
+class _MXFP8LinearOperands:
+    """MXFP8 operands for one unshard, separate in FSDP2 or packed in FlexShard.
 
     Everything here is quantized the same way: square 32x32 tiles, E4M3 qdata
     and one E8M0 scale per tile. ``swizzled`` on the scales names their memory
@@ -50,7 +50,20 @@ class MXFP8LinearOperands:
         return self.weight_qdata_dgrad_NK.t()
 
 
-def _quantize_mxfp8_weight(weight_NK: torch.Tensor) -> MXFP8LinearOperands:
+def make_mxfp8_operands(
+    fp8_data: torch.Tensor,
+    fwd_scale: torch.Tensor,
+    dgrad_scale: torch.Tensor,
+) -> _MXFP8LinearOperands:
+    """Build MXFP8 32x32 operands from 2D+ qdata and swizzled scales."""
+    return _MXFP8LinearOperands(
+        weight_qdata_dgrad_NK=fp8_data.flatten(0, -2),
+        weight_scale_fprop_swizzled=fwd_scale,
+        weight_scale_dgrad_swizzled=dgrad_scale,
+    )
+
+
+def _quantize_mxfp8_weight(weight_NK: torch.Tensor) -> _MXFP8LinearOperands:
     """Quantize a BF16 weight using fixed square 32x32 scale tiles."""
     if weight_NK.ndim != 2:
         raise ValueError(
@@ -72,10 +85,10 @@ def _quantize_mxfp8_weight(weight_NK: torch.Tensor) -> MXFP8LinearOperands:
         weight_scale_fprop_swizzled,
         weight_scale_dgrad_swizzled,
     ) = triton_to_mxfp8_32x32_swizzle_dim0_qdata_dim01_scale(weight_NK)
-    return MXFP8LinearOperands(
-        weight_qdata_dgrad_NK=weight_qdata_dgrad_NK,
-        weight_scale_fprop_swizzled=weight_scale_fprop_swizzled,
-        weight_scale_dgrad_swizzled=weight_scale_dgrad_swizzled,
+    return make_mxfp8_operands(
+        fp8_data=weight_qdata_dgrad_NK,
+        fwd_scale=weight_scale_fprop_swizzled,
+        dgrad_scale=weight_scale_dgrad_swizzled,
     )
 
 
@@ -91,8 +104,8 @@ class _LinearShardedTensorWithMXFP8Compute(_ShardedFSDPTensor):
     def _build_operands(
         self,
         logical_tensor: torch.Tensor,
-        out: MXFP8LinearOperands | None = None,
-    ) -> MXFP8LinearOperands:
+        out: _MXFP8LinearOperands | None = None,
+    ) -> _MXFP8LinearOperands:
         if logical_tensor.ndim > 2 and logical_tensor.shape[-2] % _MXFP8_BLOCK_SIZE:
             raise ValueError(
                 "MXFP8 requires local matrix out_features divisible by "

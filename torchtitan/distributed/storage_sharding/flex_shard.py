@@ -379,17 +379,17 @@ class FlexShardConfig(StorageShardingConfig):
                 if dim == 0:
                     placements[fqn] = (mixed.shard0,)
                 else:
-                    # Match Shard(dim) for stacked dense projections and biases.
+                    # Match Shard(dim) for stacked dense projections and biases,
+                    # reducing by gcd so evenly divisible shapes share one
+                    # MixedBucketPlacement BlockShard subgroup key.
                     size = param.shape[dim]
                     chunk = math.ceil(size / world_size)
-                    blocks = (
-                        (1,) * world_size
-                        if size % world_size == 0
-                        else tuple(
-                            max(0, min(chunk, size - rank * chunk))
-                            for rank in range(world_size)
-                        )
+                    raw_blocks = tuple(
+                        max(0, min(chunk, size - rank * chunk))
+                        for rank in range(world_size)
                     )
+                    gcd = math.gcd(*raw_blocks)
+                    blocks = tuple(count // gcd for count in raw_blocks)
                     placements[fqn] = (
                         mixed.block_shard(blocks_per_rank=blocks, dim=dim),
                     )
@@ -453,7 +453,7 @@ class FlexShardConfig(StorageShardingConfig):
                         expert_fqns,
                         unit.reshard_after_forward,
                         expert_mesh,
-                        has_mxfp8=any(p in mxfp8_weights for p in expert_params),
+                        has_mxfp8=False,
                     ),
                 ]
             )
@@ -733,12 +733,31 @@ class FlexShardConfig(StorageShardingConfig):
         # From flex_shard's examples/deepseek_v3/train.py.
         # Keep one entry per parameter on every rank, even when a whole
         # block landed on a peer. The infinity norm is undefined on empty inputs.
-        norm_list = [
-            torch.nn.utils.get_total_norm(g, norm_type, foreach=foreach)
-            if g.numel()
-            else g.new_zeros(())
-            for g in grads
-        ]
+        nonempty_grads = [g for g in grads if g.numel()]
+        if not nonempty_grads:
+            nonempty_norms: list[torch.Tensor] = []
+        elif foreach is False:
+            nonempty_norms = [
+                torch.linalg.vector_norm(g, norm_type) for g in nonempty_grads
+            ]
+        else:
+            # TODO: Switch to a public per-tensor foreach norm once PyTorch
+            # exposes one (https://github.com/pytorch/pytorch/issues/133586).
+            nonempty_norms = list(torch._foreach_norm(nonempty_grads, norm_type))
+        if len(nonempty_grads) == len(grads):
+            norm_list = nonempty_norms
+        else:
+            norm_iter = iter(nonempty_norms)
+            zeros: dict[tuple[torch.dtype, torch.device], torch.Tensor] = {}
+            norm_list = []
+            for g in grads:
+                if g.numel():
+                    norm_list.append(next(norm_iter))
+                else:
+                    key = (g.dtype, g.device)
+                    if key not in zeros:
+                        zeros[key] = g.new_zeros(())
+                    norm_list.append(zeros[key])
         copies = mesh.size() // bucket_mesh.size()
         # The infinity norm takes a max, which copies don't change.
         if copies > 1 and not math.isinf(norm_type):
@@ -751,15 +770,9 @@ class FlexShardConfig(StorageShardingConfig):
         if math.isinf(norm_type):
             dist.all_reduce(norms, op=dist.ReduceOp.MAX, group=mesh.get_group())
         else:
-            # Match DTensor's partial norm: power, sum and root in FP32
-            # prevent overflow before the result is cast back.
-            dtype = norms.dtype
-            if dtype in (torch.float16, torch.bfloat16):
-                norms = norms.float()
             norms **= norm_type
             dist.all_reduce(norms, group=mesh.get_group())
             norms **= 1.0 / norm_type
-            norms = norms.to(dtype)
         total_norm = torch.linalg.vector_norm(norms, norm_type)
         if error_if_nonfinite and not torch.isfinite(total_norm):
             raise RuntimeError(

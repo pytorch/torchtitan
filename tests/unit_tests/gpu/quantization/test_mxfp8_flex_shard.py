@@ -512,10 +512,17 @@ def test_mxfp8_flex_shard_moe_dense_layers_with_ep() -> None:
 def _run_flex_shard_vs_fully_shard_numerics(
     rank: int, world_size: int, port: int, master_dtype: str
 ) -> None:
-    """Compare FlexShardConfig against in-repo FullyShardConfig across steps.
+    """Compare FlexShardConfig against in-repo FullyShardConfig at dp_shard=2.
 
-    Both backends cast to BF16 before quantization. Compare the initial
-    update and track loss and gradient norm after two optimizer steps.
+    Both backends cast master weights to BF16 before 32x32 MXFP8 quantization
+    (``_ShardedFSDPTensor.fsdp_pre_all_gather`` for FSDP2 and
+    ``BlockwiseQuantBucketedBlockShard._pack_local_quantized_chunks`` for
+    FlexShard). At ``world_size == 2``, 2-rank gradient reduce-scatter addition
+    is commutative, so both BF16 and FP32 master weights produce bitwise-equal
+    loss and gradient norm across all 3 steps. At ``world_size >= 4``, 128-row
+    block ownership differs from per-parameter ``Shard(dim)`` (``Shard(0)`` for
+    2D weights, ``Shard(1)`` for stacked 3D weights), which changes gradient
+    reduce-scatter ownership and multi-rank reduction order across ranks.
     """
     _init_dist(rank, world_size, port)
     try:
@@ -684,22 +691,18 @@ def _run_flex_shard_vs_fully_shard_numerics(
         for step_idx, ((fsdp_loss, fsdp_gn), (flex_loss, flex_gn)) in enumerate(
             zip(traces["fully_shard"], traces["flex_shard"], strict=True)
         ):
-            if step_idx == 0 or master_dtype == "bfloat16":
-                assert torch.equal(flex_loss, fsdp_loss), (
-                    master_dtype,
-                    step_idx,
-                    flex_loss.item(),
-                    fsdp_loss.item(),
-                )
-                assert torch.equal(flex_gn, fsdp_gn), (
-                    master_dtype,
-                    step_idx,
-                    flex_gn.item(),
-                    fsdp_gn.item(),
-                )
-            else:
-                torch.testing.assert_close(flex_loss, fsdp_loss, atol=5e-3, rtol=5e-3)
-                torch.testing.assert_close(flex_gn, fsdp_gn, atol=5e-3, rtol=5e-3)
+            assert torch.equal(flex_loss, fsdp_loss), (
+                master_dtype,
+                step_idx,
+                flex_loss.item(),
+                fsdp_loss.item(),
+            )
+            assert torch.equal(flex_gn, fsdp_gn), (
+                master_dtype,
+                step_idx,
+                flex_gn.item(),
+                fsdp_gn.item(),
+            )
     finally:
         dist.destroy_process_group()
 
