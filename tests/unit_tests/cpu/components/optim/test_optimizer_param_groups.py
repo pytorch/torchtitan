@@ -7,6 +7,7 @@
 import unittest
 from dataclasses import dataclass
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import torch
@@ -526,6 +527,27 @@ class TestOptimizerConfig(unittest.TestCase):
         )
         with self.assertRaises(ValueError):
             config.build(model_parts=[model])
+        with self.assertRaisesRegex(ValueError, "matched no parameters"):
+            config.build(
+                model_parts=[model],
+                parallelism_context=SimpleNamespace(pp_enabled=True),
+            )
+
+    def test_frozen_pipeline_part_keeps_empty_group_on_resume(self):
+        model = SimpleModel().requires_grad_(False)
+        config = OptimizersContainer.Config(optimizers=[_DEFAULT_ADAMW])
+        pp = SimpleNamespace(pp_enabled=True)
+        with self.assertRaisesRegex(ValueError, "matched no parameters"):
+            config.build(model_parts=[model])
+
+        optimizers = config.build(model_parts=[model], parallelism_context=pp)
+        self.assertEqual(optimizers.state_dict(), {})
+        optimizers.load_state_dict({})
+        optimizers.step()
+        self.assertEqual(optimizers.state_dict(), {})
+        self.assertEqual(
+            optimizers.optimizers[0].param_groups[0]["lr"], _DEFAULT_ADAMW.lr
+        )
 
     def test_all_params_covered(self):
         """Every requires_grad param appears in exactly one group."""
