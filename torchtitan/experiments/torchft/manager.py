@@ -17,8 +17,10 @@ from typing import cast, Literal, TYPE_CHECKING
 import torch
 import torch.distributed as dist
 import torch.nn as nn
+from torch._C._distributed_c10d import ErrorType
 from torch.distributed._composable.fsdp.fully_shard import FSDPModule
 from torch.distributed.distributed_c10d import GroupName, ReduceOp
+from torch.distributed.tensor import DTensor
 
 from torchtitan.config import Configurable
 
@@ -136,6 +138,11 @@ class NativeProcessGroup(Configurable):
 
 
 class TorchFTManager(Configurable):
+    # The timeout of the Manager's process group, which allreduce_gradients
+    # waits each all-reduce with. Set by __init__ when TorchFT is enabled; a
+    # subclass that replaces __init__ must set it too.
+    _process_group_timeout: timedelta
+
     @dataclass(kw_only=True, slots=True)
     class Config(Configurable.Config):
         enable: bool = False
@@ -282,6 +289,7 @@ class TorchFTManager(Configurable):
         )
         self.group_size = config.group_size
         self.replica_id = config.replica_id
+        self._process_group_timeout = process_group_timeout
 
         if self.use_async_quorum:
             self.replicate_pg = torchft.process_group.ManagedProcessGroup(self._manager)
@@ -316,6 +324,167 @@ class TorchFTManager(Configurable):
 
             for model_part in model_parts:
                 model_part.apply(apply_set_all_reduce_hook)
+
+    @torch.no_grad()
+    def allreduce_gradients(self, model_parts: list[torch.nn.Module]) -> None:
+        """Average the gradients of ``model_parts`` over the replica groups.
+
+        For models whose gradient reduction has no TorchFT hook (SimpleFSDP
+        reduces inside the traced graph). Call it after the backward and before
+        the optimizer step. Each rank reduces its local gradient shards with the
+        same rank of the other groups through Manager.allreduce: one all-reduce
+        per dtype and device, waited for with the process group timeout.
+        Splitting a large all-reduce is left to the process group. Each packs
+        into one buffer, kept between steps, except that the step after a
+        failed all-reduce packs into new storage. An error fails the commit
+        vote instead of raising, and the remaining all-reduces are skipped.
+
+        A parameter without a gradient contributes zeros, so every group posts
+        the same buffers, and keeps no gradient. Each all-reduce also carries one
+        has-gradient flag per parameter: a parameter that has no gradient here
+        but has one in another participating group raises, since the replicas
+        would drift; so does, in a group that is not participating (it posts
+        zeros), a gradient that no participating group has.
+        """
+        if not (self.enabled and self.use_async_quorum):
+            return
+        # Wait for the quorum, as Manager.allreduce does. With an error set
+        # (by the quorum, say) the step is voted out and Manager.allreduce
+        # sends nothing, so don't pack anything.
+        self.manager.wait_quorum()
+        if self._errored():
+            return
+        # The buffers of the all-reduces that failed are kept until this
+        # quorum, and no step packs into them again (see below).
+        self.__dict__.pop("_failed_grad_buffers", None)
+        # Per (dtype, device): (local parameter, local gradient or None).
+        groups: dict[
+            tuple[torch.dtype, torch.device],
+            list[tuple[torch.Tensor, torch.Tensor | None]],
+        ] = {}
+        seen: set[int] = set()
+        for model_part in model_parts:
+            for param in model_part.parameters():
+                if not param.requires_grad or id(param) in seen:
+                    continue
+                seen.add(id(param))
+                local_param = param.to_local() if isinstance(param, DTensor) else param
+                grad = param.grad
+                # Under no_grad, to_local() is the gradient's storage.
+                local_grad = grad.to_local() if isinstance(grad, DTensor) else grad
+                if local_grad is not None and (
+                    local_grad.shape != local_param.shape
+                    or local_grad.dtype != local_param.dtype
+                ):
+                    raise ValueError(
+                        "a gradient's local shard must match its parameter's: "
+                        f"{tuple(local_grad.shape)} {local_grad.dtype} vs "
+                        f"{tuple(local_param.shape)} {local_param.dtype}"
+                    )
+                groups.setdefault((local_param.dtype, local_param.device), []).append(
+                    (local_param, local_grad)
+                )
+        # Created here, not in __init__, so a subclass that builds the Manager
+        # without TorchFTManager.__init__ still gets it.
+        grad_buffers: dict[
+            tuple[torch.dtype, torch.device], torch.Tensor
+        ] = self.__dict__.setdefault("_grad_buffers", {})
+        for (dtype, device), params in groups.items():
+            # One buffer per dtype and device, kept between steps.
+            sizes = [p.numel() for p, _ in params] + [len(params)]
+            buffer = grad_buffers.get((dtype, device))
+            if buffer is None or buffer.numel() < sum(sizes):
+                buffer = torch.empty(sum(sizes), dtype=dtype, device=device)
+                grad_buffers[(dtype, device)] = buffer
+            flat_grad = buffer[: sum(sizes)]
+            *slots, has_grad = torch.split(flat_grad, sizes)
+            grads = [(g, slot) for (_, g), slot in zip(params, slots) if g is not None]
+            if grads:
+                torch._foreach_copy_(
+                    [slot for _, slot in grads], [g.reshape(-1) for g, _ in grads]
+                )
+            for (_, g), slot in zip(params, slots):
+                if g is None:
+                    slot.zero_()
+            has_grad.copy_(
+                torch.tensor([g is not None for _, g in params], dtype=dtype)
+            )
+            # Without a timeout, torchft's ProcessGroupNCCL returns at once
+            # and a dead peer hangs the next device sync.
+            self.manager.allreduce(flat_grad).wait(timeout=self._process_group_timeout)
+            # After an error the step is voted out. Stop, and set the buffer
+            # aside: a failed collective may still use it after its error,
+            # and a quorum does not cancel that on every process group (the
+            # Neuron group keeps a failed batch's posted sends until they
+            # complete), so a live peer could receive what is packed into it
+            # next. It stays alive and unchanged until a quorum without an
+            # error; from then on the process group keeps what it still
+            # uses (NCCL and gloo work holds its tensors, and a failed
+            # Neuron batch keeps its allocation). The next step packs into
+            # new storage. The gradients of this and later dtypes stay
+            # local, so the step's logged gradient norm mixes reduced and
+            # local values.
+            if self._errored():
+                self.__dict__.setdefault("_failed_grad_buffers", []).append(
+                    grad_buffers.pop((dtype, device))
+                )
+                return
+            missing = [i for i, (_, g) in enumerate(params) if g is None]
+            # A recovering group posts zeros, flags too, so the reduced
+            # flags are the participants' alone: a gradient here that no
+            # participant has would step this group only.
+            present = [i for i, (_, g) in enumerate(params) if g is not None]
+            if (
+                present
+                and not self.manager.is_participating()
+                and not bool(has_grad[present].all())
+            ):
+                raise RuntimeError(
+                    "a parameter has a gradient in this recovering replica "
+                    "group but none in the participating groups: this group "
+                    "would apply an update that the others skip, and the "
+                    "replicas would drift. The parameters without a gradient "
+                    "must be the same in every replica group."
+                )
+            if missing and bool(has_grad[missing].any()):
+                raise RuntimeError(
+                    "a parameter has no gradient in this replica group but has "
+                    "one in another: this group would skip an update that the "
+                    "others apply, and the replicas would drift. The parameters "
+                    "without a gradient must be the same in every replica group."
+                )
+            if grads:
+                torch._foreach_copy_(
+                    [g for g, _ in grads],
+                    [slot.view(g.shape) for g, slot in grads],
+                )
+
+    def _errored(self) -> bool:
+        """Whether this step has an error: the Manager's, or the process
+        group's. A process group can fail a collective with no error at the
+        wait (torchft's ProcessGroupNCCL aborts itself on its timeout), and the
+        Manager then learns of it only in should_commit. This asks the group
+        the way should_commit does: a torchft process group through
+        ``errored()`` (ProcessGroupNCCL's synchronizes the device, so on NCCL
+        each all-reduce costs a host sync), a native c10d group through each
+        backend's ``get_error()``. The error is reported to the Manager, so
+        the vote fails."""
+        if self.manager.errored() is not None:
+            return True
+        pg = getattr(self.manager, "_pg", None)
+        error = None
+        if callable(getattr(pg, "errored", None)):
+            error = pg.errored()
+        elif pg is not None:
+            for device in pg._device_types:
+                code = pg._get_backend(device).get_error()
+                if code != ErrorType.SUCCESS:
+                    error = dist.DistBackendError(f"Native process group error: {code}")
+                    break
+        if error is None:
+            return False
+        self.manager.report_error(error)
+        return True
 
     @property
     def loss_sync_pg(

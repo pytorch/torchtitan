@@ -83,6 +83,12 @@ MODULE=torchtitan_recipes.torchft.llama3 CONFIG=llama3_torchft_replica_0 CUDA_VI
 MODULE=torchtitan_recipes.torchft.llama3 CONFIG=llama3_torchft_replica_1 CUDA_VISIBLE_DEVICES=4,5,6,7 NGPU=4 ./run_train.sh
 ```
 
+### Training GraphTrainer models (Example 3)
+
+GraphTrainer models (SimpleFSDP with the whole-step graph) train with TorchFT through `torchtitan.experiments.torchft.graph_trainer.FaultTolerantGraphTrainer`. Its config is `FaultTolerantTrainer.Config` with GraphTrainer's `compile` field, and `fault_tolerance` is set as for the other trainers. Launch the Lighthouse and the replica groups as in Example 1.
+
+* SimpleFSDP reduces the gradients inside the graph, where TorchFT has no all-reduce hook. So this trainer averages them over the replica groups after the backward, before the optimizer step (`TorchFTManager.allreduce_gradients`).
+
 ## Fault Tolerance Configuration Options
 
 Configure fault tolerance in the selected Python recipe.

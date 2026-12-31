@@ -177,6 +177,38 @@ def test_ft_accepts_eager_validation():
     config.__post_init__()
 
 
+def test_ft_needs_the_torchft_optimizer_under_a_per_step_quorum() -> None:
+    """optim_step reads the commit vote from the TorchFT optimizer container,
+    so a per-step quorum with the stock optimizer raises; without TorchFT, or
+    in semi-sync training, it doesn't."""
+    from torchtitan.experiments.torchft.config.job_config import FaultTolerance
+
+    def build(**kwargs):
+        return ft.FaultTolerantTrainer.Config(
+            model=build_model_config(
+                "debugmodel",
+                seq_len=2048,
+                attn_backend="flex",
+                parallelism=ParallelismConfig(),
+            ),
+            tokenizer=None,
+            loss=CrossEntropyLoss.Config(),
+            **kwargs,
+        )
+
+    with pytest.raises(ValueError, match="TorchFTOptim.Config"):
+        build(fault_tolerance=FaultTolerance(enable=True))
+    build(
+        fault_tolerance=FaultTolerance(enable=True),
+        optim=TorchFTOptim.Config(optimizer=TorchFTOptimizersContainer.Config()),
+    )
+    for fault_tolerance in (
+        FaultTolerance(enable=False),
+        FaultTolerance(enable=True, semi_sync_method="local_sgd"),
+    ):
+        build(fault_tolerance=fault_tolerance)
+
+
 def test_ft_rejects_accelerator_graphed_fsdp_gradient_accumulation(monkeypatch) -> None:
     config = ft.FaultTolerantTrainer.Config(
         model=build_model_config(
@@ -204,7 +236,7 @@ def test_ft_rejects_accelerator_graphed_fsdp_gradient_accumulation(monkeypatch) 
     )
 
     monkeypatch.setattr(
-        ft, "FaultTolerantTrainingEngine", lambda *args, **kwargs: engine
+        ft.FaultTolerantTrainer, "engine_cls", lambda *args, **kwargs: engine
     )
     monkeypatch.setattr(
         type(config.dataloader),

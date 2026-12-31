@@ -208,6 +208,9 @@ class FaultTolerantTrainer(Configurable):
 
         def __post_init__(self):
             Trainer.Config.__post_init__(self)
+            self._check_torchft_optim()
+
+        def _check_torchft_optim(self) -> None:
             # optim_step reads the commit vote of a per-step quorum from the
             # TorchFT optimizer container.
             if (
@@ -228,6 +231,7 @@ class FaultTolerantTrainer(Configurable):
                     f"{type(self.optim.optimizer).__name__}."
                 )
 
+    engine_cls: type[FaultTolerantTrainingEngine] = FaultTolerantTrainingEngine
     engine: FaultTolerantTrainingEngine
 
     def __init__(self, config: Config):
@@ -237,7 +241,7 @@ class FaultTolerantTrainer(Configurable):
             apply_overrides(config.override, config)
         model_config = config.model
 
-        self.engine = FaultTolerantTrainingEngine(
+        self.engine = self.engine_cls(
             config,
             model_config=model_config,
             precision=config.precision,
