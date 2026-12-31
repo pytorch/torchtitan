@@ -436,10 +436,6 @@ class FlexShardConfig(StorageShardingConfig):
             unwrapped_by_old[old_weight] = new_weight
         mxfp8_weights = set(unwrapped_by_old.values())
         if edp_mesh is not None:
-            expert_param_layouts = {
-                unwrapped_by_old.get(param, param): layout
-                for param, layout in expert_param_layouts.items()
-            }
             self._declare_expert_parallelism(
                 model, expert_param_layouts, edp_mesh=edp_mesh
             )
@@ -449,7 +445,7 @@ class FlexShardConfig(StorageShardingConfig):
         )
         # Shard dims other than 0, which FSDP2 gets from shard_placement_fn.
         shard_dims = {
-            unwrapped_by_old.get(param, param): placement.dim
+            param: placement.dim
             for unit in units
             for param, placement in unit.placements.items()
         }
@@ -524,7 +520,7 @@ class FlexShardConfig(StorageShardingConfig):
         module_fqns = {module: fqn for fqn, module in model.named_modules()}
         param_fqns = {param: fqn for fqn, param in model.named_parameters()}
         unit_buckets: list[list[BucketSpec]] = []
-        for unit, (pre_dense_params, pre_expert_params) in zip(
+        for unit, (pre_dense_params, expert_params) in zip(
             units, unit_partitions, strict=True
         ):
             dense_params = [unwrapped_by_old.get(p, p) for p in pre_dense_params]
@@ -543,7 +539,6 @@ class FlexShardConfig(StorageShardingConfig):
             # Each bucket hooks the deepest common module of the parameters it
             # names: the routed experts for the expert bucket, and the block for
             # the other.
-            expert_params = [unwrapped_by_old.get(p, p) for p in pre_expert_params]
             expert_fqns = [param_fqns[param] for param in expert_params]
             dense_fqns = [param_fqns[param] for param in dense_params]
             unit_buckets.append(
