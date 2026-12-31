@@ -91,6 +91,7 @@ jobs:
           NCCL_NVLS_ENABLE=0 pytest \
             tests/unit_tests/cpu/distributed/test_storage_sharding.py::test_flex_shard_grad_norm_handles_empty_local_shards \
             tests/unit_tests/cpu/models/common/test_dist_moe.py \
+            tests/unit_tests/cpu/quantization/test_quantization.py::test_flex_shard_validates_mxfp8_and_rejects_unsupported_quantization \
             tests/unit_tests/cpu/recipes/test_kimi_dist_moe.py::test_full_recipe_selects_dist_moe_before_graph_validation \
             tests/unit_tests/gpu/models/common/test_dist_moe.py \
             tests/unit_tests/gpu/quantization/test_mxfp8_fsdp.py \

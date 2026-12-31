@@ -1087,10 +1087,13 @@ def test_flex_shard_validates_mxfp8_and_rejects_unsupported_quantization(
 
     from torchtitan.components.loss import ChunkedLossWrapper
     from torchtitan.config import PrecisionConfig
+    from torchtitan.config.parallelism import ParallelismConfig
     from torchtitan.config.transform import LoRATransform
     from torchtitan.config.validation import validate_model_training_config
     from torchtitan.distributed.fsdp import maybe_store_frozen_params_in_param_dtype_
     from torchtitan.distributed.storage_sharding import FlexShardConfig
+    from torchtitan.models.base.sharding import ShardingConfig
+    from torchtitan.models.common.moe.sharding import replicated_param_placement_sparse
     from torchtitan.models.common.param_init import skip_param_init
     from torchtitan.tools import utils
     from torchtitan_recipes.tests.models.deepseek_v3 import deepseek_v3_debugmodel
@@ -1099,6 +1102,7 @@ def test_flex_shard_validates_mxfp8_and_rejects_unsupported_quantization(
         llama3_debugmodel_mxfp8,
         llama3_debugmodel_nvfp4,
     )
+    from torchtitan_recipes.tests.models.qwen3 import qwen3_moe_debug
 
     monkeypatch.setattr(quantization_transform, "has_cuda_capability", lambda *_: True)
     monkeypatch.setattr(
@@ -1222,6 +1226,41 @@ def test_flex_shard_validates_mxfp8_and_rejects_unsupported_quantization(
             precision=PrecisionConfig(dtype="float32", param_dtype="bfloat16"),
         )
 
+    # Under EP > 1, dense MXFP8Linear layers (e.g. attention) remain valid,
+    # while MXFP8Linear weights placed on the expert mesh (e.g.
+    # RoutedExperts.output_postprocess with replicated_param_placement_sparse)
+    # are rejected at config time and before unwrapping in apply_to_decoder.
+    qwen3_ep_dense = qwen3_moe_debug(
+        parallelism=ParallelismConfig(
+            data_parallel_shard_degree=4,
+            expert_parallel_degree=2,
+        )
+    )
+    qwen3_ep_dense.model = MXFP8LinearTransform(fqns=["attention."]).transform(
+        qwen3_ep_dense.model
+    )
+    validate(qwen3_ep_dense)
+
+    qwen3_ep_post = qwen3_moe_debug(
+        parallelism=ParallelismConfig(
+            data_parallel_shard_degree=4,
+            expert_parallel_degree=2,
+        )
+    )
+    routed = qwen3_ep_post.model.layers[0].feed_forward.routed_experts
+    out_dim = routed.w2.out_features
+    routed.output_postprocess = MXFP8Linear.Config(
+        in_features=out_dim,
+        out_features=out_dim,
+        bias=False,
+        param_init={"weight": torch.nn.init.zeros_},
+        sharding_config=ShardingConfig(
+            state_shardings={"weight": replicated_param_placement_sparse()}
+        ),
+    )
+    with pytest.raises(ValueError, match="MXFP8Linear weights on the expert mesh"):
+        validate(qwen3_ep_post)
+
     # Direct apply_to_decoder also rejects mixed bucket dtypes before unwrapping
     # any MXFP8 weight, while succeeding on homogeneous buckets.
     dist.init_process_group(
@@ -1233,6 +1272,31 @@ def test_flex_shard_validates_mxfp8_and_rejects_unsupported_quantization(
     try:
         mesh = DeviceMesh.from_group(
             dist.group.WORLD, "cuda", mesh_dim_names=("dp_shard",)
+        )
+        edp_mesh = DeviceMesh.from_group(
+            [dist.group.WORLD, dist.group.WORLD],
+            "cuda",
+            mesh=[[0]],
+            mesh_dim_names=("edp_shard", "ep"),
+        )
+        with torch.device("meta"):
+            ep_post_model = qwen3_ep_post.model.build()
+        orig_ep_weights = {fqn: p for fqn, p in ep_post_model.named_parameters()}
+        with pytest.raises(ValueError, match="MXFP8Linear weights on the expert mesh"):
+            FlexShardConfig().apply_to_decoder(
+                ep_post_model,
+                dp_mesh=mesh,
+                dp_mesh_dims=None,
+                edp_mesh=edp_mesh,
+                edp_mesh_dims=None,
+                pp_enabled=False,
+                precision=PrecisionConfig(dtype="float32", param_dtype="bfloat16"),
+            )
+        assert all(
+            p is orig_ep_weights[fqn] for fqn, p in ep_post_model.named_parameters()
+        )
+        assert any(
+            type(p) is not torch.nn.Parameter for p in ep_post_model.parameters()
         )
         with torch.device("meta"):
             mixed_lora_model = lora_mxfp8_model.build()

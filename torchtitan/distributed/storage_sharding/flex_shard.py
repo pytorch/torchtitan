@@ -93,6 +93,7 @@ class FlexShardConfig(StorageShardingConfig):
         from torchtitan.distributed.accelerator_graph import (
             accelerator_graphs_supported,
         )
+        from torchtitan.distributed.parallelism_context import MeshAxisName
         from torchtitan.models.base.module import Module
         from torchtitan.models.common.decoder import Decoder
         from torchtitan.models.common.lora import is_lora_config
@@ -209,6 +210,18 @@ class FlexShardConfig(StorageShardingConfig):
                 and isinstance(model_config.lm_head, MXFP8Linear.Config)
             ):
                 unsupported.append("MXFP8 lm_head with enable_weight_tying=True")
+            if parallelism.expert_parallel_degree > 1 and any(
+                isinstance(module_config, MXFP8Linear.Config)
+                and module_config.sharding_config is not None
+                and any(
+                    MeshAxisName.EP in layout.local_type
+                    for layout in module_config.sharding_config.state_shardings.values()
+                )
+                for _, module_config, _, _ in model_config.traverse(
+                    Module.Config, recurse=True
+                )
+            ):
+                unsupported.append("MXFP8Linear weights on the expert mesh")
 
         if not training.disable_accelerator_graphs and accelerator_graphs_supported():
             unsupported.append(
@@ -354,6 +367,11 @@ class FlexShardConfig(StorageShardingConfig):
             for unit in units:
                 if unit.routed_experts is not None:
                     expert_param_layouts |= self._expert_param_layouts(unit.modules)
+        if any(module.weight in expert_param_layouts for module in mxfp8_modules):
+            raise ValueError(
+                "parallelism.storage_sharding=FlexShardConfig() does not support "
+                "MXFP8Linear weights on the expert mesh yet."
+            )
 
         # Partition unit and root parameters once before mutating the model
         # (unwrapping MXFP8 weights or declaring EP layouts), and validate that
