@@ -7,8 +7,6 @@
 import pytest
 import torch
 
-pytest.importorskip("attn_gym")
-
 from torchtitan.models.common.attention.gdn import _split_in_proj
 
 
