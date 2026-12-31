@@ -384,10 +384,11 @@ def kimi_k3_graph_numerics():
 
 
 def _kimi_k3_pp_numerics(config):
-    """Run Kimi K3 on two PP stages, one per rank, with FSDP2 and EP2.
+    """Run Kimi K3 on four PP stages, two per rank, with FSDP2 and EP2.
 
-    With one stage per rank, eager PP's attention-residual cache carries the
-    whole block stack on every hop, as GraphPP does, so the two match bitwise.
+    The derived split keeps a rank's later stage reading blocks its earlier
+    stage already holds, so hops carry only the blocks the receiver lacks
+    (the attention-residual cache, in eager and GraphPP alike).
     """
     config.training.num_tokens_per_microbatch_per_dp_rank = 2048
     config.parallelism.pipeline_parallel_degree = 2
@@ -395,17 +396,6 @@ def _kimi_k3_pp_numerics(config):
     config.parallelism.num_pp_microbatches = 8
     config.parallelism.data_parallel_shard_degree = 2
     config.parallelism.expert_parallel_degree = 2
-    num_layers = len(config.model.layers)
-    config.parallelism.pipeline_parallel_module_fqns_per_model_part = [
-        ["tok_embeddings", *[f"layers.{i}" for i in range(num_layers // 2)]],
-        [
-            *[f"layers.{i}" for i in range(num_layers // 2, num_layers)],
-            "norm",
-            "lm_head",
-            "output_res_proj",
-            "output_res_norm",
-        ],
-    ]
     return config
 
 

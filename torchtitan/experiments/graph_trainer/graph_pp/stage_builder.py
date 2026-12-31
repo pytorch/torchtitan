@@ -265,39 +265,6 @@ def _build_graph_pp_overlap_graphs(
     return overlap_graphs
 
 
-def _flat_output_grads_from_stage_metadata(
-    stage: GraphPipelineStage,
-) -> tuple[Any, ...]:
-    """Return flat non-last output grads supplied by upstream PP metadata."""
-
-    stage_meta = stage._stage_meta
-    output_grad_metas = stage_meta.output_grads
-    if output_grad_metas is None:
-        raise ValueError(
-            "GraphPP requires upstream PP backward metadata before tracing a "
-            f"non-last stage. Missing output_grads for stage {stage.stage_index}."
-        )
-    output_metas = stage_meta.outputs
-    if output_metas is not None and len(output_grad_metas) != len(output_metas):
-        raise ValueError(
-            "GraphPP output grad metadata does not match stage output structure: "
-            f"{len(output_grad_metas)} metadata entries for "
-            f"{len(output_metas)} output leaves"
-        )
-    return tuple(
-        None if meta is None else stage._to_tensor(meta) for meta in output_grad_metas
-    )
-
-
-def _example_args_from_stage_metadata(stage: GraphPipelineStage) -> tuple[Any, ...]:
-    if stage._stage_meta.inputs is None:
-        raise ValueError(
-            "GraphPP stage metadata was not initialized before graph construction: "
-            f"stage {stage.stage_index}"
-        )
-    return tuple(stage._to_tensor(meta) for meta in stage._stage_meta.inputs)
-
-
 def _trace_args_for_stage(
     stage: GraphPipelineStage,
     ctx: _PipelineContext,
@@ -313,7 +280,7 @@ def _trace_args_for_stage(
         if ctx.arg_mbs is None:
             return ()
         return tuple(ctx.arg_mbs[0])
-    return _example_args_from_stage_metadata(stage)
+    return stage.graph_example_args()
 
 
 def _trace_target_from_context(

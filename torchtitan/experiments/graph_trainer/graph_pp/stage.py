@@ -438,6 +438,10 @@ class GraphPipelineStage(PipelineStage):
             ``PipelineStage``.
         output_args (Any): Optional static output metadata accepted by
             ``PipelineStage``.
+        output_grads (Any): Optional static output-gradient metadata accepted
+            by ``PipelineStage``.
+        input_grads (Any): Optional static input-gradient metadata accepted
+            by ``PipelineStage``.
         group (torch.distributed.ProcessGroup | None): Pipeline process group.
         get_mesh (Callable | None): Optional DTensor mesh lookup callback.
     """
@@ -451,6 +455,8 @@ class GraphPipelineStage(PipelineStage):
         device: torch.device,
         input_args: Any = None,
         output_args: Any = None,
+        output_grads: Any = None,
+        input_grads: Any = None,
         group: torch.distributed.ProcessGroup | None = None,
         get_mesh: Callable | None = None,
     ) -> None:
@@ -461,6 +467,8 @@ class GraphPipelineStage(PipelineStage):
             device,
             input_args=input_args,
             output_args=output_args,
+            output_grads=output_grads,
+            input_grads=input_grads,
             group=group,
             get_mesh=get_mesh,
         )
@@ -507,26 +515,46 @@ class GraphPipelineStage(PipelineStage):
         stage_base._forward_chunk_states.pop(microbatch_index)
         return self._saved_values_for_backward.pop(microbatch_index)
 
-    def _compute_input_grads(
+    def _record_graph_backward(
         self,
-        outputs: list[torch.Tensor],
-        all_fwd_inputs: list[torch.Tensor],
-        grad_outputs: list[torch.Tensor | None] | None = None,
-    ) -> tuple[torch.Tensor | None, ...]:
-        """Metadata-inference input grads, made contiguous for P2P.
+        microbatch_index: int,
+        input_grads: list[Any],
+    ) -> None:
+        """Record input gradients for the previous stage's send or local handoff."""
+        self.bwd_cache[microbatch_index] = tuple(input_grads)
 
-        Upstream metadata inference sizes the previous stage's gradient receive
-        buffer from these grads' strides, but P2P needs contiguous buffers. A
-        grad sliced from a concatenation's backward, such as Kimi K3's
-        block-residual stack, is not contiguous.
+    def graph_example_args(self) -> tuple[Any, ...]:
+        """Representative received inputs for tracing a non-first stage graph.
+
+        These follow upstream PP's receive metadata. A stage that transforms
+        what it receives before the graph call overrides this and
+        ``graph_example_output_grads``.
         """
-        # TODO: drop once upstream PP allocates contiguous P2P buffers and sends
-        # contiguous tensors; this overrides a private PipelineStage method.
-        return tuple(
-            grad.contiguous() if isinstance(grad, torch.Tensor) else grad
-            for grad in super()._compute_input_grads(
-                outputs, all_fwd_inputs, grad_outputs
+        if self._stage_meta.inputs is None:
+            raise ValueError(
+                "GraphPP stage metadata was not initialized before graph "
+                f"construction: stage {self.stage_index}"
             )
+        return tuple(self._to_tensor(meta) for meta in self._stage_meta.inputs)
+
+    def graph_example_output_grads(self) -> tuple[Any, ...]:
+        """Representative received output grads for tracing a non-last stage graph."""
+        output_grad_metas = self._stage_meta.output_grads
+        if output_grad_metas is None:
+            raise ValueError(
+                "GraphPP requires upstream PP backward metadata before tracing a "
+                f"non-last stage. Missing output_grads for stage {self.stage_index}."
+            )
+        output_metas = self._stage_meta.outputs
+        if output_metas is not None and len(output_grad_metas) != len(output_metas):
+            raise ValueError(
+                "GraphPP output grad metadata does not match stage output structure: "
+                f"{len(output_grad_metas)} metadata entries for "
+                f"{len(output_metas)} output leaves"
+            )
+        return tuple(
+            None if meta is None else self._to_tensor(meta)
+            for meta in output_grad_metas
         )
 
     def clear_runtime_states(self) -> None:

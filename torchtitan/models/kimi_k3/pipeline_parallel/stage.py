@@ -320,21 +320,36 @@ class AttnResPipelineStage(PipelineStage):
             return
         if self.is_first:
             return
-        store = self.store()
         grad_hidden, grad_stack = self.bwd_cache[bwd_chunk_id]
-        order = self._order.pop(bwd_chunk_id)
-        delta_blocks = self._delta_in.pop(bwd_chunk_id)
-        like = grad_hidden if grad_hidden is not None else grad_stack
+        self.bwd_cache[bwd_chunk_id] = self._route_input_grads(
+            bwd_chunk_id, grad_hidden, grad_stack
+        )
+
+    def _route_input_grads(
+        self,
+        mb: int,
+        grad_hidden_TD: torch.Tensor | None,
+        grad_stack_TND: torch.Tensor | None,
+    ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+        """The input gradients to send back: the received columns of the stack
+        gradient, plus the deposits for them; the stored blocks' columns are
+        deposited for the stages that brought them onto this rank."""
+        store = self.store()
+        order = self._order.pop(mb)
+        delta_blocks = self._delta_in.pop(mb)
+        like = grad_hidden_TD if grad_hidden_TD is not None else grad_stack_TND
         if like is None:
             raise RuntimeError(
                 f"stage {self.stage_index}: backward produced no gradient for "
                 "either input"
             )
-        grad_delta, deposits = _split_stack_grad(grad_stack, order, delta_blocks, like)
+        grad_delta, deposits = _split_stack_grad(
+            grad_stack_TND, order, delta_blocks, like
+        )
         for b, grad_TD in deposits.items():
-            store.deposit(bwd_chunk_id, b, grad_TD)
+            store.deposit(mb, b, grad_TD)
         for j, b in enumerate(delta_blocks):
-            self._collect_into(grad_delta[:, j], bwd_chunk_id, b)
+            self._collect_into(grad_delta[:, j], mb, b)
         # Whether the previous stage expects a delta gradient comes from the receive metadata:
         # the assembled stack is a detached leaf, so autograd cannot tell.
         inputs_meta = self._stage_meta.inputs
@@ -349,12 +364,12 @@ class AttnResPipelineStage(PipelineStage):
                 f"(hidden, delta) with a [T, N, D] delta; got {inputs_meta}"
             )
         delta_needs_grad = inputs_meta[1].requires_grad
-        self.bwd_cache[bwd_chunk_id] = (
-            grad_hidden.contiguous() if grad_hidden is not None else None,
-            grad_delta if delta_needs_grad else None,
-        )
-        if self._is_first_on_rank() and store.has_deposits(bwd_chunk_id):
+        if self._is_first_on_rank() and store.has_deposits(mb):
             raise RuntimeError(
-                f"stage {self.stage_index} micro-batch {bwd_chunk_id}: gradient "
+                f"stage {self.stage_index} micro-batch {mb}: gradient "
                 "deposits left uncollected after the rank's last backward"
             )
+        return (
+            grad_hidden_TD.contiguous() if grad_hidden_TD is not None else None,
+            grad_delta if delta_needs_grad else None,
+        )
