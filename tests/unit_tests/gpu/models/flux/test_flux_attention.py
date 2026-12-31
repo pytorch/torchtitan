@@ -32,7 +32,7 @@ def _reference_attention(q, k, v):
 
 
 @pytest.mark.multi_gpu
-@unittest.skipUnless(torch.cuda.device_count() >= 2, "requires two CUDA devices")
+@unittest.skipUnless(torch.accelerator.device_count() >= 2, "requires two accelerators")
 class TestFluxVarlenContextParallel(DTensorTestBase):
     @property
     def world_size(self) -> int:

@@ -30,6 +30,7 @@ from torchtitan.distributed import ParallelismContext
 from torchtitan.distributed.accelerator_graph import (
     accelerator_graph_manager,
     accelerator_graph_teardown,
+    accelerator_graphs_supported,
     wrap_fwd_bwd_with_accelerator_graph,
     wrap_with_accelerator_graph,
 )
@@ -38,6 +39,11 @@ from torchtitan.distributed.pipeline_parallel import (
 )
 from torchtitan.models.common.attention import VarlenInnerAttention
 from torchtitan.models.muse_glimmer import build_model_config
+from torchtitan.tools.utils import device_module, device_type
+
+pytestmark = pytest.mark.skipif(
+    not accelerator_graphs_supported(), reason="requires accelerator graph capture"
+)
 
 
 @pytest.fixture(autouse=True)
@@ -107,14 +113,14 @@ def _validate_loss(validator, model_parts, prepared, *, step):
         side_effect=lambda row, **kwargs: (*row["prepared"], {}),
     ):
         validator.validate(model_parts, step)
-    return torch.tensor(losses[0] * len(prepared), device="cuda")
+    return torch.tensor(losses[0] * len(prepared), device=device_type)
 
 
 @pytest.mark.parametrize("optimizer_graph", [False, True])
 def test_train_eval_optimizer_shared_pool(optimizer_graph, monkeypatch):
     torch.manual_seed(42)
-    model = torch.nn.Linear(16, 16, device="cuda")
-    reference = torch.nn.Linear(16, 16, device="cuda")
+    model = torch.nn.Linear(16, 16, device=device_type)
+    reference = torch.nn.Linear(16, 16, device=device_type)
     reference.load_state_dict(model.state_dict())
     optimizer = torch.optim.AdamW(
         model.parameters(), lr=0.01, fused=True, capturable=optimizer_graph
@@ -151,7 +157,7 @@ def test_train_eval_optimizer_shared_pool(optimizer_graph, monkeypatch):
     monkeypatch.setattr(accelerator_graph_manager, "log_memory", record_capture)
     try:
         for step in range(10):
-            inputs = torch.full((4, 16), (step + 1) / 100, device="cuda")
+            inputs = torch.full((4, 16), (step + 1) / 100, device=device_type)
             target = torch.full_like(inputs, 0.05)
             optimizer.zero_grad(set_to_none=True)
             reference_optimizer.zero_grad(set_to_none=True)
@@ -208,9 +214,9 @@ def test_train_eval_optimizer_shared_pool(optimizer_graph, monkeypatch):
 def test_eval_warmup_keeps_rng_and_buffer_updates():
     torch.manual_seed(42)
     model = torch.nn.Module()
-    model.register_buffer("counter", torch.zeros((), device="cuda"))
+    model.register_buffer("counter", torch.zeros((), device=device_type))
     reference_counter = torch.zeros_like(model.counter)
-    inputs = torch.ones(4, 16, device="cuda")
+    inputs = torch.ones(4, 16, device=device_type)
 
     def forward(value):
         model.counter.add_(1)
@@ -222,12 +228,15 @@ def test_eval_warmup_keeps_rng_and_buffer_updates():
     with torch.no_grad():
         for run in range(10):
             value = inputs * (run + 1)
-            with torch.random.fork_rng(devices=[torch.cuda.current_device()]):
+            with torch.random.fork_rng(
+                devices=[torch.accelerator.current_device_index()],
+                device_type=device_type,
+            ):
                 reference_counter.add_(1)
                 expected = (
                     (value + torch.rand_like(value) + reference_counter).square().sum()
                 )
-                expected_rng = torch.cuda.get_rng_state()
+                expected_rng = device_module.get_rng_state()
             actual = _validate_loss(
                 validator,
                 [model],
@@ -236,12 +245,12 @@ def test_eval_warmup_keeps_rng_and_buffer_updates():
             ).clone()
             torch.testing.assert_close(actual, expected, rtol=0, atol=0)
             torch.testing.assert_close(model.counter, reference_counter, rtol=0, atol=0)
-            assert torch.equal(torch.cuda.get_rng_state(), expected_rng)
+            assert torch.equal(device_module.get_rng_state(), expected_rng)
 
 
 def test_per_group_graph_waits_for_eval_capture():
     accelerator_graph_manager.capture_allowed = False
-    parameter = torch.nn.Parameter(torch.ones(1024, device="cuda"))
+    parameter = torch.nn.Parameter(torch.ones(1024, device=device_type))
     inputs = torch.ones_like(parameter)
 
     def body(value):
@@ -282,7 +291,7 @@ def test_per_group_graph_waits_for_eval_capture():
 
 def test_varlen_eval_replays_different_document_counts():
     dist.init_process_group(
-        "nccl",
+        dist.get_default_backend_for_device(device_type),
         init_method=f"tcp://localhost:{get_free_port()}",
         rank=0,
         world_size=1,
@@ -292,8 +301,8 @@ def test_varlen_eval_replays_different_document_counts():
     model = build_model_config(
         "debugmodel", seq_len=8, attn_backend="varlen", parallelism=parallelism
     ).build()
-    model = model.cuda()
-    model.init_weights(buffer_device=torch.device("cuda"))
+    model = model.to(device_type)
+    model.init_weights(buffer_device=torch.device(device_type))
     validator = _validator()
     validator.parallelism = parallelism
     validator.parallelism_context = ParallelismContext(
@@ -322,10 +331,12 @@ def test_varlen_eval_replays_different_document_counts():
                     else [0, 1, 2, 0, 1, 2, 0, 1]
                 )
                 batch = {
-                    "input": torch.randint(0, 2048, (8,), device="cuda"),
-                    "labels": torch.randint(0, 2048, (8,), device="cuda"),
-                    "positions": torch.tensor(positions, device="cuda"),
-                    "padding_mask": torch.zeros(8, dtype=torch.bool, device="cuda"),
+                    "input": torch.randint(0, 2048, (8,), device=device_type),
+                    "labels": torch.randint(0, 2048, (8,), device=device_type),
+                    "positions": torch.tensor(positions, device=device_type),
+                    "padding_mask": torch.zeros(
+                        8, dtype=torch.bool, device=device_type
+                    ),
                 }
                 with validator.parallelism_context.activate_spmd():
                     inputs, labels, model_kwargs, _ = model.preprocess_inputs(
@@ -414,6 +425,9 @@ def _measure_pool(mode, results):
         accelerator_graph_teardown()
 
 
+@pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="requires CUDA allocator memory snapshots"
+)
 def test_eval_first_reuses_training_workspace():
     ctx = mp.get_context("spawn")
     sizes = {}

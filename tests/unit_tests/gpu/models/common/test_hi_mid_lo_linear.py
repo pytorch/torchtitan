@@ -21,9 +21,15 @@ from torch.fx.experimental.proxy_tensor import make_fx
 from torchtitan.distributed.local_compile import LocalCompileConfig
 from torchtitan.models.common.linear import hi_mid_lo_linear
 from torchtitan.models.common.linear.hi_mid_lo_linear import HiMidLoLinear
+from torchtitan.tools.utils import device_type
 
 
-pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+pytestmark = pytest.mark.skipif(
+    not torch.accelerator.is_available(), reason="needs an accelerator"
+)
+_requires_cuda = pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="requires CUDA"
+)
 
 
 @pytest.mark.parametrize("backward_mode", ["hi_mid", "hi_mid_lo"])
@@ -45,10 +51,10 @@ def test_hi_mid_lo_linear_compiles(input_dtype, weight_dtype, backward_mode):
         # torch.compile cannot trace adding into weight.grad in place.
         inplace_wgrad_accum=False,
     ).build()
-    layer = layer.to(device="cuda", dtype=weight_dtype)
+    layer = layer.to(device=device_type, dtype=weight_dtype)
     compiled = torch.compile(layer, fullgraph=True)
     input_TD = torch.randn(
-        32, 128, device="cuda", dtype=input_dtype, requires_grad=True
+        32, 128, device=device_type, dtype=input_dtype, requires_grad=True
     )
 
     output_TO = compiled(input_TD)
@@ -66,12 +72,12 @@ def _lm_head(in_features: int = 256, out_features: int = 1024) -> HiMidLoLinear:
         in_features=in_features, out_features=out_features
     ).build()
     torch.nn.init.normal_(lm_head.weight, std=0.02)
-    return lm_head.to(device="cuda", dtype=torch.bfloat16)
+    return lm_head.to(device=device_type, dtype=torch.bfloat16)
 
 
 def test_forward_matches_fp64_reference():
     lm_head = _lm_head()
-    x = torch.randn(3, 5, 256, device="cuda", dtype=torch.bfloat16)
+    x = torch.randn(3, 5, 256, device=device_type, dtype=torch.bfloat16)
     reference = F.linear(x.double(), lm_head.weight.double())
 
     out = lm_head(x)
@@ -114,6 +120,7 @@ def _backward_errors_vs_bf16_floor(function, num_tokens, in_features, out_featur
 
 
 # out_features > num_tokens takes the LM-head layout, out_features < num_tokens the router one.
+@_requires_cuda
 @pytest.mark.parametrize("num_pieces", [2, 3])
 @pytest.mark.parametrize(
     "num_tokens,in_features,out_features", [(64, 256, 1024), (512, 256, 16)]
@@ -132,6 +139,7 @@ def test_backward_error_stays_at_bf16_rounding_floor(
     assert max(ratios) < 1.05, ratios
 
 
+@_requires_cuda
 def test_compiled_backward_keeps_mid():
     # An outer torch.compile must trace the backward and keep mid: the split upcasts with an
     # integer shift, so Inductor can't drop the round trip.
@@ -147,6 +155,7 @@ def test_compiled_backward_keeps_mid():
     assert max(ratios) < 1.05, ratios
 
 
+@_requires_cuda
 @pytest.mark.parametrize("compile", [False, True])
 # 1 token takes the LM-head layout, 4 tokens the router one.
 @pytest.mark.parametrize("num_tokens", [1, 4])
@@ -184,6 +193,7 @@ def _compiled_split():
         LocalCompileConfig().apply()
 
 
+@_requires_cuda
 def test_backward_compiles_the_split_once_per_pieces_layout_and_alignment():
     # The split compiles with symbolic shapes (dynamic=True): one graph per (number of pieces,
     # layout, whether out_features is a multiple of 16), whatever the token count (here >= 2).
@@ -223,15 +233,17 @@ def _forward_backward(x, weight, grad_output):
 def test_backward_traces_with_make_fx(tracing_mode, out_features):
     # make_fx (graph_trainer, region off) must trace the backward; the replay below uses a new
     # grad_output, so a traced constant would fail it.
-    x = torch.randn(64, 256, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    x = torch.randn(
+        64, 256, device=device_type, dtype=torch.bfloat16, requires_grad=True
+    )
     weight = torch.randn(
-        out_features, 256, device="cuda", dtype=torch.bfloat16, requires_grad=True
+        out_features, 256, device=device_type, dtype=torch.bfloat16, requires_grad=True
     )
     traced = make_fx(_forward_backward, tracing_mode=tracing_mode)(
-        x, weight, torch.randn(64, out_features, device="cuda")
+        x, weight, torch.randn(64, out_features, device=device_type)
     )
 
-    grad_output = torch.randn(64, out_features, device="cuda")
+    grad_output = torch.randn(64, out_features, device=device_type)
     for actual, expected in zip(
         traced(x, weight, grad_output), _forward_backward(x, weight, grad_output)
     ):
@@ -239,7 +251,9 @@ def test_backward_traces_with_make_fx(tracing_mode, out_features):
 
 
 # out_features > num_tokens takes the LM-head layout, out_features < num_tokens the router one.
-@pytest.mark.parametrize("batch_invariant", [False, True])
+@pytest.mark.parametrize(
+    "batch_invariant", [pytest.param(False, marks=_requires_cuda), True]
+)
 @pytest.mark.parametrize("num_pieces", [2, 3])
 @pytest.mark.parametrize("num_tokens,out_features", [(64, 1024), (512, 16)])
 def test_weight_grad_stays_fp32_when_grad_dtype_is_fp32(
@@ -250,11 +264,11 @@ def test_weight_grad_stays_fp32_when_grad_dtype_is_fp32(
     monkeypatch.setattr(
         hi_mid_lo_linear, "is_in_batch_invariant_mode", lambda: batch_invariant
     )
-    x = torch.randn(num_tokens, 256, device="cuda", dtype=torch.bfloat16)
-    weight = (torch.randn(out_features, 256, device="cuda") * 0.02).bfloat16()
+    x = torch.randn(num_tokens, 256, device=device_type, dtype=torch.bfloat16)
+    weight = (torch.randn(out_features, 256, device=device_type) * 0.02).bfloat16()
     weight.requires_grad_()
     weight.grad_dtype = torch.float32
-    grad_output = torch.randn(num_tokens, out_features, device="cuda")
+    grad_output = torch.randn(num_tokens, out_features, device=device_type)
 
     hi_mid_lo_linear._HiMidLoLinearFunction.apply(
         x, weight, num_pieces, False
@@ -267,9 +281,11 @@ def test_weight_grad_stays_fp32_when_grad_dtype_is_fp32(
 
 
 def test_backward_handles_zero_tokens():
-    x = torch.empty(0, 256, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    x = torch.empty(
+        0, 256, device=device_type, dtype=torch.bfloat16, requires_grad=True
+    )
     weight = torch.randn(
-        16, 256, device="cuda", dtype=torch.bfloat16, requires_grad=True
+        16, 256, device=device_type, dtype=torch.bfloat16, requires_grad=True
     )
 
     hi_mid_lo_linear._HiMidLoLinearFunction.apply(x, weight, 3, False).sum().backward()
@@ -281,10 +297,14 @@ def test_backward_handles_zero_tokens():
 def _run_fsdp_keeps_fp32_weight_grad(rank, world_size, port, compile):
     os.environ["MASTER_ADDR"] = "localhost"
     os.environ["MASTER_PORT"] = str(port)
-    torch.cuda.set_device(rank)
-    dist.init_process_group("nccl", rank=rank, world_size=world_size)
+    torch.accelerator.set_device_index(rank)
+    dist.init_process_group(
+        dist.get_default_backend_for_device(device_type),
+        rank=rank,
+        world_size=world_size,
+    )
     try:
-        mesh = init_device_mesh("cuda", (world_size,))
+        mesh = init_device_mesh(device_type, (world_size,))
         mp_policy = MixedPrecisionPolicy(
             param_dtype=torch.bfloat16, reduce_dtype=torch.float32
         )
@@ -301,12 +321,12 @@ def _run_fsdp_keeps_fp32_weight_grad(rank, world_size, port, compile):
                 backward_mode=backward_mode,
                 inplace_wgrad_accum=not compile,
             ).build()
-            layer = layer.cuda()
+            layer = layer.to(device_type)
             torch.nn.init.normal_(layer.weight, std=0.02)
             fully_shard(layer, mesh=mesh, mp_policy=mp_policy)
             forward = torch.compile(layer) if compile else layer
-            x = torch.randn(num_tokens, 256, device="cuda").bfloat16()
-            grad_output = torch.randn(num_tokens, out_features, device="cuda")
+            x = torch.randn(num_tokens, 256, device=device_type).bfloat16()
+            grad_output = torch.randn(num_tokens, out_features, device=device_type)
 
             forward(x).backward(grad_output)
 
@@ -319,17 +339,22 @@ def _run_fsdp_keeps_fp32_weight_grad(rank, world_size, port, compile):
 
 
 @pytest.mark.multi_gpu
-@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="requires two GPUs")
+@pytest.mark.skipif(
+    torch.accelerator.device_count() < 2, reason="requires two accelerators"
+)
 @pytest.mark.parametrize(
     "compile",
     [
         False,
         pytest.param(
             True,
-            marks=pytest.mark.xfail(
-                strict=True,
-                reason="AOTAutograd rounds grad_weight to bf16 (https://github.com/pytorch/pytorch/pull/197381)",
-            ),
+            marks=[
+                _requires_cuda,
+                pytest.mark.xfail(
+                    strict=True,
+                    reason="AOTAutograd rounds grad_weight to bf16 (https://github.com/pytorch/pytorch/pull/197381)",
+                ),
+            ],
         ),
     ],
 )
@@ -354,6 +379,7 @@ def _count_addmm_calls(original_addmm, counter: list[int]):
 # also for a stacked weight. The router layout does not (see _narrow_backward).
 # grad_dtype = fp32 stands in for FSDP's fp32 reduce dtype; bf16 is the default grad_dtype
 # without FSDP. The in-place add uses the running gradient's dtype either way.
+@_requires_cuda
 @pytest.mark.parametrize(
     "grad_dtype", [torch.float32, torch.bfloat16], ids=["fp32", "bf16"]
 )
@@ -420,7 +446,7 @@ def test_backward_accumulates_into_running_weight_grad(
 
 
 def test_inplace_wgrad_accum_raises_under_compile():
-    x = torch.randn(4, 256, device="cuda", dtype=torch.bfloat16)
+    x = torch.randn(4, 256, device=device_type, dtype=torch.bfloat16)
     with pytest.raises(Exception, match="inplace_wgrad_accum=False"):
         torch.compile(_lm_head(), fullgraph=True)(x)
 
@@ -495,7 +521,9 @@ def test_fsdp_accumulates_chunk_weight_grads():
     )
 
 
+@_requires_cuda
 def test_batch_invariant_mode_computes_in_fp32(monkeypatch):
+    # Only CUDA would take the BF16 GEMM path with batch invariance disabled.
     lm_head = _lm_head()
     x = torch.randn(4, 256, device="cuda", dtype=torch.bfloat16, requires_grad=True)
     monkeypatch.setattr(hi_mid_lo_linear, "is_in_batch_invariant_mode", lambda: True)
@@ -507,12 +535,17 @@ def test_batch_invariant_mode_computes_in_fp32(monkeypatch):
     assert x.grad.dtype is torch.bfloat16
 
 
+@pytest.mark.skipif(
+    not torch.amp.is_autocast_available(device_type), reason="requires autocast"
+)
 def test_backward_runs_under_autocast_with_fp32_params():
     # Autocast makes the fp32 fallback's output bf16; the backward must still run.
-    layer = HiMidLoLinear.Config(in_features=64, out_features=32).build().cuda()
-    x = torch.randn(16, 64, device="cuda", requires_grad=True)
+    layer = (
+        HiMidLoLinear.Config(in_features=64, out_features=32).build().to(device_type)
+    )
+    x = torch.randn(16, 64, device=device_type, requires_grad=True)
 
-    with torch.autocast("cuda", dtype=torch.bfloat16):
+    with torch.autocast(device_type, dtype=torch.bfloat16):
         out = layer(x)
     out.float().sum().backward()
 
