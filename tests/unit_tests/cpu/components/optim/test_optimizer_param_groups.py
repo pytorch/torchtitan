@@ -7,6 +7,7 @@
 import unittest
 from dataclasses import dataclass
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import torch
@@ -166,7 +167,7 @@ class TestOptimizerConfig(unittest.TestCase):
         """Catches bf16 or CPU-offloaded moments silently using a non-fused
         kernel, which lacks mixed-precision support and passes over the moments
         several times, an out-of-range offload fraction, and CPU-offloaded moments
-        on an accelerator other than CUDA."""
+        on an accelerator other than CUDA or ROCm."""
         for moment_kwargs in (
             {"moment_dtype": "bfloat16"},
             {"moment_cpu_offload_fraction": 0.5},
@@ -178,26 +179,23 @@ class TestOptimizerConfig(unittest.TestCase):
             with self.subTest(fraction=fraction):
                 with self.assertRaisesRegex(ValueError, "must be in \\[0, 1\\]"):
                     AdamW.Config(pattern=r".*", moment_cpu_offload_fraction=fraction)
-        cuda = torch.device("cuda")
-        for name, accelerator, hip in (
-            ("rocm", cuda, "6.0"),
-            ("xpu", torch.device("xpu"), None),
+        with patch.object(
+            torch.accelerator, "current_accelerator", return_value=torch.device("xpu")
         ):
+            with self.assertRaisesRegex(ValueError, "require CUDA or ROCm"):
+                AdamW.Config(pattern=r".*", moment_cpu_offload_fraction=1.0)
+            AdamW.Config(pattern=r".*", moment_cpu_offload_fraction=0.0)
+        # ROCm reports the "cuda" accelerator type.
+        cuda = torch.device("cuda")
+        for name, hip in (("cuda", None), ("rocm", "6.0")):
             with (
                 self.subTest(name),
                 patch.object(
-                    torch.accelerator, "current_accelerator", return_value=accelerator
+                    torch.accelerator, "current_accelerator", return_value=cuda
                 ),
                 patch.object(torch.version, "hip", hip),
             ):
-                with self.assertRaisesRegex(ValueError, "require CUDA"):
-                    AdamW.Config(pattern=r".*", moment_cpu_offload_fraction=1.0)
-                AdamW.Config(pattern=r".*", moment_cpu_offload_fraction=0.0)
-        with (
-            patch.object(torch.accelerator, "current_accelerator", return_value=cuda),
-            patch.object(torch.version, "hip", None),
-        ):
-            AdamW.Config(pattern=r".*", moment_cpu_offload_fraction=1.0)
+                AdamW.Config(pattern=r".*", moment_cpu_offload_fraction=1.0)
 
     def test_catch_all_optimizer(self):
         """A catch-all optimizer selects every trainable parameter."""
@@ -529,6 +527,27 @@ class TestOptimizerConfig(unittest.TestCase):
         )
         with self.assertRaises(ValueError):
             config.build(model_parts=[model])
+        with self.assertRaisesRegex(ValueError, "matched no parameters"):
+            config.build(
+                model_parts=[model],
+                parallelism_context=SimpleNamespace(pp_enabled=True),
+            )
+
+    def test_frozen_pipeline_part_keeps_empty_group_on_resume(self):
+        model = SimpleModel().requires_grad_(False)
+        config = OptimizersContainer.Config(optimizers=[_DEFAULT_ADAMW])
+        pp = SimpleNamespace(pp_enabled=True)
+        with self.assertRaisesRegex(ValueError, "matched no parameters"):
+            config.build(model_parts=[model])
+
+        optimizers = config.build(model_parts=[model], parallelism_context=pp)
+        self.assertEqual(optimizers.state_dict(), {})
+        optimizers.load_state_dict({})
+        optimizers.step()
+        self.assertEqual(optimizers.state_dict(), {})
+        self.assertEqual(
+            optimizers.optimizers[0].param_groups[0]["lr"], _DEFAULT_ADAMW.lr
+        )
 
     def test_all_params_covered(self):
         """Every requires_grad param appears in exactly one group."""

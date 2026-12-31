@@ -81,7 +81,7 @@ class Rollouter(Configurable):
                     reward_fns=[RewardCorrect.Config(), RewardFormat.Config(weight=0.3)]
                 ),
                 message_env=MyEnv.Config(),
-                token_env=TokenEnv.Config(max_rollout_tokens=32768),
+                token_env=TokenEnv.Config(),
             ),
         ).build(max_rollouts_in_flight=256)
 
@@ -183,6 +183,7 @@ class Rollouter(Configurable):
         tokenizer_config: HuggingFaceTokenizer.Config,
         renderer_config: RendererConfig,
         hf_assets_path: str,
+        max_context_length: int,
         vision_processor_config: VisionProcessor.Config | None = None,
     ) -> None:
         """Spawn one rollout worker per `rollouts_per_worker` training rollouts in flight, rounded up,
@@ -212,6 +213,7 @@ class Rollouter(Configurable):
             tokenizer_config=tokenizer_config,
             renderer_config=renderer_config,
             hf_assets_path=hf_assets_path,
+            max_context_length=max_context_length,
             vision_processor_config=vision_processor_config,
         )
 
@@ -389,6 +391,7 @@ class BaseRolloutWorker(Configurable, ABC):
         tokenizer_config: HuggingFaceTokenizer.Config,
         renderer_config: RendererConfig,
         hf_assets_path: str,
+        max_context_length: int,
         vision_processor_config: VisionProcessor.Config | None = None,
     ) -> None:
         """Called once in the worker process after it is spawned:
@@ -397,9 +400,12 @@ class BaseRolloutWorker(Configurable, ABC):
         3. start this process's metrics.
         A subclass that overrides it calls `super().setup_async(...)` last, or ends with steps 2 and 3 itself.
 
+        ``max_context_length``: the generator model's ``max_context_length``; a prompt that
+        reaches it ends the rollout.
         ``vision_processor_config``: `Controller.Config.vision_processor`, for a renderer that
         reads image files; None for text prompts.
         """
+        self._max_context_length = max_context_length
         tokenizer = tokenizer_config.build(tokenizer_path=hf_assets_path)
         vision_processor = (
             vision_processor_config.build()
@@ -455,7 +461,7 @@ class BaseRolloutWorker(Configurable, ABC):
         self,
         rollouts: list[Rollout],
         env_input: object,
-    ) -> list[RubricOutput]:
+    ) -> list[RubricOutput | BaseException]:
         """Score one group's rollouts. Default impl delegates to `self.rubric.score_group`.
 
         Args:
@@ -463,7 +469,7 @@ class BaseRolloutWorker(Configurable, ABC):
             env_input: the env initial input shared by the group.
 
         Returns:
-            One `RubricOutput` per rollout, in input order.
+            One `RubricOutput` per rollout, in input order, or the exception its scoring raised.
         """
         return await self.rubric.score_group(rollouts, env_input)
 
@@ -518,6 +524,8 @@ class BaseRolloutWorker(Configurable, ABC):
             advantages  [0.5,                   None,                    -0.5]
 
         A rollout that isn't `is_trainable()` gets no reward or advantage, and isn't trained.
+        A rollout whose scoring raises, or whose reward is NaN or infinite, becomes ERROR_INFRA,
+        so it is left out the same way.
 
         Args:
             rollouts: one per sibling, in rollout-id order.
@@ -534,23 +542,39 @@ class BaseRolloutWorker(Configurable, ABC):
 
         # TODO: score each rollout as it ends, so fast rollouts don't wait for the slowest sibling.
         #   Keep group scoring for rewards that compare siblings, e.g. a ranking.
-        # TODO: a reward fn that raises (e.g. a judge that is down) fails the whole group. Catch it
-        #   per rollout instead, so its siblings still train.
         rubric_outputs = await self.score_group(rollouts_to_score, sample)
+        scored_rollouts = []
         for rollout, rubric_output in zip(
             rollouts_to_score, rubric_outputs, strict=True
         ):
+            # One NaN or infinite reward would make its siblings' advantages non-finite too.
+            if isinstance(rubric_output, RubricOutput) and not math.isfinite(
+                rubric_output.reward
+            ):
+                rubric_output = ValueError(
+                    f"reward must be finite; got {rubric_output.reward} "
+                    f"from {rubric_output.reward_breakdown}"
+                )
+            if isinstance(rubric_output, BaseException):
+                rollout.status = RolloutStatus.ERROR_INFRA
+                rollout.logs.setdefault("errors", []).append(error_entry(rubric_output))
+                log_failed_rollout(rollout)
+                continue
             rollout.reward = rubric_output.reward
             rollout.reward_breakdown = rubric_output.reward_breakdown
+            scored_rollouts.append(rollout)
+
+        if not scored_rollouts:
+            return RolloutGroup(group_id=group_id, rollouts=rollouts)
 
         # ======== Compute advantages ========
         # TODO: run an ordered list of group postprocessors here, e.g. a length penalty, or drop a
         # group whose rewards all match, then compute advantages. The advantage estimator becomes
         # one of them.
         advantages = self.advantage_estimator(
-            RolloutGroup(group_id=group_id, rollouts=rollouts_to_score)
+            RolloutGroup(group_id=group_id, rollouts=scored_rollouts)
         )
-        for rollout, advantage in zip(rollouts_to_score, advantages, strict=True):
+        for rollout, advantage in zip(scored_rollouts, advantages, strict=True):
             rollout.advantage = advantage
         return RolloutGroup(group_id=group_id, rollouts=rollouts)
 
@@ -591,6 +615,7 @@ class MessageEnvRolloutWorker(BaseRolloutWorker):
             self._token_env_config.build(
                 message_env=self._message_env_config.build(env_input=sample),
                 renderer=self._renderer,
+                max_context_length=self._max_context_length,
             )
             for _ in range(group_size)
         ]

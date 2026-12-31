@@ -18,18 +18,17 @@ import concurrent.futures
 import contextvars
 import gc
 import logging
+import queue
 import threading
 import weakref
-from collections.abc import Callable, Iterable
+from collections.abc import Callable
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock
 
 import pytest
-import torch
 
 import torchtitan.rl.generator.engine_loop as engine_loop_module
-import torchtitan.rl.generator.generator as generator_module
 from torchtitan.rl.generator.dispatcher import (
     _FinishedRequests,
     _RejectedRequests,
@@ -103,7 +102,7 @@ def _bare_loop(
     dp_size: int = 1,
     dp_routing_strategy: RoutingStrategy.Config | None = None,
     reset_kv_cache_on_model_state_dict_load: bool = False,
-    fetch_model_state_dict: Callable[[dict], Any] = lambda weights: weights.keys(),
+    fetch_model_state_dict: Callable[[dict], Any] = lambda weights: None,
 ) -> EngineLoop:
     # _decide_next_action delegates the in-flight check and routing to the
     # dispatcher, so wire up a bare one (no engine / GPU needed here).
@@ -967,15 +966,14 @@ def test_generate_endpoint_queues_the_request_with_its_sampling(
     asyncio.run(run())
 
 
-def test_prefetch_reads_torchstore_on_the_actor_loop_while_the_engine_steps(
+def test_prefetch_reads_on_the_actor_loop_while_the_engine_steps(
     engine_thread, monkeypatch
 ) -> None:
     reads: list[tuple[threading.Thread, asyncio.AbstractEventLoop]] = []
 
-    async def get_state_dict(*args, **kwargs):
+    async def read() -> None:
         reads.append((threading.current_thread(), asyncio.get_running_loop()))
 
-    monkeypatch.setattr(generator_module.ts, "get_state_dict", get_state_dict)
     gate = _StepGate()
     engine = _loading_engine(monkeypatch)
     engine.step_hook = gate
@@ -984,8 +982,11 @@ def test_prefetch_reads_torchstore_on_the_actor_loop_while_the_engine_steps(
         # The generator's endpoints around the engine loop, without building vLLM.
         generator = object.__new__(Generator)
         generator.config = SimpleNamespace(model_state_dict_load_mode="cpu_prefetch")
-        generator._prefetched_model_state_dict = {}
-        generator._model_state_dict_transport = None
+        generator._model_state_dict_transport = SimpleNamespace(
+            read=read,
+            copy_prefetched_=lambda state_dict: None,
+            close=AsyncMock(),
+        )
         generator._engine_loop = engine_thread(
             engine,
             fetch_model_state_dict=generator._copy_prefetched_model_state_dict,
@@ -1000,7 +1001,7 @@ def test_prefetch_reads_torchstore_on_the_actor_loop_while_the_engine_steps(
 
         gate.release()
         await asyncio.wait_for(first, _TIMEOUT_S)
-        # The load applies the prefetched weights without reading TorchStore again.
+        # The load applies the prefetched weights without reading again.
         await asyncio.wait_for(
             generator.load_model_state_dict(4, drain=False), _TIMEOUT_S
         )
@@ -1012,22 +1013,8 @@ def test_prefetch_reads_torchstore_on_the_actor_loop_while_the_engine_steps(
     asyncio.run(run())
 
 
-def test_gpu_fetch_reads_torchstore_on_the_actor_loop_during_the_load(
-    engine_thread, monkeypatch
-) -> None:
-    reads: list[tuple] = []
-    current_stream = Mock()
-
-    async def get_state_dict(*args, **kwargs):
-        # Queued GPU work on the weights must finish before the read writes them.
-        current_stream.return_value.synchronize.assert_called_once_with()
-        reads.append(
-            (threading.current_thread(), asyncio.get_running_loop(), args, kwargs)
-        )
-        return kwargs["user_state_dict"]
-
-    monkeypatch.setattr(generator_module.ts, "get_state_dict", get_state_dict)
-    monkeypatch.setattr(torch.accelerator, "current_stream", current_stream)
+def test_gpu_fetch_reads_into_the_weights_during_the_load(engine_thread) -> None:
+    reads: list[dict] = []
     weights = {"weight": object()}
 
     class _GPUFetchEngine(_FakeEngine):
@@ -1037,8 +1024,9 @@ def test_gpu_fetch_reads_torchstore_on_the_actor_loop_during_the_load(
     async def run() -> None:
         generator = object.__new__(Generator)
         generator.config = SimpleNamespace(model_state_dict_load_mode="gpu_fetch")
-        generator._model_state_dict_transport = None
-        generator._torchstore_loop = asyncio.get_running_loop()
+        generator._model_state_dict_transport = SimpleNamespace(
+            read_into=reads.append, close=AsyncMock()
+        )
         generator._engine_loop = engine_thread(
             _GPUFetchEngine(),
             fetch_model_state_dict=generator._fetch_model_state_dict_into_gpu,
@@ -1051,14 +1039,7 @@ def test_gpu_fetch_reads_torchstore_on_the_actor_loop_during_the_load(
         await asyncio.wait_for(
             generator.load_model_state_dict(4, drain=False), _TIMEOUT_S
         )
-        assert reads == [
-            (
-                threading.current_thread(),
-                asyncio.get_running_loop(),
-                ("model_state_dict",),
-                {"user_state_dict": weights, "strict": False, "direct_rdma": False},
-            )
-        ]
+        assert reads == [weights]
         assert generator.policy_version == 4
 
         await asyncio.wait_for(generator.close(), _TIMEOUT_S)
@@ -1108,10 +1089,9 @@ def test_load_fails_on_every_rank_when_any_rank_fails(
         reduced.append(int(tensor.item()))
         tensor.fill_(1)
 
-    def fetch(weights: dict) -> Iterable[str]:
+    def fetch(weights: dict) -> None:
         if failing_rank == "this":
-            raise RuntimeError("TorchStore is down")
-        return weights.keys()
+            raise RuntimeError("transport is down")
 
     monkeypatch.setattr(engine_loop_module.dist, "all_reduce", all_reduce)
 
@@ -1119,7 +1099,7 @@ def test_load_fails_on_every_rank_when_any_rank_fails(
         engine_loop = engine_thread(_FakeEngine(), fetch_model_state_dict=fetch)
         engine_loop.start()
         error = (
-            "TorchStore is down"
+            "transport is down"
             if failing_rank == "this"
             else "failed on another generator rank"
         )
@@ -1234,7 +1214,7 @@ def test_crash_fails_outstanding_and_queued_calls_and_later_calls(
     async def load_pre_hook():
         reading.set()
         assert await asyncio.to_thread(released.wait, _TIMEOUT_S)
-        raise RuntimeError("TorchStore is down")
+        raise RuntimeError("transport is down")
 
     async def run() -> None:
         engine_loop = engine_thread(_loading_engine(monkeypatch, load_pre_hook))
@@ -1256,15 +1236,15 @@ def test_crash_fails_outstanding_and_queued_calls_and_later_calls(
         released.set()
 
         for call in (failing_load, *queued):
-            with pytest.raises(RuntimeError, match="TorchStore is down"):
+            with pytest.raises(RuntimeError, match="transport is down"):
                 await asyncio.wait_for(call, _TIMEOUT_S)
         with pytest.raises(RuntimeError, match="generator is closed"):
             await asyncio.wait_for(_generate(engine_loop, "r1"), _TIMEOUT_S)
         # `close` only logs the loop's error, so check that failing the queue didn't replace it.
         exc = engine_loop._future.exception(timeout=_TIMEOUT_S)
-        assert isinstance(exc, RuntimeError) and str(exc) == "TorchStore is down"
+        assert isinstance(exc, RuntimeError) and str(exc) == "transport is down"
         assert engine_loop._engine is None  # released by the loop on its way out
-        with pytest.raises(RuntimeError, match="TorchStore is down"):
+        with pytest.raises(RuntimeError, match="transport is down"):
             await asyncio.wait_for(engine_loop.wait(), _TIMEOUT_S)
         await asyncio.wait_for(engine_loop.close(), _TIMEOUT_S)
 
@@ -1466,29 +1446,45 @@ def test_follower_applies_broadcast_decisions_on_the_engine_thread(
 
 
 @pytest.mark.parametrize("peer_result", ["finished", "rejected", "unknown"])
-def test_drain_task_handles_peer_results_on_the_engine_thread(
+def test_peer_results_resolve_on_the_engine_thread(
     engine_thread, monkeypatch, caplog, peer_result
 ) -> None:
-    peer_results: asyncio.Queue = asyncio.Queue()
-    recv_threads: list[threading.Thread] = []
+    peer_results: queue.Queue = queue.Queue()
+    resolve_threads: list[threading.Thread] = []
 
-    class ResultReceiver:
-        async def recv(self):
-            recv_threads.append(threading.current_thread())
-            return await peer_results.get()
+    class _QueuePort:
+        def send(self, msg: Any) -> None:
+            peer_results.put(msg)
 
     async def run() -> None:
         engine = _FakeEngine()
+        monkeypatch.setattr("cloudpickle.dumps", lambda obj: obj)
         dispatcher = _dispatcher(
-            dp_size=2, open_result_channel=lambda: ("port", ResultReceiver())
+            dp_size=2, open_result_channel=lambda: (_QueuePort(), peer_results.get)
         )
+
+        def track_thread(resolve: Callable[..., None]) -> Callable[..., None]:
+            def tracked(*args: Any) -> None:
+                resolve_threads.append(threading.current_thread())
+                resolve(*args)
+
+            return tracked
+
+        # Peer results resolve (finished) or fail (rejected) their replies.
+        for name in ("_rank0_resolve_generations", "_rank0_fail_generations"):
+            monkeypatch.setattr(
+                dispatcher, name, track_thread(getattr(dispatcher, name))
+            )
         # Load DP rank 0, so the request goes to the peer, DP rank 1.
         dispatcher._rank0_dp_router.reserve("busy", routing_session_id="busy")
         engine_loop = engine_thread(engine, request_dispatcher=dispatcher)
+        reader_thread_holder: list[threading.Thread] = []
         peer_requests: list[str] = []
         broadcast_actions: list[LoopAction] = []
 
         def broadcast_object_list(container, **kwargs):
+            if not reader_thread_holder and dispatcher._rank0_reader_thread is not None:
+                reader_thread_holder.append(dispatcher._rank0_reader_thread)
             # Stand-in for DP rank 1, which meets rank 0 at every decision broadcast: it sends
             # back the finished (or rejected) requests it took at the previous one,
             # then takes its share of this one.
@@ -1512,9 +1508,7 @@ def test_drain_task_handles_peer_results_on_the_engine_thread(
                         policy_version=5,
                     )
                 peer_requests.clear()
-                engine_loop._event_loop.call_soon_threadsafe(
-                    peer_results.put_nowait, results
-                )
+                peer_results.put(results)
             decision = container[0]
             if isinstance(decision, LoopDecision):
                 broadcast_actions.append(decision.action)
@@ -1527,6 +1521,20 @@ def test_drain_task_handles_peer_results_on_the_engine_thread(
             engine_loop_module.dist, "broadcast_object_list", broadcast_object_list
         )
         engine_loop.policy_version = 3  # rank 0 stamps it at admission
+        queued_loads: list[ModelStateDictLoadMessage] = []
+        if peer_result == "unknown":
+            orig_drain = dispatcher.rank0_drain_ready_results
+
+            def drain_with_queued_load() -> None:
+                if dispatcher._rank0_ready_results and not queued_loads:
+                    msg = _load(4, drain=False)
+                    queued_loads.append(msg)
+                    engine_loop._queue._queue.put_nowait(msg)
+                orig_drain()
+
+            monkeypatch.setattr(
+                dispatcher, "rank0_drain_ready_results", drain_with_queued_load
+            )
         engine_loop.start()
 
         if peer_result == "rejected":
@@ -1539,6 +1547,10 @@ def test_drain_task_handles_peer_results_on_the_engine_thread(
             with pytest.raises(KeyError, match="unknown"):
                 await asyncio.wait_for(engine_loop.wait(), _TIMEOUT_S)
             assert broadcast_actions[-1] is LoopAction.CLOSE
+            assert LoopAction.LOAD_MODEL_STATE_DICT not in broadcast_actions
+            assert queued_loads
+            with pytest.raises(KeyError, match="unknown"):
+                queued_loads[0].reply.result(timeout=_TIMEOUT_S)
             assert any(
                 record.name == "torchtitan.rl.generator.dispatcher"
                 and record.levelno == logging.ERROR
@@ -1557,16 +1569,122 @@ def test_drain_task_handles_peer_results_on_the_engine_thread(
                 3,
                 5,
             )
-        # A valid peer result frees its DP rank: only the "busy" reservation is left. Read it on
-        # the engine loop: the reply resolves before the release, in the same loop callback.
+        # A valid peer result frees its DP rank: only the "busy" reservation is left.
         if peer_result != "unknown":
             reservations = await _on_engine_loop(
                 engine_loop, lambda: dict(dispatcher._rank0_dp_router._reservations)
             )
             assert reservations == {"busy": 0}
         assert engine.threads == set()  # rank 0's own DP replica served nothing
-        assert set(recv_threads) == {engine_loop.engine_thread.thread}
+        # The reader thread only buffers peer results; the engine loop thread resolves them.
+        assert set(resolve_threads) == {engine_loop.engine_thread.thread}
 
         await asyncio.wait_for(engine_loop.close(), _TIMEOUT_S)
+        assert reader_thread_holder and not reader_thread_holder[0].is_alive()
 
     asyncio.run(run())
+
+
+def test_session_release_coalesced_with_load_still_steps_pending_work(
+    engine_thread, monkeypatch
+) -> None:
+    first_load_started = threading.Event()
+    allow_first_load = threading.Event()
+    release_drained = threading.Event()
+
+    class _PendingReleaseEngine(_FakeEngine):
+        holds_session_kv = True
+
+        def __init__(self) -> None:
+            super().__init__()
+            self.pending_release_steps = 0
+
+        def release_sessions(
+            self, session_ids: list[str], group_ids: list[int]
+        ) -> None:
+            super().release_sessions(session_ids, group_ids)
+            if session_ids or group_ids:
+                self.pending_release_steps = 1
+
+        def has_unfinished_requests(self) -> bool:
+            return super().has_unfinished_requests() or self.pending_release_steps > 0
+
+        def step(self) -> list[FinishedRequest]:
+            if self.pending_release_steps > 0:
+                self.pending_release_steps -= 1
+                if self.pending_release_steps == 0:
+                    release_drained.set()
+            return super().step()
+
+    loads = 0
+
+    async def load_pre_hook() -> None:
+        nonlocal loads
+        loads += 1
+        if loads == 1:
+            first_load_started.set()
+            assert await asyncio.to_thread(allow_first_load.wait, _TIMEOUT_S)
+
+    _loading_engine(monkeypatch, load_pre_hook)
+
+    async def run() -> None:
+        engine = _PendingReleaseEngine()
+        engine_loop = engine_thread(engine)
+        engine_loop.start()
+
+        first = asyncio.create_task(engine_loop.load_model_state_dict(1, drain=False))
+        assert await asyncio.to_thread(first_load_started.wait, _TIMEOUT_S)
+
+        # Queue both a group release and the next weight load while the first
+        # load pauses, so the next decision is LOAD_MODEL_STATE_DICT carrying the release.
+        engine_loop.release_groups([7])
+        second = asyncio.create_task(engine_loop.load_model_state_dict(2, drain=False))
+        await asyncio.sleep(0)
+        await _on_engine_loop(engine_loop, lambda: None)
+
+        allow_first_load.set()
+        await asyncio.wait_for(asyncio.gather(first, second), _TIMEOUT_S)
+
+        try:
+            assert await asyncio.to_thread(release_drained.wait, _TIMEOUT_S)
+        finally:
+            await asyncio.wait_for(engine_loop.close(), _TIMEOUT_S)
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    "queued_kind",
+    ["load", "load_after_draining_last_outstanding"],
+)
+def test_decide_next_action_broadcasts_close_immediately_on_drain_failure(
+    runner, queued_kind: str
+) -> None:
+    """A failure raised inside ``rank0_drain_ready_results()`` must be visible to
+    the same ``_decide_next_action()`` call instead of executing a queued load
+    before CLOSE."""
+    dispatcher = _dispatcher(dp_size=2)
+    engine_loop = _bare_loop(
+        event_loop=runner.get_loop(), request_dispatcher=dispatcher
+    )
+    dispatcher._rank0_on_result_drain_failure = engine_loop._rank0_result_drain_failed
+
+    inflight_req = _request("r0")
+    inflight_req.min_policy_version = 3
+    inflight_reply: concurrent.futures.Future = concurrent.futures.Future()
+    dispatcher.rank0_register_generation("r0", inflight_reply)
+    routed = dispatcher.rank0_route([inflight_req])
+    dispatcher.rank0_stamp_min_policy_version(routed)
+    finished = (
+        [_finished("r0"), _finished("unknown")]
+        if queued_kind == "load_after_draining_last_outstanding"
+        else [_finished("unknown")]
+    )
+    dispatcher._rank0_ready_results.append(
+        _FinishedRequests(requests=finished, policy_version=5)
+    )
+
+    decision = _decide(runner, engine_loop, [], _load(4, drain=False))
+    assert decision.action is LoopAction.CLOSE
+    assert isinstance(engine_loop._rank0_result_drain_failure, KeyError)
+    assert engine_loop._rank0_result_drain_failure.args == ("unknown",)

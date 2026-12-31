@@ -39,7 +39,9 @@ class TestCombine(unittest.TestCase):
         x_TD = torch.ones(2, 1, dtype=torch.bfloat16)
         scores_TK = x_TD.new_tensor([[0.25, 0.25, 0.5], [0.375, 0.5, 0.125]])
         routing_map_TE = torch.ones(2, 3, dtype=torch.bool)
-        _, _, metadata = dispatcher.dispatch(x_TD, scores_TK, ids_TK, routing_map_TE)
+        _, _, metadata = dispatcher.dispatch(
+            x_TD, scores_TK, ids_TK, routing_map_TE, padding_mask_T=None
+        )
 
         # Each pair gives one expert's outputs for tokens 0 and 1.
         # Summing in expert order loses token 0's 0.5. For token 1, BF16
@@ -70,7 +72,7 @@ class TestCombine(unittest.TestCase):
         )
         for combine in (dispatcher.combine, compiled):
             routed_ND, counts_E, metadata = dispatcher.dispatch(
-                x_TD, scores_TK, ids_TK, routing_map_TE
+                x_TD, scores_TK, ids_TK, routing_map_TE, padding_mask_T=None
             )
             scales_N = torch.arange(1, 5).repeat_interleave(counts_E)
             actual = combine(routed_ND * scales_N[:, None], metadata, x_TD)

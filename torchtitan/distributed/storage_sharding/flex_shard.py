@@ -56,7 +56,7 @@ if TYPE_CHECKING:
     from spmd_types import SpmdType
     from torch.distributed.fsdp import DataParallelMeshDims
 
-    from torchtitan.components.checkpointer import CheckpointManager
+    from torchtitan.components.checkpointer import BaseCheckpointManager
     from torchtitan.components.loss import Loss
     from torchtitan.components.optim import Optim
     from torchtitan.config import DebugConfig, PrecisionConfig, TrainingConfig
@@ -183,7 +183,7 @@ class FlexShardConfig(StorageShardingConfig):
         self,
         *,
         loss: "Loss.Config",
-        checkpointer: "CheckpointManager.Config | None",
+        checkpointer: "BaseCheckpointManager.Config | None",
         optim: "Optim.Config",
         trainer: type | None,
     ) -> None:
@@ -434,9 +434,6 @@ class FlexShardConfig(StorageShardingConfig):
             )
             for mesh, params in params_by_mesh.items()
         ]
-        # A rank without grads, e.g. a PP rank, contributes a norm of 0.
-        if not norms:
-            norms = [torch.nn.utils.get_total_norm([], norm_type, foreach=foreach)]
         return self._clip_grads_with_mesh_norms_(
             list(params_by_mesh.values()),
             norms,

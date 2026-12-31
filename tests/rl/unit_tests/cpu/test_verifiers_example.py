@@ -107,7 +107,7 @@ def test_verifiers_task_dataset_keeps_the_first_num_tasks(monkeypatch) -> None:
 
 
 def test_verifiers_environment_uses_no_sandbox() -> None:
-    rollouter_config = _verifiers_math_rollouter_config(max_rollout_tokens=10240)
+    rollouter_config = _verifiers_math_rollouter_config()
     environment = rollouter_config.worker.environment
 
     assert isinstance(environment, vf.SingleAgentEnvConfig)
@@ -131,7 +131,6 @@ def test_verifiers_config_keeps_dapo_training_recipe() -> None:
     assert isinstance(config.rollouter, Rollouter.Config)
     assert isinstance(config.rollouter.worker, VerifiersRolloutWorker.Config)
     assert config.generator.sampling.max_tokens == 8192
-    assert config.rollouter.worker.generation_server.max_rollout_tokens == 10240
     assert config.dump_folder == "outputs/rl/qwen3_4b_verifiers_8k"
     assert isinstance(config.renderer, RenderersConfigAdapter)
     assert config.renderer.renderers_config.name == "qwen3"
@@ -202,7 +201,7 @@ def test_a_group_runs_end_to_end_in_a_rollout_worker(
     # The worker edits these for the whole process; set here, monkeypatch restores them.
     for name in ("VF_RUN_ID", "no_proxy", "NO_PROXY"):
         monkeypatch.setenv(name, "")
-    worker = _verifiers_math_rollouter_config(max_rollout_tokens=2048).worker.build()
+    worker = _verifiers_math_rollouter_config().worker.build()
     release_session_fn = AsyncMock()
 
     async def run():
@@ -214,6 +213,7 @@ def test_a_group_runs_end_to_end_in_a_rollout_worker(
                     Qwen3RendererConfig(enable_thinking=False)
                 ),
                 hf_assets_path="tests/assets/tokenizer",
+                max_context_length=4096,
             )
         )
         try:
@@ -277,7 +277,7 @@ def test_rollout_worker_sets_the_verifiers_run_id_from_its_config(monkeypatch) -
     # A worker sets VF_RUN_ID for its whole process. Empty reads as unset, and `setenv` makes
     # monkeypatch remove the variable after the test (`delenv` of an unset one wouldn't).
     monkeypatch.setenv("VF_RUN_ID", "")
-    config = _verifiers_math_rollouter_config(max_rollout_tokens=2048).worker
+    config = _verifiers_math_rollouter_config().worker
 
     config.build()
 

@@ -1,7 +1,7 @@
 # SGLang generator engine
 
 **Status:** an alternative to the vLLM engine. Verified only at SGLang
-`851642ade`, which `scripts/install_rl_env.sh --sglang` installs; CI runs
+`d3ab8e3`, which `scripts/install_rl_env.sh --sglang` installs; CI runs
 `test_sglang_bitwise_parity.py` on B200 (`integration_test_rl_b200.yaml`). It
 relies on private SGLang APIs (see the TODOs linking sgl-project/sglang issues),
 so other SGLang versions may break it.
@@ -55,7 +55,7 @@ own environment on top of the RL environment, without replacing PyTorch:
 ```bash
 uv venv --python 3.12 .venv-sglang && source .venv-sglang/bin/activate
 # The RL environment: the PyTorch nightly and a vLLM release (batch-invariant mode
-# uses vLLM's batch-invariant bmm), TorchStore and FlashAttention; then SGLang at the
+# uses vLLM's batch-invariant bmm) and FlashAttention; then SGLang at the
 # verified commit, keeping the RL environment's PyTorch.
 scripts/install_rl_env.sh --sglang
 ```
@@ -76,7 +76,7 @@ scripts/install_rl_env.sh --sglang
 | CPU KV offload (SGLang HiCache) | Supported through `extra_server_args`; see below |
 | KV shared across generators (Mooncake Store) | Supported through `extra_server_args`; see below |
 | Batch-invariant mode | Supported; see below |
-| Top-k / top-p sampling | Supported (`top_p < 1` needs `top_k`; `top_k` <= 4096, SGLang's `sampling_mask_max_tokens`); the loss replays each token's kept set (`torchtitan/rl/trainer/losses/README.md`). Every run samples with SGLang's PyTorch backend, so `extra_server_args` can't set `sampling_backend`; capturing the kept sets takes ~4x FlashInfer's sampling time (TODO in the engine) |
+| Top-k / top-p sampling | Supported (`top_p < 1` needs `top_k`; `top_k` <= 4096, SGLang's `sampling_mask_max_tokens`); the loss replays each token's kept set (`torchtitan/rl/trainer/losses/README.md`). Every run samples with SGLang's PyTorch backend, so `extra_server_args` can't set `sampling_backend` |
 | Per-request metrics (queue time, TTFT, prefill, decode, preemptions, cached tokens) | Supported |
 | Data parallelism within a generator | Supported with expert parallelism, as SGLang's attention DP; see below |
 | Sliding-window attention (e.g. Muse Glimmer) | Supported; KV of every token stays cached (no sliding-window KV pool) |
@@ -96,12 +96,10 @@ and prefill in separate batches; `"decode"` captures full graphs for decode
 batches. The default, `"full"`, also captures prefill batches as SGLang's full
 prefill CUDA graphs, one per token-count bucket, with a request slot per running
 request. Without them, prefill is bound by the eager model's CPU overhead (about
-7x the GPU time of a 16K-token prefill chunk of Qwen3-0.6B at TP 2). SGLang's
-linear attention backend fails to capture full prefill graphs, so linear
-attention models (GDN, KDA) raise with `"full"` and need `"breakable"`: SGLang's
-breakable prefill graphs, where the model runs in graph segments, with attention
-eager in between, at a CPU cost per layer in every prefill step. Capture adds
-about 30 s to startup; `"decode"` skips it.
+7x the GPU time of a 16K-token prefill chunk of Qwen3-0.6B at TP 2).
+`"breakable"` captures SGLang's breakable prefill graphs instead, where the model
+runs in graph segments, with attention eager in between, at a CPU cost per layer
+in every prefill step. Capture adds about 30 s to startup; `"decode"` skips it.
 
 Attention kernels compile on first use for each kernel variant, so the first
 prefill batches of a run can take a few seconds.

@@ -217,7 +217,7 @@ def rl_grpo_gpt_oss_debug_varlen(*, seq_len: int = 2048) -> Controller.Config:
                 ),
             ),
         ),
-        rollouter=_alphabet_sort_rollouter_config(max_rollout_tokens=seq_len),
+        rollouter=_alphabet_sort_rollouter_config(),
         # Debug tokenizer (vocab 2048, matches debugmodel); the gpt_oss renderer
         # needs gpt-oss special tokens absent here, so use the qwen3 renderer
         # like the other debug configs.
@@ -320,7 +320,7 @@ def rl_grpo_gpt_oss_debug_varlen_batch_invariant() -> Controller.Config:
                 ),
             ),
         ),
-        rollouter=_alphabet_sort_rollouter_config(max_rollout_tokens=seq_len),
+        rollouter=_alphabet_sort_rollouter_config(),
         # Debug tokenizer (vocab 2048, matches debugmodel); the gpt_oss renderer
         # needs gpt-oss special tokens absent here, so use the qwen3 renderer
         # like the other debug configs.
@@ -412,7 +412,7 @@ def rl_grpo_qwen3_moe_debug_varlen() -> Controller.Config:
                 ),
             ),
         ),
-        rollouter=_alphabet_sort_rollouter_config(max_rollout_tokens=seq_len),
+        rollouter=_alphabet_sort_rollouter_config(),
         renderer=from_renderers(Qwen3RendererConfig(enable_thinking=False)),
         metrics=MetricsProcessor.Config(loggers=[WandBLogger.Config()]),
         trainer=Trainer.Config(
@@ -568,7 +568,7 @@ def rl_grpo_qwen3_moe_debug_varlen_batch_invariant(
                 ),
             ),
         ),
-        rollouter=_alphabet_sort_rollouter_config(max_rollout_tokens=seq_len),
+        rollouter=_alphabet_sort_rollouter_config(),
         renderer=from_renderers(Qwen3RendererConfig(enable_thinking=False)),
         metrics=MetricsProcessor.Config(loggers=[WandBLogger.Config()]),
         trainer=Trainer.Config(
@@ -646,7 +646,7 @@ def rl_grpo_qwen3_5_debug_varlen(*, seq_len: int = 2048) -> Controller.Config:
                 ),
             ),
         ),
-        rollouter=_alphabet_sort_rollouter_config(max_rollout_tokens=seq_len),
+        rollouter=_alphabet_sort_rollouter_config(),
         renderer=from_renderers(Qwen3RendererConfig(enable_thinking=False)),
         metrics=MetricsProcessor.Config(loggers=[WandBLogger.Config()]),
         trainer=Trainer.Config(
@@ -776,7 +776,7 @@ def rl_grpo_kimi_k3_debug_varlen(*, seq_len: int = 2048) -> Controller.Config:
             ),
             validation=ValidationConfig(steps=20),
         ),
-        rollouter=_alphabet_sort_rollouter_config(max_rollout_tokens=seq_len),
+        rollouter=_alphabet_sort_rollouter_config(),
         renderer=from_renderers(Qwen3RendererConfig(enable_thinking=False)),
         metrics=MetricsProcessor.Config(loggers=[WandBLogger.Config()]),
         trainer=Trainer.Config(
@@ -888,7 +888,7 @@ def rl_grpo_deepseek_v3_debug_varlen(*, seq_len: int = 2048) -> Controller.Confi
             ),
             validation=ValidationConfig(steps=20),
         ),
-        rollouter=_alphabet_sort_rollouter_config(max_rollout_tokens=seq_len),
+        rollouter=_alphabet_sort_rollouter_config(),
         renderer=from_renderers(Qwen3RendererConfig(enable_thinking=False)),
         metrics=MetricsProcessor.Config(loggers=[WandBLogger.Config()]),
         trainer=Trainer.Config(
@@ -1096,9 +1096,6 @@ def rl_grpo_checkpoint_resume() -> Controller.Config:
     config.trainer.parallelism.data_parallel_shard_degree = 1
     config.trainer.parallelism.tensor_parallel_degree = 2
     config.generator.parallelism.tensor_parallel_degree = 4
-    # Keep the TorchStore path covered.
-    # TODO: drop with the TorchStore path.
-    config.model_state_dict_transport = None
     return _configure_ci(
         config,
         steps=4,
@@ -1222,7 +1219,7 @@ def rl_grpo_qwen3_8_flash_next_debug() -> Controller.Config:
     """Random-init Flash-Next on four GPUs: FSDP2 trainer and TP2/EP2 generator.
 
     Exercises FSDP weight publication, trainable PLE and indexer
-    synchronization, compressed QSA caches, and cached PLE in decode graphs.
+    synchronization, compressed QSA caches, and cached PLE in decode and mixed graphs.
     The Dist-MoE scratch factors are the topology maxima, 1.0 for the trainer's
     EP=1 and 2.0 for the generator's EP=2, because a rank that receives more rows
     than the plan holds faults instead of raising. Requires SM100+ and the
@@ -1263,7 +1260,6 @@ def rl_grpo_qwen3_8_flash_next_debug() -> Controller.Config:
     config.generator.dist_moe_runtime = DistMoeRuntime.Config(
         scratch_capacity_factor=2.0, inference=True
     )
-    config.generator.engine.cuda_graph.mode = "FULL_DECODE_ONLY"
     config.generator.engine.extra_engine_args = {"enable_prefix_caching": False}
     config.generator.max_num_batched_tokens = 1024
     config.override = OverrideConfig(

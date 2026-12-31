@@ -46,9 +46,11 @@ MODULE=torchtitan_recipes.models.deepseek_v3 CONFIG=deepseek_v3_671b ./run_train
 
 `DeepSeekV3StateDictAdapter` converts between Hugging Face safetensors and DCP offline, on CPU plain tensors. Both directions are supported.
 
+The released checkpoints are FP8. Pass `--from_quantized` to apply their block scales, or set `checkpointer.initial_load_in_hf_quantized` to load them directly in training. Keep `model.safetensors.index.json` next to the shards: it pairs each weight with its `weight_scale_inv` tensor.
+
 HF to DCP:
 ```bash
-python scripts/checkpoint_conversion/convert_from_hf.py <hf_checkpoints_dir> <dcp_output_dir> --model_name deepseek_v3 --model_flavor 671B
+python scripts/checkpoint_conversion/convert_from_hf.py <hf_checkpoints_dir> <dcp_output_dir> --model_name deepseek_v3 --model_flavor 671B --from_quantized
 ```
 
 DCP to HF. Pass `--hf_assets_path` for this model. The script default is a Llama assets directory, and the adapter reads `model.safetensors.index.json` from the path you pass:
