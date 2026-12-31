@@ -231,7 +231,6 @@ def _flux_dev(*, seq_len: int) -> FluxModel.Config:
         hidden_size=hidden_size,
         mlp_ratio=mlp_ratio,
         num_heads=num_heads,
-        axes_dim=(16, 56, 56),
         img_in=Linear.Config(
             in_features=in_channels,
             out_features=hidden_size,
@@ -332,7 +331,6 @@ def _flux_schnell(*, seq_len: int) -> FluxModel.Config:
         hidden_size=hidden_size,
         mlp_ratio=mlp_ratio,
         num_heads=num_heads,
-        axes_dim=(16, 56, 56),
         img_in=Linear.Config(
             in_features=in_channels,
             out_features=hidden_size,
@@ -433,7 +431,6 @@ def _flux_debug(*, seq_len: int) -> FluxModel.Config:
         hidden_size=hidden_size,
         mlp_ratio=mlp_ratio,
         num_heads=num_heads,
-        axes_dim=(16, 56, 56),
         img_in=Linear.Config(
             in_features=in_channels,
             out_features=hidden_size,

@@ -118,7 +118,6 @@ class FluxModel(BaseModel):
         hidden_size: int = 3072
         mlp_ratio: float = 4.0
         num_heads: int = 24
-        axes_dim: tuple = (16, 56, 56)
         autoencoder: AutoEncoder.Config = field(default_factory=AutoEncoder.Config)
 
         # Text encoder configs, set by the model flavor. The trainer can
@@ -218,9 +217,9 @@ class FluxModel(BaseModel):
                 f"Hidden size {config.hidden_size} must be divisible by num_heads {config.num_heads}"
             )
         pe_dim = config.hidden_size // config.num_heads
-        if sum(config.axes_dim) != pe_dim:
+        if sum(config.pe_config.axes_dim) != pe_dim:
             raise ValueError(
-                f"Got {config.axes_dim} but expected positional dim {pe_dim}"
+                f"Got {config.pe_config.axes_dim} but expected positional dim {pe_dim}"
             )
         self.pe_embedder = config.pe_config.build()
         self.img_in = config.img_in.build()
