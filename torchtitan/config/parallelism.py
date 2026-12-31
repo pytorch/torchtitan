@@ -69,9 +69,13 @@ class ParallelismConfig:
     """
     Specify a list of lists containing the FQNs (Fully Qualified Names) of modules for each model chunk.
     Each inner list represents one model chunk and contains the module names that belong to that chunk.
-    e.g. [['tok_embeddings', 'layers.0'], ['layers.1', 'layers.2'], ['layers.3', 'layers.4']]
-    will create 3 chunks: the first containing tok_embeddings and layers.0,
-    the second containing layers.1 and layers.2, and the third containing layers.3 and layers.4.
+    e.g. [['tok_embeddings', 'layers.0'], ['layers.1', 'layers.2'], ['layers.3', 'layers.4', 'norm', 'lm_head']]
+    will create 3 chunks: the first containing tok_embeddings and layers.0, the second containing
+    layers.1 and layers.2, and the third containing layers.3, layers.4, norm and lm_head.
+    A name is a top-level module or an entry of a top-level module container, such as 'layers.0'.
+    Every top-level module and container entry that has parameters must be in some chunk. A container
+    entry goes in one chunk only, and the entries of a container go in non-decreasing chunk order.
+    A single-stage schedule (e.g. 1F1B) without a schedule CSV needs exactly pipeline_parallel_degree chunks.
     This provides more explicit control over which modules belong to each chunk compared to split points.
     """
 
