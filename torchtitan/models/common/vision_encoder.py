@@ -5,8 +5,8 @@
 # LICENSE file in the root directory of this source tree.
 
 """Shared model-agnostic ViT building blocks for VLM vision encoders: the
-block-diagonal varlen attention metadata helper and the pre-norm transformer
-block (attention + MLP) over token-major visual patches.
+vision attention metadata builder and the pre-norm transformer block
+(attention + MLP) over token-major visual patches.
 
 RoPE differs per model, so each encoder passes packed ``(row, column)``
 ``positions`` through the block to the attention (a tensor, so config-based
@@ -24,8 +24,8 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
+import spmd_types as spmd
 import torch
-import torch.nn.functional as F
 import torch_remat as remat
 
 from torchtitan.distributed.spmd_types import disable_dense_sp
@@ -40,18 +40,35 @@ from torchtitan.models.common.nn_modules import GELU, LayerNorm, RMSNorm
 from torchtitan.models.common.rope import RoPE
 
 
-def create_block_diagonal_varlen_metadata(
-    segment_lengths: torch.Tensor, *, max_segment_length: int
+def build_vision_attention_metadata(
+    inner_attention: BidirectionalVarlenInnerAttention.Config,
+    segment_lengths: torch.Tensor,
+    *,
+    num_tokens: int,
+    max_num_documents: int,
+    max_context_length: int,
 ) -> VarlenAttentionMetadata:
-    """Varlen metadata for full attention within each contiguous packed segment."""
-    cu_seqlens = F.pad(torch.cumsum(segment_lengths, 0, dtype=torch.int32), (1, 0))
-    return VarlenAttentionMetadata(
-        cu_seq_q=cu_seqlens,
-        cu_seq_k=cu_seqlens,
-        max_q=max_segment_length,
-        max_k=max_segment_length,
-        window_size=(-1, -1),
-    )
+    """Build metadata for the configured vision inner attention.
+
+    ``segment_lengths`` holds the token count of each packed segment. Each
+    segment's positions restart at 0 so the inner attention's standard
+    ``build_attention_metadata`` sees ordinary packed-document positions.
+    ``max_num_documents`` and ``max_context_length`` are host-side bounds that
+    keep metadata construction fixed-shape without a device sync.
+    """
+    with spmd.no_typecheck():
+        lengths = segment_lengths.to(torch.int32)
+        starts = torch.cumsum(lengths, 0) - lengths
+        positions = torch.arange(
+            num_tokens, device=lengths.device, dtype=torch.int32
+        ) - torch.repeat_interleave(
+            starts, lengths.to(torch.int64), output_size=num_tokens
+        )
+        return inner_attention.build_attention_metadata(
+            positions,
+            max_num_documents=max_num_documents,
+            max_context_length=max_context_length,
+        )
 
 
 class VisionMLP(Module):
@@ -81,8 +98,8 @@ class VisionMLP(Module):
 class VisionAttention(Module):
     """Multi-head self-attention over visual patches.
 
-    The inner attention is varlen; the encoder builds the
-    ``VarlenAttentionMetadata`` (one sequence per segment).
+    The encoder asks the configured inner attention for the metadata it
+    consumes via ``build_attention_metadata``.
 
     Separate q/k/v projections (clean per-head ColwiseParallel under TP). RoPE is
     applied via the configured ``rope`` module so this class is reused
