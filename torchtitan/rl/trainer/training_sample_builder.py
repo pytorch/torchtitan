@@ -231,7 +231,9 @@ class TrainingSampleBuilder(Configurable):
         # Zero-std reward: no learning signal across siblings. A group of 2 or more with fewer than 2
         # scored rollouts counts too: e.g. 3 of 4 are ERROR_INFRA, and the one left has advantage 0.
         rewards = [
-            rollout.reward for rollout in rollouts_to_train if rollout.reward is not None
+            rollout.reward
+            for rollout in rollouts_to_train
+            if rollout.reward is not None
         ]
         is_zero_std = len(rollout_group.rollouts) > 1 and (
             len(rewards) < 2 or statistics.pstdev(rewards) == 0.0
