@@ -31,7 +31,7 @@ import torch_remat as remat
 from torchtitan.distributed.spmd_types import disable_dense_sp
 from torchtitan.models.base.module import Module
 from torchtitan.models.common.attention import (
-    DeterministicVarlenInnerAttention,
+    BidirectionalVarlenInnerAttention,
     local_head_split,
     VarlenAttentionMetadata,
 )
@@ -98,8 +98,8 @@ class VisionAttention(Module):
         wv: Linear.Config
         proj: Linear.Config
         rope: RoPE.Config | None
-        inner_attention: Module.Config = field(
-            default_factory=DeterministicVarlenInnerAttention.Config
+        inner_attention: BidirectionalVarlenInnerAttention.Config = field(
+            default_factory=BidirectionalVarlenInnerAttention.Config
         )
 
         def flops_per_query_key_pair(self) -> int:

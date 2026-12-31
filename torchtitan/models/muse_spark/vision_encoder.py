@@ -34,7 +34,7 @@ from torchtitan.models.base.model import FlopsEstimator
 from torchtitan.models.base.module import Module, ModuleDict
 
 from torchtitan.models.common import Linear
-from torchtitan.models.common.attention import DeterministicVarlenInnerAttention
+from torchtitan.models.common.attention import BidirectionalVarlenInnerAttention
 from torchtitan.models.common.nn_modules import GELU, LayerNorm
 from torchtitan.models.common.vision_encoder import (
     create_block_diagonal_varlen_metadata,
@@ -137,10 +137,10 @@ class NaViTEncoder(Module):
         def __post_init__(self) -> None:
             if not isinstance(
                 self.block.attn.inner_attention,
-                DeterministicVarlenInnerAttention.Config,
+                BidirectionalVarlenInnerAttention.Config,
             ):
                 raise ValueError(
-                    "NaViT attention must use DeterministicVarlenInnerAttention: "
+                    "NaViT attention must use BidirectionalVarlenInnerAttention: "
                     "vision weights are invariant over TP and CP, so their backward "
                     "must be deterministic or the copies drift."
                 )

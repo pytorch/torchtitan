@@ -20,7 +20,7 @@ from torchtitan.components.data.multimodal.vision_processor import (
 from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.models.base.sharding import ShardingConfig
 from torchtitan.models.common.attention import (
-    DeterministicVarlenInnerAttention,
+    BidirectionalVarlenInnerAttention,
     FlexInnerAttention,
     SlidingWindowFlexInnerAttention,
     SlidingWindowVarlenInnerAttention,
@@ -609,7 +609,7 @@ def _muse_spark_navit_attention_config(
         dim=latent_dim,
         num_heads=num_heads,
         rope=rope,
-        inner_attention=DeterministicVarlenInnerAttention.Config(
+        inner_attention=BidirectionalVarlenInnerAttention.Config(
             sharding_config=vision_inner_attention_sharding_config(),
         ),
         wq=Linear.Config(

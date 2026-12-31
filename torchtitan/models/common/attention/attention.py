@@ -56,7 +56,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "Attention",
-    "DeterministicVarlenInnerAttention",
+    "BidirectionalVarlenInnerAttention",
     "FlexAttentionMetadata",
     "FlexInnerAttention",
     "GQAttention",
@@ -624,17 +624,35 @@ class SlidingWindowVarlenInnerAttention(VarlenInnerAttention[_VarlenMetadataT]):
             return replace(metadata, window_size=(self.sliding_window_size - 1, 0))
 
 
-class DeterministicVarlenInnerAttention(InnerAttention):
-    """Flash varlen attention whose backward is deterministic in any mode.
+class BidirectionalVarlenInnerAttention(InnerAttention):
+    """Flash varlen attention with bidirectional attention within each segment.
 
-    Runs ``torchtitan::deterministic_varlen_attn``, so it always uses Flash and
-    has no ``sdpa_backends``. It has no metadata builder: the caller builds the
-    ``VarlenAttentionMetadata``.
+    Runs ``torchtitan::deterministic_varlen_attn``, so its backward is
+    deterministic in any mode. Attention is block-diagonal across segments.
     """
 
     @dataclass(kw_only=True, slots=True)
     class Config(InnerAttention.Config):
-        pass
+        @property
+        def is_full_attention(self) -> bool:
+            return True
+
+        def build_attention_metadata(
+            self,
+            positions: torch.Tensor,
+            *,
+            padding_mask: torch.Tensor | None = None,
+            max_num_documents: int | None = None,
+            max_context_length: int | None = None,
+        ) -> VarlenAttentionMetadata:
+            """Build packed-segment metadata for bidirectional attention."""
+            metadata = create_varlen_metadata_for_document(
+                positions,
+                padding_mask=padding_mask,
+                max_num_documents=max_num_documents,
+                max_context_length=max_context_length,
+            )
+            return replace(metadata, window_size=(-1, -1))
 
     def __init__(self, config: Config) -> None:
         super().__init__()
