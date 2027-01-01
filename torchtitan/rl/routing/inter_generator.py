@@ -17,6 +17,7 @@ from typing import Any
 from torchtitan.config import Configurable
 from torchtitan.observability import structured_logger as sl
 from torchtitan.rl.actors.system import ServiceHandle
+from torchtitan.rl.observability import metrics as m
 from torchtitan.rl.routing.strategies import (
     RoutingStrategy,
     StickySessionRoutingStrategy,
@@ -121,6 +122,9 @@ class InterGeneratorRouter(Configurable):
 
         self._strategy = config.strategy.build()
         self._reservations: dict[str, _GeneratorHandle] = {}
+        self._num_reservations = 0
+        self._num_pinned_reservations = 0
+        self._num_pinned_hits = 0
 
     def reserve(self, request_id: str, *, routing_session_id: str | None) -> Any:
         """Pick a generator for one generate call, reserve one load unit on it, and
@@ -147,6 +151,11 @@ class InterGeneratorRouter(Configurable):
         #   generator-reported KV usage, and stop sending to nearly full generators.
         h.reserved_load += 1
         self._reservations[request_id] = h
+        self._num_reservations += 1
+        if pinned is not None:
+            self._num_pinned_reservations += 1
+            if h is pinned:
+                self._num_pinned_hits += 1
         # Returning the handle keeps callers simple. If router CPU becomes a bottleneck,
         #   return the generator index and have callers keep the handle list.
         return h.rank0_actor
@@ -258,6 +267,29 @@ class InterGeneratorRouter(Configurable):
         """Set the step counter in this process and in every generator rank."""
         sl.set_step(step)
         await self._fanout("sync_log_step", step)
+
+    def flush_metrics(self) -> list[m.Metric]:
+        """Snapshot reserved load and flush routing counters since the last flush."""
+        loads = [float(g.reserved_load) for g in self._generators]
+        num_reservations = self._num_reservations
+        num_pinned_reservations = self._num_pinned_reservations
+        num_pinned_hits = self._num_pinned_hits
+        self._num_reservations = 0
+        self._num_pinned_reservations = 0
+        self._num_pinned_hits = 0
+        out: list[m.Metric] = [
+            m.Metric("router/reserved_load", m.Min.from_list(loads)),
+            m.Metric("router/reserved_load", m.Max.from_list(loads)),
+            m.Metric("router/reservations", m.Sum(float(num_reservations))),
+        ]
+        if num_pinned_reservations > 0:
+            out.append(
+                m.Metric(
+                    "router/session_pin_hit_rate",
+                    m.NoReduce(num_pinned_hits / num_pinned_reservations),
+                )
+            )
+        return out
 
     async def release_session(self, routing_session_id: str) -> None:
         """Forget a routing session after its rollout's last generation call, and tell its
