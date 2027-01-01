@@ -202,7 +202,12 @@ class TestFusedMLANumerics(unittest.TestCase):
             dim=self.rope_dim,
             max_context_length=128,
             scaling=YaRNScalingConfig(
-                factor=40.0, beta_fast=32.0, beta_slow=1.0, original_seq_len=4096
+                factor=40.0,
+                beta_fast=32.0,
+                beta_slow=1.0,
+                original_seq_len=4096,
+                mscale=1.0,
+                mscale_all_dim=1.0,
             ),
         ).build()
         self.rope = self.rope.to(cuda)

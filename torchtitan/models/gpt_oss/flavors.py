@@ -333,7 +333,9 @@ def _debugmodel(
                 dim=64,
                 max_context_length=seq_len,
                 theta=150000.0,
-                scaling=YaRNScalingConfig(factor=32, truncate=False),
+                scaling=YaRNScalingConfig(
+                    factor=32, truncate=False, mscale=1.0, mscale_all_dim=1.0
+                ),
             ),
             enable_sp=parallelism.enable_sequence_parallel,
             enable_ep=parallelism.expert_parallel_degree > 1,
@@ -387,7 +389,9 @@ def _20b(
                 dim=64,
                 max_context_length=seq_len,
                 theta=150000.0,
-                scaling=YaRNScalingConfig(factor=32, truncate=False),
+                scaling=YaRNScalingConfig(
+                    factor=32, truncate=False, mscale=1.0, mscale_all_dim=1.0
+                ),
             ),
             enable_sp=parallelism.enable_sequence_parallel,
             enable_ep=parallelism.expert_parallel_degree > 1,
@@ -441,7 +445,9 @@ def _120b(
                 dim=64,
                 max_context_length=seq_len,
                 theta=150000.0,
-                scaling=YaRNScalingConfig(factor=32, truncate=False),
+                scaling=YaRNScalingConfig(
+                    factor=32, truncate=False, mscale=1.0, mscale_all_dim=1.0
+                ),
             ),
             enable_sp=parallelism.enable_sequence_parallel,
             enable_ep=parallelism.expert_parallel_degree > 1,

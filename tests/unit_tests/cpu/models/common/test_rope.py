@@ -309,7 +309,9 @@ class TestYaRNScaling(unittest.TestCase):
         yarn = ComplexRoPE.Config(
             dim=64,
             max_context_length=2048,
-            scaling=YaRNScalingConfig(factor=40.0, original_seq_len=4096),
+            scaling=YaRNScalingConfig(
+                factor=40.0, original_seq_len=4096, mscale=0.0, mscale_all_dim=0.0
+            ),
         ).build()
         unscaled = ComplexRoPE.Config(dim=64, max_context_length=2048).build()
 
@@ -337,7 +339,7 @@ class TestYaRNScaling(unittest.TestCase):
 
         expected_mscale = (
             0.1
-            * attention_config.mscale
+            * attention_config.rope.scaling.mscale_all_dim
             * math.log(attention_config.rope.scaling.factor)
             + 1.0
         )
@@ -345,6 +347,154 @@ class TestYaRNScaling(unittest.TestCase):
             attention.qk_head_dim**-0.5 * expected_mscale * expected_mscale
         )
         self.assertEqual(attention.softmax_scale, expected_softmax_scale)
+
+    def test_rope_cache_applies_cos_sin_scale(self):
+        from transformers import Qwen3Config
+        from transformers.models.qwen3.modeling_qwen3 import Qwen3RotaryEmbedding
+
+        expected_factor = 0.1 * math.log(4.0) + 1.0
+        expected_mscale_070 = 0.1 * 0.70 * math.log(4.0) + 1.0
+        cases = (
+            (1.0, 0.0, expected_factor, 1.0),
+            (0.70, 0.70, 1.0, expected_mscale_070 * expected_mscale_070),
+            (0.0, 0.0, 1.0, 1.0),
+        )
+
+        for rope_cls in (ComplexRoPE, CosSinRoPE):
+            for mscale, mscale_all_dim, expected_cache, expected_softmax in cases:
+                with self.subTest(
+                    rope=rope_cls.__name__,
+                    mscale=mscale,
+                    mscale_all_dim=mscale_all_dim,
+                ):
+                    scaling = YaRNScalingConfig(
+                        factor=4.0,
+                        original_seq_len=32768,
+                        mscale=mscale,
+                        mscale_all_dim=mscale_all_dim,
+                    )
+                    rope_cfg = rope_cls.Config(
+                        dim=8, max_context_length=16, scaling=scaling
+                    )
+                    self.assertAlmostEqual(
+                        rope_cfg.cos_sin_scale(), expected_cache, places=12
+                    )
+                    self.assertAlmostEqual(
+                        rope_cfg.softmax_scale_factor(), expected_softmax, places=12
+                    )
+
+                    rope = rope_cfg.build()
+                    if rope_cls is ComplexRoPE:
+                        scales = rope.cache.abs()
+                    else:
+                        cos, sin = rope.cache.chunk(2, dim=-1)
+                        scales = torch.hypot(cos, sin)
+
+                    torch.testing.assert_close(
+                        scales,
+                        torch.full_like(scales, expected_cache),
+                        rtol=1e-6,
+                        atol=1e-6,
+                    )
+
+        with self.assertRaisesRegex(ValueError, "factor"):
+            YaRNScalingConfig(factor=0.5, mscale=1.0, mscale_all_dim=0.0)
+
+        # Verify CosSinRoPE's YaRN cos/sin cache directly matches Hugging Face.
+        dim, seq_len = 64, 16
+        scaling = YaRNScalingConfig(
+            factor=4.0, original_seq_len=32768, mscale=1.0, mscale_all_dim=0.0
+        )
+        rope = CosSinRoPE.Config(
+            dim=dim, max_context_length=seq_len, scaling=scaling
+        ).build()
+        hf_rope = Qwen3RotaryEmbedding(
+            Qwen3Config(
+                head_dim=dim,
+                rope_parameters={
+                    "rope_type": "yarn",
+                    "rope_theta": rope.config.theta,
+                    "factor": scaling.factor,
+                    "beta_fast": scaling.beta_fast,
+                    "beta_slow": scaling.beta_slow,
+                    "original_max_position_embeddings": scaling.original_seq_len,
+                    "truncate": scaling.truncate,
+                },
+            )
+        )
+        hf_cos, hf_sin = hf_rope(
+            torch.empty(1, seq_len, dim), torch.arange(seq_len).unsqueeze(0)
+        )
+        expected_cache = torch.cat([hf_cos.squeeze(0), hf_sin.squeeze(0)], dim=-1)
+        torch.testing.assert_close(rope.cache, expected_cache, rtol=1e-5, atol=1e-5)
+
+    def test_attention_rejects_unsupported_rope_scaling(self):
+        from torchtitan.models import deepseek_v4, qwen3, qwen3_5, qwen3_8_flash_next
+        from torchtitan.models.qwen3_5.model import Qwen35Attention
+
+        all_dim_yarn = YaRNScalingConfig(factor=4.0, mscale=1.0, mscale_all_dim=1.0)
+        rotated_yarn = YaRNScalingConfig(factor=4.0, mscale=1.0, mscale_all_dim=0.0)
+
+        qwen3_cfg = qwen3.build_model_config(
+            "debugmodel",
+            attn_backend="flex",
+            seq_len=512,
+            parallelism=ParallelismConfig(),
+        )
+        qwen3_attn = qwen3_cfg.layers[0].attention
+        with self.assertRaisesRegex(ValueError, "mscale_all_dim=0.0"):
+            dataclasses.replace(
+                qwen3_attn,
+                rope=dataclasses.replace(qwen3_attn.rope, scaling=all_dim_yarn),
+            )
+
+        qwen35_cfg = qwen3_5.build_model_config(
+            "debugmodel",
+            attn_backend="flex",
+            seq_len=512,
+            parallelism=ParallelismConfig(),
+        )
+        qwen35_attn = next(
+            layer.attention
+            for layer in qwen35_cfg.layers
+            if isinstance(layer.attention, Qwen35Attention.Config)
+        )
+        with self.assertRaisesRegex(ValueError, "mscale_all_dim=0.0"):
+            dataclasses.replace(
+                qwen35_attn,
+                rope=dataclasses.replace(qwen35_attn.rope, scaling=all_dim_yarn),
+            )
+
+        flash_next_cfg = qwen3_8_flash_next.build_model_config(
+            "debugmodel",
+            seq_len=512,
+            parallelism=ParallelismConfig(),
+        )
+        qsa_attn = next(
+            layer.attention
+            for layer in flash_next_cfg.layers
+            if isinstance(layer.attention, Qwen35Attention.Config)
+        )
+        with self.assertRaisesRegex(ValueError, "mscale_all_dim=0.0"):
+            dataclasses.replace(
+                qsa_attn,
+                rope=dataclasses.replace(qsa_attn.rope, scaling=all_dim_yarn),
+            )
+
+        v4_cfg = deepseek_v4.build_model_config(
+            "debugmodel", seq_len=512, parallelism=ParallelismConfig()
+        )
+        v4_attn = next(
+            layer.attention
+            for layer in v4_cfg.layers
+            if isinstance(layer.attention.rope.scaling, YaRNScalingConfig)
+        )
+        for bad_scaling in (rotated_yarn, all_dim_yarn):
+            with self.assertRaisesRegex(ValueError, "mscale=0.0, mscale_all_dim=0.0"):
+                dataclasses.replace(
+                    v4_attn,
+                    rope=dataclasses.replace(v4_attn.rope, scaling=bad_scaling),
+                )
 
 
 class TestPerLayerRoPECache(unittest.TestCase):
