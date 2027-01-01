@@ -28,3 +28,65 @@ rocm = [
   "dist_gemm",                               # symmetric memory is CUDA-only.
   "qwen3_fsdp+deepep",
 ]
+
+
+xpu = [
+  ###########################################################################################
+  # XPU support is in progress. intel/torch-xpu-ops#6022 adds Varlen forward support.
+  # All entries below build llama3_debugmodel/muse_glimmer_debugmodel with no
+  # attn_backend override, which defaults to "varlen" (torchtitan_recipes/tests/
+  # models/llama3.py, muse_glimmer.py), or explicitly request
+  # llama3_debugmodel_varlen_attn.
+  "default",
+  "2d_eager",
+  "2d_eager_no_sp",
+  "full_checkpoint",
+  "model_only_hf_checkpoint",
+  "last_save_model_only_bf16",
+  "pp_dp_1f1b",
+  "pp_tp_gpipe",
+  "ddp",
+  "hsdp",
+  "hsdp+tp",
+  "fsdp+cp_ulysses_varlen",
+  "fsdp+tp+cp_ulysses_varlen",
+  "fsdp+cp+varlen_attn",
+  "fsdp+varlen_attn+per_op_sac",
+  "fsdp_optimizer_accelerator_graph",
+  "fsdp_per_group_accelerator_graph",
+  "fsdp_deferred_gradient_reduction",
+  "fsdp_reshard_always",
+  "optional_checkpoint",
+  "optimizer_bf16_states",
+  "override_fused_swiglu",
+  "cp_ulysses_varlen",
+  "gradient_accumulation",
+  "shared_eval_accelerator_graph",
+  "sdc_replay_accelerator_graph",
+  "pp_1f1b",
+  "pp_max_outstanding_sends",
+  "pp_dp_tp",
+  "fsdp_pp_deferred_gradient_reduction",
+  "fsdp_pp_optimizer_accelerator_graph",
+  "pp_looped_1f1b",
+  "pp_looped_zero_bubble",
+  "pp_zbv",
+  "pp_custom_csv",
+  "lora",
+  ###########################################################################################
+
+  ###########################################################################################
+  # Fails only on 4-tile sets spread unevenly across cards (e.g. 0,1,3,4): oneCCL rejects its
+  # SYCL kernels ("processes are not properly distributed among domains") and runs the MoE
+  # send/recv on its scheduler path, where a worker thread segfaults querying a Level Zero event.
+  # TODO(https://github.com/uxlfoundation/oneCCL/issues/247): unskip once the scheduler-path
+  # worker crash is fixed.
+  "override_fused_swiglu_moe",
+  ###########################################################################################
+
+  ###########################################################################################
+  # operator 'torchtitan::higher_precision_rms_norm' is not currently implemented for the XPU device
+  "override_higher_precision_rms_norm",
+  "override_higher_precision_rms_norm_qk_norm",
+  ###########################################################################################
+]
