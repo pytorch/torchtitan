@@ -178,15 +178,17 @@ def inner_indexer_sharding_config() -> ShardingConfig:
 
 
 def hc_pre_sharding_config(*, enable_sp: bool) -> ShardingConfig:
-    """Hyper-connection pre-mix: branches in, ``(x, post, comb)`` out."""
+    """Hyper-connection pre-mix: branches in, ``(x, post, comb, pre)`` out."""
     hc_branch_layout = _hc_branch_placement(enable_sp=enable_sp)
+    hc_mix_layout = _hc_mix_placement(enable_sp=enable_sp)
     return ShardingConfig(
         state_shardings=_hc_state_shardings(enable_sp=enable_sp),
-        input_shardings={"x": hc_branch_layout},
+        input_shardings={"x": hc_branch_layout, "hc_pre": hc_mix_layout},
         output_shardings=(
             residual_activation_placement(enable_sp=enable_sp),
-            _hc_mix_placement(enable_sp=enable_sp),
+            hc_mix_layout,
             hc_branch_layout,
+            hc_mix_layout,
         ),
     )
 

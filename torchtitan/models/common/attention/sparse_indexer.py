@@ -58,6 +58,33 @@ def _weighted_relu_scores(
     return topk_scores_TK.masked_fill(~valid_TK, -torch.inf)
 
 
+def selected_key_scores(
+    idx_q_THD: torch.Tensor,
+    idx_k_SD: torch.Tensor,
+    idx_w_TH: torch.Tensor,
+    gather_TK: torch.Tensor,
+    valid_TK: torch.Tensor,
+) -> torch.Tensor:
+    """ReLU-weighted head sum of ``q . k`` over the gathered keys.
+
+    ``gather_TK`` comes from ``packed_gather_indices``; slots where ``valid_TK``
+    is false score ``-inf``. Works on any slice of the T tokens.
+    """
+    # Padding slots score -inf, so their gradient is 0 and the row they read
+    # only needs to be in range. Each token's padding reads its own row t % S,
+    # so the backward scatter-add has no single hot row. F.embedding's backward
+    # sums repeated rows in fp32. max(S, 1) avoids % 0 when the pool is empty.
+    row_ids_T1 = (
+        torch.arange(gather_TK.size(0), device=gather_TK.device, dtype=gather_TK.dtype)
+        % max(idx_k_SD.size(0), 1)
+    ).unsqueeze(-1)
+    gather_TK = torch.where(valid_TK, gather_TK, row_ids_T1)
+    logits_THK = torch.einsum(
+        "thd,tkd->thk", idx_q_THD, F.embedding(gather_TK, idx_k_SD)
+    )
+    return _weighted_relu_scores(logits_THK, idx_w_TH, valid_TK)
+
+
 class InnerIndexer(Module):
     """Local-SPMD boundary for discrete selection and differentiable scores."""
 
@@ -119,24 +146,13 @@ class InnerIndexer(Module):
         if not return_scores:
             return topk_indices, idx_q.new_empty((idx_q.size(0), 0))
 
-        valid_TK = topk_indices >= 0
-        gather_indices_TK = packed_gather_indices(topk_indices, attention_metadata)
-        # Padding (-1) slots score -inf below, so their gradient is 0 and the row they
-        # read only needs to be in range. Each token's padding reads its own row t % S,
-        # so the backward scatter-add has no single hot row. F.embedding's backward sums
-        # repeated rows in fp32. max(S, 1) avoids % 0 when the pool is empty.
-        row_ids_T1 = (
-            torch.arange(
-                topk_indices.size(0),
-                device=topk_indices.device,
-                dtype=gather_indices_TK.dtype,
-            )
-            % max(idx_k.size(0), 1)
-        ).unsqueeze(-1)
-        gather_indices_TK = torch.where(valid_TK, gather_indices_TK, row_ids_T1)
-        selected_TKD = F.embedding(gather_indices_TK, idx_k)
-        logits_THK = torch.einsum("thd,tkd->thk", idx_q, selected_TKD)
-        topk_scores = _weighted_relu_scores(logits_THK, idx_w, valid_TK)
+        topk_scores = selected_key_scores(
+            idx_q,
+            idx_k,
+            idx_w,
+            packed_gather_indices(topk_indices, attention_metadata),
+            topk_indices >= 0,
+        )
         return topk_indices, topk_scores
 
 

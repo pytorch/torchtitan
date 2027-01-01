@@ -79,7 +79,7 @@ class DeepSeekV4TransformerBlock(TransformerBlock):
             Hidden states of shape ``[T, hc_mult, D]``.
         """
         residual = x
-        x, post, comb = self.hc_attn_pre(x)
+        x, post, comb, _ = self.hc_attn_pre(x)
         x = self.attention(
             self.attention_norm(x),
             attention_metadata,
@@ -91,7 +91,7 @@ class DeepSeekV4TransformerBlock(TransformerBlock):
         remat.recompute_needs_tensor(x)
         x = self.hc_post(x, residual, post, comb)
         residual = x
-        x, post, comb = self.hc_ffn_pre(x)
+        x, post, comb, _ = self.hc_ffn_pre(x)
         if isinstance(self.feed_forward, MoE):
             ffn_input = self.ffn_norm(x)
             if getattr(self.feed_forward.router, "hash", False):

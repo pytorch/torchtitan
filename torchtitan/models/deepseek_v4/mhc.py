@@ -98,15 +98,19 @@ class HcPre(Module):
             eps=config.eps,
         ).build()
 
-    def forward(self, x):
+    def forward(self, x, hc_pre=None):
         """Project multi-branch hidden states into a single branch.
 
         Args:
             x: Hidden states of shape ``[T, hc_mult, D]``.
+            hc_pre: Optional pre weights of shape ``[T, hc_mult]`` predicted by
+                the previous sublayer (single-pass mHC, DeepSeek V4.1). When
+                given, they reduce ``x`` instead of this module's own ``pre``.
 
         Returns:
-            Tuple ``(y, post, comb)`` where ``y`` has shape ``[T, D]`` and
-            ``post``/``comb`` are consumed by ``HcPost``.
+            Tuple ``(y, post, comb, pre)`` where ``y`` has shape ``[T, D]``,
+            ``post``/``comb`` are consumed by ``HcPost``, and ``pre`` is this
+            module's own pre weights, for single-pass mHC's next sublayer.
         """
         shape, dtype = x.size(), x.dtype
         x = x.flatten(-2).float()
@@ -115,8 +119,9 @@ class HcPre(Module):
         pre, post, comb = self.sinkhorn(
             mixes.float(), self.hc_scale.float(), self.hc_base.float()
         )
-        y = torch.sum(pre.unsqueeze(-1) * x.view(shape), dim=-2)
-        return y.to(dtype), post, comb
+        mix = pre if hc_pre is None else hc_pre
+        y = torch.sum(mix.unsqueeze(-1) * x.view(shape), dim=-2)
+        return y.to(dtype), post, comb, pre
 
 
 class HcPost(Module):
