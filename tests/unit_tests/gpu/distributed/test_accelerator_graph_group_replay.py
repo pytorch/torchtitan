@@ -17,9 +17,14 @@ from torch.testing._internal.distributed.fake_pg import FakeStore
 
 from torchtitan.distributed.accelerator_graph import (
     accelerator_graph_teardown,
+    accelerator_graphs_supported,
     wrap_with_accelerator_graph,
 )
 from torchtitan.tools.utils import device_type
+
+pytestmark = pytest.mark.skipif(
+    not accelerator_graphs_supported(), reason="requires accelerator graph capture"
+)
 
 
 def test_group_graph_replay_accumulates_existing_gradients() -> None:

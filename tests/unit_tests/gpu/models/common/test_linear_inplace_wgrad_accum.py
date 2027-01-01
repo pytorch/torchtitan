@@ -18,8 +18,11 @@ from torch.distributed.fsdp import fully_shard, MixedPrecisionPolicy
 
 from torchtitan.models.common.linear import Linear
 from torchtitan.models.common.linear.linear import _LinearFunction
+from torchtitan.tools.utils import device_type
 
-pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+pytestmark = pytest.mark.skipif(
+    not torch.accelerator.is_available(), reason="requires an accelerator"
+)
 
 
 def _build(*, inplace_wgrad_accum: bool, num_linears: int = 1) -> Linear:
@@ -31,7 +34,7 @@ def _build(*, inplace_wgrad_accum: bool, num_linears: int = 1) -> Linear:
         inplace_wgrad_accum=inplace_wgrad_accum,
     ).build()
     torch.nn.init.normal_(module.weight, std=0.02)
-    return module.cuda()
+    return module.to(device_type)
 
 
 def _count_addmm_calls(counter: list[int]):
@@ -54,10 +57,10 @@ def test_adds_bf16_wgrad_into_fp32_running_grad(num_linears, monkeypatch):
     # adds the GEMM's fp32 accumulator into the running gradient instead of first
     # rounding each WGRAD to bf16, so it is at least as accurate.
     inputs = [
-        torch.randn(64, 256, device="cuda", dtype=torch.bfloat16) for _ in range(4)
+        torch.randn(64, 256, device=device_type, dtype=torch.bfloat16) for _ in range(4)
     ]
     grad_outputs = [
-        torch.randn(64, num_linears * 512, device="cuda", dtype=torch.bfloat16)
+        torch.randn(64, num_linears * 512, device=device_type, dtype=torch.bfloat16)
         for _ in range(4)
     ]
     exact = sum(
@@ -89,9 +92,9 @@ def test_adds_bf16_wgrad_into_fp32_running_grad(num_linears, monkeypatch):
 def test_first_wgrad_is_produced_in_grad_dtype(num_linears, monkeypatch):
     # Without a running gradient, the WGRAD comes out of the GEMM in the fp32
     # grad_dtype rather than being rounded to bf16 for autograd to upcast.
-    x = torch.randn(64, 256, device="cuda", dtype=torch.bfloat16)
+    x = torch.randn(64, 256, device=device_type, dtype=torch.bfloat16)
     grad_output = torch.randn(
-        64, num_linears * 512, device="cuda", dtype=torch.bfloat16
+        64, num_linears * 512, device=device_type, dtype=torch.bfloat16
     )
     module = _build(inplace_wgrad_accum=True, num_linears=num_linears).bfloat16()
     module.weight.grad_dtype = torch.float32
@@ -121,18 +124,24 @@ def _run_fsdp_microbatches(rank: int, world_size: int, port: int) -> None:
     """
     os.environ["MASTER_ADDR"] = "localhost"
     os.environ["MASTER_PORT"] = str(port)
-    torch.cuda.set_device(rank)
-    dist.init_process_group("nccl", rank=rank, world_size=world_size)
+    torch.accelerator.set_device_index(rank)
+    dist.init_process_group(
+        dist.get_default_backend_for_device(device_type),
+        rank=rank,
+        world_size=world_size,
+    )
     original_addmm = torch.addmm
     try:
-        mesh = init_device_mesh("cuda", (world_size,))
+        mesh = init_device_mesh(device_type, (world_size,))
         # Same data on every rank, so FSDP's average is the local gradient.
         torch.manual_seed(1)
         inputs = [
-            torch.randn(64, 256, device="cuda", dtype=torch.bfloat16) for _ in range(3)
+            torch.randn(64, 256, device=device_type, dtype=torch.bfloat16)
+            for _ in range(3)
         ]
         grad_outputs = [
-            torch.randn(64, 512, device="cuda", dtype=torch.bfloat16) for _ in range(3)
+            torch.randn(64, 512, device=device_type, dtype=torch.bfloat16)
+            for _ in range(3)
         ]
         exact = sum(
             g.double().t() @ x.double()
@@ -173,7 +182,9 @@ def _run_fsdp_microbatches(rank: int, world_size: int, port: int) -> None:
 
 
 @pytest.mark.multi_gpu
-@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="requires two GPUs")
+@pytest.mark.skipif(
+    torch.accelerator.device_count() < 2, reason="requires two accelerators"
+)
 def test_fsdp_microbatches_add_into_running_grad():
     mp.spawn(
         _run_fsdp_microbatches,

@@ -587,7 +587,9 @@ class TestQwen35DeltaNetVarlen(unittest.TestCase):
                 f"Qwen3.5 optional dependency unavailable: {exc.name}"
             ) from exc
 
-        device = "cuda" if torch.cuda.is_available() else "cpu"
+        device = torch.accelerator.current_accelerator(
+            check_available=True
+        ) or torch.device("cpu")
         positions = torch.tensor(
             [0, 1, 2, 0, 1, 0, 1, 2, 3, 4],
             dtype=torch.int32,

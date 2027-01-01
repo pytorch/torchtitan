@@ -32,18 +32,22 @@ from torchtitan.models.common.attention import (
     VarlenInnerAttention,
 )
 from torchtitan.models.common.attention.cp_attention import UlyssesVarlenInnerAttention
+from torchtitan.tools.utils import device_type
 
 
-pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+pytestmark = pytest.mark.skipif(
+    not torch.accelerator.is_available(), reason="requires an accelerator"
+)
 
 
-def _metadata():
-    boundaries = torch.tensor([0, 32, 64], device="cuda", dtype=torch.int32)
+def _metadata(device):
+    boundaries = torch.tensor([0, 32, 64], device=device, dtype=torch.int32)
     return VarlenAttentionMetadata(
         cu_seq_q=boundaries, cu_seq_k=boundaries, max_q=32, max_k=32
     )
 
 
+@pytest.mark.skipif(device_type == "mps", reason="the reference requires float64")
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 @pytest.mark.parametrize("upcast_qk", [False, True])
 @pytest.mark.parametrize("window_size", [(-1, -1), (-1, 0), (7, 0)])
@@ -56,20 +60,20 @@ def test_forward_backward_precision(dtype, upcast_qk, window_size):
             64,
             4,
             64,
-            device="cuda",
+            device=device_type,
             dtype=torch.float32 if upcast_qk and index < 2 else dtype,
             requires_grad=True,
         )
         for index in range(3)
     ]
     reference_inputs = [x.detach().double().requires_grad_() for x in inputs]
-    metadata = replace(_metadata(), window_size=window_size)
+    metadata = replace(_metadata(inputs[0].device), window_size=window_size)
     actual = attention(*inputs, attention_metadata=metadata)
     reference_q, reference_k, reference_v = (
         x.reshape(2, 32, 4, 64).transpose(1, 2) for x in reference_inputs
     )
     with sdpa_kernel(SDPBackend.MATH):
-        indices = torch.arange(32, device="cuda")
+        indices = torch.arange(32, device=device_type)
         mask = None
         if left >= 0:
             mask = (indices[:, None] >= indices[None, :]) & (
@@ -103,10 +107,10 @@ def test_fp32_fallback_matches_legacy_forward_backward():
     torch.manual_seed(42)
     attention = VarlenInnerAttention.Config().build()
     inputs = [
-        torch.randn(64, 4, 64, device="cuda", requires_grad=True) for _ in range(3)
+        torch.randn(64, 4, 64, device=device_type, requires_grad=True) for _ in range(3)
     ]
     reference_inputs = [x.detach().clone().requires_grad_() for x in inputs]
-    metadata = _metadata()
+    metadata = _metadata(inputs[0].device)
     actual = attention(*inputs, attention_metadata=metadata)
     expected = attention(
         *(x.bfloat16() for x in reference_inputs), attention_metadata=metadata
@@ -120,7 +124,19 @@ def test_fp32_fallback_matches_legacy_forward_backward():
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
-@pytest.mark.parametrize("mode", ["compile", "trace", "graph"])
+@pytest.mark.parametrize(
+    "mode",
+    [
+        "compile",
+        "trace",
+        pytest.param(
+            "graph",
+            marks=pytest.mark.skipif(
+                not torch.cuda.is_available(), reason="uses CUDA streams and CUDAGraph"
+            ),
+        ),
+    ],
+)
 @pytest.mark.parametrize("sliding_window_size", [None, 8])
 def test_execution_modes_match_eager(dtype, mode, sliding_window_size):
     torch.manual_seed(42)
@@ -133,11 +149,11 @@ def test_execution_modes_match_eager(dtype, mode, sliding_window_size):
     )
     attention = config.build()
     inputs = [
-        torch.randn(64, 4, 64, device="cuda", dtype=dtype, requires_grad=True)
+        torch.randn(64, 4, 64, device=device_type, dtype=dtype, requires_grad=True)
         for _ in range(3)
     ]
     metadata = config.build_attention_metadata(
-        torch.arange(32, device="cuda").repeat(2),
+        torch.arange(32, device=device_type).repeat(2),
         max_num_documents=2,
         max_context_length=32,
     )
@@ -184,7 +200,7 @@ def test_execution_modes_match_eager(dtype, mode, sliding_window_size):
 
 
 @pytest.mark.multi_gpu
-@unittest.skipUnless(torch.cuda.device_count() >= 2, "requires two CUDA devices")
+@unittest.skipUnless(torch.accelerator.device_count() >= 2, "requires two accelerators")
 class TestVarlenUlyssesNumerics(DTensorTestBase):
     @property
     def world_size(self) -> int:
@@ -192,8 +208,10 @@ class TestVarlenUlyssesNumerics(DTensorTestBase):
 
     @with_comms
     def test_packed_forward_backward_matches_unsharded(self):
-        mesh = init_device_mesh("cuda", (self.world_size,), mesh_dim_names=("cp",))
-        device = torch.device("cuda", self.rank)
+        mesh = init_device_mesh(
+            self.device_type, (self.world_size,), mesh_dim_names=("cp",)
+        )
+        device = torch.device(self.device_type, self.rank)
         # The middle document crosses the CP boundary at token 64.
         positions = torch.cat([torch.arange(n) for n in (17, 79, 24, 8)]).to(device)
         padding_mask = torch.arange(128, device=device) >= 120

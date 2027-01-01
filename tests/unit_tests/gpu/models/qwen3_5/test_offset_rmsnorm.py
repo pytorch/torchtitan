@@ -18,9 +18,10 @@ from torchtitan.distributed.parallelism_context import ParallelismContext
 from torchtitan.distributed.spmd_types import set_current_spmd_mesh, set_spmd_meshes
 from torchtitan.models.common.decoder_sharding import head_norm_sharding_config
 from torchtitan.models.qwen3_5.model import OffsetRMSNorm
+from torchtitan.tools.utils import device_type
 
 
-@unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
+@unittest.skipUnless(torch.accelerator.is_available(), "accelerator required")
 class TestOffsetRMSNormCompile(unittest.TestCase):
     def setUp(self):
         LocalCompileConfig(regions=["offset_rmsnorm"]).apply()
@@ -29,6 +30,7 @@ class TestOffsetRMSNormCompile(unittest.TestCase):
         LocalCompileConfig().apply()
         torch._dynamo.reset()
 
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
     def test_forward_and_backward_emit_triton(self):
         from torch._inductor.utils import run_fw_bw_and_get_code
 
@@ -52,7 +54,10 @@ class TestOffsetRMSNormCompile(unittest.TestCase):
 
     def test_forward_and_backward_match_eager(self):
         module = (
-            OffsetRMSNorm.Config(dim=128, eps=1e-6).build().cuda().to(torch.bfloat16)
+            OffsetRMSNorm.Config(dim=128, eps=1e-6)
+            .build()
+            .to(device_type)
+            .to(torch.bfloat16)
         )
         with torch.no_grad():
             module.weight.normal_()
@@ -60,7 +65,7 @@ class TestOffsetRMSNormCompile(unittest.TestCase):
             8,
             6,
             128,
-            device="cuda",
+            device=device_type,
             dtype=torch.bfloat16,
             requires_grad=True,
         )

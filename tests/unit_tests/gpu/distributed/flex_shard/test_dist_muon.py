@@ -68,16 +68,15 @@ def _flat_mesh(mesh: DeviceMesh) -> DeviceMesh:
 pytestmark = pytest.mark.multi_gpu
 
 
-@unittest.skipUnless(torch.cuda.device_count() >= 2, "requires two CUDA devices")
+@unittest.skipUnless(torch.accelerator.device_count() >= 2, "requires two accelerators")
 class TestDistMuon(DTensorTestBase):
     @property
     def world_size(self):
         return 2
 
-    @property
-    def device_type(self):
-        return "cuda"
-
+    @unittest.skipUnless(
+        torch.cuda.is_available() and dist.is_nccl_available(), "requires CUDA and NCCL"
+    )
     @with_comms(eager_init=True)
     def test_capped_transport_uses_isolated_nccl_group(self):
         parallelism_context = ParallelismContext(
@@ -151,7 +150,20 @@ class TestDistMuon(DTensorTestBase):
         torch.testing.assert_close(output_tensor, expected)
 
     @parametrize("block_sizes", [(4,), (4, 2)])
-    @parametrize("local_kernels", [None, "triton"])
+    @parametrize(
+        "local_kernels",
+        [
+            None,
+            subtest(
+                "triton",
+                decorators=[
+                    unittest.skipUnless(
+                        torch.cuda.is_available(), "requires CUDA Triton kernels"
+                    )
+                ],
+            ),
+        ],
+    )
     @with_comms(eager_init=True)
     def test_matches_plain_muon_across_flat_checkpoint(
         self, block_sizes: tuple[int, ...], local_kernels: Literal["triton"] | None

@@ -12,9 +12,10 @@ import torch
 from torchtitan.distributed.local_compile import LocalCompileConfig
 from torchtitan.models.common.rope import ComplexRoPE, CosSinRoPE
 from torchtitan.models.qwen3_5.rope import MRoPE
+from torchtitan.tools.utils import device_type
 
 
-@unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
+@unittest.skipUnless(torch.accelerator.is_available(), "accelerator required")
 class TestRoPELocalCompile(unittest.TestCase):
     def setUp(self):
         LocalCompileConfig(regions=["rope"]).apply()
@@ -23,6 +24,7 @@ class TestRoPELocalCompile(unittest.TestCase):
         LocalCompileConfig().apply()
         torch._dynamo.reset()
 
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
     def test_forward_and_backward_emit_triton(self):
         from torch._inductor.utils import run_fw_bw_and_get_code
 
@@ -61,13 +63,13 @@ class TestRoPELocalCompile(unittest.TestCase):
                 max_context_length=128,
             )
             .build()
-            .cuda()
+            .to(device_type)
         )
         query = torch.randn(
             64,
             8,
             128,
-            device="cuda",
+            device=device_type,
             dtype=torch.bfloat16,
             requires_grad=True,
         )
@@ -75,11 +77,11 @@ class TestRoPELocalCompile(unittest.TestCase):
             64,
             1,
             128,
-            device="cuda",
+            device=device_type,
             dtype=torch.bfloat16,
             requires_grad=True,
         )
-        positions = torch.randperm(128, device="cuda")[:64]
+        positions = torch.randperm(128, device=device_type)[:64]
         grad_query_out = torch.randn_like(query)
         grad_key_out = torch.randn_like(key)
 
@@ -97,7 +99,7 @@ class TestRoPELocalCompile(unittest.TestCase):
                 max_context_length=128,
             )
             .build()
-            .cuda()
+            .to(device_type)
         )
         eager_query = query.detach().clone().requires_grad_()
         eager_key = key.detach().clone().requires_grad_()
@@ -117,12 +119,14 @@ class TestRoPELocalCompile(unittest.TestCase):
 
     def test_forward_and_backward_are_batch_invariant(self):
         torch.manual_seed(42)
-        rope = CosSinRoPE.Config(dim=128, max_context_length=128).build().cuda()
+        rope = (
+            CosSinRoPE.Config(dim=128, max_context_length=128).build().to(device_type)
+        )
         query = torch.randn(
             64,
             8,
             128,
-            device="cuda",
+            device=device_type,
             dtype=torch.bfloat16,
             requires_grad=True,
         )
@@ -130,11 +134,11 @@ class TestRoPELocalCompile(unittest.TestCase):
             64,
             1,
             128,
-            device="cuda",
+            device=device_type,
             dtype=torch.bfloat16,
             requires_grad=True,
         )
-        positions = torch.randperm(128, device="cuda")[:64]
+        positions = torch.randperm(128, device=device_type)[:64]
         grad_query_out = torch.randn_like(query)
         grad_key_out = torch.randn_like(key)
 
@@ -195,12 +199,12 @@ class TestRoPELocalCompile(unittest.TestCase):
             max_context_length=32,
             mrope_section=[2, 2, 2],
         )
-        compiled_rope = config.build().cuda()
+        compiled_rope = config.build().to(device_type)
         query = torch.randn(
             16,
             4,
             12,
-            device="cuda",
+            device=device_type,
             dtype=torch.bfloat16,
             requires_grad=True,
         )
@@ -208,11 +212,11 @@ class TestRoPELocalCompile(unittest.TestCase):
             16,
             1,
             12,
-            device="cuda",
+            device=device_type,
             dtype=torch.bfloat16,
             requires_grad=True,
         )
-        positions = torch.randint(0, 32, (16, 3), device="cuda")
+        positions = torch.randint(0, 32, (16, 3), device=device_type)
         grad_query_out = torch.randn_like(query)
         grad_key_out = torch.randn_like(key)
 
@@ -224,7 +228,7 @@ class TestRoPELocalCompile(unittest.TestCase):
         )
 
         LocalCompileConfig().apply()
-        eager_rope = config.build().cuda()
+        eager_rope = config.build().to(device_type)
         eager_query = query.detach().clone().requires_grad_()
         eager_key = key.detach().clone().requires_grad_()
         eager_outputs = eager_rope(eager_query, eager_key, positions)
