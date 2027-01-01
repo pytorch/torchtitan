@@ -14,6 +14,7 @@ import torch
 
 from torchao.prototype.mx_formats.kernels import (
     triton_to_mxfp8_32x32_swizzle_dim0_qdata_dim01_scale,
+    triton_to_mxfp8_32x32_swizzle_dim0_qdata_dim01_scale_out,
 )
 
 from .._fsdp_tensor import _ShardedFSDPTensor
@@ -51,7 +52,9 @@ class _MXFP8LinearOperands:
         return self.weight_qdata_dgrad_NK.t()
 
 
-def _quantize_mxfp8_weight(weight_NK: torch.Tensor) -> _MXFP8LinearOperands:
+def _quantize_mxfp8_weight(
+    weight_NK: torch.Tensor, *, out: _MXFP8LinearOperands | None = None
+) -> _MXFP8LinearOperands:
     """Quantize a BF16 weight using fixed square 32x32 scale tiles."""
     if weight_NK.ndim != 2:
         raise ValueError(
@@ -68,6 +71,16 @@ def _quantize_mxfp8_weight(weight_NK: torch.Tensor) -> _MXFP8LinearOperands:
             "MXFP8 32x32 weight quantization requires both matrix dimensions "
             f"divisible by {_MXFP8_BLOCK_SIZE}, got {tuple(weight_NK.shape)}."
         )
+
+    if out is not None:
+        triton_to_mxfp8_32x32_swizzle_dim0_qdata_dim01_scale_out(
+            weight_NK,
+            out.weight_qdata_dgrad_NK,
+            out.weight_scale_fprop_swizzled,
+            out.weight_scale_dgrad_swizzled,
+        )
+        return out
+
     (
         weight_qdata_dgrad_NK,
         weight_scale_fprop_swizzled,
@@ -101,10 +114,4 @@ class _LinearShardedTensorWithMXFP8Compute(_ShardedFSDPTensor):
                 "the Linear out_features or TP degree so quantization "
                 "blocks do not span projection boundaries."
             )
-        operands = _quantize_mxfp8_weight(logical_tensor.flatten(0, -2))
-        if out is None:
-            return operands
-        out.weight_qdata_dgrad_NK.copy_(operands.weight_qdata_dgrad_NK)
-        out.weight_scale_fprop_swizzled.copy_(operands.weight_scale_fprop_swizzled)
-        out.weight_scale_dgrad_swizzled.copy_(operands.weight_scale_dgrad_swizzled)
-        return out
+        return _quantize_mxfp8_weight(logical_tensor.flatten(0, -2), out=out)

@@ -159,10 +159,10 @@ def _run_pp_cache_lifecycle(
     original_quantize_weight = mxfp8_tensor._quantize_mxfp8_weight
     num_quantize_calls = 0
 
-    def counted_quantize_weight(weight_NK: torch.Tensor):
+    def counted_quantize_weight(weight_NK: torch.Tensor, *, out=None):
         nonlocal num_quantize_calls
         num_quantize_calls += 1
-        return original_quantize_weight(weight_NK)
+        return original_quantize_weight(weight_NK, out=out)
 
     mxfp8_tensor._quantize_mxfp8_weight = counted_quantize_weight
     try:
@@ -289,10 +289,10 @@ def _run_accelerator_graph_cache_lifecycle(
     original_quantize_weight = mxfp8_tensor._quantize_mxfp8_weight
     num_quantize_calls = 0
 
-    def counted_quantize_weight(weight_NK: torch.Tensor):
+    def counted_quantize_weight(weight_NK: torch.Tensor, *, out=None):
         nonlocal num_quantize_calls
         num_quantize_calls += 1
-        return original_quantize_weight(weight_NK)
+        return original_quantize_weight(weight_NK, out=out)
 
     mxfp8_tensor._quantize_mxfp8_weight = counted_quantize_weight
     try:
@@ -409,10 +409,10 @@ def _run_simple_fsdp(
     original_quantize_weight = mxfp8_tensor._quantize_mxfp8_weight
     num_quantize_calls = 0
 
-    def counted_quantize_weight(weight_NK: torch.Tensor):
+    def counted_quantize_weight(weight_NK: torch.Tensor, *, out=None):
         nonlocal num_quantize_calls
         num_quantize_calls += 1
-        return original_quantize_weight(weight_NK)
+        return original_quantize_weight(weight_NK, out=out)
 
     mxfp8_tensor._quantize_mxfp8_weight = counted_quantize_weight
     try:

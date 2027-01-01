@@ -493,6 +493,27 @@ def test_fsdp_post_all_gather_drops_the_padding():
     assert len(unsharded_inner_tensors) == 3
 
 
+def test_fsdp_post_all_gather_refills_without_allocating_operands(monkeypatch):
+    weight = torch.randn(96, 256, device="cuda", dtype=torch.bfloat16)
+    sharded = _LinearShardedTensorWithMXFP8Compute(weight)
+    post = sharded.fsdp_post_all_gather
+    unsharded, buffers = post((weight,), weight.shape, weight.dtype)
+    updated = torch.randn_like(weight) * 8
+    _, expected = post((updated,), updated.shape, updated.dtype)
+
+    def fail_allocating_cast(_):
+        pytest.fail("MXFP8 refill must write directly into the managed tensors")
+
+    monkeypatch.setattr(
+        "torchtitan.quantization.mxfp8.tensor."
+        "triton_to_mxfp8_32x32_swizzle_dim0_qdata_dim01_scale",
+        fail_allocating_cast,
+    )
+    post((updated,), updated.shape, updated.dtype, out=unsharded)
+    for actual, reference in zip(buffers, expected, strict=True):
+        assert torch.equal(actual.view(torch.uint8), reference.view(torch.uint8))
+
+
 def test_fsdp_hooks_support_a_non_zero_shard_dim():
     """Structured weights keep their layout; FSDP gathers along the sharded dim."""
     sharded_weight = _LinearShardedTensorWithMXFP8Compute(
