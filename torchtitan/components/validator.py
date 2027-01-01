@@ -5,7 +5,7 @@
 # LICENSE file in the root directory of this source tree.
 
 import logging
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field, replace
 from functools import partial
 from typing import Any
@@ -37,6 +37,7 @@ from torchtitan.distributed.accelerator_graph import (
 )
 from torchtitan.distributed.fsdp import post_validate_fsdp_for_accelerator_graph
 from torchtitan.distributed.pipeline_parallel import (
+    build_pipeline_eval_schedule,
     prepare_pipeline_schedule_for_accelerator_graph,
 )
 from torchtitan.models.base.model import BaseModel
@@ -106,6 +107,19 @@ class Validator(BaseValidator):
         steps with repeat=True.
         """
 
+        num_tokens_per_step: int = -1
+        """
+        Global input-token slots in one validation step, across data-parallel
+        ranks and pipeline microbatches. It must be a multiple of the
+        data-parallel degree times
+        `training.num_tokens_per_microbatch_per_dp_rank`. The default, -1, runs
+        `parallelism.num_pp_microbatches` microbatches per data-parallel rank
+        with pipeline parallelism, or one without it; this is smaller than a
+        training step under gradient accumulation. Under pipeline parallelism,
+        another microbatch count builds a separate eval schedule over the same
+        stage modules.
+        """
+
         dataloader: BaseDataLoader.Config = field(
             default_factory=lambda: GrainDataLoader.Config(
                 dataset=ConcatThenSplitPackingConfig(
@@ -121,6 +135,11 @@ class Validator(BaseValidator):
             if not (self.steps > 0 or self.steps == -1):
                 raise ValueError(
                     f"validation steps must be positive or -1, got {self.steps}"
+                )
+            if self.num_tokens_per_step != -1 and self.num_tokens_per_step <= 0:
+                raise ValueError(
+                    "validator.num_tokens_per_step must be -1 or positive, got "
+                    f"{self.num_tokens_per_step}"
                 )
 
     # TODO: improve the constructor signature
@@ -172,6 +191,30 @@ class Validator(BaseValidator):
         self.pp_schedule = pp_schedule
         self.pp_has_first_stage = pp_has_first_stage
         self.pp_has_last_stage = pp_has_last_stage
+        self._num_microbatches_per_step = (
+            parallelism.num_pp_microbatches if parallelism_context.pp_enabled else 1
+        )
+        if config.num_tokens_per_step != -1:
+            self._num_microbatches_per_step, remainder = divmod(
+                config.num_tokens_per_step, dp_world_size * num_tokens_per_microbatch
+            )
+            if remainder:
+                raise ValueError(
+                    f"validator.num_tokens_per_step ({config.num_tokens_per_step}) "
+                    "must be divisible by the data-parallel degree times tokens "
+                    f"per microbatch ({dp_world_size * num_tokens_per_microbatch})"
+                )
+        if (
+            parallelism_context.pp_enabled
+            and self._num_microbatches_per_step != parallelism.num_pp_microbatches
+        ):
+            assert pp_schedule is not None
+            self.pp_schedule = build_pipeline_eval_schedule(
+                pp_schedule,
+                num_microbatches=self._num_microbatches_per_step,
+                parallelism=parallelism,
+                loss_fn=loss_fn,
+            )
         self._run_eval = None
         self._cuda_graph_annotation_config = cuda_graph_annotation_config
         self._accelerator_graph_enabled = (
@@ -270,12 +313,16 @@ class Validator(BaseValidator):
                     for stage in self.pp_schedule._stages:
                         stage.clear_runtime_states()
             else:
-                assert len(prepared) == len(model_parts) == 1
-                inputs, labels, kwargs = prepared[0]
-                predictions = model_parts[0](inputs, **kwargs)
-                loss_sum, metrics = self.loss_fn(predictions, labels)
-                loss_metrics = [metrics]
-                del predictions
+                assert len(model_parts) == 1
+                loss_terms = []
+                loss_metrics = []
+                for inputs, labels, kwargs in prepared:
+                    predictions = model_parts[0](inputs, **kwargs)
+                    loss, metrics = self.loss_fn(predictions, labels)
+                    loss_terms.append(loss)
+                    loss_metrics.append(metrics)
+                    del predictions
+                loss_sum = torch.stack(loss_terms).sum()
             post_validate_fsdp_for_accelerator_graph(model_parts)
         return loss_sum.detach(), loss_metrics
 
@@ -299,17 +346,14 @@ class Validator(BaseValidator):
 
             accumulated_loss: torch.Tensor | None = None
             accumulated_metrics: dict[str, torch.Tensor] = {}
-            evaluate = None
+            evaluate: (
+                Callable[..., tuple[torch.Tensor, list[dict[str, torch.Tensor]]]] | None
+            ) = None
             device_type = utils.device_type
             total_global_valid_tokens = torch.zeros(
                 (), dtype=torch.int64, device=device_type
             )
             num_steps = 0
-            num_pp_microbatches = (
-                self.parallelism.num_pp_microbatches
-                if parallelism_context.pp_enabled
-                else 1
-            )
 
             validation_dataloader = self.dl_config.build(
                 dp_world_size=self.dp_world_size,
@@ -329,21 +373,32 @@ class Validator(BaseValidator):
                 if self.config.steps != -1 and num_steps >= self.config.steps:
                     break
 
+                microbatch_group = []
+                local_loss_token_count = torch.zeros((), dtype=torch.int64)
+                num_group_tokens = 0
                 try:
-                    microbatch_group = []
-                    local_loss_token_count = torch.zeros((), dtype=torch.int64)
-                    for _ in range(num_pp_microbatches):
+                    for _ in range(self._num_microbatches_per_step):
                         microbatch = next(validation_iterator)
                         local_loss_token_count.add_(
                             microbatch.loss_token_counts.reshape(-1)[0]
                         )
-                        self.metrics_processor.ntokens_since_last_log += (
-                            microbatch.labels.numel()
-                        )
+                        num_group_tokens += microbatch.labels.numel()
                         input_dict = microbatch.to_input_dict(device_type)
                         microbatch_group.append(input_dict)
                 except StopIteration:
+                    if microbatch_group:
+                        # Each step scores a fixed number of microbatches (PP
+                        # schedules and captured graphs need it), so a short
+                        # final group is not scored.
+                        logger.warning(
+                            f"Validation skipped the final {len(microbatch_group)} "
+                            f"of {self._num_microbatches_per_step} microbatches of "
+                            "a step at the end of the dataset; set "
+                            "validator.num_tokens_per_step to a size that divides "
+                            "the dataset to score them."
+                        )
                     break
+                self.metrics_processor.ntokens_since_last_log += num_group_tokens
 
                 # All-reduce token count across DP ranks while keeping it on device.
                 local_loss_token_count = local_loss_token_count.to(device_type)

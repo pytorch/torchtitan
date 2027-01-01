@@ -95,6 +95,13 @@ class FluxValidator(Validator):
         sampling: SamplingConfig = field(default_factory=SamplingConfig)
         """Sampling configuration for validation image generation"""
 
+        def __post_init__(self) -> None:
+            Validator.Config.__post_init__(self)
+            if self.num_tokens_per_step != -1:
+                raise ValueError(
+                    "FluxValidator does not support validator.num_tokens_per_step"
+                )
+
     def __init__(
         self,
         config: Config,

@@ -5,13 +5,21 @@
 # LICENSE file in the root directory of this source tree.
 
 import dataclasses
+from contextlib import contextmanager
 from types import SimpleNamespace
 
 import pytest
 import torch
+import torch.distributed as dist
 import torch.nn as nn
+from torch.distributed.pipelining import PipelineStage
+from torch.distributed.tensor import DTensor, Replicate
+from torch.testing._internal.distributed.fake_pg import FakeStore
 from torchtitan.config.parallelism import ParallelismConfig
-from torchtitan.distributed import pipeline_parallel
+from torchtitan.distributed import (
+    parallelism_context as parallelism_context_lib,
+    pipeline_parallel,
+)
 from torchtitan.distributed.context_parallel import (
     HeadTailCPLoadBalancer,
     PTRRFlexAttentionCPLoadBalancer,
@@ -24,6 +32,7 @@ from torchtitan.distributed.pipeline_parallel import (
     _static_stage_metadata,
     _unsupported_static_split,
     build_decoder_stage_io,
+    build_pipeline_eval_schedule,
 )
 from torchtitan_recipes.tests.models.llama3 import build_model_config
 
@@ -687,3 +696,177 @@ def test_build_pipeline_schedule_forwards_max_outstanding_sends(monkeypatch):
     )
 
     assert schedule_kwargs["max_outstanding_sends"] == 2
+
+
+@pytest.mark.parametrize(
+    "schedule_name, num_eval_microbatches",
+    [("1F1B", 2), ("1F1B", 1), ("Interleaved1F1B", 2)],
+)
+def test_pipeline_eval_schedule_reuses_static_stage_state_on_fake_pg(
+    schedule_name, num_eval_microbatches
+):
+    """Eval stages built for another microbatch count keep training's contracts.
+
+    A fake process group cannot infer stage metadata dynamically, so this
+    eval only completes if the rebuilt stages kept the static metadata. Shared
+    forward contexts must see only microbatch indices training planned. One
+    eval microbatch is fewer than 1F1B's training minimum (one per stage),
+    which forward-only evaluation does not need.
+    """
+    dist.init_process_group("fake", store=FakeStore(), rank=0, world_size=2)
+    try:
+        num_local_stages = 1 if schedule_name == "1F1B" else 2
+        num_stages = 2 * num_local_stages
+        hidden = torch.empty(2, 8, device="meta")
+        stages = [
+            PipelineStage(
+                nn.Linear(8, 8),
+                stage_index,
+                num_stages,
+                torch.device("cpu"),
+                group=dist.group.WORLD,
+                input_args=(hidden,),
+                output_args=(hidden,),
+                input_grads=(None,) if stage_index == 0 else (hidden,),
+                output_grads=(hidden,),
+            )
+            for stage_index in range(0, num_stages, 2)
+        ]
+        microbatch_indices = []
+
+        @contextmanager
+        def forward_context(info):
+            microbatch_indices.append(info.microbatch_index)
+            yield
+
+        for stage in stages:
+            stage.register_forward_context(forward_context)
+        parallelism = ParallelismConfig(
+            pipeline_parallel_degree=2, pipeline_parallel_schedule=schedule_name
+        )
+        loss_fn = lambda output, target: ((output - target).square().sum(), {})
+        training_schedule = _build_pipeline_schedule(
+            parallelism=parallelism, num_microbatches=4, stages=stages, loss_fn=loss_fn
+        )
+        cleanup = lambda: None
+        training_schedule.register_post_metadata_inference_cleanup(cleanup)
+
+        eval_schedule = build_pipeline_eval_schedule(
+            training_schedule,
+            num_microbatches=num_eval_microbatches,
+            parallelism=parallelism,
+            loss_fn=loss_fn,
+        )
+        eval_stages = (
+            eval_schedule._stages if num_local_stages > 1 else [eval_schedule._stage]
+        )
+        with torch.no_grad():
+            eval_schedule.eval(
+                arg_mbs=[(torch.ones(2, 8),)] * num_eval_microbatches,
+                kwarg_mbs=[{}] * num_eval_microbatches,
+                return_outputs=False,
+            )
+
+        assert eval_schedule._n_microbatches == num_eval_microbatches
+        # GPipe keeps every send buffer, so it only replaces single-stage 1F1B
+        # below 1F1B's one-microbatch-per-stage minimum.
+        expected_schedule = (
+            "ScheduleGPipe"
+            if num_local_stages == 1 and num_eval_microbatches < num_stages
+            else type(training_schedule).__name__
+        )
+        assert type(eval_schedule).__name__ == expected_schedule
+        assert list(eval_schedule._post_metadata_inference_cleanups.values()) == [
+            cleanup
+        ]
+        for stage, eval_stage in zip(stages, eval_stages, strict=True):
+            assert eval_stage is not stage, "eval must own its receive state"
+            assert eval_stage.submod is stage.submod
+            assert eval_stage._user_meta is stage._user_meta
+            assert list(eval_stage._forward_contexts.values()) == [forward_context]
+        assert sorted(set(microbatch_indices)) == list(
+            range(num_eval_microbatches)
+        ), microbatch_indices
+        assert stages[0].args_recv_info == {}, "training stages stay uninitialized"
+
+        with pytest.raises(ValueError, match="was planned for 4"):
+            build_pipeline_eval_schedule(
+                training_schedule,
+                num_microbatches=5,
+                parallelism=parallelism,
+                loss_fn=loss_fn,
+            )
+    finally:
+        dist.destroy_process_group()
+
+
+def test_pipeline_eval_schedule_receives_static_dtensor_on_inactive_mesh(monkeypatch):
+    """A rebuilt eval stage receives a static DTensor whose mesh has inactive axes.
+
+    The training stage resolved the dense ("dp", "cp", "tp") mesh from its
+    static DTensor example. ParallelismContext.get_mesh rejects that mesh
+    when every axis has size 1, so the eval stage must reuse the resolved mesh
+    rather than look it up again.
+    """
+    dist.init_process_group("fake", store=FakeStore(), rank=1, world_size=2)
+    try:
+        monkeypatch.setattr(parallelism_context_lib, "device_type", "cpu")
+        context = parallelism_context_lib.ParallelismContext(
+            dp_replicate=1,
+            dp_shard=1,
+            cp=1,
+            tp=1,
+            pp=2,
+            ep=1,
+            world_size=2,
+            enable_sequence_parallel=False,
+        )
+        context.build_mesh()
+        dense = context.spmd_dense_mesh()
+        hidden = DTensor.from_local(
+            torch.empty(2, 8, device="meta", requires_grad=True),
+            dense,
+            [Replicate()] * dense.ndim,
+            run_check=False,
+        )
+
+        class LastStage(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.linear = nn.Linear(8, 8)
+
+            def forward(self, x):
+                assert isinstance(x, DTensor), type(x)
+                return self.linear(x.to_local())
+
+        output = torch.empty(2, 8, device="meta", requires_grad=True)
+        stage = PipelineStage(
+            LastStage(),
+            1,
+            2,
+            torch.device("cpu"),
+            group=context.get_mesh("pp").get_group(),
+            input_args=(hidden,),
+            output_args=(output,),
+            input_grads=(hidden,),
+            output_grads=(None,),
+        )
+        parallelism = ParallelismConfig(
+            pipeline_parallel_degree=2, pipeline_parallel_schedule="1F1B"
+        )
+        loss_fn = lambda output, target: ((output - target).square().sum(), {})
+        training_schedule = _build_pipeline_schedule(
+            parallelism=parallelism, num_microbatches=4, stages=[stage], loss_fn=loss_fn
+        )
+        eval_schedule = build_pipeline_eval_schedule(
+            training_schedule,
+            num_microbatches=2,
+            parallelism=parallelism,
+            loss_fn=loss_fn,
+        )
+        with torch.no_grad():
+            eval_schedule.eval(
+                target=torch.zeros(4, 8), losses=[], return_outputs=False
+            )
+    finally:
+        dist.destroy_process_group()
