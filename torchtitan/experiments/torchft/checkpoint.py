@@ -23,6 +23,7 @@ from typing import Any, cast
 
 import torch.distributed as dist
 import torch.nn as nn
+from torch.distributed.collective_utils import broadcast
 
 from torchtitan.components.checkpointer import (
     AsyncMode,
@@ -186,12 +187,35 @@ class TorchFTCheckpointManager(CheckpointManager):
                 self.pg = cast(dist.ProcessGroup, dist.new_group(backend="gloo"))
 
     def _save(self, curr_step: int, last_step: bool = False) -> bool:
+        owner = self._is_checkpoint_owner()
+        if (
+            owner
+            and self.ft_manager is not None
+            and self._should_save(curr_step, last_step)
+        ):
+            # A late replica can own a new quorum after the original one finished.
+            # Check before saving its cursor or purging any shared checkpoints.
+            self.maybe_wait_for_saving()
+            checkpoint_id = (
+                self._create_last_step_id(curr_step)
+                if last_step
+                else self._create_checkpoint_id(curr_step)
+            )
+            # All ranks in this replica must agree before entering DCP collectives.
+            if broadcast(
+                lambda: self._is_valid_checkpoint(checkpoint_id), pg=dist.group.WORLD
+            ):
+                raise FileExistsError(
+                    f"TorchFT refused to overwrite completed checkpoint {checkpoint_id}. "
+                    "Use a fresh checkpoint folder for an intentional rollback."
+                )
+
         # FT dataloader checkpoint is saved every step (not gated by interval)
         # to minimize data replay on replica failure.
         if self.enable_ft_dataloader_checkpoints:
             self._ft_save(curr_step)
 
-        if self._is_checkpoint_owner():
+        if owner:
             return super()._save(curr_step, last_step)
         assert self.ft_manager is not None
         logger.info(
