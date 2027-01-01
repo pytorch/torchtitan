@@ -6,7 +6,6 @@
 
 from contextlib import nullcontext
 from datetime import timedelta
-from functools import partial
 from importlib import import_module
 from types import SimpleNamespace
 from typing import Any, cast
@@ -485,6 +484,12 @@ def _replica_group_logs(
     ft_pg = Mock(size=lambda: 3)
     loss_mesh = SimpleNamespace(size=lambda: 2)
     meshes = {"dp": None, "cp": None, "loss": loss_mesh}
+    optim = object.__new__(TorchFTOptim)
+    optim.optimizers = optimizers
+    optim.lr_schedulers = lr_schedulers
+    optim.ema = None
+    optim._quorum_manager = manager
+    optim._is_first_step_call = False
     engine = Mock(
         spec=ft.FaultTolerantTrainingEngine,
         config=Mock(training=Mock(disable_accelerator_graphs=True)),
@@ -507,13 +512,7 @@ def _replica_group_logs(
             loss_sync_pg=ft_pg,
             group_size=4,
         ),
-        optim=SimpleNamespace(
-            optimizers=optimizers,
-            lr_schedulers=lr_schedulers,
-            ema=None,
-            _quorum_manager=manager,
-            _is_first_step_call=False,
-        ),
+        optim=optim,
         num_completed_steps=0,
         ntokens_seen=4,
         loss=torch.tensor(2.0),
@@ -529,8 +528,7 @@ def _replica_group_logs(
         optimizers.step()
         return torch.tensor(0.0)
 
-    engine.optim._run_update = run_update
-    engine.optim.step = partial(TorchFTOptim.step, engine.optim)
+    optim._run_update = run_update
     engine.optim_step = lambda: ft.FaultTolerantTrainingEngine.optim_step(engine)
     type(engine).step_committed = PropertyMock(
         side_effect=lambda: optimizers.step_committed
@@ -800,15 +798,14 @@ def test_ft_engine_advances_the_step_and_learning_rate_only_on_commit(
     engine.ft_manager = SimpleNamespace(
         enabled=True, use_async_quorum=True, manager=manager
     )
-    engine.optim = SimpleNamespace(
-        optimizers=optimizers,
-        lr_schedulers=lr_schedulers,
-        ema=None,
-        _quorum_manager=manager,
-        _is_first_step_call=False,
-        _run_update=lambda loss: optimizers.step(),
-    )
-    engine.optim.step = partial(TorchFTOptim.step, engine.optim)
+    optim = object.__new__(TorchFTOptim)
+    optim.optimizers = optimizers
+    optim.lr_schedulers = lr_schedulers
+    optim.ema = Mock()
+    optim._quorum_manager = manager
+    optim._is_first_step_call = False
+    optim._run_update = lambda loss: optimizers.step()
+    engine.optim = optim
     engine.loss = torch.tensor(1.0)
     engine.sdc_replayer = None
     engine.num_completed_steps = 0
@@ -828,6 +825,9 @@ def test_ft_engine_advances_the_step_and_learning_rate_only_on_commit(
             learning_rates[committed_step]
         )
     assert engine.step_committed is vote
+    assert optim.ema.step.call_args_list == [
+        call(step) for _, vote, step in attempts if vote
+    ]
 
 
 @pytest.mark.parametrize(
