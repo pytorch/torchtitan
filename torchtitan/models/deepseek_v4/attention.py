@@ -4,6 +4,10 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
+# GroupedOutputLinear shape suffixes:
+# T = tokens, G = local head groups, D = input width per group,
+# R = output width per group, L = LoRA rank (input width for B).
+
 from dataclasses import dataclass, replace
 
 import spmd_types as spmd
@@ -11,6 +15,7 @@ import torch
 import torch_remat as remat
 from torch.export import register_dataclass
 
+import torchtitan.models.common.linear.inplace_wgrad_accum as wgrad
 from torchtitan.distributed.parallelism_context import MeshAxisName
 from torchtitan.distributed.spmd_types import spmd_dense_sp_enabled, spmd_mesh_group
 from torchtitan.models.common.attention import (
@@ -305,6 +310,42 @@ class CompressedSparseAttention(DSV4InnerAttention):
         )
 
 
+class GroupedOutputLinear(Linear):
+    """Apply one projection per local head group, keeping flat checkpoint rows.
+
+    Each group reads a different input, so the LoRA output factor must
+    apply the same grouping to the activations from the shared input factor.
+    """
+
+    @dataclass(kw_only=True, slots=True)
+    class Config(Linear.Config):
+        inplace_wgrad_accum: bool = False
+
+        def __post_init__(self) -> None:
+            if self.bias or self.num_linears != 1:
+                raise ValueError("GroupedOutputLinear requires one bias-free weight")
+            wgrad.reject_inplace_wgrad_accum(self, "grouped einsum uses autograd")
+
+    @property
+    def lora_b_cls(self) -> type[Linear]:
+        return GroupedOutputLinear
+
+    def _linear(
+        self,
+        input: torch.Tensor,
+        weight: torch.Tensor,
+        bias: torch.Tensor | None,
+    ) -> torch.Tensor:
+        with spmd.local():
+            weight_GRD = weight.view(input.shape[1], -1, weight.shape[-1])
+            if spmd.is_type_checking():
+                spmd.assert_type(
+                    weight_GRD,
+                    {"dp": spmd.R, "cp": spmd.R, "tp": spmd.S(0)},
+                )
+        return torch.einsum("tgd,grd->tgr", input, weight_GRD)
+
+
 class DeepSeekV4Attention(Attention):
     """DeepSeek V4 attention wrapper around sparse inner attention.
 
@@ -338,7 +379,7 @@ class DeepSeekV4Attention(Attention):
         wq_b: Linear.Config
         wkv: Linear.Config
         kv_norm: RMSNorm.Config
-        wo_a: Linear.Config
+        wo_a: GroupedOutputLinear.Config
         wo_b: Linear.Config
         attn_sink: Linear.Config
 
@@ -394,7 +435,6 @@ class DeepSeekV4Attention(Attention):
         self.head_dim = cfg.head_dim
         self.rope_head_dim = cfg.rope_head_dim
         self.q_lora_rank = cfg.q_lora_rank
-        self.o_lora_rank = cfg.o_lora_rank
         self.n_groups = cfg.n_groups
         self.compress_ratio = cfg.compress_ratio
         self.norm_eps = cfg.norm_eps
@@ -525,13 +565,8 @@ class DeepSeekV4Attention(Attention):
             n_local_groups = self.n_groups // (self.n_heads // n_local_heads)
             o = o.view(num_tokens, n_local_groups, -1)
             _assert_spmd_attention_type(o, tp=spmd.S(1))
-            wo_a = self.wo_a.weight.view(n_local_groups, self.o_lora_rank, -1)
-            if spmd.is_type_checking():
-                spmd.assert_type(
-                    wo_a,
-                    {"dp": spmd.R, "cp": spmd.R, "tp": spmd.S(0)},
-                )
-        o = torch.einsum("tgd,grd->tgr", o, wo_a)
+        o = self.wo_a(o)
+        remat.recompute_needs_tensor(o)
         with spmd.local():
             o = o.reshape(num_tokens, -1)
             _assert_spmd_attention_type(o, tp=spmd.S(1))
