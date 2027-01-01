@@ -46,6 +46,63 @@ def config():
     return cfg
 
 
+@pytest.mark.parametrize("tp", [1, 2])
+@mock.patch("torchtitan.distributed.parallelism_context.device_type", "cpu")
+def test_dist_muon_plans_sharded_weights(tp):
+    """Plan complete matrices and head blocks across FSDP and TP, including EP."""
+    import torch.distributed as dist
+    from torch.testing._internal.distributed.fake_pg import FakeStore
+
+    from torchtitan.components.optim import DistMuon
+    from torchtitan.distributed import DistributedTopology, ParallelismContext
+    from torchtitan.distributed.spmd_types import set_spmd_meshes
+    from torchtitan_recipes.tests.models.qwen3_8_flash_next import (
+        qwen38_flash_next_debugmodel,
+    )
+
+    parallelism = ParallelismConfig(
+        tensor_parallel_degree=tp, expert_parallel_degree=tp
+    )
+    recipe = qwen38_flash_next_debugmodel(parallelism=parallelism)
+    world_size = 2 * tp
+    dist.init_process_group("fake", store=FakeStore(), rank=0, world_size=world_size)
+    try:
+        context = ParallelismContext.from_config(
+            parallelism,
+            DistributedTopology(world_size),
+            dump_folder="",
+            process_group_options={},
+        )
+        with context.activate_spmd(), torch.device("meta"):
+            model = recipe.model.build()
+        model.parallelize(
+            parallelism_context=context,
+            parallelism=parallelism,
+            precision=recipe.precision,
+            local_compile=recipe.model.local_compile,
+            activation_remat=None,
+            dump_folder="",
+        )
+        model.to_empty(device="cpu")
+        muon = next(
+            opt
+            for opt in recipe.optim.optimizer.optimizers
+            if isinstance(opt, DistMuon.Config)
+        )
+        # Keep Newton-Schulz on the CPU storage device.
+        muon.ns_device = None
+        optimizers = recipe.optim.optimizer.build(
+            model_parts=[model], parallelism_context=context
+        )
+        optimizer = next(opt for opt in optimizers if isinstance(opt, DistMuon))
+        assert set(optimizer.param_groups[0]["param_names"]) == set(
+            muon.compute_sharding_by_fqn
+        )
+    finally:
+        set_spmd_meshes(dense_mesh=None, sparse_mesh=None, dense_sp_enabled=False)
+        dist.destroy_process_group()
+
+
 def test_released_architecture_and_checkpoint_schema():
     cfg = build_model_config(
         "125B-A6B",
