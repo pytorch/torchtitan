@@ -257,6 +257,7 @@ class TrainingSampleBuilder(Configurable):
         # ======== Build the training samples ========
         # One rollout may branch into multiple trainable training_samples.
         training_samples: list[TrainingSample] = []
+        trained_rollout_advantages: list[float] = []
         branches_per_rollout: list[float] = []
         num_samples_dropped_no_valid_tokens = 0
         for rollout in rollouts_to_train:
@@ -271,6 +272,8 @@ class TrainingSampleBuilder(Configurable):
             )
             training_samples.extend(kept)
             branches_per_rollout.append(float(len(rollout_training_samples)))
+            if kept:
+                trained_rollout_advantages.append(rollout.advantage)
 
         if num_samples_dropped_no_valid_tokens:
             metrics.append(
@@ -295,13 +298,14 @@ class TrainingSampleBuilder(Configurable):
             ),
             m.Metric("advantage", m.SummaryStats.from_list(advantages)),
             # Share of trained rollouts whose advantage is 0: they add nothing to the gradient, only
-            # tokens to the loss's token count.
+            # tokens to the loss's token count. A rollout whose samples were all dropped above
+            # trains nothing and is not counted.
             m.Metric(
                 "training_sample_builder/zero_advantage_frac",
                 m.Mean.from_list(
                     [
                         float(math.isclose(advantage, 0.0, abs_tol=1e-9))
-                        for advantage in advantages
+                        for advantage in trained_rollout_advantages
                     ]
                 ),
             ),

@@ -491,6 +491,43 @@ def test_build_from_group_trains_a_zero_advantage_rollout_and_counts_it() -> Non
     assert zero_advantage_frac.value.count == 3
 
 
+def test_build_from_group_leaves_a_fully_dropped_rollout_out_of_zero_advantage_frac() -> None:
+    # Same rewards [1, 0, 0.5] as above, but rollout 2's only completion logprob is NaN, so
+    # `_has_valid_loss_token` drops every sample it produces. It trains nothing, so it must not
+    # count as a trained rollout with zero advantage.
+    rollouts = []
+    for rollout_id, (reward, advantage) in enumerate(
+        [(1.0, 0.5), (0.0, -0.5), (0.5, 0.0)]
+    ):
+        rollout = _scored_rollout(
+            [_turn(prompt_token_ids=[1, 2], completion_token_ids=[5], version=1)],
+            reward=reward,
+            advantage=advantage,
+        )
+        rollout.rollout_id = rollout_id
+        rollouts.append(rollout)
+    rollouts[2].turns[0].completion_logprobs[0] = np.nan
+
+    group = (
+        TrainingSampleBuilder.Config()
+        .build()
+        .build_from_group(
+            rollout_group=RolloutGroup(group_id=_GROUP_ID, rollouts=rollouts)
+        )
+    )
+
+    trained = [sample.rollout_id.rollout_id for sample in group.training_samples]
+    assert trained == [0, 1]
+    [zero_advantage_frac] = [
+        metric
+        for metric in group.metrics
+        if metric.key == "training_sample_builder/zero_advantage_frac"
+    ]
+    # The 2 rollouts that kept a sample have advantages +0.5 and -0.5.
+    assert zero_advantage_frac.value.value == 0.0
+    assert zero_advantage_frac.value.count == 2
+
+
 @pytest.mark.parametrize(
     "status, completions, reason",
     [
