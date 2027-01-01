@@ -158,8 +158,7 @@ class GraphTrainingEngine(TrainingEngine):
             else:
                 num_tokens_per_microbatch = (
                     self.config.training.num_tokens_per_microbatch_per_dp_rank
-                    * self.parallelism_context.dp_replicate
-                    * self.parallelism_context.dp_shard
+                    * self._num_data_parallel_ranks()
                 )
                 num_microbatches = (
                     num_tokens_per_train_step // num_tokens_per_microbatch
@@ -268,6 +267,10 @@ class GraphTrainingEngine(TrainingEngine):
             global_loss_token_counts=global_loss_token_counts,
             global_routing_token_counts=global_routing_token_counts,
         )
+
+    def _num_data_parallel_ranks(self) -> int:
+        """Return the number of ranks that split the tokens of a train step."""
+        return self.parallelism_context.dp_replicate * self.parallelism_context.dp_shard
 
     def _preprocess_microbatch_groups(
         self,

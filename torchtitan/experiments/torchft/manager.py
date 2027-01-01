@@ -17,8 +17,10 @@ from typing import cast, Literal, TYPE_CHECKING
 import torch
 import torch.distributed as dist
 import torch.nn as nn
+from torch._C._distributed_c10d import ErrorType
 from torch.distributed._composable.fsdp.fully_shard import FSDPModule
-from torch.distributed.distributed_c10d import ReduceOp
+from torch.distributed.distributed_c10d import GroupName, ReduceOp
+from torch.distributed.tensor import DTensor
 
 from torchtitan.config import Configurable
 
@@ -36,7 +38,111 @@ else:
     has_torchft = False
 
 
+def _default_backend() -> str:
+    """The default c10d backend of the available accelerator, or "gloo" without one."""
+    # Without check_available, a build for an accelerator reports it also on a
+    # host that has none.
+    accelerator = torch.accelerator.current_accelerator(check_available=True)
+    if accelerator is None:
+        return "gloo"
+    return dist.get_default_backend_for_device(accelerator.type)
+
+
+class NativeProcessGroup(Configurable):
+    """A native PyTorch process group across the replica groups, for
+    torchft.Manager(pg=...), created with enable_reconfigure=True.
+
+    Rank r of every replica group joins the same group, so its initial rank is
+    the replica ID and its initial size the number of replica groups. Like
+    torchft's own process groups, it lives until the process exits.
+
+    TODO(https://github.com/pytorch/pytorch/issues/210709): c10d has no public
+    API to create a group whose members come from separate launches, so this
+    one is assembled from private c10d names. Replace them with
+    torch.distributed._new_reconfigurable_group once it lands.
+    """
+
+    @dataclass(kw_only=True, slots=True)
+    class Config(Configurable.Config):
+        store_host: str
+        """
+        Host of a TCPStore that every replica group reaches. It must stay up
+        for the whole job and serves one job and one Lighthouse; see the README.
+        """
+
+        store_port: int
+        """Port of that TCPStore."""
+
+        backend: str | None = None
+        """
+        A c10d backend whose Backend supports reconfigure, e.g. "gloo",
+        "nccl2", or an out-of-tree backend. None (the default): the default
+        backend of the available accelerator, or "gloo" without one.
+        """
+
+    def __init__(
+        self, config: Config, *, replica_id: int, group_size: int, timeout: timedelta
+    ) -> None:
+        name = (config.backend or _default_backend()).lower()
+        # Loads a backend exposed through the torch.distributed.backends entry
+        # point, which registers on first use.
+        dist.Backend._ensure_backend_registered(name)
+        plugin = dist.Backend._plugins[name.upper()]
+
+        rank, world_size = dist.get_rank(), dist.get_world_size()
+        store = dist.PrefixStore(
+            f"torchtitan_ft_native/{rank}",
+            dist.TCPStore(
+                config.store_host,
+                config.store_port,
+                is_master=False,
+                wait_for_workers=False,
+                timeout=timeout,
+            ),
+        )
+        from torch._C._distributed_c10d import _DistributedBackendOptions, Backend
+
+        pg = dist.ProcessGroup(store, replica_id, group_size)
+        opts = _DistributedBackendOptions()
+        opts.store = store
+        opts.group_rank = replica_id
+        opts.group_size = group_size
+        opts.timeout = timeout
+        opts.group_id = GroupName(f"torchtitan_ft_native_{name}")
+        opts.global_ranks_in_group = [r * world_size + rank for r in range(group_size)]
+        opts.process_group = pg
+        opts.enable_reconfigure = True
+        # Creators registered with extended_api=True, as PyTorch's own are,
+        # return a c10d Backend.
+        backend = cast(Backend, plugin.creator_fn(opts, None))
+        if not backend.supports_reconfigure:
+            raise ValueError(
+                f"c10d backend {name!r} does not support reconfigure; set "
+                "fault_tolerance.process_group.backend to one that does"
+            )
+        backend_type = dist.Backend.backend_type_map.get(
+            name, dist.ProcessGroup.BackendType.CUSTOM
+        )
+        for device in dist.Backend.backend_capability[name]:
+            pg._register_backend(torch.device(device), backend_type, backend)
+        pg._set_default_backend(backend_type)
+        pg._set_group_name(opts.group_id)
+        pg._set_group_desc("torchtitan_ft_native")
+        logger.info(
+            "Created the native TorchFT process group: backend=%s, replica %d of %d",
+            name,
+            replica_id,
+            group_size,
+        )
+        self.pg = pg
+
+
 class TorchFTManager(Configurable):
+    # The timeout of the Manager's process group, which allreduce_gradients
+    # waits each all-reduce with. Set by __init__ when TorchFT is enabled; a
+    # subclass that replaces __init__ must set it too.
+    _process_group_timeout: timedelta
+
     @dataclass(kw_only=True, slots=True)
     class Config(Configurable.Config):
         enable: bool = False
@@ -48,15 +154,18 @@ class TorchFTManager(Configurable):
         Note that this is still an experimental feature.
         """
 
-        process_group: Literal["gloo", "nccl"] = "gloo"
+        process_group: Literal["gloo", "nccl"] | NativeProcessGroup.Config = "gloo"
         """
-        The process group to use for fault tolerance. Currently, only "gloo" and "nccl" are supported.
+        The process group for fault tolerance: "gloo" or "nccl" for torchft's
+        ProcessGroupGloo or ProcessGroupNCCL, or a NativeProcessGroup.Config for
+        a native PyTorch process group (see torchft's "Native reconfiguration").
         """
 
         process_group_timeout_ms: int = 10000
         """
         The process group will abort if operations don't succeed within this duration.
-        Note: This currently only works with gloo process group.
+        Note: This currently only works with the gloo process group or a native
+        process group.
         """
 
         timeout_ms: int = 60000
@@ -129,6 +238,15 @@ class TorchFTManager(Configurable):
                     "fault_tolerance.max_retries must be None or at least 0, "
                     f"not {self.max_retries}."
                 )
+            if (
+                self.enable
+                and isinstance(self.process_group, NativeProcessGroup.Config)
+                and not 0 <= self.replica_id < self.group_size
+            ):
+                raise ValueError(
+                    "a native process group needs 0 <= replica_id < group_size, "
+                    f"got replica_id={self.replica_id} group_size={self.group_size}"
+                )
 
     def __init__(
         self,
@@ -142,7 +260,13 @@ class TorchFTManager(Configurable):
             raise ImportError("torchft is not installed. Please install it.")
 
         process_group_timeout = timedelta(milliseconds=config.process_group_timeout_ms)
-        if config.process_group == "gloo":
+        if isinstance(config.process_group, NativeProcessGroup.Config):
+            pg = config.process_group.build(
+                replica_id=config.replica_id,
+                group_size=config.group_size,
+                timeout=process_group_timeout,
+            ).pg
+        elif config.process_group == "gloo":
             pg = torchft.ProcessGroupGloo(timeout=process_group_timeout)
         elif config.process_group == "nccl":
             pg = torchft.ProcessGroupNCCL(timeout=process_group_timeout)
@@ -165,6 +289,7 @@ class TorchFTManager(Configurable):
         )
         self.group_size = config.group_size
         self.replica_id = config.replica_id
+        self._process_group_timeout = process_group_timeout
 
         if self.use_async_quorum:
             self.replicate_pg = torchft.process_group.ManagedProcessGroup(self._manager)
@@ -199,6 +324,167 @@ class TorchFTManager(Configurable):
 
             for model_part in model_parts:
                 model_part.apply(apply_set_all_reduce_hook)
+
+    @torch.no_grad()
+    def allreduce_gradients(self, model_parts: list[torch.nn.Module]) -> None:
+        """Average the gradients of ``model_parts`` over the replica groups.
+
+        For models whose gradient reduction has no TorchFT hook (SimpleFSDP
+        reduces inside the traced graph). Call it after the backward and before
+        the optimizer step. Each rank reduces its local gradient shards with the
+        same rank of the other groups through Manager.allreduce: one all-reduce
+        per dtype and device, waited for with the process group timeout.
+        Splitting a large all-reduce is left to the process group. Each packs
+        into one buffer, kept between steps, except that the step after a
+        failed all-reduce packs into new storage. An error fails the commit
+        vote instead of raising, and the remaining all-reduces are skipped.
+
+        A parameter without a gradient contributes zeros, so every group posts
+        the same buffers, and keeps no gradient. Each all-reduce also carries one
+        has-gradient flag per parameter: a parameter that has no gradient here
+        but has one in another participating group raises, since the replicas
+        would drift; so does, in a group that is not participating (it posts
+        zeros), a gradient that no participating group has.
+        """
+        if not (self.enabled and self.use_async_quorum):
+            return
+        # Wait for the quorum, as Manager.allreduce does. With an error set
+        # (by the quorum, say) the step is voted out and Manager.allreduce
+        # sends nothing, so don't pack anything.
+        self.manager.wait_quorum()
+        if self._errored():
+            return
+        # The buffers of the all-reduces that failed are kept until this
+        # quorum, and no step packs into them again (see below).
+        self.__dict__.pop("_failed_grad_buffers", None)
+        # Per (dtype, device): (local parameter, local gradient or None).
+        groups: dict[
+            tuple[torch.dtype, torch.device],
+            list[tuple[torch.Tensor, torch.Tensor | None]],
+        ] = {}
+        seen: set[int] = set()
+        for model_part in model_parts:
+            for param in model_part.parameters():
+                if not param.requires_grad or id(param) in seen:
+                    continue
+                seen.add(id(param))
+                local_param = param.to_local() if isinstance(param, DTensor) else param
+                grad = param.grad
+                # Under no_grad, to_local() is the gradient's storage.
+                local_grad = grad.to_local() if isinstance(grad, DTensor) else grad
+                if local_grad is not None and (
+                    local_grad.shape != local_param.shape
+                    or local_grad.dtype != local_param.dtype
+                ):
+                    raise ValueError(
+                        "a gradient's local shard must match its parameter's: "
+                        f"{tuple(local_grad.shape)} {local_grad.dtype} vs "
+                        f"{tuple(local_param.shape)} {local_param.dtype}"
+                    )
+                groups.setdefault((local_param.dtype, local_param.device), []).append(
+                    (local_param, local_grad)
+                )
+        # Created here, not in __init__, so a subclass that builds the Manager
+        # without TorchFTManager.__init__ still gets it.
+        grad_buffers: dict[
+            tuple[torch.dtype, torch.device], torch.Tensor
+        ] = self.__dict__.setdefault("_grad_buffers", {})
+        for (dtype, device), params in groups.items():
+            # One buffer per dtype and device, kept between steps.
+            sizes = [p.numel() for p, _ in params] + [len(params)]
+            buffer = grad_buffers.get((dtype, device))
+            if buffer is None or buffer.numel() < sum(sizes):
+                buffer = torch.empty(sum(sizes), dtype=dtype, device=device)
+                grad_buffers[(dtype, device)] = buffer
+            flat_grad = buffer[: sum(sizes)]
+            *slots, has_grad = torch.split(flat_grad, sizes)
+            grads = [(g, slot) for (_, g), slot in zip(params, slots) if g is not None]
+            if grads:
+                torch._foreach_copy_(
+                    [slot for _, slot in grads], [g.reshape(-1) for g, _ in grads]
+                )
+            for (_, g), slot in zip(params, slots):
+                if g is None:
+                    slot.zero_()
+            has_grad.copy_(
+                torch.tensor([g is not None for _, g in params], dtype=dtype)
+            )
+            # Without a timeout, torchft's ProcessGroupNCCL returns at once
+            # and a dead peer hangs the next device sync.
+            self.manager.allreduce(flat_grad).wait(timeout=self._process_group_timeout)
+            # After an error the step is voted out. Stop, and set the buffer
+            # aside: a failed collective may still use it after its error,
+            # and a quorum does not cancel that on every process group (the
+            # Neuron group keeps a failed batch's posted sends until they
+            # complete), so a live peer could receive what is packed into it
+            # next. It stays alive and unchanged until a quorum without an
+            # error; from then on the process group keeps what it still
+            # uses (NCCL and gloo work holds its tensors, and a failed
+            # Neuron batch keeps its allocation). The next step packs into
+            # new storage. The gradients of this and later dtypes stay
+            # local, so the step's logged gradient norm mixes reduced and
+            # local values.
+            if self._errored():
+                self.__dict__.setdefault("_failed_grad_buffers", []).append(
+                    grad_buffers.pop((dtype, device))
+                )
+                return
+            missing = [i for i, (_, g) in enumerate(params) if g is None]
+            # A recovering group posts zeros, flags too, so the reduced
+            # flags are the participants' alone: a gradient here that no
+            # participant has would step this group only.
+            present = [i for i, (_, g) in enumerate(params) if g is not None]
+            if (
+                present
+                and not self.manager.is_participating()
+                and not bool(has_grad[present].all())
+            ):
+                raise RuntimeError(
+                    "a parameter has a gradient in this recovering replica "
+                    "group but none in the participating groups: this group "
+                    "would apply an update that the others skip, and the "
+                    "replicas would drift. The parameters without a gradient "
+                    "must be the same in every replica group."
+                )
+            if missing and bool(has_grad[missing].any()):
+                raise RuntimeError(
+                    "a parameter has no gradient in this replica group but has "
+                    "one in another: this group would skip an update that the "
+                    "others apply, and the replicas would drift. The parameters "
+                    "without a gradient must be the same in every replica group."
+                )
+            if grads:
+                torch._foreach_copy_(
+                    [g for g, _ in grads],
+                    [slot.view(g.shape) for g, slot in grads],
+                )
+
+    def _errored(self) -> bool:
+        """Whether this step has an error: the Manager's, or the process
+        group's. A process group can fail a collective with no error at the
+        wait (torchft's ProcessGroupNCCL aborts itself on its timeout), and the
+        Manager then learns of it only in should_commit. This asks the group
+        the way should_commit does: a torchft process group through
+        ``errored()`` (ProcessGroupNCCL's synchronizes the device, so on NCCL
+        each all-reduce costs a host sync), a native c10d group through each
+        backend's ``get_error()``. The error is reported to the Manager, so
+        the vote fails."""
+        if self.manager.errored() is not None:
+            return True
+        pg = getattr(self.manager, "_pg", None)
+        error = None
+        if callable(getattr(pg, "errored", None)):
+            error = pg.errored()
+        elif pg is not None:
+            for device in pg._device_types:
+                code = pg._get_backend(device).get_error()
+                if code != ErrorType.SUCCESS:
+                    error = dist.DistBackendError(f"Native process group error: {code}")
+                    break
+        if error is None:
+            return False
+        self.manager.report_error(error)
+        return True
 
     @property
     def loss_sync_pg(
