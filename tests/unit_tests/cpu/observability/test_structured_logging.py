@@ -1693,26 +1693,25 @@ class TestGenerateGanttTrace:
 
 
 class TestRegisterJsonlHandler:
-    def test_creates_handler_with_correct_path(
-        self, tmp_path, structured_logger_fixture
-    ):
-        register_jsonl_handler(
-            structured_logger=structured_logger_fixture,
-            rank=2,
-            source="test_src",
-            output_dir=str(tmp_path),
-        )
+    def test_creates_handler_with_correct_path(self, tmp_path):
+        logger = logging.Logger(__name__)
+        try:
+            register_jsonl_handler(
+                structured_logger=logger,
+                rank=2,
+                source="test_src",
+                output_dir=str(tmp_path),
+            )
 
-        # Should have added one QueueHandler in front of the JSONL file handler
-        handlers = [
-            h for h in structured_logger_fixture.handlers if isinstance(h, QueueHandler)
-        ]
-        assert len(handlers) == 1
+            handlers = [h for h in logger.handlers if isinstance(h, QueueHandler)]
+            assert len(handlers) == 1
 
-        # File path should be in structured_logs/
-        (filename,) = os.listdir(tmp_path / "structured_logs")
-        assert filename.startswith("test_src.global_rank_2.")
-        assert filename.endswith(".jsonl")
+            (filename,) = os.listdir(tmp_path / "structured_logs")
+            assert filename.startswith("test_src.global_rank_2.")
+            assert filename.endswith(".jsonl")
+        finally:
+            for handler in logger.handlers:
+                handler.close()
 
     def test_formats_on_emitting_thread(self, tmp_path, structured_logger_fixture):
         """Formatting must see the emitting thread's context: each asyncio
