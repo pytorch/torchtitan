@@ -24,6 +24,7 @@ from torchtitan.observability import structured_logger as sl
 from torchtitan.rl.generator.dispatcher import RequestDispatcher
 from torchtitan.rl.generator.engine import GenerationEngine
 from torchtitan.rl.generator.types import EngineRequest
+from torchtitan.rl.observability import metrics as m
 from torchtitan.rl.rollout.types import Completion
 
 logger = logging.getLogger(__name__)
@@ -230,6 +231,13 @@ class EngineLoop:
         engine holds session KV)."""
         if self._holds_session_kv and self._rank == 0:
             self._queue.put(SessionReleaseMessage(session_ids=session_ids))
+
+    def flush_metrics(self) -> list[m.Metric]:
+        """Return and reset accumulated per-step engine metrics on this rank."""
+        engine = self._engine
+        if engine is None:
+            return []
+        return engine.flush_metrics()
 
     def log_engine_stats(self, step: int) -> None:
         """Log the engine's per-step stats, if it has any (rank 0)."""

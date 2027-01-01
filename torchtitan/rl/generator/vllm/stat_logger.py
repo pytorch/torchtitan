@@ -4,14 +4,15 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-"""OpenTelemetry (OTLP) ``StatLoggerBase`` for the RL generator's vLLM engine.
+"""vLLM ``StatLoggerBase`` implementations for the RL generator.
 
-See ``torchtitan/rl/observability/metrics/README.md`` for setup and
-the exported metric definitions.
+``MetricsStatLogger`` is always registered on TP rank 0 of every DP replica and
+flushes engine-window metrics (``generator/engine/*``) to ``MetricsProcessor``
+once per training step.
 
-``Generator`` registers the logger only when its TorchTitan config explicitly
-enables it. If logger is enabled, ``OTEL_METRICS_EXPORTER`` will be used to select
-the exporter.
+``VllmOtelStatLogger`` exports OpenTelemetry (OTLP/JSONL) metrics only when
+``VLLMEngine.Config.stat_logger`` is set and ``OTEL_METRICS_EXPORTER`` selects
+an exporter. See ``torchtitan/rl/observability/metrics/README.md`` for details.
 """
 
 from __future__ import annotations
@@ -20,6 +21,7 @@ import logging
 import os
 import re
 import socket
+import threading
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
@@ -28,6 +30,7 @@ from vllm import envs
 from vllm.v1.metrics.loggers import StatLoggerBase
 
 from torchtitan.config import Configurable
+from torchtitan.rl.observability import metrics as m
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
@@ -390,3 +393,147 @@ class VllmOtelStatLogger(Configurable, StatLoggerBase):
                 type(self).__name__,
                 envs.VLLM_LOG_STATS_INTERVAL,
             )
+
+
+@dataclass
+class _EngineWindowTotals:
+    """Plain scalar accumulators for one training-step engine window."""
+
+    num_steps: int = 0
+    sched_steps: int = 0
+    kv_sum: float = 0.0
+    kv_max: float = 0.0
+    running_sum: float = 0.0
+    running_max: float = 0.0
+    waiting_sum: float = 0.0
+    waiting_max: float = 0.0
+    preemptions: int = 0
+    prompt_tokens: int = 0
+    generation_tokens: int = 0
+    cached_prompt_tokens: int = 0
+    prefix_hits: int = 0
+    prefix_queries: int = 0
+
+
+class MetricsStatLogger(StatLoggerBase):
+    """Aggregate vLLM per-step stats in memory for RL ``MetricsProcessor``.
+
+    ``record()`` runs on the engine-loop thread and updates plain scalars under
+    a lock (zero ``Metric`` allocations per engine step). ``flush_metrics()``
+    atomically swaps and resets the totals once per training step under
+    ``generator/engine/*``.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._totals = _EngineWindowTotals()
+
+    def record(
+        self,
+        scheduler_stats: SchedulerStats | None,
+        iteration_stats: IterationStats | None,
+        mm_cache_stats: MultiModalCacheStats | None = None,
+        engine_idx: int = 0,
+    ) -> None:
+        """Accumulate one vLLM engine step's scheduler and iteration stats."""
+        del mm_cache_stats, engine_idx
+        if scheduler_stats is None and iteration_stats is None:
+            return
+        step = _extract_step_stats(scheduler_stats, iteration_stats)
+        with self._lock:
+            totals = self._totals
+            totals.num_steps += 1
+            if step.kv_cache_usage is not None:
+                assert step.num_running_reqs is not None
+                assert step.num_waiting_reqs is not None
+                totals.sched_steps += 1
+                totals.kv_sum += step.kv_cache_usage
+                totals.kv_max = max(totals.kv_max, step.kv_cache_usage)
+                running = float(step.num_running_reqs)
+                totals.running_sum += running
+                totals.running_max = max(totals.running_max, running)
+                waiting = float(step.num_waiting_reqs)
+                totals.waiting_sum += waiting
+                totals.waiting_max = max(totals.waiting_max, waiting)
+            totals.preemptions += step.num_preempted_reqs
+            totals.prompt_tokens += step.num_prompt_tokens
+            totals.generation_tokens += step.num_generation_tokens
+            totals.cached_prompt_tokens += step.num_cached_prompt_tokens
+            totals.prefix_hits += step.prefix_hits
+            totals.prefix_queries += step.prefix_queries
+
+    def log(self) -> None:
+        """No-op: counters are flushed once per training step by the controller."""
+
+    def log_engine_initialized(self) -> None:
+        """No-op: counters are flushed once per training step by the controller."""
+
+    def flush_metrics(self) -> list[m.Metric]:
+        """Atomically swap and reset accumulated per-engine-step metrics."""
+        with self._lock:
+            totals = self._totals
+            self._totals = _EngineWindowTotals()
+
+        # Min and max over DP leaders expose an idle or overloaded replica;
+        # an idle leader reports zeros so /min does not hide a starved replica.
+        steps = float(totals.num_steps)
+        prompt_tokens = float(totals.prompt_tokens)
+        generation_tokens = float(totals.generation_tokens)
+        out: list[m.Metric] = [
+            m.Metric("generator/engine/steps", m.Sum(steps)),
+            m.Metric("generator/engine/steps", m.Min(steps)),
+            m.Metric("generator/engine/steps", m.Max(steps)),
+            m.Metric(
+                "generator/engine/num_preemptions", m.Sum(float(totals.preemptions))
+            ),
+            m.Metric("generator/engine/prompt_tokens", m.Sum(prompt_tokens)),
+            m.Metric("generator/engine/prompt_tokens", m.Min(prompt_tokens)),
+            m.Metric("generator/engine/prompt_tokens", m.Max(prompt_tokens)),
+            m.Metric("generator/engine/generation_tokens", m.Sum(generation_tokens)),
+            m.Metric("generator/engine/generation_tokens", m.Min(generation_tokens)),
+            m.Metric("generator/engine/generation_tokens", m.Max(generation_tokens)),
+            m.Metric(
+                "generator/engine/cached_prompt_tokens",
+                m.Sum(float(totals.cached_prompt_tokens)),
+            ),
+            m.Metric(
+                "generator/engine/prefix_cache_hits", m.Sum(float(totals.prefix_hits))
+            ),
+            m.Metric(
+                "generator/engine/prefix_cache_queries",
+                m.Sum(float(totals.prefix_queries)),
+            ),
+        ]
+        # Mean over all engine steps pooled across DP leaders, and max.
+        # num_running_reqs / num_waiting_reqs are per-engine-replica values.
+        if totals.sched_steps > 0:
+            n = totals.sched_steps
+            out.extend(
+                [
+                    m.Metric(
+                        "generator/engine/kv_cache_usage",
+                        m.Mean(totals.kv_sum, n),
+                    ),
+                    m.Metric(
+                        "generator/engine/kv_cache_usage",
+                        m.Max(totals.kv_max),
+                    ),
+                    m.Metric(
+                        "generator/engine/num_running_reqs",
+                        m.Mean(totals.running_sum, n),
+                    ),
+                    m.Metric(
+                        "generator/engine/num_running_reqs",
+                        m.Max(totals.running_max),
+                    ),
+                    m.Metric(
+                        "generator/engine/num_waiting_reqs",
+                        m.Mean(totals.waiting_sum, n),
+                    ),
+                    m.Metric(
+                        "generator/engine/num_waiting_reqs",
+                        m.Max(totals.waiting_max),
+                    ),
+                ]
+            )
+        return out
