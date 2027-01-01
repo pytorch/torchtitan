@@ -72,14 +72,17 @@ expert `i`, including its final norm. The adapters and text embedding and head
 remain trainable. Use a fresh optimizer with zero weight decay to keep the
 frozen rows unchanged.
 
-## CPU validation
+## Validation
 
 ```sh
 python -m pytest -q tests/unit_tests/cpu/test_mixture_of_transformers.py
+# On CUDA
+python -m pytest -q torchtitan/experiments/mixture_of_transformers/tests/test_cuda.py
 ```
 
 The tests compare layer and decoder outputs and gradients against a per-expert
 loop in fp32. They also check split visibility, routing under graph capture,
 FSDP2 and TP local shards, and CP permutations. CPU runs use SDPA with the same
-predicate as FlexAttention. This experiment has no pretrained checkpoint
-mapping. Accelerator kernels and Hugging Face checkpoint parity are unverified.
+predicate as FlexAttention. The CUDA tests compare narrow heads with SDPA and
+check bfloat16 norm gradients when many rows select one modality. This experiment
+has no pretrained checkpoint mapping. Hugging Face checkpoint parity is unverified.

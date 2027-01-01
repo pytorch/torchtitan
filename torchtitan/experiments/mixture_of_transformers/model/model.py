@@ -116,7 +116,10 @@ class ModalityNorm(Module):
         self.weight = nn.Parameter(torch.empty(config.num_modalities, config.dim))
 
     def forward(self, input: torch.Tensor, *, dispatch: Dispatch) -> torch.Tensor:
-        return self.rms(input) * self.weight.index_select(0, dispatch.sorted_ids)
+        # Repeated index_select indices accumulate with low-precision atomic
+        # adds on CUDA. Sum each modality's gradients in fp32 on TP replicas.
+        scale = F.embedding(dispatch.sorted_ids, self.weight.float())
+        return self.rms(input) * scale.to(self.weight.dtype)
 
 
 class MoTAttention(Attention):
@@ -155,7 +158,21 @@ class MoTAttention(Attention):
         q_THK, k_THK, v_THK = qkv_TH3K.unbind(2)
         q_THK, k_THK = self.rope(q_THK, k_THK, positions)
         if isinstance(mask, BlockMask):
-            out_THK = self.inner_attention(q_THK, k_THK, v_THK, attention_metadata=mask)
+            # Triton's dot product needs at least 16 features. Pad after RoPE
+            # and scale the scores using the original head width.
+            if self.head_dim < 16:
+                pad = (0, 16 - self.head_dim)
+                out_THK = self.inner_attention(
+                    F.pad(q_THK, pad),
+                    F.pad(k_THK, pad),
+                    F.pad(v_THK, pad),
+                    attention_metadata=mask,
+                    scale=self.head_dim**-0.5,
+                )[..., : self.head_dim]
+            else:
+                out_THK = self.inner_attention(
+                    q_THK, k_THK, v_THK, attention_metadata=mask
+                )
         else:
             if isinstance(self.inner_attention, AllGatherKVFlexInnerAttention):
                 k_THK, v_THK = cp_all_gather_tensors(
