@@ -9,9 +9,9 @@ from collections.abc import Mapping
 from . import attention as _attention, mla as _mla
 from .attention import (  # noqa: F401
     Attention,
+    BidirectionalVarlenInnerAttention,
     create_attention_mask,
     create_varlen_metadata_for_document,
-    DeterministicVarlenInnerAttention,
     FlexAttentionMetadata,
     FlexInnerAttention,
     get_causal_mask_mod,

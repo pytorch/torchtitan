@@ -10,14 +10,14 @@ from torch.nn.attention.varlen import varlen_attn
 from torch.testing._internal.common_utils import DeterministicGuard
 
 from torchtitan.models.common.attention import (
-    DeterministicVarlenInnerAttention,
+    BidirectionalVarlenInnerAttention,
     VarlenAttentionMetadata,
 )
 
 
 def test_backward_is_deterministic_without_global_flag():
     # Building the module activates the installed FA3/FA4, as in training.
-    attention = DeterministicVarlenInnerAttention.Config().build()
+    attention = BidirectionalVarlenInnerAttention.Config().build()
     torch.manual_seed(0)
     # NaViT-like segments: one per image, several image sizes.
     lengths = [361, 1369, 64, 100, 144] * 3

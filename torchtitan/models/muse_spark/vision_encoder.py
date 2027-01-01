@@ -34,10 +34,10 @@ from torchtitan.models.base.model import FlopsEstimator
 from torchtitan.models.base.module import Module, ModuleDict
 
 from torchtitan.models.common import Linear
-from torchtitan.models.common.attention import DeterministicVarlenInnerAttention
+from torchtitan.models.common.attention import BidirectionalVarlenInnerAttention
 from torchtitan.models.common.nn_modules import GELU, LayerNorm
 from torchtitan.models.common.vision_encoder import (
-    create_block_diagonal_varlen_metadata,
+    build_vision_attention_metadata,
     get_packed_vision_grids,
     VisionTransformerBlock,
 )
@@ -137,10 +137,10 @@ class NaViTEncoder(Module):
         def __post_init__(self) -> None:
             if not isinstance(
                 self.block.attn.inner_attention,
-                DeterministicVarlenInnerAttention.Config,
+                BidirectionalVarlenInnerAttention.Config,
             ):
                 raise ValueError(
-                    "NaViT attention must use DeterministicVarlenInnerAttention: "
+                    "NaViT attention must use BidirectionalVarlenInnerAttention: "
                     "vision weights are invariant over TP and CP, so their backward "
                     "must be deterministic or the copies drift."
                 )
@@ -195,6 +195,7 @@ class NaViTEncoder(Module):
 
     def __init__(self, config: Config) -> None:
         super().__init__()
+        self.config = config
         if config.output_dim != config.latent_dim * config.downsample_factor**2:
             raise ValueError(
                 "NaViTEncoder output_dim must equal latent_dim * "
@@ -506,17 +507,26 @@ class NaViTEncoder(Module):
                 torch.tensor(all_global_slens, device=device, dtype=torch.int32)
             )
             sp_slens_cat = None
-        with spmd.no_typecheck():
-            full_attention_mask = create_block_diagonal_varlen_metadata(
-                global_slens, max_segment_length=max(all_global_slens)
+        inner_attention = self.config.block.attn.inner_attention
+        num_tokens = x_TD.shape[0]
+        full_attention_mask = build_vision_attention_metadata(
+            inner_attention,
+            global_slens,
+            num_tokens=num_tokens,
+            max_num_documents=len(all_global_slens),
+            max_context_length=max(all_global_slens),
+        )
+        sparse_attention_mask = (
+            build_vision_attention_metadata(
+                inner_attention,
+                sp_slens_cat,
+                num_tokens=num_tokens,
+                max_num_documents=len(all_sp_slens),
+                max_context_length=max_window_tokens,
             )
-            sparse_attention_mask = (
-                create_block_diagonal_varlen_metadata(
-                    sp_slens_cat, max_segment_length=max_window_tokens
-                )
-                if sp_slens_cat is not None
-                else None
-            )
+            if sp_slens_cat is not None
+            else None
+        )
 
         num_layers = len(self.layers)
         for layer_id, layer in enumerate(self.layers.values()):

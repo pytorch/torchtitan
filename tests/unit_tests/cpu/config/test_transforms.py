@@ -31,7 +31,7 @@ from torchtitan.config.transform import (
 from torchtitan.models.base.module import Module
 from torchtitan.models.common.attention import (
     Attention,
-    DeterministicVarlenInnerAttention,
+    BidirectionalVarlenInnerAttention,
     FlexInnerAttention,
     MLAAttention,
     SlidingWindowFlexInnerAttention,
@@ -572,7 +572,7 @@ class TestTransformModel(unittest.TestCase):
         assert isinstance(model, KimiK3MultimodalModel.Config)
         self.assertIsInstance(
             model.vision_encoder.block.attn.inner_attention,
-            DeterministicVarlenInnerAttention.Config,
+            BidirectionalVarlenInnerAttention.Config,
         )
         for layer in model.layers:
             if not isinstance(layer.attention, KDA.Config):

@@ -31,7 +31,7 @@ from torchtitan.models.common import (
     VocabParallelEmbedding,
 )
 from torchtitan.models.common.attention import (
-    DeterministicVarlenInnerAttention,
+    BidirectionalVarlenInnerAttention,
     InnerAttention,
 )
 from torchtitan.models.common.attention.kda import InnerKDA, KDA, KDAKernel
@@ -552,7 +552,7 @@ def vision_encoder_config(
                 sharding_config=vision_colwise_sharding_config(input_tp=spmd.R),
             ),
             proj=_vision_row_parallel_linear(qkv_dim, dim),
-            inner_attention=DeterministicVarlenInnerAttention.Config(
+            inner_attention=BidirectionalVarlenInnerAttention.Config(
                 sharding_config=vision_inner_attention_sharding_config()
             ),
             sharding_config=vision_attention_sharding_config(positions_dp=spmd.V),

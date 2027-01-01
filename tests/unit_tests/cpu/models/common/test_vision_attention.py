@@ -11,9 +11,13 @@ import torch
 import torch.nn as nn
 from torchtitan.distributed.spmd_types import spmd_dense_sp_enabled
 
+from torchtitan.models.common.attention import (
+    BidirectionalVarlenInnerAttention,
+    VarlenAttentionMetadata,
+)
 from torchtitan.models.common.linear import Linear
 from torchtitan.models.common.vision_encoder import (
-    create_block_diagonal_varlen_metadata,
+    build_vision_attention_metadata,
     VisionAttention,
     VisionTransformerBlock,
 )
@@ -47,8 +51,12 @@ class TestVisionAttention(unittest.TestCase):
         attention.inner_attention = identity_attention
 
         x_TD = torch.randn(num_tokens, dim)
-        attention_mask = create_block_diagonal_varlen_metadata(
-            torch.tensor([num_tokens]), max_segment_length=num_tokens
+        attention_mask = build_vision_attention_metadata(
+            BidirectionalVarlenInnerAttention.Config(),
+            torch.tensor([num_tokens]),
+            num_tokens=num_tokens,
+            max_num_documents=1,
+            max_context_length=num_tokens,
         )
 
         out_TD = attention(
@@ -59,6 +67,24 @@ class TestVisionAttention(unittest.TestCase):
 
         self.assertEqual(identity_attention.input_shape, (num_tokens, num_heads, 4))
         self.assertEqual(out_TD.shape, (num_tokens, dim))
+
+
+def test_vision_attention_metadata_keeps_segments_block_diagonal() -> None:
+    """Each packed segment is a separate, bidirectional sequence."""
+    metadata = build_vision_attention_metadata(
+        BidirectionalVarlenInnerAttention.Config(),
+        torch.tensor([2, 1, 3]),
+        num_tokens=6,
+        max_num_documents=3,
+        max_context_length=3,
+    )
+    assert isinstance(metadata, VarlenAttentionMetadata)
+    torch.testing.assert_close(
+        metadata.cu_seq_q, torch.tensor([0, 2, 3, 6], dtype=torch.int32)
+    )
+    assert metadata.cu_seq_k is metadata.cu_seq_q
+    assert (metadata.max_q, metadata.max_k) == (3, 3)
+    assert metadata.window_size == (-1, -1)
 
 
 if __name__ == "__main__":

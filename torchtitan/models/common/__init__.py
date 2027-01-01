@@ -19,6 +19,7 @@ from .activation import (
 from .attention import (
     AttentionMetadata,
     AttentionMetadataMap,
+    BidirectionalVarlenInnerAttention,
     create_attention_mask,
     create_varlen_metadata_for_document,
     FlexAttentionMetadata,
@@ -51,6 +52,7 @@ from .rope import ComplexRoPE, CosSinRoPE, RoPE
 __all__ = [
     "AttentionMetadata",
     "AttentionMetadataMap",
+    "BidirectionalVarlenInnerAttention",
     "Conv1d",
     "Conv2d",
     "ComplexRoPE",
