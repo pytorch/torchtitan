@@ -102,6 +102,31 @@ provide the first TorchTitan integration. Their shared optimizer configuration:
 The same construction can be used by Kimi-family, Kimi-VL, and Moonlight
 recipes.
 
+## Momentum CPU offload
+
+Pass `moment_cpu_offload_fqns=("layers.0.weight",)` to FlexShard `DistMuon` to
+keep the named local parameters' momentum in pinned CPU memory. `None` (the
+default) disables offload. In an offload-enabled run, pass `()` on ranks with
+no selected shards so checkpoint state is initialized on every rank. FlexShard
+stages the selected FQNs in runtime prepare order. TorchTitan recipes resolve
+FQN globs to local names before calling FlexShard. Use `moment_cpu_offload_fqns=["*"]`
+to select every Muon parameter.
+See [CPU-offloaded moments](../../components/optim/CPU_OFFLOADED_MOMENTS.md) for
+configuration, allocator and NUMA requirements.
+
+Two device slots overlap momentum transfers with the existing optimizer work.
+For three offloaded momenta in runtime prepare order:
+
+```text
+Parameter:       A (offloaded)  B (resident)  C (offloaded)  D (offloaded)
+Staging slot:    0              -             1              0
+H2D stream:      A, C at step start; D once A's D2H frees slot 0
+Momentum update: A -> B -> C -> D
+D2H stream:      A after its update, then C, then D
+```
+
+Redistribution, Newton-Schulz and parameter updates follow the existing schedule.
+
 ## Triton local optimizer updates
 
 Enable Triton local momentum preparation, Newton-Schulz normalization, and
