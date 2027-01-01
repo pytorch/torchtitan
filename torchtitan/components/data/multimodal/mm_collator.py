@@ -225,11 +225,11 @@ class MultiModalCollator(Collator):
             doc_starts += (torch.where(positions[1:] == 0)[0] + 1).tolist()
         doc_ends = doc_starts[1:] + [num_tokens]
 
-        # First token of each consecutive vision run (image or video); the runs take
-        # the image and video grids in token order.
-        vision_mask = (tokens == image_token_id) | (tokens == video_token_id)
-        previous_is_vision = torch.cat([vision_mask.new_zeros(1), vision_mask[:-1]])
-        vision_starts = torch.where(vision_mask & ~previous_is_vision)[0].tolist()
+        # Vision placeholder token indices in sequence order; each run consumes
+        # the next grid of its modality and advances past that grid's tokens.
+        vision_positions = torch.where(
+            (tokens == image_token_id) | (tokens == video_token_id)
+        )[0].tolist()
         image_grids = iter(grid_thw.tolist() if grid_thw is not None else [])
         video_grids = iter(
             grid_thw_videos.tolist() if grid_thw_videos is not None else []
@@ -242,12 +242,16 @@ class MultiModalCollator(Collator):
         mrope_positions = torch.empty(
             num_tokens, 3, dtype=tokens.dtype, device=tokens.device
         )
+        pos_idx = 0
+        num_vision_positions = len(vision_positions)
         for doc_start, doc_end in zip(doc_starts, doc_ends):
             vision_items = []
-            for start in vision_starts:
-                if not doc_start <= start < doc_end:
-                    continue
-                modality = "image" if tokens[start] == image_token_id else "video"
+            while (
+                pos_idx < num_vision_positions and vision_positions[pos_idx] < doc_end
+            ):
+                start = vision_positions[pos_idx]
+                token_id = int(tokens[start].item())
+                modality = "image" if token_id == image_token_id else "video"
                 grid = next(image_grids if modality == "image" else video_grids, None)
                 # A bare StopIteration here would end Grain's batch iterator, i.e. the
                 # data, without an error.
@@ -258,7 +262,22 @@ class MultiModalCollator(Collator):
                         "the text."
                     )
                 t, h, w = grid
-                vision_items.append((start - doc_start, (t, h // merge, w // merge)))
+                grid_t, grid_h, grid_w = t, h // merge, w // merge
+                length = grid_t * grid_h * grid_w
+                if length <= 0:
+                    raise ValueError(
+                        f"Expected a positive number of {modality} placeholder tokens "
+                        f"for grid {(t, h, w)}, got {length}."
+                    )
+                if start + length > doc_end or not bool(
+                    (tokens[start : start + length] == token_id).all().item()
+                ):
+                    raise ValueError(
+                        f"Expected {length} contiguous {modality} placeholder tokens "
+                        f"at offset {start - doc_start} for grid {(t, h, w)}."
+                    )
+                vision_items.append((start - doc_start, (grid_t, grid_h, grid_w)))
+                pos_idx += length
             mrope_positions[doc_start:doc_end] = get_mrope_positions(
                 doc_end - doc_start, vision_items
             )

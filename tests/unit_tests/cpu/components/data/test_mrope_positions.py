@@ -75,6 +75,78 @@ def test_collator_rejects_more_placeholder_runs_than_grids():
         _collator_positions(tokens, [(1, 4, 6)])
 
 
+def test_collator_handles_adjacent_image_and_video_runs():
+    # Image followed directly by video, and video followed directly by image.
+    tokens = [TEXT] + [IMAGE] * 4 + [VIDEO] * 8 + [IMAGE] * 6 + [TEXT]
+
+    positions = _collator_positions(
+        tokens,
+        [(1, 4, 4), (1, 4, 6)],
+        [(2, 4, 4)],
+    )
+
+    assert torch.equal(
+        positions,
+        get_mrope_positions(
+            len(tokens), [(1, (1, 2, 2)), (5, (2, 2, 2)), (13, (1, 2, 3))]
+        ),
+    )
+
+
+def test_collator_handles_adjacent_vision_runs_across_packed_documents():
+    # Document 1 ends with image tokens; document 2 starts with image tokens and
+    # ends with video tokens; document 3 starts with video tokens.
+    first = [TEXT] + [IMAGE] * 4
+    second = [IMAGE] * 4 + [TEXT] + [VIDEO] * 8
+    third = [VIDEO] * 8 + [TEXT]
+
+    positions = _collator_positions(
+        first + second + third,
+        [(1, 4, 4), (1, 4, 4)],
+        [(2, 4, 4), (2, 4, 4)],
+        positions=(
+            list(range(len(first))) + list(range(len(second))) + list(range(len(third)))
+        ),
+    )
+
+    assert torch.equal(
+        positions,
+        torch.cat(
+            [
+                get_mrope_positions(len(first), [(1, (1, 2, 2))]),
+                get_mrope_positions(len(second), [(0, (1, 2, 2)), (5, (2, 2, 2))]),
+                get_mrope_positions(len(third), [(0, (2, 2, 2))]),
+            ]
+        ),
+    )
+
+
+def test_collator_handles_back_to_back_same_modality_runs():
+    # Two consecutive image runs with no separator token between them.
+    tokens = [TEXT] + [IMAGE] * 4 + [IMAGE] * 6 + [TEXT]
+
+    positions = _collator_positions(tokens, [(1, 4, 4), (1, 4, 6)])
+
+    assert torch.equal(
+        positions,
+        get_mrope_positions(len(tokens), [(1, (1, 2, 2)), (5, (1, 2, 3))]),
+    )
+
+
+def test_collator_rejects_mismatched_or_cross_document_placeholder_run():
+    # Stray placeholder token shorter than the grid's merged token count.
+    with pytest.raises(ValueError, match="Expected 4 contiguous image placeholder"):
+        _collator_positions([TEXT, IMAGE, TEXT] + [IMAGE] * 4, [(1, 4, 4)])
+
+    # A single grid's placeholder tokens cannot span a packed document boundary.
+    with pytest.raises(ValueError, match="Expected 4 contiguous image placeholder"):
+        _collator_positions(
+            [TEXT, IMAGE, IMAGE, IMAGE, IMAGE, TEXT],
+            [(1, 4, 4)],
+            positions=[0, 1, 2, 0, 1, 2],
+        )
+
+
 def test_docstring_example():
     positions = get_mrope_positions(9, [(2, (1, 2, 3))])
 
