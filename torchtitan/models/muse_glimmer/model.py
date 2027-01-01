@@ -75,8 +75,62 @@ class RMSGainCenterNorm(RMSNorm):
         self.gain_center = config.gain_center
 
     def forward(self, input: torch.Tensor) -> torch.Tensor:
-        w: torch.Tensor = self.weight + self.gain_center
-        return F.rms_norm(input, self.normalized_shape, w, self.eps)
+        return _gain_center_rms_norm(input, *_rms_norm_args(self))
+
+
+_block_glue_region = local_compile(
+    "muse_glimmer_block_glue",
+    is_batch_invariant=False,
+    is_bitwise=False,
+    recompile_limit=32,
+)
+
+
+def _rms_norm_args(norm: RMSNorm) -> tuple[torch.Tensor, float, float | None]:
+    gain_center = norm.gain_center if isinstance(norm, RMSGainCenterNorm) else 0.0
+    return norm.weight, gain_center, norm.eps
+
+
+def _rms_norm(
+    x: torch.Tensor, weight: torch.Tensor, gain_center: float, eps: float | None
+) -> torch.Tensor:
+    if gain_center:
+        weight = weight + gain_center
+    return F.rms_norm(x, (x.shape[-1],), weight, eps)
+
+
+@_block_glue_region
+def _gain_center_rms_norm(
+    x: torch.Tensor, weight: torch.Tensor, gain_center: float, eps: float | None
+) -> torch.Tensor:
+    return _rms_norm(x, weight, gain_center, eps)
+
+
+@_block_glue_region
+def _qk_norm(
+    xq: torch.Tensor,
+    xk: torch.Tensor,
+    q_args: tuple[torch.Tensor, float, float | None],
+    k_args: tuple[torch.Tensor, float, float | None],
+    scale_query_by: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    return _rms_norm(xq, *q_args) * scale_query_by, _rms_norm(xk, *k_args)
+
+
+@_block_glue_region
+def _sigmoid_gate(output: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
+    return output * torch.sigmoid(gate)
+
+
+@_block_glue_region
+def _post_norm_residual_and_norm(
+    residual: torch.Tensor,
+    sublayer_out: torch.Tensor,
+    post_norm_args: tuple[torch.Tensor, float, float | None],
+    next_norm_args: tuple[torch.Tensor, float, float | None],
+) -> tuple[torch.Tensor, torch.Tensor]:
+    h = residual + _rms_norm(sublayer_out, *post_norm_args)
+    return h, _rms_norm(h, *next_norm_args)
 
 
 class Attention(GQAttention):
@@ -127,8 +181,13 @@ class Attention(GQAttention):
         # tuned constant (k is only normalized).
         if self.q_norm is not None or self.k_norm is not None:
             assert self.q_norm is not None and self.k_norm is not None
-            xq = self.q_norm(xq) * self.scale_query_by
-            xk = self.k_norm(xk)
+            xq, xk = _qk_norm(
+                xq,
+                xk,
+                _rms_norm_args(self.q_norm),
+                _rms_norm_args(self.k_norm),
+                self.scale_query_by,
+            )
 
         # iRoPE: RoPE is skipped on NoPE layers (config-driven per layer).
         if self.rope is not None:
@@ -154,7 +213,7 @@ class Attention(GQAttention):
             gate = self.o_gate(x_TD)
             # The gating reads the o_gate projection output with bare ops.
             remat.recompute_needs_tensor(gate)
-            output = output * torch.sigmoid(gate)
+            output = _sigmoid_gate(output, gate)
 
         return self.wo(output)
 
@@ -190,8 +249,13 @@ class MuseGlimmerTransformerBlock(TransformerBlock):
         attn_out = self.attention(self.attention_norm(x), attention_metadata, positions)
         # post_attention_norm reads the attention output with bare ops.
         remat.recompute_needs_tensor(attn_out)
-        h = x + self.post_attention_norm(attn_out)
-        ffn_out = self.feed_forward(self.ffn_norm(h))
+        h, ffn_in = _post_norm_residual_and_norm(
+            x,
+            attn_out,
+            _rms_norm_args(self.post_attention_norm),
+            _rms_norm_args(self.ffn_norm),
+        )
+        ffn_out = self.feed_forward(ffn_in)
         # post_ffn_norm reads the feed-forward output with bare ops.
         remat.recompute_needs_tensor(ffn_out)
         # Trailing add, always saved: it saves nothing for backward, so replay skips
@@ -306,6 +370,7 @@ class MuseGlimmerModel(Decoder):
                     "fused_binary_activation",
                     "rope",
                     "muse_glimmer_logit_postprocess",
+                    "muse_glimmer_block_glue",
                 ]
             )
         )
