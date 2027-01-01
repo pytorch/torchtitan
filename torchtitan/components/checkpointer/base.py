@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import logging
+import os
 
 import queue
 import re
@@ -654,12 +655,29 @@ class BaseCheckpointManager(Configurable, ABC):
     def _close(self) -> None:
         """Implement ``close``. Only called when checkpointing is enabled."""
 
+    def _is_node_local_copy(self) -> bool:
+        """Whether this node owns a separate copy of the checkpoint folder.
+
+        Only global rank 0 writes the checkpoint metadata (``.metadata`` for
+        DCP, ``metadata.pkl`` for torch_checkpointing). A non-zero node whose
+        folder holds no resumable checkpoint therefore has node-local storage
+        rather than a shared folder, and its local rank 0 runs retention.
+        """
+        if dist.get_rank() == 0 or os.environ.get("LOCAL_RANK") != "0":
+            return False
+        for dirname in self._storage.listdir(self.folder):
+            if self._parse_step(dirname) is None:
+                continue
+            if self._is_resumable_checkpoint(filesystem.join(self.folder, dirname)):
+                return False
+        return True
+
     def _should_purge(self) -> bool:
         """Whether this rank should purge stale checkpoints."""
         return (
             self.keep_latest_k > 0
-            and dist.get_rank() == 0
             and self._storage.isdir(self.folder)
+            and (dist.get_rank() == 0 or self._is_node_local_copy())
         )
 
     def _is_purge_exempt(self, step: int) -> bool:
@@ -726,6 +744,11 @@ class BaseCheckpointManager(Configurable, ABC):
     ) -> None:
         """Delete abandoned entries and reserve one retained slot for this save."""
         if self._should_purge():
+            # A node-local copy has no resumable metadata on this node, so its
+            # step directories cannot be checked for completeness. Count them
+            # by name instead; an incomplete step only holds a retention slot
+            # longer, while treating it as abandoned would delete valid ones.
+            node_local = self._is_node_local_copy()
             checkpoints: list[tuple[int, str]] = []
             abandoned: list[str] = []
 
@@ -750,7 +773,7 @@ class BaseCheckpointManager(Configurable, ABC):
                 checkpoint_dir = filesystem.join(self.folder, dirname)
                 if is_staging:
                     abandoned.append(checkpoint_dir)
-                elif self._is_valid_checkpoint(checkpoint_dir):
+                elif node_local or self._is_valid_checkpoint(checkpoint_dir):
                     checkpoints.append((step, checkpoint_dir))
                 else:
                     abandoned.append(checkpoint_dir)

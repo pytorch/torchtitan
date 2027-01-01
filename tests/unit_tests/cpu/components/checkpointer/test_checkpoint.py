@@ -1575,12 +1575,19 @@ class TestShouldPurge(unittest.TestCase):
     """_should_purge lives on the base so every manager, and TorchFT's
     narrowing override, share one definition of who deletes checkpoints."""
 
-    def _manager(self, *, keep_latest_k: int, folder_exists: bool = True):
+    def _manager(
+        self,
+        *,
+        keep_latest_k: int,
+        folder_exists: bool = True,
+        entries: list[str] | None = None,
+    ):
         manager = CheckpointManager.__new__(CheckpointManager)
         manager.keep_latest_k = keep_latest_k
         manager.folder = "/checkpoint"
         manager._storage = mock.Mock()
         manager._storage.isdir.return_value = folder_exists
+        manager._storage.listdir.return_value = entries or []
         return manager
 
     @mock.patch("torch.distributed.get_rank", return_value=0)
@@ -1604,6 +1611,30 @@ class TestShouldPurge(unittest.TestCase):
         # Probed through the seam rather than the filesystem module, so a
         # manager on non-local storage asks its own backend.
         manager._storage.isdir.assert_called_once_with("/checkpoint")
+
+    @mock.patch.dict(os.environ, {"LOCAL_RANK": "0"})
+    @mock.patch("torch.distributed.get_rank", return_value=8)
+    def test_local_rank_zero_purges_node_local_folder_without_metadata(self, _rank):
+        manager = self._manager(keep_latest_k=2, entries=["step-10"])
+        manager._storage.isfile.return_value = False
+
+        self.assertTrue(manager._should_purge())
+
+    @mock.patch.dict(os.environ, {"LOCAL_RANK": "1"})
+    @mock.patch("torch.distributed.get_rank", return_value=9)
+    def test_nonzero_local_rank_does_not_purge_node_local_folder(self, _rank):
+        manager = self._manager(keep_latest_k=2, entries=["step-10"])
+        manager._storage.isfile.return_value = False
+
+        self.assertFalse(manager._should_purge())
+
+    @mock.patch.dict(os.environ, {"LOCAL_RANK": "0"})
+    @mock.patch("torch.distributed.get_rank", return_value=8)
+    def test_local_rank_zero_leaves_shared_storage_to_global_rank_zero(self, _rank):
+        manager = self._manager(keep_latest_k=2, entries=["step-10"])
+        manager._storage.isfile.side_effect = lambda path: path.endswith(".metadata")
+
+        self.assertFalse(manager._should_purge())
 
 
 class TestPurgeStaleCheckpoints(unittest.TestCase):
@@ -1644,6 +1675,72 @@ class TestPurgeStaleCheckpoints(unittest.TestCase):
             self.manager.purge_queue.put.call_args_list,
         )
         self.assertTrue(os.path.exists(os.path.join(self.root, "step-300")))
+
+
+class TestNodeLocalRetention(unittest.TestCase):
+    """Non-zero nodes hold their own checkpoint copies without coordinator
+    metadata, so their local rank 0 must still apply keep_latest_k."""
+
+    def setUp(self):
+        self.root = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.root, ignore_errors=True)
+
+        self.manager = CheckpointManager.__new__(CheckpointManager)
+        self.manager.keep_latest_k = 2
+        self.manager.folder = self.root
+        self.manager._storage = FilesystemCheckpointStorage()
+        self.manager.purge_thread = mock.sentinel.purge_thread
+        self.manager.purge_queue = mock.Mock()
+
+    def _write_checkpoint(self, name, *, complete=True):
+        path = os.path.join(self.root, name)
+        os.makedirs(path)
+        if complete:
+            with open(os.path.join(path, ".metadata"), "wb"):
+                pass
+
+    @mock.patch.dict(os.environ, {"LOCAL_RANK": "0"})
+    @mock.patch("torch.distributed.get_rank", return_value=8)
+    def test_node_local_purge_keeps_latest_k_without_metadata(self, _rank):
+        # Node-local copies of step-10 and step-20 have no .metadata because
+        # only global rank 0 writes it. Retention must not treat them as
+        # abandoned, and must keep the newest k-1=1 existing step.
+        self._write_checkpoint("step-10", complete=False)
+        self._write_checkpoint("step-20", complete=False)
+
+        self.manager._purge_stale_checkpoints(saving_step=30)
+
+        self.assertEqual(
+            [mock.call(os.path.join(self.root, "step-10"))],
+            self.manager.purge_queue.put.call_args_list,
+        )
+
+    @mock.patch.dict(os.environ, {"LOCAL_RANK": "0"})
+    @mock.patch("torch.distributed.get_rank", return_value=8)
+    def test_node_local_purge_drains_accumulated_stale_steps(self, _rank):
+        for step in (10, 20, 30):
+            self._write_checkpoint(f"step-{step}", complete=False)
+
+        self.manager._purge_stale_checkpoints(saving_step=40)
+
+        self.assertEqual(
+            [
+                mock.call(os.path.join(self.root, "step-10")),
+                mock.call(os.path.join(self.root, "step-20")),
+            ],
+            self.manager.purge_queue.put.call_args_list,
+        )
+
+    @mock.patch.dict(os.environ, {"LOCAL_RANK": "0"})
+    @mock.patch("torch.distributed.get_rank", return_value=8)
+    def test_nonzero_node_skips_folder_with_shared_metadata(self, _rank):
+        # Shared storage: global rank 0 owns the metadata and the cleanup.
+        self._write_checkpoint("step-10", complete=True)
+        self._write_checkpoint("step-20", complete=True)
+
+        self.manager._purge_stale_checkpoints(saving_step=30)
+
+        self.manager.purge_queue.put.assert_not_called()
 
 
 class TestSharedDiscoveryAndRetention(unittest.TestCase):
