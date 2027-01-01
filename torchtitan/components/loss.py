@@ -591,13 +591,14 @@ def compute_logprobs(
     if not return_entropy:
         return logprobs
     with torch.no_grad():
-        log_normalizer = torch.logsumexp(logits, dim=-1)
-        # Match _VocabParallelEntropy's zero contribution for masked logits.
-        weighted_logits = (torch.softmax(logits, dim=-1) * logits).nan_to_num_(
-            nan=0.0, posinf=torch.inf, neginf=-torch.inf
-        )
-        entropy = log_normalizer - weighted_logits.sum(dim=-1)
-        entropy.masked_fill_(~torch.isfinite(log_normalizer), torch.nan)
+        # Center before both reductions so a common logit offset cannot cancel
+        # the entropy of a confident policy.
+        shifted = logits - logits.amax(dim=-1, keepdim=True)
+        shifted_exp = shifted.exp()
+        sumexp = shifted_exp.sum(dim=-1)
+        # Masked logits contribute zero (0 * -inf). Invalid rows keep a NaN sumexp.
+        weighted_sum = shifted.mul_(shifted_exp).nan_to_num_().sum(dim=-1)
+        entropy = sumexp.log() - weighted_sum / sumexp
     return logprobs, entropy
 
 
