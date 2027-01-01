@@ -47,25 +47,42 @@ def get_cuda_flash_attention_impl() -> str | None:
     if torch.version.hip is not None:
         return None
 
-    # FA4 advertises Hopper support, but as of writing it hangs under
-    # torch.compile there, so Hopper (sm90) stays on FA3.
-    # https://github.com/pytorch/torchtitan/pull/4413
     if has_cuda_capability(10, 0):
-        impl, module = "FA4", "flash_attn.cute"
+        candidates = (("FA4", "flash_attn.cute"),)
     elif has_cuda_capability(9, 0):
-        impl, module = "FA3", "flash_attn_interface"
+        # Prefer FA3 on Hopper when installed, but allow FA4 (flash_attn.cute)
+        # where only FA4 is available. FA4 now supports SM 9.0 varlen
+        # training; the earlier compile hang was fixed upstream.
+        # https://github.com/pytorch/torchtitan/pull/4413
+        candidates = (
+            ("FA3", "flash_attn_interface"),
+            ("FA4", "flash_attn.cute"),
+        )
     else:
         return None
-    try:
-        found = importlib.util.find_spec(module) is not None
-    except ModuleNotFoundError:  # Parent package `flash_attn` missing.
-        found = False
-    if not found:
+
+    def is_installed(module: str) -> bool:
+        try:
+            return importlib.util.find_spec(module) is not None
+        except ModuleNotFoundError:  # Parent package `flash_attn` missing.
+            return False
+
+    for impl, module in candidates:
+        if is_installed(module):
+            return impl
+
+    if len(candidates) == 1:
+        impl, module = candidates[0]
         raise ValueError(
             f"{impl} is required for Varlen attention, but '{module}' is not installed. "
             f"Install a compatible {impl} wheel or explicitly select another attention backend."
         )
-    return impl
+    required = " or ".join(f"'{module}'" for _, module in candidates)
+    raise ValueError(
+        "FA3 is required for Varlen attention on Hopper unless FA4 is installed, "
+        f"but neither {required} is installed. "
+        "Install a compatible FA3 or FA4 wheel or explicitly select another attention backend."
+    )
 
 
 def activate_cuda_flash_attention_impl() -> None:
