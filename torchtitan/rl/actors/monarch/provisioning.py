@@ -22,7 +22,7 @@ from monarch.actor import (
 )
 
 from torchtitan.config.parallelism import ParallelismConfig
-from torchtitan.rl._env import apply_env_defaults
+from torchtitan.rl._env import apply_cpu_proc_env_defaults, apply_env_defaults
 from torchtitan.rl.generator.parallelism import InferenceParallelismConfig
 from torchtitan.tools.utils import get_visible_devices_env_var
 
@@ -319,8 +319,11 @@ def spawn_proc_mesh(
 
 
 def spawn_cpu_procs(num_procs: int) -> ProcMesh:
-    """Spawn ``num_procs`` CPU procs on the controller host."""
-    return this_host().spawn_procs(per_host={"cpus": num_procs})
+    """Spawn ``num_procs`` CPU procs on the controller host with math capped to 1 thread by default."""
+    return this_host().spawn_procs(
+        per_host={"cpus": num_procs},
+        bootstrap=apply_cpu_proc_env_defaults,
+    )
 
 
 def shutdown() -> None:
