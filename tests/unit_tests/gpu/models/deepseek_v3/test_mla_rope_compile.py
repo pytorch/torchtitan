@@ -10,8 +10,11 @@ import torch
 from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.distributed.local_compile import LocalCompileConfig
 from torchtitan.models.deepseek_v3 import build_model_config
+from torchtitan.tools.utils import device_type
 
-pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+pytestmark = pytest.mark.skipif(
+    not torch.accelerator.is_available(), reason="accelerator required"
+)
 
 
 @pytest.fixture(autouse=True)
@@ -31,29 +34,35 @@ def test_compiled_bf16_rope_matches_eager(use_positions: bool) -> None:
         build_model_config("debugmodel", parallelism=ParallelismConfig(), seq_len=2048)
         .layers[0]
         .attention.build()
-        .cuda()
+        .to(device_type)
     )
-    attention.init_states(buffer_device=torch.device("cuda"))
+    attention.init_states(buffer_device=torch.device(device_type))
     q = torch.randn(
         num_tokens,
         num_heads,
         attention.qk_head_dim,
-        device="cuda",
+        device=device_type,
         dtype=torch.bfloat16,
     )
     # k_pe is a strided view of the wkv_a output, as in the forward.
     kv = torch.randn(
         num_tokens,
         attention.kv_lora_rank + attention.qk_rope_head_dim,
-        device="cuda",
+        device=device_type,
         dtype=torch.bfloat16,
     )
     positions = (
-        torch.randint(0, 2048, (num_tokens,), device="cuda") if use_positions else None
+        torch.randint(0, 2048, (num_tokens,), device=device_type)
+        if use_positions
+        else None
     )
     grad_q = torch.randn_like(q)
     grad_k_pe = torch.randn(
-        num_tokens, 1, attention.qk_rope_head_dim, device="cuda", dtype=torch.bfloat16
+        num_tokens,
+        1,
+        attention.qk_rope_head_dim,
+        device=device_type,
+        dtype=torch.bfloat16,
     )
 
     results = []

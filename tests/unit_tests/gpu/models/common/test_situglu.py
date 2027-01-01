@@ -10,9 +10,10 @@ import torch
 
 from torchtitan.distributed.local_compile import LocalCompileConfig
 from torchtitan.models.common.activation import SiTUGLU
+from torchtitan.tools.utils import device_type
 
 
-@unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
+@unittest.skipUnless(torch.accelerator.is_available(), "accelerator required")
 class TestSiTUGLULocalCompile(unittest.TestCase):
     def setUp(self):
         LocalCompileConfig(regions=["fused_binary_activation"]).apply()
@@ -21,6 +22,7 @@ class TestSiTUGLULocalCompile(unittest.TestCase):
         LocalCompileConfig().apply()
         torch._dynamo.reset()
 
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
     def test_forward_and_backward_emit_triton(self):
         from torch._inductor.utils import run_fw_bw_and_get_code
 
@@ -28,7 +30,7 @@ class TestSiTUGLULocalCompile(unittest.TestCase):
         gate = torch.randn(
             2048,
             1024,
-            device="cuda",
+            device=device_type,
             dtype=torch.bfloat16,
             requires_grad=True,
         )
@@ -47,12 +49,12 @@ class TestSiTUGLULocalCompile(unittest.TestCase):
         gate = torch.randn(
             64,
             128,
-            device="cuda",
+            device=device_type,
             dtype=torch.bfloat16,
             requires_grad=True,
         )
         up = torch.randn_like(gate, requires_grad=True)
-        offsets = torch.tensor([8, 24, 40, 48], device="cuda", dtype=torch.int32)
+        offsets = torch.tensor([8, 24, 40, 48], device=device_type, dtype=torch.int32)
         grad_output = torch.randn_like(gate)
 
         output = situglu(torch.stack([gate, up], dim=-2), offsets=offsets)
@@ -84,7 +86,7 @@ class TestSiTUGLULocalCompile(unittest.TestCase):
         gate = torch.randn(
             64,
             128,
-            device="cuda",
+            device=device_type,
             dtype=torch.bfloat16,
             requires_grad=True,
         )

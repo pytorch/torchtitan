@@ -12,12 +12,13 @@ from torchtitan.distributed.local_compile import LocalCompileConfig
 from torchtitan.models.common import Linear
 from torchtitan.models.common.nn_modules import RMSNorm
 from torchtitan.models.kimi_k3.model import AttentionResidual
+from torchtitan.tools.utils import device_type
 
 
 def _build_modules(dim: int) -> tuple[Linear, RMSNorm]:
     projection = Linear.Config(in_features=dim, out_features=1).build()
     norm = RMSNorm.Config(normalized_shape=dim).build()
-    return projection.cuda().bfloat16(), norm.cuda().bfloat16()
+    return projection.to(device_type).bfloat16(), norm.to(device_type).bfloat16()
 
 
 def _reference(
@@ -42,7 +43,7 @@ def _reference(
     return output_TD.to(values_TND.dtype)
 
 
-@unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
+@unittest.skipUnless(torch.accelerator.is_available(), "accelerator required")
 class TestKimiK3AttentionResidualLocalCompile(unittest.TestCase):
     def setUp(self):
         LocalCompileConfig(regions=["attention_residual"]).apply()
@@ -52,15 +53,16 @@ class TestKimiK3AttentionResidualLocalCompile(unittest.TestCase):
         LocalCompileConfig().apply()
         torch._dynamo.reset()
 
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
     def test_forward_and_backward_emit_triton(self):
         from torch._inductor.utils import run_fw_bw_and_get_code
 
         projection, norm = _build_modules(128)
         partial_block_TD = torch.randn(
-            64, 128, device="cuda", dtype=torch.bfloat16, requires_grad=True
+            64, 128, device=device_type, dtype=torch.bfloat16, requires_grad=True
         )
         block_residual_TND = torch.randn(
-            64, 3, 128, device="cuda", dtype=torch.bfloat16, requires_grad=True
+            64, 3, 128, device=device_type, dtype=torch.bfloat16, requires_grad=True
         )
 
         _, codes = run_fw_bw_and_get_code(
@@ -83,7 +85,7 @@ class TestKimiK3AttentionResidualLocalCompile(unittest.TestCase):
                     torch.randn(
                         64,
                         128,
-                        device="cuda",
+                        device=device_type,
                         dtype=torch.bfloat16,
                         requires_grad=True,
                     )
@@ -94,7 +96,7 @@ class TestKimiK3AttentionResidualLocalCompile(unittest.TestCase):
                     64,
                     3,
                     128,
-                    device="cuda",
+                    device=device_type,
                     dtype=torch.bfloat16,
                     requires_grad=True,
                 )
@@ -160,10 +162,10 @@ class TestKimiK3AttentionResidualLocalCompile(unittest.TestCase):
         torch.manual_seed(42)
         projection, norm = _build_modules(128)
         partial_block_TD = torch.randn(
-            64, 128, device="cuda", dtype=torch.bfloat16, requires_grad=True
+            64, 128, device=device_type, dtype=torch.bfloat16, requires_grad=True
         )
         block_residual_TND = torch.randn(
-            64, 3, 128, device="cuda", dtype=torch.bfloat16, requires_grad=True
+            64, 3, 128, device=device_type, dtype=torch.bfloat16, requires_grad=True
         )
         grad_output_TD = torch.randn_like(partial_block_TD)
 

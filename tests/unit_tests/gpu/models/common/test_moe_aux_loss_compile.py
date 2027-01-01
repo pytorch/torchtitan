@@ -7,23 +7,24 @@
 import unittest
 
 import torch
-
 from torchtitan.distributed.local_compile import LocalCompileConfig
 from torchtitan.models.common.moe.moe import _microbatch_load_balance_local_stats
 
+from torchtitan.tools.utils import device_type
 
-@unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
+
+@unittest.skipUnless(torch.accelerator.is_available(), "accelerator required")
 class TestMoEAuxLossLocalCompile(unittest.TestCase):
     def tearDown(self):
         LocalCompileConfig().apply()
         torch._dynamo.reset()
 
     def test_forward_and_backward_match_eager(self):
-        generator = torch.Generator(device="cuda").manual_seed(0)
+        generator = torch.Generator(device=device_type).manual_seed(0)
         scores_TE = torch.rand(
             128,
             64,
-            device="cuda",
+            device=device_type,
             dtype=torch.float32,
             generator=generator,
             requires_grad=True,
@@ -34,11 +35,11 @@ class TestMoEAuxLossLocalCompile(unittest.TestCase):
         routing_map_TE = torch.zeros_like(scores_TE, dtype=torch.bool).scatter_(
             -1, expert_ids_TK, True
         )
-        padding_mask_T = torch.zeros(128, device="cuda", dtype=torch.bool)
+        padding_mask_T = torch.zeros(128, device=device_type, dtype=torch.bool)
         padding_mask_T[::11] = True
         grad_prob_sums_E = torch.randn(
             64,
-            device="cuda",
+            device=device_type,
             dtype=torch.float32,
             generator=generator,
         )
