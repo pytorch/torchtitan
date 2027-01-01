@@ -145,11 +145,11 @@ def test_muse_spark_lora_recipe_applies_lora_to_the_attention_of_every_layer() -
         hf_assets_path="/checkpoint/muse", slake_data_dir="/data/slake"
     )
 
-    # wqkv, wo and output_gate in each of the 62 layers; nothing in the vision tower or
-    # experts.
+    # wqkv (with fused output_gate) and wo in each of the 62 layers; nothing in the vision
+    # tower or experts.
     lora_projections = [
         fqn
         for fqn, projection, _, _ in config.trainer.model.traverse(Linear.Config)
         if hasattr(projection, "rank")
     ]
-    assert len(lora_projections) == 3 * 62
+    assert len(lora_projections) == 2 * 62

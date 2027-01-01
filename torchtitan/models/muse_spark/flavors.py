@@ -446,13 +446,14 @@ def _attention_config(
             n_kv_heads=num_kv_heads,
             wqkv=ColumnParallelLinear.Config(
                 in_features=dim,
-                out_features=(num_heads + 2 * num_kv_heads) * head_dim,
+                out_features=(2 * num_heads + 2 * num_kv_heads) * head_dim,
                 bias=False,
                 param_init=fused_qkv_param_init(
                     _LINEAR_INIT,
                     n_heads=num_heads,
                     n_kv_heads=num_kv_heads,
                     head_dim=head_dim,
+                    output_gate=True,
                 ),
                 sharding_config=colwise_sharding_config(input_layout=activation),
             ),
@@ -491,13 +492,6 @@ def _attention_config(
             eps=_NORM_EPS,
             elementwise_affine=False,
             sharding_config=head_norm_sharding_config(),
-        ),
-        output_gate=ColumnParallelLinear.Config(
-            in_features=dim,
-            out_features=num_heads * head_dim,
-            bias=False,
-            param_init=_LINEAR_INIT,
-            sharding_config=colwise_sharding_config(input_layout=activation),
         ),
         sharding_config=gqa_attention_sharding_config(enable_sp=enable_sp),
     )

@@ -82,7 +82,7 @@ class TestQKVLinearCheckpointInterop(unittest.TestCase):
             state_dict,
             prefix="",
             head_dim=_HEAD_DIM,
-            heads_per_kv=_HPK,
+            logical_groups=(("wq", _HPK), ("wk", 1), ("wv", 1)),
         )
 
         n_kv_heads = _WQKV_OUT // (_R_DIM * _HEAD_DIM)
@@ -105,7 +105,7 @@ class TestQKVLinearCheckpointInterop(unittest.TestCase):
             state_dict,
             prefix="",
             head_dim=_HEAD_DIM,
-            heads_per_kv=_HPK,
+            logical_groups=(("wq", _HPK), ("wk", 1), ("wv", 1)),
         )
 
         self.assertEqual(state_dict.keys(), native_state_dict.keys())

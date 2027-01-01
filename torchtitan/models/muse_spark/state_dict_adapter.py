@@ -271,10 +271,9 @@ class MuseSparkStateDictAdapter(MoEStateDictAdapter):
                     ),
                 }
             )
-            if layer.attention.output_gate is not None:
-                mapping[
-                    f"{checkpoint}.self_attn.gate_proj.weight"
-                ] = f"{native}.attention.output_gate.weight"
+            mapping[
+                f"{checkpoint}.self_attn.gate_proj.weight"
+            ] = f"{native}.attention.qkv_linear.wgate.weight"
             if layer.post_attention_norm.elementwise_affine:
                 mapping[
                     f"{checkpoint}.post_attention_layernorm.weight"
