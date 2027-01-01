@@ -304,3 +304,38 @@ def test_controller_requires_a_vision_processor_exactly_for_multimodal_models():
     multimodal_config = rl_grpo_qwen3_5_0_8b_geometry3k()
     with pytest.raises(ValueError, match="vision_processor is not set"):
         dataclasses.replace(multimodal_config, vision_processor=None)
+
+
+def test_prefix_hit_preserves_image_grid_for_mrope(image_paths):
+    from vllm.multimodal.utils import strip_covered_mm_data
+
+    prompt = _image_prompt(image_paths)
+    pixels = [
+        PROCESSOR.patchify(PROCESSOR.resize_and_normalize(image.data)[0])[0]
+        for image in prompt.images
+    ]
+    inputs = image_prompt_to_engine_input(prompt, pixels)
+    features = [
+        MultiModalFeatureSpec(
+            data=item, modality="image", identifier=key, mm_hash=key, mm_position=span
+        )
+        for item, key, span in zip(
+            inputs["mm_kwargs"]["image"],
+            inputs["mm_hashes"]["image"],
+            inputs["mm_placeholders"]["image"],
+            strict=True,
+        )
+    ]
+    wrapper = SimpleNamespace(_vision_processor=PROCESSOR)
+    positions = VLLMMultimodalModelWrapper.get_mrope_input_positions
+    expected, delta = positions(wrapper, prompt.token_ids, features)
+    first = features[0].mm_position
+    end = first.offset + first.length
+    for covered in (end - 1, end):
+        warm = strip_covered_mm_data(features, covered, uses_mrope=True)
+        actual, shift = positions(wrapper, prompt.token_ids, warm)
+        assert torch.equal(actual, expected)
+        assert shift == delta
+        assert "image_grid_thw" in warm[0].data
+        assert ("pixel_values" in warm[0].data) == (covered < end)
+        assert set(warm[1].data) == {"image_grid_thw", "pixel_values"}
