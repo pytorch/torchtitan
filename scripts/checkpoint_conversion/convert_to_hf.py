@@ -12,6 +12,7 @@ import torch.distributed.checkpoint as dcp
 from torch.distributed.checkpoint import HuggingFaceStorageWriter
 from torchtitan.components.checkpointer import export_state_dict, ModelWrapper
 from torchtitan.config import TORCH_DTYPE_MAP
+from torchtitan.config.transform.lora import is_lora_parameter
 
 if __package__:
     from scripts.checkpoint_conversion.utils import build_model_config_for_conversion
@@ -19,6 +20,19 @@ else:
     from utils import (  # pyrefly: ignore [missing-import]
         build_model_config_for_conversion,
     )
+
+
+class _HFExportLoadPlanner(dcp.DefaultLoadPlanner):
+    def create_local_plan(self) -> dcp.LoadPlan:
+        # DCP loads only the keys requested by the base model, skipping any adapters.
+        assert self.metadata is not None
+        for key in self.metadata.state_dict_metadata:
+            if key.endswith(".weight") and is_lora_parameter(key):
+                raise ValueError(
+                    "Cannot export this checkpoint to Hugging Face because "
+                    f"conversion would drop LoRA weights such as {key}."
+                )
+        return super().create_local_plan()
 
 
 @torch.inference_mode()
@@ -49,6 +63,7 @@ def convert_to_hf(
     dcp.load(
         state_dict,
         checkpoint_id=input_dir,
+        planner=_HFExportLoadPlanner(),
     )
 
     # apply export dtype, then convert state dict tt->hf

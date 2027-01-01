@@ -29,6 +29,11 @@ logger = logging.getLogger(__name__)
 _frozen_config_class_cache: dict[type, type] = {}
 
 
+def is_lora_parameter(key: str) -> bool:
+    parts = key.split(".")
+    return "lora_a" in parts or "lora_b" in parts
+
+
 def _matches_fqn(fqn: str, target: str) -> bool:
     return fqn == target or fqn.endswith(f".{target}")
 
@@ -347,8 +352,7 @@ class LoRATransform(ModelConfigTransform):
         A ``trainable_modules`` path that differs from the module FQN puts its
         parameters in BASE; the checkpointer then raises.
         """
-        parts = key.split(".")
-        if "lora_a" in parts or "lora_b" in parts:
+        if is_lora_parameter(key):
             return ParamCheckpointType.NEW
         if any(_in_subtree(key, root) for root in self.trainable_modules):
             return ParamCheckpointType.CHECKPOINT
