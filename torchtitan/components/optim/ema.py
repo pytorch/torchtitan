@@ -17,6 +17,7 @@ from torch.distributed.tensor import DTensor
 from torch.optim import Optimizer
 from torchtitan.components.checkpointer.utils import canonical_fqn
 from torchtitan.config import Configurable
+from torchtitan.distributed.offloading import local_numa_pinned_memory
 from torchtitan.distributed.utils import as_dtensor_like, get_local_tensor
 
 from .optimizer import OptimizersContainer
@@ -92,12 +93,17 @@ class _EMAParamOptimizer(Optimizer):
                 # Native support must handle process-group membership changes
                 # across resumes and world-size changes before replacing this.
                 local = get_local_tensor(t.detach())
-                self.state[t][_EMA_STATE_KEY] = {
-                    key: torch.empty_like(local, device="cpu", pin_memory=True).copy_(
-                        local
-                    )
-                    for key in ema_keys
-                }
+                per_key_bytes = local.numel() * local.element_size()
+                rounded_bytes = (1 << max(per_key_bytes - 1, 0).bit_length()) * len(
+                    ema_keys
+                )
+                with local_numa_pinned_memory(rounded_bytes, local.device.index):
+                    self.state[t][_EMA_STATE_KEY] = {
+                        key: torch.empty_like(
+                            local, device="cpu", pin_memory=True
+                        ).copy_(local)
+                        for key in ema_keys
+                    }
             else:
                 self.state[t][_EMA_STATE_KEY] = {
                     key: t.detach().clone() for key in ema_keys
