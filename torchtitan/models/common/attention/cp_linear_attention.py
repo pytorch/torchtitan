@@ -101,10 +101,6 @@ class ContextParallelLinearAttentionMetadata(LinearAttentionMetadata):
 # pytree registration is per class; subclasses are not covered by the base.
 register_dataclass(UlyssesLinearAttentionMetadata)
 register_dataclass(ContextParallelLinearAttentionMetadata)
-# TODO: delete once Attention Gym registers ContextParallelRouting:
-# https://github.com/meta-pytorch/attention-gym/issues/850
-if not is_missing_kernel(ContextParallelRouting):
-    register_dataclass(ContextParallelRouting)
 
 
 def prepare_cp_linear_attention_metadata(

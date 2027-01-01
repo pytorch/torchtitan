@@ -24,35 +24,6 @@ from torchtitan.models.common.attn_gym import (
     StateCheckpoints,
 )
 
-# Attention Gym's replay state: the q, k, v, gate and beta of each slot's unfinished
-# chunk, and its token count.
-# TODO(https://github.com/meta-pytorch/attention-gym/issues/692): Attention Gym
-# documents this layout (ReplayState) but exposes no constants or constructor for it;
-# take them from Attention Gym.
-REPLAY_CHUNK_SIZE = 64
-REPLAY_STATE_DTYPES = (
-    torch.bfloat16,
-    torch.bfloat16,
-    torch.bfloat16,
-    torch.float32,
-    torch.float32,
-    torch.int32,
-)
-
-
-def replay_state_shapes(
-    local_num_heads: int, head_dim: int
-) -> tuple[tuple[int, ...], ...]:
-    """Return the per-slot shapes of ``REPLAY_STATE_DTYPES``'s tensors."""
-    return (
-        (REPLAY_CHUNK_SIZE, local_num_heads, head_dim),
-        (REPLAY_CHUNK_SIZE, local_num_heads, head_dim),
-        (REPLAY_CHUNK_SIZE, local_num_heads, head_dim),
-        (REPLAY_CHUNK_SIZE, local_num_heads, head_dim),
-        (REPLAY_CHUNK_SIZE, local_num_heads),
-        (1,),
-    )
-
 
 def paged_kda(
     convolved_BTC: torch.Tensor,
