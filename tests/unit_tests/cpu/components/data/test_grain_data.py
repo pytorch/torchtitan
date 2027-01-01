@@ -8,6 +8,7 @@
 
 import json
 from dataclasses import dataclass, replace
+from itertools import islice
 from typing import Any
 from unittest import mock
 
@@ -16,8 +17,10 @@ import grain.python as grain
 import numpy as np
 import pytest
 import torch
+import torch.distributed.checkpoint as dcp
 
 from torchtitan.components.data import collators
+from torchtitan.components.data.balancing import LocalBalancer
 from torchtitan.components.data.collators import Collator, TextCollator
 from torchtitan.components.data.dataset import (
     DatasetConcatConfig,
@@ -80,6 +83,7 @@ def dataset_iteration_policy(**overrides):
         "dp_rank": 0,
         "dp_world_size": 1,
         "streaming_shuffle_buffer_size": 4,
+        "map_dataset_dp_sharding": "contiguous",
     }
     return DatasetIterationPolicy(**(values | overrides))
 
@@ -987,6 +991,245 @@ def test_concat_shards_after_one_global_index_space():
 
     assert [row["value"] for row in rank_0] == [0, 1, 2, 3]
     assert [row["value"] for row in rank_1] == [4, 5, 6, 7]
+
+
+@pytest.mark.parametrize("dp_world_size", [1, 2, 4])
+@pytest.mark.parametrize("shuffle", [False, True])
+@pytest.mark.parametrize("repeat", [False, True])
+@pytest.mark.parametrize("concat", [False, True])
+def test_strided_sharding_preserves_global_index_order(
+    dp_world_size, shuffle, repeat, concat
+):
+    rows = tuple({"value": index} for index in range(11))
+    if concat:
+        config = DatasetConcatConfig(
+            datasets=tuple(
+                SingleDatasetConfig(source=RowsSourceConfig(rows=part))
+                for part in (rows[:5], rows[5:])
+            )
+        )
+    else:
+        config = SingleDatasetConfig(source=RowsSourceConfig(rows=rows))
+
+    policy = dataset_iteration_policy(
+        shuffle=shuffle, repeat=repeat, map_dataset_dp_sharding="strided"
+    )
+    num_rows = 2 * len(rows) if repeat else len(rows)
+    global_rows = list(
+        islice(config.build(context=CONTEXT, dataset_iteration_policy=policy), num_rows)
+    )
+    ranks = [
+        iter(
+            config.build(
+                context=CONTEXT,
+                dataset_iteration_policy=replace(
+                    policy, dp_rank=rank, dp_world_size=dp_world_size
+                ),
+            )
+        )
+        for rank in range(dp_world_size)
+    ]
+    reconstructed = [next(ranks[index % dp_world_size]) for index in range(num_rows)]
+
+    assert reconstructed == global_rows
+
+
+def test_repeated_strided_sharding_serves_more_ranks_than_rows():
+    """Repeating before slicing gives every rank rows of 0, 1, 2, 0, 1, ..."""
+    config = SingleDatasetConfig(
+        source=RowsSourceConfig(rows=tuple({"value": index} for index in range(3)))
+    )
+    policy = dataset_iteration_policy(
+        repeat=True, map_dataset_dp_sharding="strided", dp_world_size=4
+    )
+    ranks = [
+        iter(
+            config.build(
+                context=CONTEXT, dataset_iteration_policy=replace(policy, dp_rank=rank)
+            )
+        )
+        for rank in range(4)
+    ]
+    reconstructed = [next(ranks[index % 4])["value"] for index in range(12)]
+    assert reconstructed == [0, 1, 2] * 4
+
+
+@pytest.mark.parametrize("stage", ["pre_filters", "post_filters"])
+def test_strided_sharding_rejects_row_filters(stage):
+    """A filter correlated with the stride could leave a rank no rows; with
+    repeat=True that rank would never return a sample."""
+    config = SingleDatasetConfig(
+        source=RowsSourceConfig(rows=tuple({"value": index} for index in range(4))),
+        **{stage: (lambda row: row["value"] % 2 == 0,)},
+    )
+    with pytest.raises(ValueError, match="does not support row filters"):
+        config.build(
+            context=CONTEXT,
+            dataset_iteration_policy=dataset_iteration_policy(
+                repeat=True, map_dataset_dp_sharding="strided", dp_world_size=2
+            ),
+        )
+
+
+@pytest.mark.parametrize("dropped_by", ["source", "processor", "concat_child"])
+def test_strided_sharding_raises_on_rows_without_a_sample(dropped_by):
+    """Grain would skip a None row after sharding, shifting every later row a
+    rank reads (and starving a rank whose whole stride is None)."""
+    if dropped_by in ("source", "concat_child"):
+        rows = tuple(None if index == 1 else {"value": index} for index in range(4))
+        config = SingleDatasetConfig(source=RowsSourceConfig(rows=rows))
+        if dropped_by == "concat_child":
+            healthy = SingleDatasetConfig(
+                source=RowsSourceConfig(rows=({"value": 4}, {"value": 5}))
+            )
+            config = DatasetConcatConfig(datasets=(config, healthy))
+    else:
+        # RowToTokens returns None for a row with fewer than two tokens.
+        rows = tuple(
+            {"tokens": [index] * (1 if index == 1 else 3)} for index in range(4)
+        )
+        config = SingleDatasetConfig(
+            source=RowsSourceConfig(rows=rows), processor=RowToTokens.Config()
+        )
+    rank1 = config.build(
+        context=CONTEXT,
+        dataset_iteration_policy=dataset_iteration_policy(
+            repeat=True, map_dataset_dp_sharding="strided", dp_rank=1, dp_world_size=2
+        ),
+    )
+    with pytest.raises(ValueError, match="requires every row to yield a sample"):
+        rank1[0]
+
+
+def test_strided_loader_rejects_packing_and_balancer(indexed_rows_loader_config):
+    """Packing and balancing change which global rows a step reads."""
+    strided = replace(indexed_rows_loader_config, map_dataset_dp_sharding="strided")
+    with pytest.raises(ValueError, match="does not support a balancer"):
+        replace(strided, balancer=LocalBalancer.Config())
+    with pytest.raises(ValueError, match="requires an indexed dataset with no packing"):
+        replace(strided, dataset=FirstFitPackingConfig(dataset=strided.dataset)).build(
+            dp_world_size=2,
+            dp_rank=1,
+            tokenizer=FakeTokenizer(),
+            max_context_length=9,
+            num_tokens_per_microbatch=9,
+        )
+
+
+def test_strided_sharding_rejects_streaming_source():
+    config = SingleDatasetConfig(source=StreamingRowsSourceConfig(rows=()))
+    with pytest.raises(ValueError, match="requires an indexed source"):
+        config.build(
+            context=CONTEXT,
+            dataset_iteration_policy=dataset_iteration_policy(
+                map_dataset_dp_sharding="strided"
+            ),
+        )
+
+
+@pytest.fixture
+def indexed_rows_loader_config():
+    """Fixed global rows with an uneven DP epoch and one row per microbatch."""
+    return GrainDataLoader.Config(
+        dataset=SingleDatasetConfig(
+            source=RowsSourceConfig(
+                rows=tuple(
+                    TextSequence(
+                        input_ids=np.full(9, index, dtype=np.int64),
+                        labels=np.full(9, index + 1, dtype=np.int64),
+                        positions=np.arange(9, dtype=np.int64),
+                    )
+                    for index in range(11)
+                )
+            )
+        ),
+        shuffle=False,
+        repeat=True,
+        read_options=CONTEXT.read_options,
+        num_prefetch_microbatches=1,
+    )
+
+
+@pytest.mark.parametrize("checkpoint_mode", ["contiguous", "strided"])
+def test_loader_rejects_changed_map_sharding(
+    indexed_rows_loader_config, checkpoint_mode
+):
+    loaders = [
+        replace(indexed_rows_loader_config, map_dataset_dp_sharding=mode).build(
+            dp_world_size=2,
+            dp_rank=1,
+            tokenizer=FakeTokenizer(),
+            max_context_length=9,
+            num_tokens_per_microbatch=9,
+        )
+        for mode in (
+            checkpoint_mode,
+            "strided" if checkpoint_mode == "contiguous" else "contiguous",
+        )
+    ]
+    try:
+        next(iter(loaders[0]))
+        state = loaders[0].state_dict()
+        with mock.patch.object(loaders[1]._iterator, "set_state") as set_state:
+            with pytest.raises(ValueError, match="map-dataset sharding"):
+                loaders[1].load_state_dict(state)
+            set_state.assert_not_called()
+    finally:
+        for loader in loaders:
+            loader.close()
+
+
+@pytest.mark.parametrize("mode", ["contiguous", "strided"])
+@pytest.mark.parametrize("shuffle", [False, True])
+def test_loader_map_sharding_checkpoint_across_epoch(
+    indexed_rows_loader_config, mode, shuffle
+):
+    config = replace(
+        indexed_rows_loader_config, map_dataset_dp_sharding=mode, shuffle=shuffle
+    )
+    loaders = [
+        config.build(
+            dp_world_size=2,
+            dp_rank=1,
+            tokenizer=FakeTokenizer(),
+            max_context_length=9,
+            num_tokens_per_microbatch=9,
+        )
+        for _ in range(2)
+    ]
+    try:
+        iterator = iter(loaders[0])
+        first = next(iterator)
+        if not shuffle:
+            # Prove Config -> Policy -> real global row ownership, not only serialization.
+            expected_id = 1 if mode == "strided" else 6
+            assert first.input.flatten().tolist() == [expected_id] * 9
+        for _ in range(5):
+            next(iterator)
+        state = loaders[0].state_dict()
+        assert state["version"] == (3 if mode == "strided" else 1)
+        expected = [next(iterator).input.clone() for _ in range(4)]
+        loaders[1].load_state_dict(state)
+        actual = [next(iter(loaders[1])).input for _ in range(4)]
+        for left, right in zip(expected, actual, strict=True):
+            assert torch.equal(left, right)
+    finally:
+        for loader in loaders:
+            loader.close()
+
+
+def test_strided_map_sharding_rejects_mix():
+    indexed = SingleDatasetConfig(source=RowsSourceConfig(rows=({"value": 1},)))
+    config = DatasetMixConfig(
+        datasets=(WeightedDataset(dataset=indexed), WeightedDataset(dataset=indexed))
+    )
+    with pytest.raises(ValueError, match="not supported for DatasetMixConfig"):
+        config.build(
+            context=CONTEXT,
+            dataset_iteration_policy=dataset_iteration_policy(
+                map_dataset_dp_sharding="strided"
+            ),
+        )
 
 
 @pytest.mark.parametrize(
@@ -2153,12 +2396,56 @@ def test_mix_rejects_non_finite_or_nonpositive_weight(weight):
         )
 
 
-def test_loader_rejects_unknown_checkpoint_version(finite_rows_loader):
+@pytest.mark.parametrize("version", [2, 4])
+def test_loader_rejects_ambiguous_or_unknown_checkpoint_version(
+    finite_rows_loader, version
+):
+    """Version 2 was written for both map shardings by pre-release revisions,
+    so it cannot say which sharding its cursor assumes."""
     state = finite_rows_loader.state_dict()
-    state["version"] = 2
+    state["version"] = version
 
     with pytest.raises(ValueError, match="version"):
         finite_rows_loader.load_state_dict(state)
+
+
+@pytest.mark.parametrize("mode", ["contiguous", "strided"])
+def test_loader_restores_version_1_state_through_dcp(
+    indexed_rows_loader_config, tmp_path, mode
+):
+    """A contiguous loader saves the version-1 schema, so version-1 checkpoints
+    load through DCP (which plans from the current state_dict's keys) and
+    resume a contiguous loader exactly; a strided loader rejects them."""
+
+    def build(sharding):
+        return replace(
+            indexed_rows_loader_config, map_dataset_dp_sharding=sharding
+        ).build(
+            dp_world_size=2,
+            dp_rank=1,
+            tokenizer=FakeTokenizer(),
+            max_context_length=9,
+            num_tokens_per_microbatch=9,
+        )
+
+    saved, restored = build("contiguous"), build(mode)
+    try:
+        saved_iter = iter(saved)
+        next(saved_iter)
+        assert saved.state_dict()["version"] == 1
+        dcp.save(saved.state_dict(), checkpoint_id=tmp_path)
+        state = restored.state_dict()
+        dcp.load(state, checkpoint_id=tmp_path)
+        if mode == "strided":
+            with pytest.raises(ValueError, match="map-dataset sharding"):
+                restored.load_state_dict(state)
+            return
+        restored.load_state_dict(state)
+        expected, actual = next(saved_iter), next(iter(restored))
+        assert torch.equal(expected.input, actual.input), "v1 resume diverged"
+    finally:
+        saved.close()
+        restored.close()
 
 
 def test_loader_rejects_missing_rank_state(finite_rows_loader):
@@ -2187,6 +2474,7 @@ def test_loader_microbatches_exact_rows_and_preserves_finite_tail(
 def mock_grain_loader():
     loader = object.__new__(GrainDataLoader)
     loader._dp_world_size = 1
+    loader._map_dataset_dp_sharding = "contiguous"
     loader._rank_id = "dp_rank_0"
     loader._iterator = mock.Mock()
     loader._balancer = None
