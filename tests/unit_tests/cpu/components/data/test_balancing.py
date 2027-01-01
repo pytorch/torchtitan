@@ -75,6 +75,43 @@ class TestBalancing(unittest.TestCase):
             resumed.set_state(it.get_state())
             self.assertEqual(list(resumed), reference[consumed:])
 
+    def test_resume_mid_window_rejects_changed_window_size(self):
+        values = list(range(1, 11))
+        it = _iter(values, window_size=2)
+        self.assertEqual(next(it), 2)  # first window [2, 1], one consumed
+        state = it.get_state()
+        resumed = _iter(values, window_size=4)
+        with self.assertRaisesRegex(ValueError, "window_size"):
+            resumed.set_state(state)
+        resumed.close()
+        it.close()
+
+    def test_resume_mid_window_rejects_state_without_window_size(self):
+        values = list(range(1, 11))
+        it = _iter(values, window_size=2)
+        next(it)
+        state = it.get_state()
+        del state["window_size"]
+        resumed = _iter(values, window_size=2)
+        with self.assertRaisesRegex(ValueError, "window_size"):
+            resumed.set_state(state)
+        resumed.close()
+        it.close()
+
+    def test_resume_at_window_boundary_allows_changed_window_size(self):
+        values = list(range(1, 11))
+        it = _iter(values, window_size=2)
+        self.assertEqual([next(it), next(it)], [2, 1])
+        state = it.get_state()
+        it.close()
+
+        # The next window starts at 3 and is cut by the new size: no repeat,
+        # no gap.
+        resumed = _iter(values, window_size=4)
+        resumed.set_state(state)
+        self.assertEqual(list(resumed), [6, 5, 4, 3, 10, 9, 8, 7])
+        resumed.close()
+
     def test_loader(self):
         def build():
             config = GrainDataLoader.Config(

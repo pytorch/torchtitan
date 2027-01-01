@@ -505,18 +505,44 @@ class _MicrobatchBalancingIterator(grain.DatasetIterator):
         self._next_index = 0
 
     def get_state(self) -> dict[str, Any]:
+        # The window is rebuilt from the parent on restore, so the state also
+        # records how it was cut: the same window_index means different
+        # microbatches after a window_size change.
         if self._next_index == len(self._window):
-            return {"parent": self._parent.get_state(), "window_index": 0}
+            return {
+                "parent": self._parent.get_state(),
+                "window_size": self._balancer.window_size,
+                "window_index": 0,
+            }
         assert self._window_start is not None
-        return {"parent": self._window_start, "window_index": self._next_index}
+        return {
+            "parent": self._window_start,
+            "window_size": self._balancer.window_size,
+            "window_index": self._next_index,
+        }
 
     def set_state(self, state: dict[str, Any]) -> None:
+        window_index = state["window_index"]
+        if window_index:
+            saved_window_size = state.get("window_size")
+            if saved_window_size is None:
+                raise ValueError(
+                    "cannot resume in the middle of a balancing window: the "
+                    "checkpoint does not record its window_size, so the saved "
+                    "window_index cannot be mapped to microbatches"
+                )
+            if saved_window_size != self._balancer.window_size:
+                raise ValueError(
+                    "cannot resume in the middle of a balancing window after "
+                    "changing window_size "
+                    f"({saved_window_size} -> {self._balancer.window_size})"
+                )
         self._parent.set_state(state["parent"])
         self._window = []
         self._window_start = None
         self._next_index = 0
-        if state["window_index"]:
+        if window_index:
             self._fill_window()
-            for i in range(state["window_index"]):
+            for i in range(window_index):
                 self._window[i] = None
-            self._next_index = state["window_index"]
+            self._next_index = window_index
