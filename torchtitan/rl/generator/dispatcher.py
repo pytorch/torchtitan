@@ -123,6 +123,10 @@ class RequestDispatcher:
             if self._rank == 0 and self._dp_degree > 1
             else None
         )
+        if self._rank0_dp_router is not None:
+            # Only the last pinned generator receives a session release. Every
+            # generator receives the group release, even with non-sticky routing.
+            self._rank0_group_sessions: dict[int, set[str]] = {}
 
     def rank0_register_generation(
         self,
@@ -145,6 +149,21 @@ class RequestDispatcher:
         """
         return len(self._rank0_outstanding_generations)
 
+    def rank0_release_sessions(self, session_ids: list[str]) -> None:
+        """RANK 0: drop finished sessions' DP pins on the engine-loop thread."""
+        if self._rank0_dp_router is None:
+            return
+        for session_id in session_ids:
+            self._rank0_dp_router.release_session(session_id)
+
+    def rank0_release_groups(self, group_ids: list[int]) -> None:
+        """RANK 0: drop finished groups' remaining DP pins on the engine-loop thread."""
+        if self._rank0_dp_router is None:
+            return
+        for group_id in group_ids:
+            for session_id in self._rank0_group_sessions.pop(group_id, ()):
+                self._rank0_dp_router.release_session(session_id)
+
     def rank0_route(self, requests: list[EngineRequest]) -> list[list[EngineRequest]]:
         """RANK 0: pick which DP rank serves each queued request.
 
@@ -154,19 +173,19 @@ class RequestDispatcher:
         request and that reservation is released when the request's completion
         resolves.
         """
+        if self._rank0_dp_router is None:
+            return [requests.copy()]
+
         requests_per_dp_rank: list[list[EngineRequest]] = [
             [] for _ in range(self._dp_degree)
         ]
         for request in requests:
-            if self._rank0_dp_router is None:
-                dp_rank = 0
-            else:
-                # Pick a DP rank for this request, and increment this DP rank's
-                # load by 1 (i.e. measured by request count).
-                dp_rank = self._rank0_dp_router.reserve(
-                    request.request_id,
-                    routing_session_id=request.routing_session_id,
-                )
+            dp_rank = self._rank0_dp_router.reserve(
+                request.request_id, routing_session_id=request.routing_session_id
+            )
+            self._rank0_group_sessions.setdefault(request.group_id, set()).add(
+                request.routing_session_id
+            )
             requests_per_dp_rank[dp_rank].append(request)
 
         return requests_per_dp_rank
