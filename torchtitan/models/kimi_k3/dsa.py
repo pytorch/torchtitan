@@ -14,6 +14,8 @@ import torch
 import torch.nn as nn
 import torch_remat as remat
 
+from torchtitan.config import derive, TORCH_DTYPE_MAP
+from torchtitan.distributed.context_parallel import cp_all_gather_tensors
 from torchtitan.distributed.spmd_types import spmd_mesh_group
 
 from torchtitan.models.base.module import Module
@@ -24,8 +26,12 @@ from torchtitan.models.common.attention import (
     local_head_split,
     VarlenAttentionMetadata,
 )
+from torchtitan.models.common.attention.cp_attention import CPInnerAttention
 from torchtitan.models.common.attention.sparse_indexer import (
+    ContextParallelIndexerMetadata,
+    ContextParallelInnerIndexer,
     InnerIndexer,
+    prepare_cp_indexer_metadata,
     SparseIndexerLoss,
 )
 from torchtitan.models.common.attn_gym import AuxRequest, gather_attn
@@ -36,6 +42,7 @@ from .attention import KimiMLAAttention
 
 __all__ = [
     "AbsorbedKVProjection",
+    "AllGatherKVKimiSparseAttention",
     "KimiDSAAttention",
     "KimiDSAIndexer",
     "KimiSparseAttention",
@@ -257,6 +264,52 @@ class KimiSparseAttention(InnerAttention):
                 out_THV, spmd.get_local_type(q_THK), spmd.get_partition_spec(q_THK)
             )
         return out_THV
+
+
+class AllGatherKVKimiSparseAttention(
+    CPInnerAttention[VarlenAttentionMetadata, ContextParallelIndexerMetadata],
+    KimiSparseAttention,
+):
+    """KimiSparseAttention with sharded queries and all-gathered latent and keys."""
+
+    @dataclass(kw_only=True, slots=True)
+    class Config(CPInnerAttention.Config, KimiSparseAttention.Config):
+        reduce_dtype: Literal["float32", "bfloat16"] = "float32"
+        """Dtype of the backward reduce-scatter."""
+
+        def __post_init__(self) -> None:
+            KimiSparseAttention.Config.__post_init__(self)
+            self.inner_indexer = derive(
+                self.inner_indexer, ContextParallelInnerIndexer.Config
+            )
+
+    @staticmethod
+    def prepare_cp_metadata(
+        attention_metadata: VarlenAttentionMetadata,
+        *,
+        permutation: torch.Tensor | None,
+    ) -> ContextParallelIndexerMetadata:
+        return prepare_cp_indexer_metadata(attention_metadata, permutation=permutation)
+
+    def __init__(self, config: Config) -> None:
+        super().__init__(config)
+        self.reduce_dtype = TORCH_DTYPE_MAP[config.reduce_dtype]
+
+    def forward(
+        self,
+        q_THK: torch.Tensor,
+        kv_c_normed_TL: torch.Tensor,
+        k_shared_TR: torch.Tensor,
+        *,
+        idx_k_TE: torch.Tensor,
+        **kwargs,
+    ) -> torch.Tensor:
+        kv_c_normed_TL, k_shared_TR, idx_k_TE = cp_all_gather_tensors(
+            (kv_c_normed_TL, k_shared_TR, idx_k_TE), reduce_dtype=self.reduce_dtype
+        )
+        return KimiSparseAttention.forward(
+            self, q_THK, kv_c_normed_TL, k_shared_TR, idx_k_TE=idx_k_TE, **kwargs
+        )
 
 
 class KimiDSAAttention(KimiMLAAttention):

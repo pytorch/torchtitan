@@ -8,21 +8,24 @@ from dataclasses import dataclass
 
 import spmd_types as spmd
 import torch
+import torch.distributed as dist
 import torch.nn.functional as F
 from torch.distributed._functional_collectives import all_reduce, wait_tensor
+from torch.export import register_dataclass
 
 from torchtitan.distributed.batch_invariant import is_in_batch_invariant_mode
 from torchtitan.distributed.local_compile import local_compile
+from torchtitan.distributed.parallelism_context import MeshAxisName
 from torchtitan.distributed.spmd_types import spmd_mesh_group, spmd_mesh_size
 from torchtitan.models.base.module import Module
-from torchtitan.models.common.attn_gym import lightning_indexer
+from torchtitan.models.common.attn_gym import lightning_indexer, paged_lightning_indexer
 from torchtitan.models.common.aux_loss import AuxLoss
 from torchtitan.tools.utils import has_cuda_capability
 
 from .attention import VarlenAttentionMetadata
 
 # Shape suffixes: T = queries, H = heads, D = head width, K = selected slots,
-# S = candidate pool size.
+# S = candidate pool size, W = keys per page.
 
 
 def packed_gather_indices(
@@ -94,27 +97,15 @@ class InnerIndexer(Module):
             When requested, ``scores`` holds the selected logits with ``-inf``
             in unusable slots. Otherwise it has shape ``[T, 0]``.
         """
-        # The fused kernels need fp16/bf16 on NVIDIA SM90 or newer and do not
-        # fall back; CPU, fp32, ROCm, and older GPUs use the reference
-        # implementation.
-        fused = (
-            idx_q.is_cuda
-            and idx_q.dtype in (torch.float16, torch.bfloat16)
-            and has_cuda_capability(9, 0)
-        )
         k = min(self.topk, attention_metadata.max_k)
         with torch.no_grad():
-            topk_indices = lightning_indexer(
-                idx_q.unsqueeze(0),
-                idx_k.unsqueeze(0),
-                idx_w.unsqueeze(0),
+            topk_indices = self._select_blocks(
+                idx_q,
+                idx_k,
+                idx_w,
                 k,
-                causal=True,
-                compress_ratio=self.ratio,
-                cu_seqlens=attention_metadata.cu_seq_q,
-                cu_seqlens_k=attention_metadata.cu_seq_k,
-                impl="fused" if fused else "reference",
-            ).squeeze(0)
+                attention_metadata=attention_metadata,
+            )
 
         if not return_scores:
             return topk_indices, idx_q.new_empty((idx_q.size(0), 0))
@@ -138,6 +129,136 @@ class InnerIndexer(Module):
         logits_THK = torch.einsum("thd,tkd->thk", idx_q, selected_TKD)
         topk_scores = _weighted_relu_scores(logits_THK, idx_w, valid_TK)
         return topk_indices, topk_scores
+
+    def _select_blocks(
+        self,
+        idx_q,
+        idx_k,
+        idx_w,
+        topk: int,
+        *,
+        attention_metadata: VarlenAttentionMetadata,
+    ) -> torch.Tensor:
+        """Return int32 ``[T, topk]`` document-local selections."""
+        # The fused kernels need fp16/bf16 on NVIDIA SM90 or newer and do not
+        # fall back; CPU, fp32, ROCm, and older GPUs use the reference
+        # implementation.
+        fused = (
+            idx_q.is_cuda
+            and idx_q.dtype in (torch.float16, torch.bfloat16)
+            and has_cuda_capability(9, 0)
+        )
+        return lightning_indexer(
+            idx_q.unsqueeze(0),
+            idx_k.unsqueeze(0),
+            idx_w.unsqueeze(0),
+            topk,
+            causal=True,
+            compress_ratio=self.ratio,
+            cu_seqlens=attention_metadata.cu_seq_q,
+            cu_seqlens_k=attention_metadata.cu_seq_k,
+            impl="fused" if fused else "reference",
+        ).squeeze(0)
+
+
+# Pages overlap (one starts at every key row); 1024 keys keeps the page table small.
+_KEYS_PER_PAGE = 1024
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class ContextParallelIndexerMetadata(VarlenAttentionMetadata):
+    """Local query offsets, global key offsets and each document's query end."""
+
+    seqused_k: torch.Tensor
+    block_table: torch.Tensor
+
+    def annotate_spmd_types(self) -> None:
+        for value in (self.cu_seq_q, self.seqused_k):
+            spmd.assert_type(
+                value, spmd.R, {MeshAxisName.DP: spmd.V, MeshAxisName.CP: spmd.V}
+            )
+        for value in (self.cu_seq_k, self.block_table):
+            spmd.assert_type(value, spmd.R, {MeshAxisName.DP: spmd.V})
+
+
+register_dataclass(ContextParallelIndexerMetadata)
+
+
+def prepare_cp_indexer_metadata(
+    attention_metadata: VarlenAttentionMetadata,
+    *,
+    permutation: torch.Tensor | None,
+) -> ContextParallelIndexerMetadata:
+    """Build this CP rank's indexer metadata from global document offsets."""
+    if permutation is not None:
+        raise ValueError(
+            "Context-parallel indexer selection requires contiguous token shards "
+            "without a permutation."
+        )
+    cp_group = spmd_mesh_group(MeshAxisName.CP)
+    if cp_group is None:
+        raise RuntimeError(
+            "CP metadata preparation requires an active multi-rank CP mesh axis."
+        )
+    cu_seq = attention_metadata.cu_seq_q
+    num_local_tokens = cu_seq[-1] // cp_group.size()
+    start = dist.get_rank(cp_group) * num_local_tokens
+    end = start + num_local_tokens
+    through_end = cu_seq.clamp(max=end)
+    return ContextParallelIndexerMetadata(
+        cu_seq_q=through_end.clamp(min=start) - start,
+        cu_seq_k=attention_metadata.cu_seq_k,
+        max_q=attention_metadata.max_q,
+        max_k=attention_metadata.max_k,
+        window_size=attention_metadata.window_size,
+        seqused_k=torch.diff(through_end),
+        block_table=attention_metadata.cu_seq_k[:-1, None]
+        + torch.arange(
+            0,
+            attention_metadata.max_k,
+            _KEYS_PER_PAGE,
+            device=cu_seq.device,
+            dtype=torch.int32,
+        ),
+    )
+
+
+class ContextParallelInnerIndexer(InnerIndexer):
+    """InnerIndexer for this rank's queries, which can start inside a document."""
+
+    @dataclass(kw_only=True, slots=True)
+    class Config(InnerIndexer.Config):
+        pass
+
+    def _select_blocks(
+        self,
+        idx_q,
+        idx_k,
+        idx_w,
+        topk: int,
+        *,
+        attention_metadata: VarlenAttentionMetadata,
+    ) -> torch.Tensor:
+        assert isinstance(attention_metadata, ContextParallelIndexerMetadata)
+        pages_SDW = F.pad(idx_k, (0, 0, 0, _KEYS_PER_PAGE - 1)).unfold(
+            0, _KEYS_PER_PAGE, 1
+        )
+        fused = (
+            idx_q.is_cuda
+            and idx_q.dtype in (torch.float16, torch.bfloat16)
+            and has_cuda_capability(8, 0)
+        )
+        return paged_lightning_indexer(
+            idx_q,
+            pages_SDW.transpose(1, 2),
+            idx_w,
+            attention_metadata.block_table,
+            attention_metadata.cu_seq_q,
+            attention_metadata.seqused_k,
+            topk=topk,
+            compress_ratio=self.ratio,
+            impl="fused" if fused else "reference",
+        )
 
 
 @local_compile("indexer_teacher", is_batch_invariant=False, is_bitwise=False)
