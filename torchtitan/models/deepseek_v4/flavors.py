@@ -73,7 +73,6 @@ from .moe import DeepSeekV4Router
 from .mtp import DeepSeekV4MTPBlock
 from .sharding import (
     attention_sharding_config,
-    attn_sink_sharding_config,
     compressor_sharding_config,
     deepseek_v4_router_sharding_config,
     dsa_inner_attention_sharding_config,
@@ -390,17 +389,7 @@ def _make_v4_attn_config(
                 output_layout=residual_activation_placement(enable_sp=enable_sp)
             ),
         ),
-        # attn_sink uses a Linear wrapper to hold a (n_heads, 1) weight; the
-        # forward path squeezes it back to (n_heads,) to match the original
-        # parameter semantics.
-        attn_sink=Linear.Config(
-            in_features=1,
-            out_features=n_heads,
-            bias=False,
-            param_init=_LINEAR_INIT,
-            preserve_dtype_params=("weight",),
-            sharding_config=attn_sink_sharding_config(),
-        ),
+        param_init={"attn_sink": _LINEAR_INIT["weight"]},
         compressor=compressor_cfg,
         compressor_128=compressor_128_cfg,
         indexer=indexer_cfg,

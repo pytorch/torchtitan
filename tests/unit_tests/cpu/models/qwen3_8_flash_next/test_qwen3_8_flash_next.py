@@ -16,6 +16,7 @@ import torch.nn.functional as F
 import torch_remat as remat
 
 from torchtitan.config.parallelism import ParallelismConfig
+from torchtitan.config.transform import LoRATransform
 from torchtitan.distributed.activation_remat import (
     DefaultActivationRematConfig,
     FullActivationRematConfig,
@@ -125,6 +126,25 @@ def test_split_projection_preserves_head_order_and_parameter_gradients(
         1,
     ).flatten(0, 1)
     torch.testing.assert_close(weight_grad, reference_weight.grad, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("layer_id", [0, 3])
+def test_lora_trains_both_split_projections(config, layer_id):
+    torch.manual_seed(42)
+    config = LoRATransform().transform(config)
+    attention = config.layers[layer_id].attention
+    linear_config = attention.in_proj if layer_id == 0 else attention.wq
+    linear = linear_config.build()
+    linear.init_states()
+    x = torch.randn(8, linear_config.in_features, requires_grad=True)
+    # GDN and QSA call the two projections directly.
+    loss = linear.projection(x).square().sum() + linear.gates(x).square().sum()
+    loss.backward()
+    for child in (linear.projection, linear.gates):
+        assert not child.weight.requires_grad
+        assert child.lora_b.weight.grad is not None
+        assert child.lora_b.weight.grad.norm() > 0
+    assert all(p.grad is not None for p in linear.parameters() if p.requires_grad)
 
 
 def test_ngram_hashes_reset_at_eos_and_packed_document_boundaries(config):

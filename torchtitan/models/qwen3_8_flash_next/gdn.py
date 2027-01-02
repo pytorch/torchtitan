@@ -44,6 +44,8 @@ class SplitInProjGDN(GDN):
 
     @dataclass(kw_only=True, slots=True)
     class Config(GDN.Config):
+        in_proj: SplitLinear.Config  # pyrefly: ignore [bad-override]
+
         def __post_init__(self):
             GDN.Config.__post_init__(self)
             if not isinstance(self.in_proj, SplitLinear.Config):

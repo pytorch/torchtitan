@@ -28,9 +28,8 @@ import triton
 import triton.language as tl
 
 from torchtitan.config import derive, override
-from torchtitan.models.common import Linear
 from torchtitan.models.common.nn_modules import RMSNorm
-from torchtitan.models.kimi_k3.model import AttentionResidual
+from torchtitan.models.kimi_k3.model import AttentionResidual, ResidualScoreWeight
 
 __all__ = [
     "attention_residual_op",
@@ -796,10 +795,9 @@ class TritonAttentionResidual(AttentionResidual):
         self,
         partial_block_TD: torch.Tensor | None,
         block_residual_TND: torch.Tensor,
-        projection: Linear,
+        projection: ResidualScoreWeight,
         norm: RMSNorm,
     ) -> torch.Tensor:
-        assert projection.bias is None
         assert norm.eps is not None
         return attention_residual_op(
             partial_block_TD,

@@ -36,7 +36,7 @@ class DeepSeekV4StateDictAdapter(DeepSeekV3StateDictAdapter):
         self.from_hf_map = {
             "embed.weight": "tok_embeddings.weight",
             # Attention
-            "layers.{}.attn.attn_sink": "layers.{}.attention.attn_sink.weight",
+            "layers.{}.attn.attn_sink": "layers.{}.attention.attn_sink",
             "layers.{}.attn.kv_norm.weight": "layers.{}.attention.kv_norm.weight",
             "layers.{}.attn.q_norm.weight": "layers.{}.attention.q_norm.weight",
             "layers.{}.attn.wo_a.weight": "layers.{}.attention.wo_a.weight",
@@ -187,9 +187,6 @@ class DeepSeekV4StateDictAdapter(DeepSeekV3StateDictAdapter):
                 if "tid2eid" in key:
                     value = value.to(torch.float32)
                 hf_state_dict[new_key] = value
-            elif "attention.attn_sink.weight" in key:
-                new_key, layer_num = self._map_to_hf_layer_key(key, to_hf_map)
-                hf_state_dict[new_key.format(layer_num)] = value.squeeze(-1)
             elif self._can_delegate_titan_key(key, to_hf_map):
                 delegated_state_dict[key] = value
             else:
@@ -233,11 +230,6 @@ class DeepSeekV4StateDictAdapter(DeepSeekV3StateDictAdapter):
                 if "tid2eid" in key:
                     value = value.to(torch.int64)
                 state_dict[new_key] = value
-            elif "attn.attn_sink" in key:
-                new_key, layer_num = self._map_from_hf_layer_key(
-                    self._abstract_key(key, count=1), self._first_number(key)
-                )
-                state_dict[new_key.format(layer_num)] = value.unsqueeze(-1)
             elif self._can_delegate_hf_key(key):
                 delegated_hf_state_dict[key] = value
             else:

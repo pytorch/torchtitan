@@ -85,6 +85,7 @@ from .model import (
     KimiK3Model,
     KimiK3MultimodalModel,
     KimiK3TransformerBlock,
+    ResidualScoreWeight,
 )
 from .moe import KimiLatentMoE
 from .sharding import (
@@ -653,10 +654,9 @@ def kimi_k3_config(
             ),
         )
 
-    def residual_proj() -> Linear.Config:
-        return linear(
-            dim,
-            1,
+    def residual_proj() -> ResidualScoreWeight.Config:
+        return ResidualScoreWeight.Config(
+            dim=dim,
             param_init=_RES_PROJ_INIT,
             sharding_config=tp_unsharded_weight_sharding_config(
                 token_sharded=enable_sp

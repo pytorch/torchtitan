@@ -570,7 +570,7 @@ class TestLinearStackingDistributed(DTensorTestBase):
         sharded.load_state_dict(state_dict)
 
     @with_comms
-    def test_deepseek_v4_tp_keeps_attention_sink_two_dimensional(self):
+    def test_deepseek_v4_tp_shards_attention_sink_by_head(self):
         from torchtitan.models.deepseek_v4 import build_model_config
 
         parallelism_context = ParallelismContext(
@@ -596,7 +596,10 @@ class TestLinearStackingDistributed(DTensorTestBase):
 
         model._parallelize(parallelism_context)
 
-        self.assertEqual(model.layers["0"].attention.attn_sink.weight.ndim, 2)
+        attention = model.layers["0"].attention
+        self.assertEqual(
+            attention.attn_sink.shape, (attention.n_heads // parallelism_context.tp,)
+        )
 
     @with_comms
     def test_qwen3_tied_hf_state_dict_loads_after_fsdp(self):

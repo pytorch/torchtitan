@@ -12,6 +12,7 @@ from typing import Any
 import spmd_types as spmd
 import torch
 import torch_remat as remat
+from torch import nn
 
 from torchtitan.config.function import Function
 from torchtitan.config.parallelism import ParallelismConfig
@@ -22,7 +23,7 @@ from torchtitan.distributed.spmd_types import (
     invariant_to_replicate,
     spmd_local_context,
 )
-from torchtitan.models.common import Linear
+from torchtitan.models.base.module import Module
 from torchtitan.models.common.attention import AttentionMetadata, AttentionMetadataMap
 from torchtitan.models.common.decoder import Decoder, TransformerBlock
 from torchtitan.models.common.decoder_sharding import (
@@ -59,6 +60,24 @@ from .vision_encoder import KimiK3VisionEncoder
 # N = attention-residual entries.
 
 
+class ResidualScoreWeight(Module):
+    """AttentionResidual combines this vector with the RMSNorm weight to score
+    residual blocks without a separate linear projection.
+
+    Pipeline parallelism splits the model by module FQN, so ``output_res_proj``
+    must be a module to appear only on the last stage. A bare parameter
+    would remain on every stage.
+    """
+
+    @dataclass(kw_only=True, slots=True)
+    class Config(Module.Config):
+        dim: int
+
+    def __init__(self, config: Config) -> None:
+        super().__init__()
+        self.weight = nn.Parameter(torch.empty(1, config.dim))
+
+
 class AttentionResidual(Function[torch.Tensor]):
     """Configurable callable for Kimi K3 attention residual aggregation."""
 
@@ -77,7 +96,7 @@ class AttentionResidual(Function[torch.Tensor]):
         self,
         partial_block_TD: torch.Tensor | None,
         block_residual_TND: torch.Tensor,
-        projection: Linear,
+        projection: ResidualScoreWeight,
         norm: RMSNorm,
     ) -> torch.Tensor:
         """Apply Kimi's block-level attention residual in FP32."""
@@ -106,9 +125,9 @@ class KimiK3TransformerBlock(TransformerBlock):
         layer_id: int
         attn_res_block_size: int
         attention_res_norm: RMSNorm.Config | None
-        attention_res_proj: Linear.Config | None
+        attention_res_proj: ResidualScoreWeight.Config | None
         ffn_res_norm: RMSNorm.Config
-        ffn_res_proj: Linear.Config
+        ffn_res_proj: ResidualScoreWeight.Config
         attention_residual: AttentionResidual.Config
 
     def __init__(self, config: Config):
@@ -229,7 +248,7 @@ class KimiK3Model(Decoder):
         # pyrefly: ignore [bad-override]
         layers: list[KimiK3TransformerBlock.Config]
         output_res_norm: RMSNorm.Config
-        output_res_proj: Linear.Config
+        output_res_proj: ResidualScoreWeight.Config
         attention_residual: AttentionResidual.Config = field(
             default_factory=AttentionResidual.Config
         )
