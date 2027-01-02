@@ -5,6 +5,7 @@
 # LICENSE file in the root directory of this source tree.
 import inspect
 from dataclasses import dataclass
+from types import SimpleNamespace
 
 import pytest
 import spmd_types as spmd
@@ -778,6 +779,75 @@ def test_mxfp8_transform_rejects_empty_saved_input_fqn():
         MXFP8LinearTransform(
             linears_saving_inputs_for_backward_in_mxfp8=[""],
         )
+
+
+def _require_mxfp8_tensor():
+    pytest.importorskip("torchao")
+    if MXFP8Linear is None:
+        pytest.skip("torchao MXFP8Linear is unavailable")
+    import torchtitan.quantization.mxfp8.tensor as mxfp8_tensor
+
+    return mxfp8_tensor
+
+
+@pytest.mark.parametrize(("rows", "cols"), [(128, 128), (256, 384), (96, 160)])
+def test_mxfp8_32x32_block_scale_extract_and_swizzle_roundtrip(rows, cols):
+    mxfp8_t = _require_mxfp8_tensor()
+    rb, cb = rows // 32, cols // 32
+    scales_u8 = torch.randint(1, 250, (rb, cb), dtype=torch.uint8)
+    scales = scales_u8.view(torch.float8_e8m0fnu)
+    fprop_s, dgrad_s = mxfp8_t._expand_32x32_scales_for_gemms(scales)
+
+    for swz, grid, n_r in ((fprop_s, scales_u8, rows), (dgrad_s, scales_u8.t(), cols)):
+        assert swz.dtype == torch.float8_e8m0fnu
+        assert swz.shape == ((n_r + 127) // 128, (grid.shape[1] + 3) // 4, 32, 16)
+        u8 = swz.view(torch.uint8)
+        for r in range(u8.shape[0] * 128):
+            for c in range(u8.shape[1] * 4):
+                exp = int(grid[r // 32, c]) if r < n_r and c < grid.shape[1] else 0
+                got = int(u8[r // 128, c // 4, r % 32, ((r % 128) // 32) * 4 + c % 4])
+                assert got == exp
+
+    ext = mxfp8_t._extract_32x32_block_scales(fprop_s, rb=rb, cb=cb)
+    assert torch.equal(ext.view(torch.uint8), scales_u8)
+    out = mxfp8_t._MXFP8LinearOperands(
+        torch.empty(rows, cols, dtype=torch.float8_e4m3fn),
+        torch.empty_like(fprop_s),
+        torch.empty_like(dgrad_s),
+    )
+    rf, rd = mxfp8_t._expand_32x32_scales_for_gemms(scales, out=out)
+    assert rf is out.weight_scale_fprop_swizzled
+    assert rd is out.weight_scale_dgrad_swizzled
+    assert torch.equal(rf.view(torch.uint8), fprop_s.view(torch.uint8))
+    assert torch.equal(rd.view(torch.uint8), dgrad_s.view(torch.uint8))
+
+
+@pytest.mark.parametrize(
+    ("local_shape", "outer_shape", "world_size", "expected_release"),
+    [
+        ((128, 128), (128, 128), 1, False),  # world_size == 1
+        ((48, 128), (96, 128), 2, True),  # non-32-aligned local shard
+        ((2, 48, 128), (2, 96, 128), 2, True),  # non-32-aligned Shard(1)
+        ((2, 64, 128), (3, 64, 128), 2, False),  # uneven stack, first rank
+        ((1, 64, 128), (3, 64, 128), 2, False),  # uneven stack, last rank
+        ((128, 64), (128, 128), 2, False),  # Shard(-1) column sharding
+    ],
+)
+def test_mxfp8_fsdp_all_gather_bf16_fallbacks(
+    local_shape, outer_shape, world_size, expected_release
+):
+    from torch.distributed.fsdp import MixedPrecisionPolicy
+
+    cls = _require_mxfp8_tensor()._LinearShardedTensorWithMXFP8Compute
+    shard = cls(torch.randn(local_shape, dtype=torch.bfloat16))
+    assert (
+        shard.fsdp_should_release_all_gather_outputs_after_post_all_gather()
+        is expected_release
+    )
+    mp = MixedPrecisionPolicy(param_dtype=torch.bfloat16)
+    mesh, out_sz = SimpleNamespace(size=lambda: world_size), torch.Size(outer_shape)
+    inputs, _ = shard.fsdp_pre_all_gather(mesh, out_sz, (), torch.nn.Module(), mp)
+    assert len(inputs) == 1 and inputs[0].dtype == torch.bfloat16
 
 
 @pytest.mark.parametrize(

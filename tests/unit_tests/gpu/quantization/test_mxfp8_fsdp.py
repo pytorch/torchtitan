@@ -13,7 +13,7 @@ import torch.multiprocessing as mp
 from torch.distributed.device_mesh import init_device_mesh
 from torch.distributed.elastic.utils.distributed import get_free_port
 from torch.distributed.fsdp import fully_shard, MixedPrecisionPolicy
-from torch.distributed.tensor import DTensor
+from torch.distributed.tensor import DTensor, Shard
 
 
 pytest.importorskip("torchao")
@@ -24,6 +24,7 @@ from torchtitan.distributed.accelerator_graph import (  # noqa: E402
     accelerator_graph_teardown,
     AcceleratorGraphWrapper,
 )
+from torchtitan.distributed.fsdp import linear_param_shard_placements  # noqa: E402
 from torchtitan.experiments.graph_trainer.simple_fsdp import (  # noqa: E402
     data_parallel,
     disable_active_parametrization,
@@ -50,6 +51,9 @@ pytestmark = [
 
 
 def _get_weight_param(linear):
+    # TODO: Replace private FSDPParam state/_unsharded_inner_tensors inspection
+    # once FSDP2 exposes public per-parameter unsharded buffer introspection
+    # (https://github.com/pytorch/pytorch/issues/120003).
     state = fully_shard.state(linear)
     param_group = state._fsdp_param_group
     assert param_group is not None
@@ -58,6 +62,20 @@ def _get_weight_param(linear):
         for param in param_group.fsdp_params
         if param._module_info.param_name == "weight"
     )
+
+
+class _SaveTensorsForBackward(torch.autograd.Function):
+    @staticmethod
+    # pyrefly: ignore [bad-override]
+    def forward(ctx, x: torch.Tensor, *tensors: torch.Tensor) -> torch.Tensor:
+        ctx.save_for_backward(*tensors)
+        return x.clone()
+
+    @staticmethod
+    # pyrefly: ignore [bad-override]
+    def backward(ctx, grad_output: torch.Tensor):
+        _ = ctx.saved_tensors
+        return (grad_output, *(None for _ in ctx.saved_tensors))
 
 
 def _run_reshard_after_forward(
@@ -136,6 +154,15 @@ def _run_reshard_after_forward(
             tensor.untyped_storage().size() == 0
             for tensor in weight_param._unsharded_inner_tensors
         )
+
+        # Saving the managed gather and scale tensors for backward verifies via
+        # public autograd unpacking that FSDP refill preserves version counters.
+        probed_input = _SaveTensorsForBackward.apply(
+            input_MK.detach().requires_grad_(True),
+            *weight_param.all_gather_outputs,
+            *weight_param._unsharded_inner_tensors,
+        )
+        linear(probed_input).sum().backward()
     finally:
         dist.destroy_process_group()
 
@@ -204,17 +231,40 @@ def _run_pp_cache_lifecycle(
         assert num_quantize_calls == 1, num_quantize_calls
         weight_param = _get_weight_param(linear)
         assert isinstance(linear.weight, _UnshardedFSDPTensor)
-        assert linear.weight.operands is not None
-        assert len(weight_param._unsharded_inner_tensors) == 3
         operands = linear.weight.operands
         assert operands is not None
+        # 128x128 on 2 ranks has 32-aligned (64, 128) shards, so FSDP2 gathers
+        # FP8 qdata + scales, manages both swizzled scale storages, and aliases
+        # qdata zero-copy from all_gather_outputs[0] without tracking it twice.
+        assert [tensor.dtype for tensor in weight_param.all_gather_outputs] == [
+            torch.float8_e4m3fn,
+            torch.float8_e8m0fnu,
+        ]
+        managed_storages = {
+            tensor.untyped_storage() for tensor in weight_param._unsharded_inner_tensors
+        }
+        assert (
+            operands.weight_scale_fprop_swizzled.untyped_storage() in managed_storages
+        )
+        assert (
+            operands.weight_scale_dgrad_swizzled.untyped_storage() in managed_storages
+        )
+        assert operands.weight_qdata_dgrad_NK.untyped_storage() not in managed_storages
+        assert (
+            operands.weight_qdata_dgrad_NK.untyped_storage()
+            == weight_param.all_gather_outputs[0].untyped_storage()
+        )
         assert (
             operands.weight_qdata_dgrad_NK.data_ptr()
             == operands.weight_qdata_fprop_KN.data_ptr()
         )
+        assert (
+            operands.weight_qdata_dgrad_NK.data_ptr()
+            == weight_param.all_gather_outputs[0].data_ptr()
+        )
         inner_tensor_ids = tuple(map(id, weight_param._unsharded_inner_tensors))
         assert all(
-            tensor.untyped_storage().size() == 0
+            tensor.untyped_storage().size() > 0
             for tensor in weight_param.all_gather_outputs
         )
         assert all(
@@ -227,7 +277,7 @@ def _run_pp_cache_lifecycle(
         assert isinstance(linear.weight, _UnshardedFSDPTensor)
         assert linear.weight.operands is not None
         assert all(
-            tensor.untyped_storage().size() == 0
+            tensor.untyped_storage().size() > 0
             for tensor in weight_param.all_gather_outputs
         )
         assert all(
@@ -258,7 +308,7 @@ def _run_pp_cache_lifecycle(
         assert linear.weight.operands is not None
         assert tuple(map(id, weight_param._unsharded_inner_tensors)) == inner_tensor_ids
         assert all(
-            tensor.untyped_storage().size() == 0
+            tensor.untyped_storage().size() > 0
             for tensor in weight_param.all_gather_outputs
         )
         assert all(
@@ -341,11 +391,17 @@ def _run_accelerator_graph_cache_lifecycle(
         torch.cuda.synchronize()
         assert num_quantize_calls == 1
         weight_param = _get_weight_param(linear)
-        cache_addresses = tuple(
-            tensor.data_ptr() for tensor in weight_param._unsharded_inner_tensors
-        )
+
+        def _operand_addresses():
+            current = _get_weight_param(linear)
+            return (
+                current.all_gather_outputs[0].data_ptr(),
+                *(tensor.data_ptr() for tensor in current._unsharded_inner_tensors),
+            )
+
+        cache_addresses = _operand_addresses()
         assert all(
-            tensor.untyped_storage().size() == 0
+            tensor.untyped_storage().size() > 0
             for tensor in weight_param.all_gather_outputs
         )
         assert all(
@@ -374,18 +430,19 @@ def _run_accelerator_graph_cache_lifecycle(
 
         assert graphed_step._graph is not None
         assert num_quantize_calls == 1
-        assert (
-            tuple(tensor.data_ptr() for tensor in weight_param._unsharded_inner_tensors)
-            == cache_addresses
-        )
+        assert _operand_addresses() == cache_addresses
         assert all(
-            tensor.untyped_storage().size() == 0
+            tensor.untyped_storage().size() > 0
             for tensor in weight_param.all_gather_outputs
         )
         assert not torch.equal(captured_output_MN, replay_output_MN)
 
         graphed_step.teardown()
         linear.reshard()
+        assert all(
+            tensor.untyped_storage().size() == 0
+            for tensor in weight_param.all_gather_outputs
+        )
         assert all(
             tensor.untyped_storage().size() == 0
             for tensor in weight_param._unsharded_inner_tensors
@@ -637,3 +694,149 @@ def test_simple_fsdp_disable_active_parametrization():
         nprocs=2,
         join=True,
     )
+
+
+def _run_fsdp_mxfp8_all_gather(rank: int, world: int, port: int, raf: bool) -> None:
+    """Verify MXFP8 FSDP2 all-gather parity (Shard(0) + Shard(1)) and fallback release."""
+    os.environ["MASTER_ADDR"] = "localhost"
+    os.environ["MASTER_PORT"] = str(port)
+    torch.cuda.set_device(rank)
+    dist.init_process_group("nccl", rank=rank, world_size=world)
+    try:
+        mesh = init_device_mesh("cuda", (world,), mesh_dim_names=("dp_shard",))
+        pol = MixedPrecisionPolicy(
+            param_dtype=torch.bfloat16, reduce_dtype=torch.float32
+        )
+
+        class _BF16AllGatherMXFP8Tensor(_LinearShardedTensorWithMXFP8Compute):
+            def _is_local_shard_mxfp8_aligned(self) -> bool:
+                return False
+
+        def _build(num_linears: int, *, force_bf16_ag: bool) -> MXFP8Linear:
+            torch.manual_seed(7)
+            cfg = MXFP8Linear.Config(
+                in_features=256,
+                out_features=256,
+                num_linears=num_linears,
+                bias=False,
+            )
+            # Keep default fp32 master weights to match production training.
+            mod = cfg.build().cuda()
+            if force_bf16_ag:
+                mod.weight = torch.nn.Parameter(
+                    _BF16AllGatherMXFP8Tensor(mod.weight._tensor),
+                    requires_grad=mod.weight.requires_grad,
+                )
+            placements = linear_param_shard_placements(mod)
+            fully_shard(
+                mod,
+                mesh=mesh,
+                mp_policy=pol,
+                reshard_after_forward=raf,
+                shard_placement_fn=placements.get if placements else None,
+            )
+            return mod
+
+        for num_linears in (1, 2):
+            baseline = _build(num_linears, force_bf16_ag=True)
+            mxfp8_ag = _build(num_linears, force_bf16_ag=False)
+            opt_base = torch.optim.AdamW(baseline.parameters(), lr=1e-2, foreach=True)
+            opt_ag = torch.optim.AdamW(mxfp8_ag.parameters(), lr=1e-2, foreach=True)
+            expected_bytes = num_linears * (256 * 256 + 8 * 8)
+
+            for step in range(3):
+                torch.manual_seed(100 + step + rank * 17)
+                x_base = torch.randn(64, 256, device="cuda", dtype=torch.bfloat16)
+                x_base.requires_grad_(True)
+                x_ag = x_base.detach().clone().requires_grad_(True)
+
+                y_base = baseline(x_base)
+                y_base.sum().backward()
+                opt_base.step()
+                opt_base.zero_grad()
+
+                y_ag = mxfp8_ag(x_ag)
+                y_ag.sum().backward()
+                opt_ag.step()
+                opt_ag.zero_grad()
+
+                assert torch.equal(y_ag, y_base)
+                assert x_ag.grad is not None and x_base.grad is not None
+                assert torch.equal(x_ag.grad, x_base.grad)
+                w_ag = mxfp8_ag.weight.to_local()._tensor
+                assert torch.equal(w_ag, baseline.weight.to_local()._tensor)
+
+                wp = _get_weight_param(mxfp8_ag)
+                outs = wp.all_gather_outputs
+                dtypes = [t.dtype for t in outs]
+                assert dtypes == [torch.float8_e4m3fn, torch.float8_e8m0fnu]
+                assert sum(t.numel() * t.element_size() for t in outs) == expected_bytes
+                managed = (*outs, *wp._unsharded_inner_tensors)
+                assert all(t.untyped_storage().size() == 0 for t in managed)
+
+        if not raf:
+            # Verify BF16 fallback weights release their gather buffer right
+            # after forward under RAF=False for both init-time unaligned shards
+            # (96x128 -> two 48x128 shards) and runtime Shard(-1) fallbacks.
+            for out_f, shard_fn, init_release in (
+                (96, None, True),
+                (128, lambda _: Shard(-1), False),
+            ):
+                fb = (
+                    MXFP8Linear.Config(in_features=128, out_features=out_f, bias=False)
+                    .build()
+                    .cuda()
+                )
+                fully_shard(
+                    fb,
+                    mesh=mesh,
+                    mp_policy=pol,
+                    reshard_after_forward=False,
+                    shard_placement_fn=shard_fn,
+                )
+                assert (
+                    fb.weight.to_local().fsdp_should_release_all_gather_outputs_after_post_all_gather()
+                    is init_release
+                )
+                x_fb = torch.randn(
+                    64, 128, device="cuda", dtype=torch.bfloat16, requires_grad=True
+                )
+                y_fb = fb(x_fb)
+                wp = _get_weight_param(fb)
+                assert isinstance(fb.weight, _UnshardedFSDPTensor)
+                fb_ops = fb.weight.operands
+                assert fb_ops is not None
+                fb_operands = (
+                    fb_ops.weight_qdata_dgrad_NK,
+                    fb_ops.weight_scale_fprop_swizzled,
+                    fb_ops.weight_scale_dgrad_swizzled,
+                )
+                managed_storages = {
+                    t.untyped_storage() for t in wp._unsharded_inner_tensors
+                }
+                assert {t.untyped_storage() for t in fb_operands} <= managed_storages
+                assert [t.dtype for t in wp.all_gather_outputs] == [torch.bfloat16]
+                assert all(
+                    t.untyped_storage().size() == 0 for t in wp.all_gather_outputs
+                )
+                assert all(
+                    t.untyped_storage().size() > 0
+                    for t in (*fb_operands, *wp._unsharded_inner_tensors)
+                )
+                y_fb.sum().backward()
+                assert all(
+                    t.untyped_storage().size() == 0
+                    for t in (
+                        *fb_operands,
+                        *wp.all_gather_outputs,
+                        *wp._unsharded_inner_tensors,
+                    )
+                )
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.parametrize("raf", [True, False], ids=["raf-true", "raf-false"])
+def test_mxfp8_fsdp_all_gather(raf):
+    args = (2, get_free_port(), raf)
+    mp.spawn(_run_fsdp_mxfp8_all_gather, args=args, nprocs=2, join=True)
