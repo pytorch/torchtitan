@@ -19,8 +19,7 @@ from torchao.prototype.mx_formats.kernels import (
 from .._fsdp_tensor import _ShardedFSDPTensor
 
 
-# Everything here is internal to the MXFP8 component; nothing is re-exported.
-__all__: list[str] = []
+__all__ = ["make_mxfp8_operands"]
 
 # One E8M0 scale per 32 elements along the scaled axis, per the OCP
 # microscaling spec. Weight quantization uses a *square* 32x32 tile --
@@ -32,7 +31,7 @@ _MXFP8_BLOCK_SIZE = 32
 
 @dataclass(frozen=True, slots=True)
 class _MXFP8LinearOperands:
-    """The independent MXFP8 tensors owned by one FSDP unshard lifetime.
+    """MXFP8 operands for one unshard, separate in FSDP2 or packed in FlexShard.
 
     Everything here is quantized the same way: square 32x32 tiles, E4M3 qdata
     and one E8M0 scale per tile. ``swizzled`` on the scales names their memory
@@ -49,6 +48,20 @@ class _MXFP8LinearOperands:
     @property
     def weight_qdata_fprop_KN(self) -> torch.Tensor:  # noqa: N802
         return self.weight_qdata_dgrad_NK.t()
+
+
+def make_mxfp8_operands(
+    *,
+    fp8_data: torch.Tensor,
+    fwd_scale: torch.Tensor,
+    dgrad_scale: torch.Tensor,
+) -> _MXFP8LinearOperands:
+    """Build MXFP8 32x32 operands from 2D+ qdata and swizzled scales."""
+    return _MXFP8LinearOperands(
+        weight_qdata_dgrad_NK=fp8_data.flatten(0, -2),
+        weight_scale_fprop_swizzled=fwd_scale,
+        weight_scale_dgrad_swizzled=dgrad_scale,
+    )
 
 
 def _quantize_mxfp8_weight(weight_NK: torch.Tensor) -> _MXFP8LinearOperands:
@@ -73,10 +86,10 @@ def _quantize_mxfp8_weight(weight_NK: torch.Tensor) -> _MXFP8LinearOperands:
         weight_scale_fprop_swizzled,
         weight_scale_dgrad_swizzled,
     ) = triton_to_mxfp8_32x32_swizzle_dim0_qdata_dim01_scale(weight_NK)
-    return _MXFP8LinearOperands(
-        weight_qdata_dgrad_NK=weight_qdata_dgrad_NK,
-        weight_scale_fprop_swizzled=weight_scale_fprop_swizzled,
-        weight_scale_dgrad_swizzled=weight_scale_dgrad_swizzled,
+    return make_mxfp8_operands(
+        fp8_data=weight_qdata_dgrad_NK,
+        fwd_scale=weight_scale_fprop_swizzled,
+        dgrad_scale=weight_scale_dgrad_swizzled,
     )
 
 

@@ -1077,3 +1077,169 @@ def test_deepseek_nvfp4_recipes_preserve_quantization_and_routing(
             assert routed.token_dispatcher.non_blocking_capacity_factor == (
                 0.1875 if recipe == "deepseek_v3_16b_nvfp4_ffn_mxfp8_attn" else 0.0375
             )
+
+
+@pytest.mark.skipif(MXFP8Linear is None, reason="MXFP8Linear requires torchao")
+def test_flex_shard_validates_mxfp8_and_rejects_unsupported_quantization(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from dataclasses import replace
+
+    from torchtitan.components.loss import ChunkedLossWrapper
+    from torchtitan.config import PrecisionConfig
+    from torchtitan.config.parallelism import ParallelismConfig
+    from torchtitan.config.validation import validate_model_training_config
+    from torchtitan.distributed.storage_sharding import FlexShardConfig
+    from torchtitan.models.base.sharding import ShardingConfig
+    from torchtitan.models.common.moe.sharding import replicated_param_placement_sparse
+    from torchtitan.models.common.param_init import skip_param_init
+    from torchtitan_recipes.tests.models.deepseek_v3 import deepseek_v3_debugmodel
+    from torchtitan_recipes.tests.models.llama3 import (
+        llama3_debugmodel_mxfp8,
+        llama3_debugmodel_nvfp4,
+    )
+    from torchtitan_recipes.tests.models.qwen3 import qwen3_moe_debug
+
+    monkeypatch.setattr(quantization_transform, "has_cuda_capability", lambda *_: True)
+    monkeypatch.setattr(
+        "torchtitan.distributed.storage_sharding.flex_shard.find_spec",
+        lambda *_: object(),
+    )
+
+    def validate(config) -> None:
+        config.parallelism.storage_sharding = FlexShardConfig()
+        config.training.disable_accelerator_graphs = True
+        validate_model_training_config(
+            config.model,
+            parallelism=config.parallelism,
+            training=config.training,
+            debug=config.debug,
+            activation_remat=config.activation_remat,
+            max_num_documents=config.dataloader.max_num_documents,
+            precision=config.precision,
+        )
+
+    monkeypatch.setattr("torchtitan.quantization.utils.find_spec", lambda _: object())
+    mxfp8_cfg = llama3_debugmodel_mxfp8()
+    # A model can also supply MXFP8Linear.Config without running the transform.
+    capability = (
+        "torchtitan.distributed.storage_sharding.flex_shard.has_cuda_capability"
+    )
+    for major in (9, 11):
+        monkeypatch.setattr(capability, lambda m, n, major=major: (major, 0) >= (m, n))
+        with pytest.raises(ValueError, match="outside SM 10.x"):
+            validate(mxfp8_cfg)
+    monkeypatch.setattr(capability, lambda m, n: (10, 0) >= (m, n))
+    validate(mxfp8_cfg)
+
+    # FP32 and BF16 master weights with BF16 compute pass Trainer.Config
+    # validation, while FP32 compute is rejected before model sharding.
+    base_loss = (
+        mxfp8_cfg.loss.loss_fn
+        if isinstance(mxfp8_cfg.loss, ChunkedLossWrapper.Config)
+        else mxfp8_cfg.loss
+    )
+    flex_parallelism = replace(
+        mxfp8_cfg.parallelism, storage_sharding=FlexShardConfig()
+    )
+    flex_training = replace(mxfp8_cfg.training, disable_accelerator_graphs=True)
+    for valid_precision in (
+        PrecisionConfig(dtype="float32", param_dtype="bfloat16"),
+        PrecisionConfig(dtype="bfloat16", param_dtype="bfloat16"),
+    ):
+        replace(
+            mxfp8_cfg,
+            parallelism=flex_parallelism,
+            training=flex_training,
+            loss=base_loss,
+            checkpointer=None,
+            precision=valid_precision,
+        )
+    with pytest.raises(
+        ValueError,
+        match=r"MXFP8 with precision\.param_dtype='float32' \(requires 'bfloat16'\)",
+    ):
+        replace(
+            mxfp8_cfg,
+            parallelism=flex_parallelism,
+            training=flex_training,
+            loss=base_loss,
+            checkpointer=None,
+            precision=PrecisionConfig(dtype="float32", param_dtype="float32"),
+        )
+
+    # Under EP > 1, dense MXFP8Linear layers (e.g. attention) remain valid,
+    # while MXFP8Linear weights placed on the expert mesh (e.g.
+    # RoutedExperts.output_postprocess with replicated_param_placement_sparse)
+    # are rejected at config time.
+    qwen3_ep_dense = qwen3_moe_debug(
+        parallelism=ParallelismConfig(
+            data_parallel_shard_degree=4,
+            expert_parallel_degree=2,
+        )
+    )
+    qwen3_ep_dense.model = MXFP8LinearTransform(fqns=["attention."]).transform(
+        qwen3_ep_dense.model
+    )
+    validate(qwen3_ep_dense)
+
+    qwen3_ep_post = qwen3_moe_debug(
+        parallelism=ParallelismConfig(
+            data_parallel_shard_degree=4,
+            expert_parallel_degree=2,
+        )
+    )
+    routed = qwen3_ep_post.model.layers[0].feed_forward.routed_experts
+    out_dim = routed.w2.out_features
+    routed.output_postprocess = MXFP8Linear.Config(
+        in_features=out_dim,
+        out_features=out_dim,
+        bias=False,
+        param_init={"weight": torch.nn.init.zeros_},
+        sharding_config=ShardingConfig(
+            state_shardings={"weight": replicated_param_placement_sparse()}
+        ),
+    )
+    with pytest.raises(ValueError, match="MXFP8Linear weights on the expert mesh"):
+        validate(qwen3_ep_post)
+
+    def missing_runtime(name):
+        if name == "cutlass.cute":
+            raise ModuleNotFoundError("No module named 'cutlass'")
+        return None if name == "tvm_ffi" else object()
+
+    monkeypatch.setattr("torchtitan.quantization.utils.find_spec", missing_runtime)
+    with pytest.raises(ImportError, match="nvidia-cutlass-dsl, apache-tvm-ffi"):
+        validate(mxfp8_cfg)
+    monkeypatch.setattr("torchtitan.quantization.utils.find_spec", lambda _: object())
+
+    # Tied weights work when lm_head stays unquantized, and raise when lm_head is MXFP8.
+    tied_layers_only = llama3_debugmodel_mxfp8()
+    tied_layers_only.model.lm_head = Linear.Config(
+        in_features=tied_layers_only.model.lm_head.in_features,
+        out_features=tied_layers_only.model.lm_head.out_features,
+        param_init=tied_layers_only.model.lm_head.param_init,
+        sharding_config=tied_layers_only.model.lm_head.sharding_config,
+    )
+    tied_layers_only.model.enable_weight_tying = True
+    tied_layers_only.model.tok_embeddings.param_init = {"weight": skip_param_init}
+    validate(tied_layers_only)
+
+    tied_lm_head = llama3_debugmodel_mxfp8()
+    tied_lm_head.model.enable_weight_tying = True
+    tied_lm_head.model.tok_embeddings.param_init = {"weight": skip_param_init}
+    with pytest.raises(ValueError, match="MXFP8 lm_head with enable_weight_tying=True"):
+        validate(tied_lm_head)
+
+    # MXFP8 grouped linears and NVFP4 weights remain explicitly rejected.
+    moe_cfg = deepseek_v3_debugmodel()
+    moe_cfg.model = transform_model_config_(
+        moe_cfg.model, [MXFP8GroupedLinearTransform()]
+    )
+    with pytest.raises(ValueError, match="MXFP8 grouped linear weights"):
+        validate(moe_cfg)
+
+    if NVFP4Linear is not None:
+        nvfp4_cfg = llama3_debugmodel_nvfp4()
+        with pytest.raises(ValueError, match="NVFP4 weights"):
+            validate(nvfp4_cfg)

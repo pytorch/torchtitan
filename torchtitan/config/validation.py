@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING
 from torchtitan.models.common.attention import Attention, LinearAttention
 
 if TYPE_CHECKING:
-    from torchtitan.config import DebugConfig, TrainingConfig
+    from torchtitan.config import DebugConfig, PrecisionConfig, TrainingConfig
     from torchtitan.config.parallelism import ParallelismConfig
     from torchtitan.distributed.activation_remat import ActivationRematConfig
     from torchtitan.distributed.parallelism_context import MeshAxisName
@@ -166,6 +166,7 @@ def validate_model_training_config(
     debug: DebugConfig,
     activation_remat: ActivationRematConfig | None,
     max_num_documents: int | None,
+    precision: PrecisionConfig,
 ) -> None:
     """Validate compatibility between a model and its training configuration."""
     from torchtitan.distributed.accelerator_graph import accelerator_graphs_supported
@@ -316,7 +317,11 @@ def validate_model_training_config(
         )
 
     parallelism.storage_sharding.validate_model(
-        model, parallelism=parallelism, training=training, debug=debug
+        model,
+        parallelism=parallelism,
+        training=training,
+        debug=debug,
+        precision=precision,
     )
 
     validate_context_parallel(model, parallelism)

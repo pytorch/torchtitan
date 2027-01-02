@@ -68,6 +68,14 @@ inside its own parametrization, constructing C directly. That path owns the
 gradient edge FSDP2 creates internally, so it lives with SimpleFSDP rather
 than here.
 
+FlexShard's ``Mxfp8BucketedBlockShard`` also constructs C directly (via
+``MXFP8Linear.make_unsharded_weight``), wrapping gathered ``fp8_data``,
+``fwd_scale``, and ``dgrad_scale`` slices that all view FlexShard's single
+compacted persistent buffer. FlexShard owns, refills, and frees that buffer as
+one unit rather than freeing individual operand fields, and requires every
+flattened inner tensor of C to view its persistent buffer so in-place refills
+reach it.
+
 Two dtypes appear above and they are not the same one. S holds the parameter's
 own storage dtype, set by ``precision.dtype`` -- float32 by default, so S is
 normally an fp32 master weight, not a BF16 one. Frozen parameters are the
@@ -111,6 +119,14 @@ unsharded inner tensors
     ``FSDPParam._unsharded_inner_tensors`` and frees in
     ``free_unsharded_param``.
 
+    The distinct-allocation invariant (enforced by
+    ``_unsharded_inner_tensors`` on the FSDP2 ``fsdp_post_all_gather`` path)
+    applies when FSDP2 owns each field's storage independently. When FlexShard
+    constructs C over non-overlapping slices of its single packed buffer,
+    fields share that backing storage safely: FlexShard frees the backing
+    buffer once, and ``__tensor_flatten__`` / ``__tensor_unflatten__`` expose
+    disjoint read-only slices to ``torch.compile`` and AOTAutograd.
+
 metadata source
     The tensor an unsharded tensor copies its shape, dtype, device, and
     layout from -- normally the unsharded high-precision tensor it was built
@@ -140,6 +156,7 @@ import math
 from dataclasses import fields, is_dataclass
 from typing import Any
 
+import spmd_types as spmd
 import torch
 from torch.utils import _pytree as pytree
 from torch.utils._python_dispatch import return_and_correct_aliasing
@@ -341,6 +358,15 @@ class _ShardedFSDPTensor(_FSDPTensorBase):
     def _rewrap(self, tensor: torch.Tensor) -> _ShardedFSDPTensor:
         """Wrap an FSDP-sharded ``tensor`` like this parameter."""
         return type(self)(tensor)
+
+    def unwrap_parameter(self) -> torch.nn.Parameter:
+        """Return a plain ``nn.Parameter`` over ``_tensor`` with preserved metadata."""
+        plain = torch.nn.Parameter(self._tensor, requires_grad=self.requires_grad)
+        if self.grad_dtype != plain.dtype:
+            plain.grad_dtype = self.grad_dtype
+        if spmd.has_local_type(self) or spmd.get_partition_spec(self) is not None:
+            spmd.assert_type_like(plain, self)
+        return plain
 
     def _build_operands(
         self,
@@ -588,7 +614,13 @@ class _UnshardedFSDPTensor(_FSDPTensorBase):
             # tensor for those two and give the view's logical metadata for
             # everything else. Which one does not matter: they
             # share the unsharded tensor's device, layout, and pinning.
-            layout_source = _unsharded_inner_tensors(operands)[0]
+            # Read the first field directly instead of calling
+            # _unsharded_inner_tensors(), which enforces FSDP2's
+            # distinct-allocation invariant on fsdp_post_all_gather; FlexShard
+            # operands are disjoint views of one packed persistent buffer.
+            layout_source = getattr(
+                operands, _unsharded_inner_tensor_names(type(operands))[0]
+            )
             # Ensure the wrapper and inner tensor use the same inference mode
             with torch.inference_mode(template.is_inference()):
                 return _UnshardedFSDPTensor(

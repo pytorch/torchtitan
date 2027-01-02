@@ -70,6 +70,14 @@ jobs:
           uv pip install \
             "git+https://github.com/meta-pytorch/dist_moe.git@main"
 
+          # For test_mxfp8_flex_shard.py. flex_shard has no release yet, so pin
+          # the same commit as unit_test_gpu.yaml; --no-deps keeps the nightly
+          # torch installed above. Mxfp8BucketedBlockShard also needs torchao's
+          # CuTeDSL runtime packages.
+          uv pip install --no-deps \
+            "flex-shard @ git+https://github.com/meta-pytorch/flex_shard@d6bb54635b00c55a271d60f45bff7ebef7a03bc4"
+          uv pip install "cuda-python==13.5.1" "nvidia-cutlass-dsl[cu13]==4.8.1" "apache-tvm-ffi==0.1.16"
+
           python - <<'PY'
           import torch
 
@@ -86,6 +94,7 @@ jobs:
             tests/unit_tests/gpu/distributed/flex_shard/test_dist_muon_symmetric_mm.py \
             tests/unit_tests/gpu/models/common/test_dist_moe.py \
             tests/unit_tests/gpu/quantization/test_mxfp8_fsdp.py \
+            tests/unit_tests/gpu/quantization/test_mxfp8_flex_shard.py \
             tests/unit_tests/gpu/models/kimi_k3/test_kimi_k3.py::TestKimiK3::test_attention_gym_kda_kernel_matches_recurrent_reference \
             tests/unit_tests/gpu/models/qwen3_8_flash_next/test_qsa_graph.py \
             tests/unit_tests/gpu/recipes/test_flash_next_qsa_teacher_override.py \

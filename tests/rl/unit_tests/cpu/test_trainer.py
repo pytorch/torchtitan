@@ -149,6 +149,7 @@ def test_rl_trainer_validates_model_training_config_before_initialization(
         model=model_config, training=TrainingConfig(disable_accelerator_graphs=True)
     )
 
+    precision = PrecisionConfig()
     with patch(
         "torchtitan.rl.trainer.trainer.validate_model_training_config",
         side_effect=ValidationReachedError,
@@ -156,7 +157,7 @@ def test_rl_trainer_validates_model_training_config_before_initialization(
         with pytest.raises(ValidationReachedError):
             Trainer(
                 config,
-                precision=PrecisionConfig(),
+                precision=precision,
                 max_num_documents=None,
                 output_dir=str(tmp_path),
             )
@@ -168,6 +169,7 @@ def test_rl_trainer_validates_model_training_config_before_initialization(
         debug=config.debug,
         activation_remat=config.activation_remat,
         max_num_documents=None,
+        precision=precision,
     )
 
 

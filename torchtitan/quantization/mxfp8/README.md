@@ -26,7 +26,7 @@ MXFP8 training can provide substantial training speedups for models where the ma
 
 - NVIDIA B200 (SM100 or SM100a)
 - PyTorch nightly
-- TorchAO 0.18.0 or later, with `nvidia-cutlass-dsl` and `apache-tvm-ffi`
+- TorchAO nightly (see `.github/requirements-torchao.txt`; dense MXFP8 32x32 swizzled cast kernels are not in releases up to v0.18.0), with `nvidia-cutlass-dsl` and `apache-tvm-ffi`
 
 ### How MXFP8 Works
 
@@ -319,9 +319,29 @@ Training and model configurations for this run:
 For distributed training, MXFP8 is compatible with:
 - `torch.compile`
 - FSDP2/TP/EP/PP
+- `FlexShardConfig` (dense `MXFP8Linear` weights on `dp_shard`)
 - Full activation checkpointing
 
-All distributed communication for MXFP8 training is currently done in high precision.
+Under FSDP2, distributed communication runs in high precision. Under
+`parallelism.storage_sharding=FlexShardConfig()`, `MXFP8Linear` weights
+all-gather in 32x32 MXFP8
+(1 byte per element plus blocked E8M0 scales), while gradient reduce-scatter
+stays in high precision. For example, splitting a 96 x 128 weight equally
+over two ranks would give 48 rows per rank and cut across a 32-row tile.
+FlexShard assigns that weight as one block to one rank. The other rank
+can own a different weight in the same bucket. Payload size depends on
+padding and how evenly blocks fill the bucket.
+
+Use SM 10.x with CUDA 12.8 or newer, the FlexShard revision pinned in
+`.github/workflows/unit_test_gpu.yaml`, and the CuTeDSL runtime
+(`cuda-python`, `nvidia-cutlass-dsl`, `apache-tvm-ffi`). Use BF16 compute
+(`precision.param_dtype="bfloat16"`), disable accelerator graphs, set
+`checkpointer=None`, and use a non-chunked loss. For layers traced by
+`torch.compile`, set `inplace_wgrad_accum=False`
+on their linears. Leave a tied output projection unquantized. Quantized grouped
+experts, `MXFP8Linear` weights on the expert mesh, and NVFP4 weights are
+unsupported with FlexShard. FlexShard requires a
+uniform parameter storage dtype per bucket.
 
 ### Known Limitations
 - Currently in prototype stage - no BC guarantees.

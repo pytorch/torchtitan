@@ -129,6 +129,7 @@ class StorageShardingConfig(ABC):
         parallelism: ParallelismConfig,
         training: TrainingConfig,
         debug: DebugConfig,
+        precision: PrecisionConfig,
     ) -> None:
         """Reject the model, parallelism and training settings it
         doesn't support. ``validate_model_training_config`` calls this."""

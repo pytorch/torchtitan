@@ -260,6 +260,7 @@ def test_ep_off_built_moe_rejects_ep_gt1() -> None:
             debug=config.debug,
             activation_remat=config.activation_remat,
             max_num_documents=config.dataloader.max_num_documents,
+            precision=config.precision,
         )
 
 
@@ -282,6 +283,7 @@ def test_hf_moe_config_accepts_ep_gt1(tmp_path) -> None:
         debug=DebugConfig(),
         activation_remat=None,
         max_num_documents=None,
+        precision=PrecisionConfig(),
     )
 
 
@@ -308,6 +310,7 @@ def test_ep_dense_postprocess_under_routed_experts_passes() -> None:
         debug=config.debug,
         activation_remat=config.activation_remat,
         max_num_documents=config.dataloader.max_num_documents,
+        precision=config.precision,
     )
 
 
@@ -338,6 +341,7 @@ def test_ep_off_routed_experts_checked_as_dense() -> None:
             debug=config.debug,
             activation_remat=config.activation_remat,
             max_num_documents=config.dataloader.max_num_documents,
+            precision=config.precision,
         )
 
 
@@ -407,6 +411,7 @@ def test_flex_shard_rejects_models_it_cannot_shard_or_initialize() -> None:
             debug=config.debug,
             activation_remat=config.activation_remat,
             max_num_documents=config.dataloader.max_num_documents,
+            precision=config.precision,
         )
 
     validate(llama3_debugmodel())
