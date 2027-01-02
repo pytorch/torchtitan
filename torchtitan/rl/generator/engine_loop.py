@@ -101,9 +101,9 @@ class EngineLoop:
 
     Threading: the engine and DP router run on the engine-loop thread. The caller's thread
     submits `generate` and `load_model_state_dict` through the thread-safe queue and awaits
-    their futures. The dispatcher buffers session and group IDs so the loop can drop DP
-    pins before routing more requests. Only held KV needs a queue message to wake the loop
-    and broadcast the release to every rank.
+    their futures. `release_sessions` and `release_groups` schedule DP-pin cleanup onto
+    `event_loop` with `call_soon_threadsafe` without waking `_decide_next_action`; only
+    held KV needs a queue message to wake the loop and broadcast the release to every rank.
     `release_groups` pops cache-salt pins directly. Each pop, like the loop's `setdefault`,
     is a single dict operation, atomic under the GIL.
 
@@ -217,8 +217,8 @@ class EngineLoop:
         await asyncio.wrap_future(reply)
 
     def release_groups(self, group_ids: list[int]) -> None:
-        """Drop finished groups' cache salts and, on rank 0 while open, request
-        release of their DP pins and any held KV."""
+        """Drop finished groups' cache salts and, on rank 0 while open, release
+        their DP pins and any held KV."""
         # A pop can land partway through `_decide_next_action`'s stamping loop, so requests of a
         # released group in one batch can get different versions. If every batch must see one
         # consistent snapshot of the pins, send releases through the queue instead.
@@ -226,16 +226,20 @@ class EngineLoop:
             self._group_min_policy_versions.pop(group_id, None)
         if self._rank != 0 or self._queue.closed:
             return
-        self._request_dispatcher.rank0_release_groups(group_ids)
+        self._event_loop.call_soon_threadsafe(
+            self._request_dispatcher.rank0_release_groups, group_ids
+        )
         if self._holds_session_kv:
             self._queue.put_if_open(SessionReleaseMessage(group_ids=group_ids))
 
     def release_sessions(self, session_ids: list[str]) -> None:
-        """RANK 0: request release of finished sessions' DP pins and any held KV
-        while the loop is open."""
+        """RANK 0: release finished sessions' DP pins and any held KV while the
+        loop is open."""
         if self._rank != 0 or self._queue.closed:
             return
-        self._request_dispatcher.rank0_release_sessions(session_ids)
+        self._event_loop.call_soon_threadsafe(
+            self._request_dispatcher.rank0_release_sessions, session_ids
+        )
         if self._holds_session_kv:
             self._queue.put_if_open(SessionReleaseMessage(session_ids=session_ids))
 

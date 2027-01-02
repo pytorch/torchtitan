@@ -124,18 +124,9 @@ class RequestDispatcher:
             else None
         )
         if self._rank0_dp_router is not None:
-            # Callers append without waking the engine loop. Only the loop thread
-            # drains these buffers and mutates the router and its session indexes.
-            self._rank0_pending_session_releases: collections.deque[
-                str
-            ] = collections.deque()
-            self._rank0_pending_group_releases: collections.deque[
-                int
-            ] = collections.deque()
             # Only the last pinned generator receives a session release. Every
             # generator receives the group release, even with non-sticky routing.
             self._rank0_group_sessions: dict[int, set[str]] = {}
-            self._rank0_session_groups: dict[str, int] = {}
 
     def rank0_register_generation(
         self,
@@ -159,34 +150,18 @@ class RequestDispatcher:
         return len(self._rank0_outstanding_generations)
 
     def rank0_release_sessions(self, session_ids: list[str]) -> None:
-        """Buffer finished sessions for the engine-loop thread to unpin."""
-        if self._rank0_dp_router is not None and session_ids:
-            self._rank0_pending_session_releases.extend(session_ids)
+        """RANK 0: drop finished sessions' DP pins on the engine-loop thread."""
+        if self._rank0_dp_router is None:
+            return
+        for session_id in session_ids:
+            self._rank0_dp_router.release_session(session_id)
 
     def rank0_release_groups(self, group_ids: list[int]) -> None:
-        """Buffer finished groups for the engine-loop thread to unpin."""
-        if self._rank0_dp_router is not None and group_ids:
-            self._rank0_pending_group_releases.extend(group_ids)
-
-    def _rank0_untrack_session(self, session_id: str) -> None:
-        group_id = self._rank0_session_groups.pop(session_id, None)
-        if group_id is not None:
-            sessions = self._rank0_group_sessions[group_id]
-            sessions.remove(session_id)
-            if not sessions:
-                del self._rank0_group_sessions[group_id]
-
-    def _rank0_drain_session_releases(self) -> None:
-        """Drop completed pins before new sessions can evict live ones."""
-        assert self._rank0_dp_router is not None
-        while self._rank0_pending_session_releases:
-            session_id = self._rank0_pending_session_releases.popleft()
-            self._rank0_untrack_session(session_id)
-            self._rank0_dp_router.release_session(session_id)
-        while self._rank0_pending_group_releases:
-            group_id = self._rank0_pending_group_releases.popleft()
+        """RANK 0: drop finished groups' remaining DP pins on the engine-loop thread."""
+        if self._rank0_dp_router is None:
+            return
+        for group_id in group_ids:
             for session_id in self._rank0_group_sessions.pop(group_id, ()):
-                del self._rank0_session_groups[session_id]
                 self._rank0_dp_router.release_session(session_id)
 
     def rank0_route(self, requests: list[EngineRequest]) -> list[list[EngineRequest]]:
@@ -201,24 +176,16 @@ class RequestDispatcher:
         if self._rank0_dp_router is None:
             return [requests.copy()]
 
-        self._rank0_drain_session_releases()
         requests_per_dp_rank: list[list[EngineRequest]] = [
             [] for _ in range(self._dp_degree)
         ]
         for request in requests:
-            session_id = request.routing_session_id
             dp_rank = self._rank0_dp_router.reserve(
-                request.request_id, routing_session_id=session_id
+                request.request_id, routing_session_id=request.routing_session_id
             )
-            if (
-                session_id is not None
-                and self._rank0_session_groups.get(session_id) != request.group_id
-            ):
-                self._rank0_untrack_session(session_id)
-                self._rank0_session_groups[session_id] = request.group_id
-                self._rank0_group_sessions.setdefault(request.group_id, set()).add(
-                    session_id
-                )
+            self._rank0_group_sessions.setdefault(request.group_id, set()).add(
+                request.routing_session_id
+            )
             requests_per_dp_rank[dp_rank].append(request)
 
         return requests_per_dp_rank
@@ -414,10 +381,7 @@ class RequestDispatcher:
         self._rank0_outstanding_generations.clear()
         self._rank0_ready_results.clear()
         if self._rank0_dp_router is not None:
-            self._rank0_pending_session_releases.clear()
-            self._rank0_pending_group_releases.clear()
             self._rank0_group_sessions.clear()
-            self._rank0_session_groups.clear()
 
     async def shutdown(self) -> None:
         """Stop rank 0's reader thread, if any (no-op elsewhere)."""
