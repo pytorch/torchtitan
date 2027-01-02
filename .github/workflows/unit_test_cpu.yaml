@@ -43,6 +43,12 @@ jobs:
 
         USE_CPP=0 python -m pip install --pre -r .github/requirements-torchao.txt --index-url https://download.pytorch.org/whl/nightly/cpu
 
+        # For FlexShard CPU unit tests (e.g. test_storage_sharding.py). flex_shard
+        # has no release yet, so pin the same commit as unit_test_gpu.yaml;
+        # --no-deps keeps the nightly CPU torch installed above.
+        pip install --no-deps \
+          "flex-shard @ git+https://github.com/meta-pytorch/flex_shard@d6bb54635b00c55a271d60f45bff7ebef7a03bc4"
+
         # Write coverage data/report to /tmp (world-writable): the mounted workspace and
         # RUNNER_TEMP are owned by the host uid, which the container user (ci-user) can't write.
         export COVERAGE_FILE=/tmp/.coverage

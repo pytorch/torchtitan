@@ -1079,26 +1079,17 @@ def test_flex_shard_validates_mxfp8_and_rejects_unsupported_quantization(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from dataclasses import replace
-    from importlib.util import find_spec
-    from typing import cast
-
-    import torch.distributed as dist
-    from torch.distributed.device_mesh import DeviceMesh
 
     from torchtitan.components.loss import ChunkedLossWrapper
     from torchtitan.config import PrecisionConfig
     from torchtitan.config.parallelism import ParallelismConfig
-    from torchtitan.config.transform import LoRATransform
     from torchtitan.config.validation import validate_model_training_config
-    from torchtitan.distributed.fsdp import maybe_store_frozen_params_in_param_dtype_
     from torchtitan.distributed.storage_sharding import FlexShardConfig
     from torchtitan.models.base.sharding import ShardingConfig
     from torchtitan.models.common.moe.sharding import replicated_param_placement_sparse
     from torchtitan.models.common.param_init import skip_param_init
-    from torchtitan.tools import utils
     from torchtitan_recipes.tests.models.deepseek_v3 import deepseek_v3_debugmodel
     from torchtitan_recipes.tests.models.llama3 import (
-        llama3_debugmodel,
         llama3_debugmodel_mxfp8,
         llama3_debugmodel_nvfp4,
     )
@@ -1172,64 +1163,10 @@ def test_flex_shard_validates_mxfp8_and_rejects_unsupported_quantization(
             precision=PrecisionConfig(dtype="float32", param_dtype="float32"),
         )
 
-    # LoRA freezes base weights while keeping adapters trainable. When
-    # param_dtype is narrower than dtype, maybe_store_frozen_params_in_param_dtype_
-    # creates mixed storage dtypes inside a FlexShard bucket; reject at config
-    # time while still allowing homogeneous buckets (dtype == param_dtype).
-    lora_mxfp8_model = LoRATransform(target_modules=["wo"]).transform(
-        llama3_debugmodel_mxfp8().model
-    )
-    with pytest.raises(ValueError, match="LoRA adapters with narrower"):
-        replace(
-            mxfp8_cfg,
-            model=lora_mxfp8_model,
-            parallelism=flex_parallelism,
-            training=flex_training,
-            loss=base_loss,
-            checkpointer=None,
-            precision=PrecisionConfig(dtype="float32", param_dtype="bfloat16"),
-        )
-    replace(
-        mxfp8_cfg,
-        model=lora_mxfp8_model,
-        parallelism=flex_parallelism,
-        training=flex_training,
-        loss=base_loss,
-        checkpointer=None,
-        precision=PrecisionConfig(dtype="bfloat16", param_dtype="bfloat16"),
-    )
-
-    # Homogeneous frozen/trainable configurations without mixed LoRA adapters
-    # (e.g. all modules trainable, or only the untied embedding bucket
-    # trainable) remain valid with FP32 masters + BF16 compute.
-    base_cfg = llama3_debugmodel()
-    all_trainable_model = LoRATransform(
-        target_modules=[],
-        trainable_modules=["tok_embeddings", "layers", "norm", "lm_head"],
-    ).transform(llama3_debugmodel().model)
-    untied_emb_only_model = LoRATransform(
-        target_modules=[],
-        trainable_modules=["tok_embeddings"],
-    ).transform(llama3_debugmodel().model)
-    mixed_block_model = LoRATransform(
-        target_modules=[],
-        trainable_modules=["layers.0.attention"],
-    ).transform(llama3_debugmodel().model)
-    for homogeneous_model in (all_trainable_model, untied_emb_only_model):
-        replace(
-            base_cfg,
-            model=homogeneous_model,
-            parallelism=flex_parallelism,
-            training=flex_training,
-            loss=base_loss,
-            checkpointer=None,
-            precision=PrecisionConfig(dtype="float32", param_dtype="bfloat16"),
-        )
-
     # Under EP > 1, dense MXFP8Linear layers (e.g. attention) remain valid,
     # while MXFP8Linear weights placed on the expert mesh (e.g.
     # RoutedExperts.output_postprocess with replicated_param_placement_sparse)
-    # are rejected at config time and before unwrapping in apply_to_decoder.
+    # are rejected at config time.
     qwen3_ep_dense = qwen3_moe_debug(
         parallelism=ParallelismConfig(
             data_parallel_shard_degree=4,
@@ -1261,118 +1198,6 @@ def test_flex_shard_validates_mxfp8_and_rejects_unsupported_quantization(
     with pytest.raises(ValueError, match="MXFP8Linear weights on the expert mesh"):
         validate(qwen3_ep_post)
 
-    # Direct apply_to_decoder also rejects mixed bucket dtypes before unwrapping
-    # any MXFP8 weight, while succeeding on homogeneous buckets.
-    dist.init_process_group(
-        "gloo",
-        store=dist.TCPStore("127.0.0.1", 0, 1, True),
-        world_size=1,
-        rank=0,
-    )
-    try:
-        mesh = DeviceMesh.from_group(
-            dist.group.WORLD, "cuda", mesh_dim_names=("dp_shard",)
-        )
-        edp_mesh = DeviceMesh.from_group(
-            [dist.group.WORLD, dist.group.WORLD],
-            "cuda",
-            mesh=[[0]],
-            mesh_dim_names=("edp_shard", "ep"),
-        )
-        with torch.device("meta"):
-            ep_post_model = qwen3_ep_post.model.build()
-        orig_ep_weights = {fqn: p for fqn, p in ep_post_model.named_parameters()}
-        with pytest.raises(ValueError, match="MXFP8Linear weights on the expert mesh"):
-            FlexShardConfig().apply_to_decoder(
-                ep_post_model,
-                dp_mesh=mesh,
-                dp_mesh_dims=None,
-                edp_mesh=edp_mesh,
-                edp_mesh_dims=None,
-                pp_enabled=False,
-                precision=PrecisionConfig(dtype="float32", param_dtype="bfloat16"),
-            )
-        assert all(
-            p is orig_ep_weights[fqn] for fqn, p in ep_post_model.named_parameters()
-        )
-        assert any(
-            type(p) is not torch.nn.Parameter for p in ep_post_model.parameters()
-        )
-        with torch.device("meta"):
-            mixed_lora_model = lora_mxfp8_model.build()
-        maybe_store_frozen_params_in_param_dtype_(
-            mixed_lora_model,
-            PrecisionConfig(dtype="float32", param_dtype="bfloat16"),
-        )
-        orig_weights = {fqn: p for fqn, p in mixed_lora_model.named_parameters()}
-        with pytest.raises(ValueError, match="share one storage dtype"):
-            FlexShardConfig().apply_to_decoder(
-                mixed_lora_model,
-                dp_mesh=mesh,
-                dp_mesh_dims=None,
-                edp_mesh=None,
-                edp_mesh_dims=None,
-                pp_enabled=False,
-                precision=PrecisionConfig(dtype="float32", param_dtype="bfloat16"),
-            )
-        assert all(
-            p is orig_weights[fqn] for fqn, p in mixed_lora_model.named_parameters()
-        )
-        assert any(
-            type(p) is not torch.nn.Parameter for p in mixed_lora_model.parameters()
-        )
-        with torch.device("meta"):
-            mixed_block = mixed_block_model.build()
-        maybe_store_frozen_params_in_param_dtype_(
-            mixed_block,
-            PrecisionConfig(dtype="float32", param_dtype="bfloat16"),
-        )
-        with pytest.raises(ValueError, match="share one storage dtype"):
-            FlexShardConfig().apply_to_decoder(
-                mixed_block,
-                dp_mesh=mesh,
-                dp_mesh_dims=None,
-                edp_mesh=None,
-                edp_mesh_dims=None,
-                pp_enabled=False,
-                precision=PrecisionConfig(dtype="float32", param_dtype="bfloat16"),
-            )
-
-        if find_spec("flex_shard") is not None:
-            with torch.device("meta"), utils.set_default_dtype(torch.bfloat16):
-                bf16_lora_model = lora_mxfp8_model.build()
-            maybe_store_frozen_params_in_param_dtype_(
-                bf16_lora_model,
-                PrecisionConfig(dtype="bfloat16", param_dtype="bfloat16"),
-            )
-            FlexShardConfig().apply_to_decoder(
-                bf16_lora_model,
-                dp_mesh=mesh,
-                dp_mesh_dims=None,
-                edp_mesh=None,
-                edp_mesh_dims=None,
-                pp_enabled=False,
-                precision=PrecisionConfig(dtype="bfloat16", param_dtype="bfloat16"),
-            )
-            for homogeneous_model in (all_trainable_model, untied_emb_only_model):
-                with torch.device("meta"):
-                    built_homogeneous = homogeneous_model.build()
-                maybe_store_frozen_params_in_param_dtype_(
-                    built_homogeneous,
-                    PrecisionConfig(dtype="float32", param_dtype="bfloat16"),
-                )
-                FlexShardConfig().apply_to_decoder(
-                    built_homogeneous,
-                    dp_mesh=mesh,
-                    dp_mesh_dims=None,
-                    edp_mesh=None,
-                    edp_mesh_dims=None,
-                    pp_enabled=False,
-                    precision=PrecisionConfig(dtype="float32", param_dtype="bfloat16"),
-                )
-    finally:
-        dist.destroy_process_group()
-
     def missing_runtime(name):
         if name == "cutlass.cute":
             raise ModuleNotFoundError("No module named 'cutlass'")
@@ -1382,30 +1207,6 @@ def test_flex_shard_validates_mxfp8_and_rejects_unsupported_quantization(
     with pytest.raises(ImportError, match="nvidia-cutlass-dsl, apache-tvm-ffi"):
         validate(mxfp8_cfg)
     monkeypatch.setattr("torchtitan.quantization.utils.find_spec", lambda _: object())
-
-    # Unwrapping replaces FSDP sharded parameter subclasses with plain parameters.
-    with torch.device("meta"):
-        model = mxfp8_cfg.model.build()
-    assert any(type(p) is not torch.nn.Parameter for p in model.parameters())
-    # Direct apply_to_decoder rejects FP32 compute before unwrapping weights.
-    with pytest.raises(ValueError, match="requires precision.param_dtype='bfloat16'"):
-        FlexShardConfig().apply_to_decoder(
-            model,
-            dp_mesh=cast(DeviceMesh, None),
-            dp_mesh_dims=None,
-            edp_mesh=None,
-            edp_mesh_dims=None,
-            pp_enabled=False,
-            precision=PrecisionConfig(dtype="float32", param_dtype="float32"),
-        )
-    assert any(type(p) is not torch.nn.Parameter for p in model.parameters())
-    unwrapped = [
-        module.unwrap_fsdp_weight_()
-        for module in model.modules()
-        if isinstance(module, MXFP8Linear)
-    ]
-    assert unwrapped
-    assert all(type(p) is torch.nn.Parameter for p in model.parameters())
 
     # Tied weights work when lm_head stays unquantized, and raise when lm_head is MXFP8.
     tied_layers_only = llama3_debugmodel_mxfp8()

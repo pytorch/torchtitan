@@ -41,7 +41,6 @@ __all__ = [
     "get_lora_dist_moe_routed_experts",
     "get_lora_grouped_linear",
     "get_lora_linear",
-    "is_lora_config",
 ]
 
 
@@ -529,9 +528,3 @@ def get_lora_dist_moe_routed_experts() -> type[DistMoeRoutedExperts]:
             pass
 
     return LoRADistMoeRoutedExperts
-
-
-def is_lora_config(config: Module.Config) -> bool:
-    """Return whether ``config`` builds a LoRA-adapted projection."""
-    owner = config._owner
-    return isinstance(owner, type) and issubclass(owner, _LoRAMixin)

@@ -94,9 +94,12 @@ def has_mxfp8_linear(model_config) -> bool:
 
 def has_mxfp8_grouped_linear(model_config) -> bool:
     """Return whether ``model_config`` contains any MXFP8 ``GroupedLinear``."""
-    from .mxfp8.experts import mxfp8_grouped_linear_configs
+    from .mxfp8.experts import _mxfp8_grouped_linear_cache
 
-    grouped_types = mxfp8_grouped_linear_configs()
+    grouped_types = tuple(
+        cls.Config  # type: ignore[attr-defined]
+        for cls in _mxfp8_grouped_linear_cache.values()
+    )
     return bool(grouped_types) and any(
         isinstance(config, grouped_types)
         for _fqn, config, _parent, _attr in model_config.traverse(GroupedLinear.Config)
@@ -105,13 +108,16 @@ def has_mxfp8_grouped_linear(model_config) -> bool:
 
 def has_nvfp4_quantization(model_config) -> bool:
     """Return whether ``model_config`` contains any NVFP4 linear or grouped linear."""
-    from .nvfp4 import nvfp4_grouped_linear_configs, NVFP4Linear
+    from .nvfp4 import _nvfp4_grouped_linear_cache, NVFP4Linear
 
     has_linear = NVFP4Linear is not None and any(
         isinstance(config, NVFP4Linear.Config)
         for _fqn, config, _parent, _attr in model_config.traverse(Linear.Config)
     )
-    grouped_types = nvfp4_grouped_linear_configs()
+    grouped_types = tuple(
+        cls.Config  # type: ignore[attr-defined]
+        for cls in _nvfp4_grouped_linear_cache.values()
+    )
     has_grouped = bool(grouped_types) and any(
         isinstance(config, grouped_types)
         for _fqn, config, _parent, _attr in model_config.traverse(GroupedLinear.Config)
@@ -136,8 +142,10 @@ def missing_mxfp8_cutedsl_packages() -> tuple[str, ...]:
     local shards via
     ``torchao.prototype.moe_training.kernels.mxfp8.quant.mxfp8_quantize_cuda_3d``.
 
-    TODO: Replace with torchao's public CuTeDSL availability check once one is
-    exported (see https://github.com/pytorch/ao/issues/5162).
+    TODO: Delegate to torchao once it exports a public CuTeDSL runtime check
+    (torchao's internal ``cute_utils.py`` currently duplicates this
+    ``find_spec`` probe; see https://github.com/pytorch/ao/issues/5162 for the
+    dynamo-tracing bug on that helper).
     """
     missing = []
     for module, package in (
