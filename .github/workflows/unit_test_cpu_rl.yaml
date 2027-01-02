@@ -54,6 +54,11 @@ jobs:
         bash scripts/install_rl_env.sh --skip-base --flash-attn none \
           --constraint torchtitan/rl/examples/dapo_math/requirements.txt
 
+        # The CUDA 13 Mooncake wheel links libcuda.so.1, which this runner lacks. Both
+        # wheels install the same mooncake package, so remove one before the other.
+        uv pip uninstall mooncake-transfer-engine-cuda13
+        uv pip install --no-deps mooncake-transfer-engine-non-cuda==0.3.14
+
         # The shared HF cache is read-only and lacks these tokenizers. Fetch only their
         # tokenizer files (no model weights) into a writable cache and export each path.
         TOKENIZER_EXPORTS="$(python -c '
