@@ -217,7 +217,8 @@ def extract_scalar_from_tensorboard(
             f"Available tags: {available_tags}"
         )
 
-    # TensorBoard's float32 simple_value can overflow even for a finite loss.
+    # The optimizer checks only rank-local losses; the fp32 cross-rank sum that
+    # becomes global_avg_loss (trainer.py) can still overflow to inf.
     values = {}
     for scalar in event_acc.Scalars(scalar_tag):
         if not math.isfinite(scalar.value):
