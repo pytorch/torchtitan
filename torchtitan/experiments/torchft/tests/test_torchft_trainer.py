@@ -830,6 +830,68 @@ def test_ft_engine_advances_the_step_and_learning_rate_only_on_commit(
     assert engine.step_committed is vote
 
 
+def test_ft_engine_preserves_recovered_step_in_semisync() -> None:
+    """A semi-sync recovery inside the optimizer post-hook loads TRAIN_STATE
+    and LR_SCHEDULER during optim.step(); optim_step() must advance from that
+    recovered step instead of overwriting it with the pre-step value."""
+    learning_rates = _learning_rates(25)
+    optimizers, lr_schedulers = _optimizer_and_lr_schedulers()
+    engine = object.__new__(ft.FaultTolerantTrainingEngine)
+    engine.ft_manager = SimpleNamespace(enabled=True, use_async_quorum=False)
+    load_train_state = _train_state_loader(engine, lr_schedulers)
+
+    def run_update(loss):
+        optimizers.step()
+        # Simulate DiLoCo / LocalSGD healing to peer step 19 in post-hook.
+        load_train_state({"step": 19, "ntokens_seen": 0})
+        return torch.tensor(0.5)
+
+    optim = object.__new__(TorchFTOptim)
+    optim.optimizers = optimizers
+    optim.lr_schedulers = lr_schedulers
+    optim.ema = None
+    optim._quorum_manager = None
+    optim._is_first_step_call = False
+    optim._run_update = run_update
+    engine.optim = optim
+    engine.loss = torch.tensor(1.0)
+    engine.sdc_replayer = None
+    engine.num_completed_steps = 4
+    engine.ntokens_seen = 0
+
+    engine.optim_step()
+    assert engine.num_completed_steps == 20
+    assert engine.state_dict()["step"] == 20
+    assert lr_schedulers.state_dict() == {"last_epoch": 20}
+    assert optimizers.optimizers[0].param_groups[0]["lr"] == pytest.approx(
+        learning_rates[20]
+    )
+    assert engine.step_committed is True
+
+
+@pytest.mark.parametrize("semi_sync_method", ["diloco", "local_sgd"])
+def test_ft_config_rejects_ema_with_semisync(semi_sync_method: str) -> None:
+    from torchtitan.components.optim.ema import EMA
+
+    config = ft.FaultTolerantTrainer.Config(
+        model=build_model_config(
+            "debugmodel",
+            seq_len=2048,
+            attn_backend="flex",
+            parallelism=ParallelismConfig(),
+        ),
+        tokenizer=None,
+        loss=CrossEntropyLoss.Config(),
+    )
+    config.fault_tolerance.enable = True
+    config.fault_tolerance.semi_sync_method = semi_sync_method
+    config.optim.ema = EMA.Config(decays=[0.99])
+    with pytest.raises(ValueError, match="EMA is not supported with TorchFT semi-sync"):
+        config.__post_init__()
+    config.optim.ema = None
+    config.__post_init__()
+
+
 @pytest.mark.parametrize(
     "start_step, attempts, num_steps",
     [

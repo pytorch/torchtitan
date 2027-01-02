@@ -154,19 +154,21 @@ class FaultTolerantTrainingEngine(TrainingEngine):
         )
 
     def optim_step(self) -> torch.Tensor:
-        """With a per-step quorum, advance the step only if TorchFT committed
-        it, and keep the step and the LR schedule that a recovery loaded.
+        """With TorchFT enabled, advance the step only if committed, and keep
+        the step and the LR schedule that a recovery loaded.
 
         A recovery loads the healthy replica's train state and LR schedule
-        before the optimizer steps: in should_commit with an async quorum, in
-        start_quorum with a synchronous one. The base engine would overwrite
-        that step with the one it computed before the recovery, and advances
-        the step and the LR schedule on every attempt, committed or not.
+        during optim.step(): in should_commit or start_quorum for a per-step
+        quorum, and in the optimizer post-hook for semi-sync training (DiLoCo,
+        LocalSGD). The base engine would overwrite that recovered step with the
+        value computed before optim.step(), and advances the step and the LR
+        schedule on every attempt, committed or not.
         """
-        # use_async_quorum is True for every per-step quorum, async or not.
-        if not (self.ft_manager.enabled and self.ft_manager.use_async_quorum):
+        if not self.ft_manager.enabled:
             return super().optim_step()
-        assert isinstance(self.optim.optimizers, TorchFTOptimizersContainer)
+        # use_async_quorum is True for every per-step quorum, async or not.
+        if self.ft_manager.use_async_quorum:
+            assert isinstance(self.optim.optimizers, TorchFTOptimizersContainer)
         with sl.log_trace_span("optim_step"):
             if hasattr(self, "checkpointer"):
                 self.checkpointer.maybe_wait_for_staging()
@@ -174,7 +176,8 @@ class FaultTolerantTrainingEngine(TrainingEngine):
                 self.loss, current_step=self.num_completed_steps + 1
             )
             # TorchFTOptim.step advances the LR schedule only on a commit, so a
-            # voted-out step runs again with the same step and LR.
+            # voted-out step runs again with the same step and LR. Semi-sync
+            # training leaves _quorum_manager None, so step_committed is True.
             if self.step_committed:
                 self.num_completed_steps += 1
             return grad_norm
@@ -226,6 +229,17 @@ class FaultTolerantTrainer(Configurable):
                     "TorchFTOptimizersContainer.Config, not "
                     f"{type(self.optim).__name__} and "
                     f"{type(self.optim.optimizer).__name__}."
+                )
+            if (
+                self.fault_tolerance.enable
+                and self.fault_tolerance.semi_sync_method is not None
+                and self.optim.ema is not None
+            ):
+                raise ValueError(
+                    "EMA is not supported with TorchFT semi-sync training "
+                    f"(semi_sync_method={self.fault_tolerance.semi_sync_method!r}): "
+                    "a recovery during the optimizer post-hook can reload EMA state "
+                    "after current_step was computed."
                 )
 
     engine: FaultTolerantTrainingEngine
