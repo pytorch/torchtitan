@@ -199,7 +199,7 @@ class FullyShardConfig(StorageShardingConfig):
             return
 
         fsdp_modules = [
-            cast(FSDPModule, m) for m in self._decoder_prefetch_order(model)
+            cast(FSDPModule, m) for m in model.storage_sharding_prefetch_order()
         ]
         for module, next_module in zip(fsdp_modules, fsdp_modules[1:]):
             module.set_modules_to_forward_prefetch([next_module])

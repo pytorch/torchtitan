@@ -617,6 +617,20 @@ class MuseSparkMultimodalModel(MuseSparkModel, MultimodalModel):
         "perception_emb_norm",
     )
 
+    def storage_sharding_prefetch_order(self) -> list[torch.nn.Module]:
+        # Encoders outside dataset_modalities are sharded but never called. Keep
+        # them out of the explicit prefetch chain so no all-gather is left
+        # unconsumed.
+        config = cast("MuseSparkMultimodalModel.Config", self.config)
+        inactive = [
+            getattr(self, fqn)
+            for fqn in self.multimodal_encoder_fqns
+            if fqn.removesuffix("_encoder") not in config.dataset_modalities
+        ]
+        return [
+            m for m in super().storage_sharding_prefetch_order() if m not in inactive
+        ]
+
     @dataclass(kw_only=True, slots=True)
     class Config(MuseSparkModel.Config, MultimodalModel.Config):
         dataset_modalities: tuple[Literal["vision", "audio"], ...]

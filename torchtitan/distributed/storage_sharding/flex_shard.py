@@ -581,8 +581,7 @@ class FlexShardConfig(StorageShardingConfig):
                 storage.set_buckets_to_forward_prefetch([])
                 storage.set_buckets_to_backward_prefetch([])
         order = [
-            unit_storages[module]
-            for module in FlexShardConfig._decoder_prefetch_order(model)
+            unit_storages[module] for module in model.storage_sharding_prefetch_order()
         ]
         for current, following in zip(order, order[1:]):
             current[0].set_buckets_to_forward_prefetch(following)
