@@ -1560,14 +1560,16 @@ class Controller(Configurable):
                         for rank_metrics in fwd_bwd_results[0].values()
                         if rank_metrics is not None
                     )
-                    # Every rank has read its column. A failed step skips this (other ranks' reads may
-                    # still be in flight) and ends the run.
+                    # Every rank has read its column. If forward_backward raises, we skip
+                    # release because other ranks may still be reading.
                     # Not awaited: it would wait behind an in-flight add_group.
                     self.training_batch_builder.maybe_release_oldest_batch.broadcast()
 
-                    if not math.isfinite(fwd_bwd_metrics["loss/mean"]):
-                        logger.error("Loss is NaN/Inf; training diverged")
-                        break
+                    loss = fwd_bwd_metrics["loss/mean"]
+                    if not math.isfinite(loss):
+                        raise RuntimeError(
+                            f"Loss is not finite at step {step} (loss/mean={loss})"
+                        )
 
                 with (
                     sl.log_trace_span("optim_step"),

@@ -60,9 +60,10 @@ def _controller(
 
     async def forward_backward(*args):
         events.append(f"fwd_bwd {version + 1}")
+        loss = 1.0
         if on_forward_backward is not None:
-            await on_forward_backward(version + 1)
-        return _RankValues({"loss/mean": 1.0})
+            loss = await on_forward_backward(version + 1)
+        return _RankValues({"loss/mean": loss})
 
     async def optim_step(**kwargs):
         nonlocal version
@@ -285,7 +286,17 @@ def test_pull_failure_fails_the_loop_instead_of_waiting_for_a_batch() -> None:
         asyncio.run(run())
 
 
-def test_failed_step_hands_its_in_flight_pull_to_run_for_teardown() -> None:
+@pytest.mark.parametrize(
+    "loss",
+    [
+        pytest.param(None, id="forward_backward_error"),
+        float("nan"),
+        float("inf"),
+        float("-inf"),
+    ],
+)
+def test_failed_step_hands_its_in_flight_pull_to_run_for_teardown(loss) -> None:
+    events: list[str] = []
     pull_started = asyncio.Event()
 
     async def hanging_pull():
@@ -293,22 +304,34 @@ def test_failed_step_hands_its_in_flight_pull_to_run_for_teardown() -> None:
         await asyncio.Event().wait()
 
     async def failing_forward_backward(step):
-        if step == 2:
-            await pull_started.wait()
+        if step == 1:
+            return 1.0
+        await pull_started.wait()
+        if loss is None:
             raise RuntimeError("forward/backward failed")
+        return loss
 
     controller = _controller(
-        [], on_pull=hanging_pull, on_forward_backward=failing_forward_backward
+        events, on_pull=hanging_pull, on_forward_backward=failing_forward_backward
     )
     controller.config.async_loop.num_training_steps = 2
+    message = (
+        "forward/backward failed"
+        if loss is None
+        else f"not finite at step 2 .*loss/mean={loss}"
+    )
 
     async def run() -> None:
-        with pytest.raises(RuntimeError, match="forward/backward failed"):
+        with pytest.raises(RuntimeError, match=message):
             await asyncio.wait_for(
                 controller._trainer_loop(_batch_queue(2), num_training_steps=2),
                 timeout=10,
             )
         (pull,) = controller._model_state_dict_pull_tasks
         assert not pull.done()
+        await _teardown(controller)
 
     asyncio.run(run())
+    assert "optim 2" not in events
+    assert controller._trainer_policy_version == 1
+    assert events.count("push start") == 1

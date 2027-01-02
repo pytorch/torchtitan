@@ -1045,6 +1045,36 @@ def test_run_fails_when_the_engine_loops_exit_mid_run() -> None:
         _run_with_generator_watcher(exited)
 
 
+def test_run_skips_final_validation_on_nonfinite_loss() -> None:
+    trainer_loop = Controller._trainer_loop
+    validate = AsyncMock(return_value=[])
+
+    async def train(self, queue, *, num_training_steps):
+        rank = AsyncMock()
+        rank.forward_backward.call.return_value = {0: {"loss/mean": float("nan")}}
+        self.trainer = SimpleNamespace(all_ranks=rank, by_dp_rank=[rank])
+        self.generator_router.sync_log_step = AsyncMock()
+        self.training_batch_builder = Mock()
+        self._rollouter = AsyncMock()
+        builder = _build_training_batch_builder(num_prompts_per_train_step=1)
+        batch, _ = builder.add_training_samples(
+            training_sample_group=_trainable_group(0, num_samples=1)
+        )
+        queue.put_nowait(batch)
+        await trainer_loop(self, queue, num_training_steps=num_training_steps)
+
+    with pytest.raises(RuntimeError, match="not finite at step 1"):
+        _run_with_generator_watcher(
+            _block_forever,
+            trainer_loop=train,
+            validate=validate,
+            validation=ValidationConfig(
+                validate_at_step_0=False, validate_after_training=True
+            ),
+        )
+    validate.assert_not_awaited()
+
+
 @pytest.mark.parametrize(
     "step_0_validation, validate_after_training, started_steps, logged_steps",
     [
