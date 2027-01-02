@@ -77,6 +77,48 @@ def _weight_on_score(loss, *, trainer_logprobs, generator_logprobs, advantages):
 
 
 @pytest.mark.parametrize(
+    "config",
+    [
+        DAPOLoss.Config(),
+        GRPOLoss.Config(),
+        IcePopLoss.Config(ratio_mask_low=0.8, ratio_mask_high=1.2),
+    ],
+    ids=["dapo", "grpo", "icepop"],
+)
+def test_ratio_bounds_keep_the_full_score_weight(config) -> None:
+    # The first and last log ratios round beyond log(1.2) and log(0.8)
+    # respectively, but their exponentials land exactly on the bounds.
+    trainer = torch.tensor([0.6, 0.4, 0.6, 0.4, 0.6336]).log()
+    generator = torch.tensor([0.5, 0.5, 0.5, 0.5, 0.792]).log()
+    advantages = torch.tensor([1.0, 1.0, -1.0, -1.0, -1.0])
+    loss = config.build()
+    weight = _weight_on_score(
+        loss,
+        trainer_logprobs=trainer,
+        generator_logprobs=generator,
+        advantages=advantages,
+    )
+    assert torch.equal(weight, torch.tensor([1.2, 0.8, 1.2, 0.8, 0.8]))
+    log_weight = loss.log_token_weight(trainer - generator, advantages, trainer)
+    assert torch.equal(log_weight, trainer - generator)
+
+
+def test_dapo_matches_min_bitwise_away_from_clip_bounds() -> None:
+    # Interior, clipped and opposite-side ratios for each sign, including zero.
+    trainer = torch.tensor([0.3, 0.5, 0.7]).repeat(3).log().requires_grad_()
+    generator = torch.full_like(trainer, 0.5).log()
+    ratio = (trainer - generator).exp()
+    advantages = torch.tensor([0.7, -0.7, 0.0]).repeat_interleave(3, output_size=9)
+    tokens = ScoredTokens(trainer, generator, ratio, advantages)
+    actual = DAPOLoss.Config().build().token_loss(tokens)
+    expected = -torch.min(ratio * advantages, ratio.clamp(0.8, 1.2) * advantages)
+    (actual_grad,) = torch.autograd.grad(actual.sum(), trainer, retain_graph=True)
+    (expected_grad,) = torch.autograd.grad(expected.sum(), trainer)
+    assert torch.equal(actual.view(torch.int32), expected.view(torch.int32))
+    assert torch.equal(actual_grad.view(torch.int32), expected_grad.view(torch.int32))
+
+
+@pytest.mark.parametrize(
     "name, loss_config, expected_weight",
     [
         (

@@ -8,7 +8,6 @@
 
 from __future__ import annotations
 
-import math
 from dataclasses import dataclass
 
 import torch
@@ -45,8 +44,13 @@ class DAPOLoss(PolicyGradientLoss):
 
     def token_loss(self, tokens: ScoredTokens) -> torch.Tensor:
         ratio, advantages = tokens.ratio, tokens.advantages
-        clipped_ratio = self._clip(ratio)
-        return -torch.min(ratio * advantages, clipped_ratio * advantages)
+        # At either bound min splits the gradient with clamp, whose derivative
+        # is zero there. Select the full ratio gradient explicitly on equality.
+        return torch.where(
+            self._unclipped(ratio, advantages=advantages),
+            -ratio * advantages,
+            -self._clip(ratio) * advantages,
+        )
 
     def log_token_weight(
         self,
@@ -55,19 +59,26 @@ class DAPOLoss(PolicyGradientLoss):
         trainer_logprobs: torch.Tensor,
     ) -> torch.Tensor:
         del trainer_logprobs  # the weight reads the ratio alone
-        # min(r * A, clip(r) * A) follows r (weight r) unless the clip binds in A's direction;
-        # PolicyGradientLoss's clamp of |log r| to MAX_LOG_RATIO also stops the gradient.
-        unclipped = torch.where(
-            advantages >= 0,
-            log_ratio <= math.log1p(self.ratio_clip_high),
-            log_ratio >= math.log1p(-self.ratio_clip_low),
-        )
-        has_gradient = unclipped & (log_ratio.abs() <= MAX_LOG_RATIO)
+        # Compare the same rounded ratio as token_loss. In FP32 exp(log_ratio)
+        # can equal a bound even when log_ratio lies beyond its logarithm.
+        ratio = log_ratio.clamp(-MAX_LOG_RATIO, MAX_LOG_RATIO).exp()
+        unclipped = self._unclipped(ratio, advantages=advantages)
+        # The log-ratio clamp stops the gradient even at its endpoints.
+        has_gradient = unclipped & (log_ratio.abs() < MAX_LOG_RATIO)
         return torch.where(has_gradient, log_ratio, -torch.inf)
 
     def token_metrics(self, tokens: ScoredTokens) -> dict[str, torch.Tensor]:
         ratio_clipped = torch.abs(tokens.ratio - self._clip(tokens.ratio)) > 1e-6
         return {"loss/ratio_clipped_frac": ratio_clipped.float()}
+
+    def _unclipped(
+        self, ratio: torch.Tensor, *, advantages: torch.Tensor
+    ) -> torch.Tensor:
+        return torch.where(
+            advantages >= 0,
+            ratio <= 1 + self.ratio_clip_high,
+            ratio >= 1 - self.ratio_clip_low,
+        )
 
     def _clip(self, ratio: torch.Tensor) -> torch.Tensor:
         return torch.clamp(ratio, 1 - self.ratio_clip_low, 1 + self.ratio_clip_high)
