@@ -82,7 +82,7 @@ class ScoreCentering(Configurable):
         advantages: torch.Tensor,
         loss_mask: torch.Tensor,
         log_token_weight: Callable[
-            [torch.Tensor, torch.Tensor, torch.Tensor], torch.Tensor
+            [torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor], torch.Tensor
         ],
         has_tail: bool,
     ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
@@ -100,8 +100,8 @@ class ScoreCentering(Configurable):
                 pads a head shorter than k (e.g. a kept set), and the padding is outside it.
             advantages: [T] per-token advantages.
             loss_mask: [T] loss tokens with a finite generator logprob.
-            log_token_weight: the loss's ``log w(log_ratio, advantages, trainer_logprobs)``;
-                -inf where w = 0.
+            log_token_weight: the loss's ``log w(log_ratio, advantages,
+                trainer_logprobs, generator_logprobs)``; -inf where w = 0.
             has_tail: False when the head is the whole kept set, so there is no tail to model.
 
         Returns:
@@ -127,6 +127,7 @@ class ScoreCentering(Configurable):
                     trainer_logprobs - generator_logprobs,
                     advantages.unsqueeze(-1),
                     trainer_logprobs,
+                    generator_logprobs,
                 )
             )
             if has_tail:
@@ -138,7 +139,10 @@ class ScoreCentering(Configurable):
                 alpha = torch.exp(
                     log_rho
                     + log_token_weight(
-                        -log_rho, advantages, torch.full_like(log_rho, -torch.inf)
+                        -log_rho,
+                        advantages,
+                        torch.full_like(log_rho, -torch.inf),
+                        torch.full_like(log_rho, -torch.inf),
                     )
                 )
             else:

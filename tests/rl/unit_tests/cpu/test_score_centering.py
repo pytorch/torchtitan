@@ -61,7 +61,11 @@ def test_log_token_weight_matches_token_loss_gradient(name) -> None:
 
     loss.token_loss(tokens).sum().backward()
 
-    weight = torch.exp(loss.log_token_weight(log_ratio, advantages, trainer_logprobs))
+    weight = torch.exp(
+        loss.log_token_weight(
+            log_ratio, advantages, trainer_logprobs, generator_logprobs
+        )
+    )
     torch.testing.assert_close(trainer_logprobs.grad, -advantages * weight)
     # The clip, cap or band binds on some tokens and not on others.
     ratio = torch.exp(log_ratio)
@@ -126,6 +130,21 @@ def test_score_centering_cancels_drift_with_the_full_vocab(name, advantage) -> N
 
     assert drift.abs().max() > 1e-2
     torch.testing.assert_close(centered, torch.zeros_like(centered), atol=1e-6, rtol=0)
+
+
+def test_dppo_centering_at_threshold() -> None:
+    """A token whose ``sign(A) * (p - q)`` is exactly the threshold must be kept or dropped the
+    same way by the loss and by the weight score centering centers. The weight reconstructs
+    ``q`` as ``p - (p - q)``, whose rounding moves one of the two decisions by 6e-8, enough to
+    leave a gradient at a constant advantage."""
+    p, q = torch.tensor(0.632), torch.tensor(0.832)
+    logits = 0.7 * torch.stack((p, 1 - p)).log()
+    log_q = torch.stack((q, 1 - q)).log().log_softmax(0)
+    loss = _with_score_centering(DPPOLoss.Config(), 2).build()
+
+    grad = _expected_logit_gradient(loss, logits, log_q, -1.0, torch.arange(2))
+
+    torch.testing.assert_close(grad, torch.zeros_like(grad), atol=1e-6, rtol=0)
 
 
 def _expected_kept_set_gradient(

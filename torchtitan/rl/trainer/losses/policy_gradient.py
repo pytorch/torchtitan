@@ -108,6 +108,7 @@ class PolicyGradientLoss(Loss[torch.Tensor]):
         log_ratio: torch.Tensor,
         advantages: torch.Tensor,
         trainer_logprobs: torch.Tensor,
+        generator_logprobs: torch.Tensor,
     ) -> torch.Tensor:
         """``log w``: the log of the weight ``token_loss`` puts on a token's score.
 
@@ -116,6 +117,11 @@ class PolicyGradientLoss(Loss[torch.Tensor]):
             advantages: per-token advantages, broadcastable to ``log_ratio``.
             trainer_logprobs: ``log p`` of the same tokens, for a weight that reads ``p``
                 as well as ``p / q`` (DPPO's trust region).
+            generator_logprobs: ``log q`` of the same tokens. ``trainer_logprobs -
+                generator_logprobs`` rounds to ``log_ratio``, but reconstructing ``q`` from
+                those two is not ``q``: a weight that compares the two probabilities must
+                read them, or a decision taken at a threshold can differ from
+                ``token_loss``'s (DPPO's trust region).
 
         Returns:
             ``log w``, -inf where ``token_loss`` has no gradient (``w = 0``).

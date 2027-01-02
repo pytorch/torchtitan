@@ -65,8 +65,9 @@ class IcePopLoss(PolicyGradientLoss):
         log_ratio: torch.Tensor,
         advantages: torch.Tensor,
         trainer_logprobs: torch.Tensor,
+        generator_logprobs: torch.Tensor,
     ) -> torch.Tensor:
-        del trainer_logprobs  # the weight reads the ratio alone
+        del trainer_logprobs, generator_logprobs  # the weight reads the ratio alone
         # The band lies inside PolicyGradientLoss's |log r| <= MAX_LOG_RATIO clamp.
         in_band = (log_ratio >= math.log(self.ratio_mask_low)) & (
             log_ratio <= math.log(self.ratio_mask_high)

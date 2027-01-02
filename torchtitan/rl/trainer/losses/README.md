@@ -6,9 +6,9 @@ ratio is `r = p / q`, trainer over generator. A subclass defines
 
 - `token_loss(tokens)`: the per-token loss from the token's `ScoredTokens` (trainer and
   generator logprobs, their ratio, the advantage), and
-- `log_token_weight(log_ratio, advantages, trainer_logprobs)`: `log w`, where
-  `-A * w * grad(log p)` is the gradient of `token_loss` (`-inf` where the loss has no
-  gradient). Every loss but DPPO ignores `trainer_logprobs`.
+- `log_token_weight(log_ratio, advantages, trainer_logprobs, generator_logprobs)`: `log w`,
+  where `-A * w * grad(log p)` is the gradient of `token_loss` (`-inf` where the loss has no
+  gradient). Every loss but DPPO ignores `trainer_logprobs` and `generator_logprobs`.
 
 | Loss | Weight `w` on a token's score | Score centering |
 | --- | --- | --- |
