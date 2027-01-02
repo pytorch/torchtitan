@@ -6,8 +6,6 @@
 
 """Verified DeepSeek V3 model recipes."""
 
-from typing import cast
-
 from torchtitan.components.data import ConcatThenSplitPackingConfig, GrainDataLoader
 from torchtitan.components.data.text_datasets import DATASETS
 from torchtitan.components.loss import ChunkedLossWrapper, CrossEntropyLoss
@@ -26,10 +24,13 @@ from torchtitan.config.transform import (
     NVFP4LinearTransform,
     TokenDispatcherTransform,
 )
-from torchtitan.distributed.activation_remat import DefaultActivationRematConfig
+from torchtitan.distributed.activation_remat import (
+    DefaultActivationRematConfig,
+    FullActivationRematConfig,
+)
 from torchtitan.models.common.config_utils import decoder_vocab_size
 from torchtitan.models.common.moe.token_dispatcher import HybridEPTokenDispatcher
-from torchtitan.models.deepseek_v3 import build_model_config, DeepSeekV3Model
+from torchtitan.models.deepseek_v3 import build_model_config
 from torchtitan.quantization.nvfp4 import nvfp4_bf16_tail_fqns, nvfp4_ffn_submodules
 from torchtitan.trainer import Trainer
 
@@ -201,7 +202,18 @@ def deepseek_v3_671b_nvfp4_ffn_mxfp8_attn(
     bf16_tail_fraction: float = 0.0, *, seq_len: int | None = None
 ) -> Trainer.Config:
     config = deepseek_v3_671b(seq_len=seq_len)
-    model_config = cast(DeepSeekV3Model.Config, config.model)
+    # EP degree, HybridEP capacity and full activation remat of the run in
+    # quantization/nvfp4/README.md, and the token count of its microbatch
+    # (local batch 8 x seq 4096).
+    config.parallelism.expert_parallel_degree = 32
+    config.training.num_tokens_per_microbatch_per_dp_rank = 8 * 4096
+    config.activation_remat = FullActivationRematConfig()
+    model_config = build_model_config(
+        "671B",
+        seq_len=seq_len,
+        parallelism=config.parallelism,
+    )
+    config.model = model_config
     layer_fqns = nvfp4_bf16_tail_fqns(len(model_config.layers), bf16_tail_fraction)
     config = apply_transforms(
         config,
@@ -225,7 +237,7 @@ def deepseek_v3_671b_nvfp4_ffn_mxfp8_attn(
                         * config.parallelism.tensor_parallel_degree
                     )
                 ),
-                kwargs={"non_blocking_capacity_factor": 0.03125, "pad_multiple": 128},
+                kwargs={"non_blocking_capacity_factor": 0.0375, "pad_multiple": 128},
             ),
         ],
     )
