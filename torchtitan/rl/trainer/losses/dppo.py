@@ -83,11 +83,13 @@ class DPPOLoss(PolicyGradientLoss):
         log_ratio: torch.Tensor,
         advantages: torch.Tensor,
         trainer_logprobs: torch.Tensor,
+        generator_logprobs: torch.Tensor,
     ) -> torch.Tensor:
         # The weight reads PolicyGradientLoss's ratio, whose |log r| is clamped.
         clamped = torch.clamp(log_ratio, -MAX_LOG_RATIO, MAX_LOG_RATIO)
         log_weight = torch.clamp(clamped, max=math.log(self.max_ratio))
-        generator_logprobs = trainer_logprobs - log_ratio
+        # Read q rather than reconstruct it as p - (p - q): the round trip moves q by an
+        # ulp, which at the threshold flips the drop decision against token_loss's.
         dropped = self._dropped(trainer_logprobs, generator_logprobs, advantages)
         return torch.where(dropped, -torch.inf, log_weight)
 

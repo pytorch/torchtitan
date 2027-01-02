@@ -53,8 +53,9 @@ class DAPOLoss(PolicyGradientLoss):
         log_ratio: torch.Tensor,
         advantages: torch.Tensor,
         trainer_logprobs: torch.Tensor,
+        generator_logprobs: torch.Tensor,
     ) -> torch.Tensor:
-        del trainer_logprobs  # the weight reads the ratio alone
+        del trainer_logprobs, generator_logprobs  # the weight reads the ratio alone
         # min(r * A, clip(r) * A) follows r (weight r) unless the clip binds in A's direction;
         # PolicyGradientLoss's clamp of |log r| to MAX_LOG_RATIO also stops the gradient.
         unclipped = torch.where(
