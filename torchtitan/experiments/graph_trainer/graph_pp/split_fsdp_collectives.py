@@ -5,8 +5,10 @@
 # LICENSE file in the root directory of this source tree.
 
 import dataclasses
+from collections import Counter
+from collections.abc import Collection, Iterable, Sequence
 from copy import deepcopy
-from typing import Literal
+from typing import Any, Literal
 
 import torch
 import torch.fx as fx
@@ -18,17 +20,19 @@ from torchtitan.experiments.graph_trainer.common_utils import (
     PARAMETER_GRADIENT_FQNS_META,
 )
 from torchtitan.experiments.graph_trainer.debug_utils import tlparse_log_graph_pass
-from torchtitan.experiments.graph_trainer.fsdp_patterns import (
-    find_fsdp_reduce_grad_input,
-    find_fsdp_unshard_outputs_by_param,
-    is_all_gather_into_tensor,
-)
+from torchtitan.experiments.graph_trainer.fsdp_patterns import is_all_gather_into_tensor
 from torchtitan.experiments.graph_trainer.graph_pp.utils import (
     allow_fx_graph_extraction_of_side_effectful_ops,
+    eliminate_dead_code_with_region_effects,
     graph_outputs,
     output_names,
     placeholder_names,
     unique_in_order,
+)
+from torchtitan.experiments.graph_trainer.mutation_utils import (
+    mutation_ordering_deps,
+    mutation_write_sets,
+    tensor_storages,
 )
 
 
@@ -41,6 +45,73 @@ FSDPExtractionMode = Literal["keep", "cut", "split"]
 - ``split``: remove them from the compute graph and return them as a separate
   collective module.
 """
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class FSDPGraphRegions:
+    """Strategy-owned unshard and reduce-grad regions of a traced graph."""
+
+    unshard_node_names: frozenset[str]
+    unshard_output_names: tuple[str, ...]
+    reduce_grad_node_names: frozenset[str]
+    reduce_grad_inputs: tuple[tuple[str, str], ...]
+
+
+def _set_flat_graph_outputs(graph: fx.Graph, outputs: Sequence[fx.Node]) -> None:
+    """Install graph-local flat outputs and align their output metadata.
+
+    Flat outputs have no tensor-subclass descriptors. Changing args alone
+    would leave descriptors, stack traces, and existing values out of sync.
+    """
+    values = tuple(outputs)
+    output_node = graph.find_nodes(op="output")[0]
+    output_node.args = (values,)
+    output_node.meta["desc"] = [None] * len(values)
+    output_node.meta["output_stack_traces"] = [
+        node.meta.get("stack_trace") for node in values
+    ]
+    if "val" in output_node.meta:
+        output_node.meta["val"] = tuple(node.meta.get("val") for node in values)
+
+
+def _remove_region_side_effect_outputs(
+    outputs_and_descs: Iterable[tuple[Any, Any]],
+    *,
+    side_effect_output_names: Collection[str],
+    region_node_names: Collection[str],
+) -> list[tuple[Any, Any]]:
+    """Remove requested side-effect occurrences owned by an extracted region.
+
+    Remove matching occurrences from the right, preserving the order and
+    descriptors of retained outputs. One FX node can also be a user output.
+    """
+    remaining_effects = Counter(side_effect_output_names)
+    retained = []
+    for output, desc in reversed(list(outputs_and_descs)):
+        if (
+            isinstance(output, fx.Node)
+            and remaining_effects[output.name]
+            and output.name in region_node_names
+        ):
+            remaining_effects[output.name] -= 1
+        else:
+            retained.append((output, desc))
+    retained.reverse()
+    return retained
+
+
+def fsdp_param_input_names(
+    input_names: Sequence[str],
+    *,
+    flat_input_indices: Sequence[int],
+    num_param_values: int,
+) -> tuple[str, ...]:
+    """Parameter inputs in graph order, using their original flat-state indices."""
+    return tuple(
+        name
+        for name, index in zip(input_names, flat_input_indices, strict=True)
+        if index < num_param_values
+    )
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -196,6 +267,7 @@ def extract_fsdp_unshard_graph(
     flat_input_indices: tuple[int, ...],
     side_effect_output_names: tuple[str, ...] = (),
     mode: FSDPExtractionMode = "split",
+    regions: FSDPGraphRegions,
 ) -> FSDPUnshardExtraction:
     """Extract FSDP parameter all-gather chains from a graph.
 
@@ -285,25 +357,9 @@ def extract_fsdp_unshard_graph(
             remaining_inputs.append(node)
             remaining_flat_input_indices.append(flat_index)
 
-    unshard_outputs: list[object] = []
-    found_collective = False
-    outputs_by_param = find_fsdp_unshard_outputs_by_param(param_inputs)
-
-    for param_input in param_inputs:
-        param_unshard_outputs = outputs_by_param[param_input]
-        if not param_unshard_outputs:
-            unshard_outputs.append(param_input)
-            continue
-        if len(param_unshard_outputs) != 1:
-            raise ValueError(
-                "FSDP extraction expects one unshard chain per flat "
-                f"parameter placeholder after deduplication, but "
-                f"{param_input.name} has {len(param_unshard_outputs)}. "
-                "Run deduplicate_fsdp_unshard_chains_pass before extraction."
-            )
-        unshard_output = param_unshard_outputs[0]
-        found_collective = True
-        unshard_outputs.append(unshard_output)
+    nodes_by_name = {node.name: node for node in graph.nodes}
+    unshard_outputs = [nodes_by_name[name] for name in regions.unshard_output_names]
+    found_collective = bool(unshard_outputs)
 
     if not found_collective:
         tlparse_log_graph_pass(graph_module, graph_name="fsdp_compute_no_unshard")
@@ -319,12 +375,6 @@ def extract_fsdp_unshard_graph(
         )
 
     all_outputs = graph_outputs(graph)
-    passthrough_param_inputs = _parameter_inputs_needed_after_boundary(
-        all_outputs,
-        boundary_outputs=unshard_outputs,
-        param_inputs=param_inputs,
-    )
-    compute_param_inputs = [*unshard_outputs, *passthrough_param_inputs]
     output_node = graph.find_nodes(op="output")[0]
     graph_output_descs = pytree.arg_tree_leaves(
         output_node.meta.get("desc", [None] * len(all_outputs))
@@ -337,27 +387,47 @@ def extract_fsdp_unshard_graph(
             torch.ops._c10d_functional.wait_tensor.default,
         }
     ):
-        # Extracted even in "cut" mode: the compute graph's DCE below needs this
-        # graph's node set, which includes impure nodes computable from the
-        # parameters (waits, prefetch launches) that no unshard output uses.
+        # Annotated regions: effects that the unshard graph keeps run once,
+        # and parameters that compute no longer reads leave its boundary.
         unshard_graph = _extract_graph_with_inputs_outputs(
             graph,
             param_inputs,
-            compute_param_inputs,
-            [*unshard_output_descs, *([None] * len(passthrough_param_inputs))],
+            unshard_outputs,
+            unshard_output_descs,
             "unshard",
             ignore_must_be_in_fw_bw=True,
         )
-        unshard_node_names = {node.name for node in unshard_graph.nodes}
-        compute_outputs_and_descs = [
-            (output, desc)
-            for output, desc in zip(all_outputs, graph_output_descs, strict=True)
-            if not (
-                isinstance(output, fx.Node)
-                and output.name in side_effect_output_names
-                and output.name in unshard_node_names
+        unshard_node_names = regions.unshard_node_names
+        compute_outputs_and_descs = _remove_region_side_effect_outputs(
+            zip(all_outputs, graph_output_descs, strict=True),
+            side_effect_output_names=side_effect_output_names,
+            region_node_names=unshard_node_names,
+        )
+        retained_outputs = [output for output, _ in compute_outputs_and_descs]
+        unshard_outputs = [
+            output
+            for output in unshard_outputs
+            if output in retained_outputs
+            or any(
+                user.op != "output" and user.name not in unshard_node_names
+                for user in output.users
             )
         ]
+        passthrough_param_inputs = _parameter_inputs_needed_after_boundary(
+            tuple(retained_outputs),
+            boundary_outputs=unshard_outputs,
+            param_inputs=param_inputs,
+        )
+        compute_param_inputs = [*unshard_outputs, *passthrough_param_inputs]
+        unshard_nodes_by_name = {node.name: node for node in unshard_graph.nodes}
+        unshard_graph_outputs = tuple(
+            unshard_nodes_by_name[node.name] for node in compute_param_inputs
+        )
+        _set_flat_graph_outputs(unshard_graph, unshard_graph_outputs)
+        eliminate_dead_code_with_region_effects(
+            unshard_graph, region_node_names=unshard_node_names
+        )
+        unshard_graph.lint()
         compute_graph = _extract_graph_with_inputs_outputs(
             graph,
             compute_param_inputs + remaining_inputs,
@@ -366,11 +436,10 @@ def extract_fsdp_unshard_graph(
             "compute_no_unshard",
             ignore_must_be_in_fw_bw=True,
         )
-        compute_graph.eliminate_dead_code(
-            is_impure_node=lambda node: not (
-                node.op == "call_function" and node.name in unshard_node_names
-            )
-            and node.is_impure()
+        eliminate_dead_code_with_region_effects(
+            compute_graph,
+            region_node_names={node.name for node in compute_graph.nodes}
+            - unshard_node_names,
         )
 
     # The unshard graph's outputs are compute_param_inputs, under the same names.
@@ -403,6 +472,7 @@ def extract_fsdp_reduce_grad_graph(
     num_param_grads: int,
     param_grad_output_start: int = 0,
     mode: FSDPExtractionMode = "split",
+    regions: FSDPGraphRegions,
 ) -> FSDPReduceGradExtraction:
     """Extract FSDP/DDP/HSDP reduce-grad epilogues from a graph.
 
@@ -480,8 +550,19 @@ def extract_fsdp_reduce_grad_graph(
     reduce_grad_inputs = []
     reduction_outputs = []
     found_collective = False
-    for grad_output in grad_outputs:
-        reduce_grad_input = find_fsdp_reduce_grad_input(grad_output)
+    nodes_by_name = {node.name: node for node in graph.nodes}
+    annotated_inputs = dict(regions.reduce_grad_inputs)
+    transport_inputs = [
+        (
+            nodes_by_name[annotated_inputs[output.name]]
+            if isinstance(output, fx.Node) and output.name in annotated_inputs
+            else None
+        )
+        for output in grad_outputs
+    ]
+    for grad_output, reduce_grad_input in zip(
+        grad_outputs, transport_inputs, strict=True
+    ):
         if reduce_grad_input is not None:
             assert isinstance(grad_output, fx.Node)
             # For example, before extraction of fsdp reduce grad chain:
@@ -511,9 +592,10 @@ def extract_fsdp_reduce_grad_graph(
             reduce_grad_module=None,
             compute_output_names=output_names(graph_module),
             reduce_grad_input_names=(),
+            reduction_node_names=regions.reduce_grad_node_names,
         )
 
-    reduction_node_names = set()
+    reduction_node_names = set(regions.reduce_grad_node_names)
     for grad_output, boundaries in reduction_outputs:
         pending = [grad_output]
         while pending:
@@ -524,6 +606,30 @@ def extract_fsdp_reduce_grad_graph(
                 continue
             reduction_node_names.add(node.name)
             pending.extend(node.all_input_nodes)
+
+    if mode != "keep":
+        # Deferred transport must not read before later compute writes or expose
+        # its writes to compute. Native FSDP gradient buffers are private.
+        owned = {node for node in graph.nodes if node.name in reduction_node_names}
+        storages = tensor_storages(graph)
+        writes = mutation_write_sets(graph, storages)
+        frontier_storages = set().union(
+            *(storages[node] for node in transport_inputs if node is not None)
+        )
+        owned_storages = (
+            set().union(*(storages[node] for node in owned)) - frontier_storages
+        )
+        if any(
+            written & owned_storages
+            for node, written in writes.items()
+            if node not in owned
+        ) or any(
+            node.op != "output" and node not in owned and dependencies & owned
+            for node, dependencies in mutation_ordering_deps(graph).items()
+        ):
+            raise ValueError(
+                "Cannot defer FSDP transport across external storage effects."
+            )
 
     if mode == "keep":
         return FSDPReduceGradExtraction(
@@ -573,6 +679,10 @@ def extract_fsdp_reduce_grad_graph(
             if mode == "split"
             else None
         )
+        if reduce_grad_graph is not None:
+            eliminate_dead_code_with_region_effects(
+                reduce_grad_graph, region_node_names=reduction_node_names
+            )
 
     # FX preserves mutation-only tails during DCE. Remove the reduction tail
     # after its inputs become explicit outputs of the backward graph.

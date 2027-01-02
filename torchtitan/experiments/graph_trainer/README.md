@@ -81,7 +81,7 @@ to detect upstream incompatibilities early.
 FlexShard's annotation API provides parameter FQNs,
 mesh axes and call IDs that identify complete bucket programs. GraphTrainer derives
 unshard/reduction boundaries from the traced collectives and storage mutations
-for scheduling and activation recomputation.
+for scheduling, activation recomputation and GraphPP.
 
 Select the backend in a recipe, for example `flex_shard_configs.py`:
 
@@ -109,9 +109,8 @@ def llama3_flex_shard_dp8():
 NGPU=8 MODULE=flex_shard_configs CONFIG=llama3_flex_shard_dp8 ./run_train.sh
 ```
 
-Supported configurations include data-parallel sharding and EP, with one
-microbatch per training step. PP and microbatch accumulation require the
-follow-up action-graph integration. Memory policies are
+Supported configurations include data-parallel sharding, EP, and GraphPP's
+`Interleaved1F1B` schedule. Memory policies are
 `none`, `default`, `full`, `eager` and `min_cut`. HSDP, TP, CP, CPU offload,
 AutoParallel, the SimpleFSDP AG/RS and dense-region overlap passes, tied weights,
 multi-token prediction, DistMuon, custom gradient clippers, optimizer tracing,

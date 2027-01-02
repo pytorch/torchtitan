@@ -15,7 +15,7 @@ import copy
 import hashlib
 import inspect
 import operator
-from collections.abc import Iterable, Mapping
+from collections.abc import Collection, Iterable, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any, TypeVar
@@ -50,6 +50,22 @@ _UNSUPPORTED_SYMBOLIC_META_TYPES: tuple[type[Any], ...] = tuple(
     )
     if typ is not None
 )
+
+
+def eliminate_dead_code_with_region_effects(
+    graph: fx.Graph, *, region_node_names: Collection[str]
+) -> None:
+    """Run FX DCE, retaining required effects from the supplied region.
+
+    Impure call_function nodes in the region and all other impure node types
+    remain DCE roots. Live value dependencies are kept normally.
+    """
+    graph.eliminate_dead_code(
+        is_impure_node=lambda node: (
+            node.op != "call_function" or node.name in region_node_names
+        )
+        and node.is_impure()
+    )
 
 
 def _iter_meta_leaves(value: Any):
@@ -278,30 +294,6 @@ def output_names(gm: fx.GraphModule) -> tuple[str, ...]:
         _value_name(value, index)
         for index, value in enumerate(graph_module_outputs(gm))
     )
-
-
-def node_closure(values: Iterable[object]) -> set[fx.Node]:
-    """Return all FX nodes needed to compute ``values``.
-
-    Graph output leaves may be FX nodes or Python literals such as ``None``.
-    Literal leaves are ignored because they do not add graph dependencies.
-    """
-
-    closure: set[fx.Node] = set()
-    queue = [value for value in values if isinstance(value, fx.Node)]
-    while queue:
-        node = queue.pop()
-        if node in closure:
-            continue
-        closure.add(node)
-        queue.extend(node.all_input_nodes)
-    return closure
-
-
-def placeholder_dependencies(values: Iterable[object]) -> set[fx.Node]:
-    """Return placeholder nodes in the dependency closure of ``values``."""
-
-    return {node for node in node_closure(values) if node.op == "placeholder"}
 
 
 def node_order(graph: fx.Graph) -> dict[fx.Node, int]:

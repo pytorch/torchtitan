@@ -12,8 +12,11 @@ from abc import ABC, abstractmethod
 from collections.abc import Callable
 from typing import TYPE_CHECKING
 
+import torch
+
 import torch.fx as fx
 from torch import nn
+from torch._functorch.partitioners import _extract_graph_with_inputs_outputs
 
 from torchtitan.config import PrecisionConfig
 from torchtitan.config.parallelism import ParallelismConfig
@@ -30,7 +33,15 @@ from torchtitan.experiments.graph_trainer.fsdp_passes import (
     joint_transformer_block_bucketing_reordering_pass,
 )
 from torchtitan.experiments.graph_trainer.fsdp_patterns import (
+    find_fsdp_reduce_grad_input,
     find_fsdp_unshard_outputs_by_param,
+)
+from torchtitan.experiments.graph_trainer.graph_pp.split_fsdp_collectives import (
+    FSDPGraphRegions,
+)
+from torchtitan.experiments.graph_trainer.graph_pp.utils import (
+    allow_fx_graph_extraction_of_side_effectful_ops,
+    graph_outputs,
 )
 
 if TYPE_CHECKING:
@@ -62,6 +73,22 @@ class FsdpGraphStrategy(ABC):
         """The pass that buckets or schedules the FSDP collectives."""
 
     @abstractmethod
+    def graph_regions(
+        self,
+        gm: fx.GraphModule,
+        *,
+        param_input_names: tuple[str, ...] | None = None,
+        num_param_grads: int = 0,
+        param_grad_output_start: int = 0,
+        include_reduce_grad_inputs: bool = True,
+    ) -> FSDPGraphRegions:
+        """Owned regions for the supplied parameter inputs and gradient slots.
+
+        Supply parameter names only when extracting unshards; request packed
+        reduction inputs only when extracting gradient reduction.
+        """
+
+    @abstractmethod
     def prepare_memory_policy(
         self,
         gm: fx.GraphModule,
@@ -84,6 +111,12 @@ class FsdpGraphStrategy(ABC):
     ) -> None:
         """Raise on compile options that this implementation does not support."""
 
+    def post_metadata_inference_cleanup(
+        self, model_parts: list[nn.Module]
+    ) -> Callable[[], None] | None:
+        """What to run after PP metadata inference, if anything."""
+        return None
+
 
 class SimpleFsdpStrategy(FsdpGraphStrategy):
     """SimpleFSDP: DTensor parameters; the passes find the collectives by pattern."""
@@ -104,6 +137,86 @@ class SimpleFsdpStrategy(FsdpGraphStrategy):
             # FSDP2 packs buckets in managed parameter order. The traced state
             # FQNs preserve that registration order, unlike graph execution order.
             fsdp_param_module_order=get_fsdp_param_module_order(state_fqns),
+        )
+
+    def graph_regions(
+        self,
+        gm,
+        *,
+        param_input_names=None,
+        num_param_grads=0,
+        param_grad_output_start=0,
+        include_reduce_grad_inputs=True,
+    ):
+        placeholders = {
+            node.name: node for node in gm.graph.find_nodes(op="placeholder")
+        }
+        param_inputs = [placeholders[name] for name in param_input_names or ()]
+        outputs_by_param = find_fsdp_unshard_outputs_by_param(param_inputs)
+        unshard_outputs = []
+        found_unshard = False
+        for param in param_inputs:
+            outputs = outputs_by_param[param]
+            if len(outputs) > 1:
+                raise ValueError(
+                    "FSDP extraction expects one unshard chain per flat "
+                    f"parameter placeholder after deduplication, but {param.name} "
+                    f"has {len(outputs)}. Run deduplicate_fsdp_unshard_chains_pass "
+                    "before extraction."
+                )
+            found_unshard |= bool(outputs)
+            unshard_outputs.append(outputs[0] if outputs else param)
+        unshard_nodes = frozenset()
+        if found_unshard:
+            # Reuse extraction's ownership of impure operations computable from
+            # parameters, including bucket fills and prefetch launches.
+            with allow_fx_graph_extraction_of_side_effectful_ops(
+                {
+                    torch.ops._c10d_functional.wait_tensor,
+                    torch.ops._c10d_functional.wait_tensor.default,
+                }
+            ):
+                unshard_graph = _extract_graph_with_inputs_outputs(
+                    gm.graph,
+                    param_inputs,
+                    unshard_outputs,
+                    [None] * len(unshard_outputs),
+                    "unshard",
+                    ignore_must_be_in_fw_bw=True,
+                )
+            unshard_nodes = frozenset(
+                node.name
+                for node in unshard_graph.nodes
+                if node.op not in ("placeholder", "output")
+            )
+        else:
+            unshard_outputs = []
+        grad_outputs = graph_outputs(gm.graph)[
+            param_grad_output_start : param_grad_output_start + num_param_grads
+        ]
+        grad_inputs = []
+        reduce_nodes = set()
+        for output in grad_outputs:
+            frontier = find_fsdp_reduce_grad_input(output)
+            if frontier is None:
+                continue
+            owned = set()
+            pending = [output]
+            while pending:
+                node = pending.pop()
+                if node is frontier or node in owned:
+                    continue
+                owned.add(node)
+                pending.extend(node.all_input_nodes)
+            owner = frozenset(node.name for node in owned)
+            reduce_nodes.update(owner)
+            if include_reduce_grad_inputs:
+                grad_inputs.append((output.name, frontier.name))
+        return FSDPGraphRegions(
+            unshard_node_names=unshard_nodes,
+            unshard_output_names=tuple(node.name for node in unshard_outputs),
+            reduce_grad_node_names=frozenset(reduce_nodes),
+            reduce_grad_inputs=tuple(grad_inputs),
         )
 
     def prepare_memory_policy(self, gm, *, policy_fn, parallelism, save_unshards):
