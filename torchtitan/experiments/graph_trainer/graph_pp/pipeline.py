@@ -32,7 +32,7 @@ from torchtitan.distributed.pipeline_parallel import (
     _get_pipeline_metadata,
     _get_pp_rank_to_stage_indices_mapping,
     split_module,
-    validate_pipeline_split_layers,
+    validate_module_fqns_per_model_part,
 )
 from torchtitan.experiments.graph_trainer.configs import (
     GraphTrainerCompileConfig,
@@ -849,7 +849,7 @@ def graph_pipeline_llm(
             input_weight,
             output_weight,
         )
-    validate_pipeline_split_layers(module_names_per_stage)
+    validate_module_fqns_per_model_part(model, module_names_per_stage)
     for index, stage_modules in enumerate(module_names_per_stage):
         logger.debug("GraphPP stage %s modules: %s", index, stage_modules)
 

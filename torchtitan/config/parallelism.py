@@ -69,9 +69,13 @@ class ParallelismConfig:
     """
     Specify a list of lists containing the FQNs (Fully Qualified Names) of modules for each model chunk.
     Each inner list represents one model chunk and contains the module names that belong to that chunk.
-    e.g. [['tok_embeddings', 'layers.0'], ['layers.1', 'layers.2'], ['layers.3', 'layers.4']]
-    will create 3 chunks: the first containing tok_embeddings and layers.0,
-    the second containing layers.1 and layers.2, and the third containing layers.3 and layers.4.
+    e.g. [['tok_embeddings', 'layers.0'], ['layers.1', 'layers.2'], ['layers.3', 'layers.4', 'norm', 'lm_head']]
+    will create 3 chunks: the first containing tok_embeddings and layers.0, the second containing
+    layers.1 and layers.2, and the third containing layers.3, layers.4, norm and lm_head.
+    A name is a top-level module or an entry of a top-level module container, such as 'layers.0'.
+    Every top-level module and container entry that has parameters must be in some chunk. A container
+    entry goes in one chunk only, and the entries of a container go in non-decreasing chunk order.
+    A single-stage schedule (e.g. 1F1B) without a schedule CSV needs exactly pipeline_parallel_degree chunks.
     This provides more explicit control over which modules belong to each chunk compared to split points.
     """
 
@@ -217,12 +221,33 @@ class ParallelismConfig:
                 f"{self.pipeline_parallel_degree}"
             )
         # Import lazily so loading parallelism.py does not pull in pipelining.
-        from torch.distributed.pipelining.schedules import get_schedule_class
+        from torch.distributed.pipelining.schedules import (
+            get_schedule_class,
+            PipelineScheduleSingle,
+        )
 
         try:
-            get_schedule_class(self.pipeline_parallel_schedule)
+            schedule_class = get_schedule_class(self.pipeline_parallel_schedule)
         except ValueError as e:
             raise ValueError(
                 "Invalid parallelism.pipeline_parallel_schedule "
                 f"{self.pipeline_parallel_schedule!r}: {e}"
             ) from e
+        # A single-stage schedule runs only the first stage a rank builds; a
+        # schedule CSV runs all of them.
+        split = self.pipeline_parallel_module_fqns_per_model_part
+        if (
+            split is not None
+            and self.pipeline_parallel_degree > 1
+            and not self.pipeline_parallel_schedule_csv
+            and issubclass(schedule_class, PipelineScheduleSingle)
+            and len(split) != self.pipeline_parallel_degree
+        ):
+            raise ValueError(
+                "parallelism.pipeline_parallel_schedule "
+                f"{self.pipeline_parallel_schedule!r} runs one stage per rank, so "
+                "parallelism.pipeline_parallel_module_fqns_per_model_part needs "
+                f"pipeline_parallel_degree ({self.pipeline_parallel_degree}) "
+                f"parts; got {len(split)}. Use a multi-stage schedule such as "
+                "Interleaved1F1B for more parts."
+            )
