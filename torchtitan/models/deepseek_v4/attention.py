@@ -14,7 +14,6 @@ from torch.export import register_dataclass
 
 from torchtitan.distributed.parallelism_context import MeshAxisName
 from torchtitan.distributed.spmd_types import spmd_dense_sp_enabled, spmd_mesh_group
-from torchtitan.models.base.module import Module
 from torchtitan.models.common.attention import (
     Attention,
     create_varlen_metadata_for_document,
@@ -28,18 +27,6 @@ from torchtitan.models.common.nn_modules import RMSNorm
 from torchtitan.models.common.rope import RoPE
 
 from .compressor import compressed_cu_seqlens, Compressor, Indexer
-
-
-class AttentionSink(Module):
-    """Per-head logits for sparse attention, stored as a column for native checkpoints."""
-
-    @dataclass(kw_only=True, slots=True)
-    class Config(Module.Config):
-        n_heads: int
-
-    def __init__(self, config: Config) -> None:
-        super().__init__()
-        self.weight = nn.Parameter(torch.empty(config.n_heads, 1))
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -344,6 +331,7 @@ class DeepSeekV4Attention(Attention):
         n_layers: int = 4
         layer_id: int = 0
         mask_type: str = "causal"
+        preserve_dtype_params: tuple[str, ...] = ("attn_sink",)
 
         # Sub-module configs — declared as fields so the sharding system can
         # set sharding_config on them before build().
@@ -354,7 +342,6 @@ class DeepSeekV4Attention(Attention):
         kv_norm: RMSNorm.Config
         wo_a: Linear.Config
         wo_b: Linear.Config
-        attn_sink: AttentionSink.Config
 
         # Compressor/indexer are conditional, so keep them here too.
         compressor: Compressor.Config | None = None
@@ -425,7 +412,7 @@ class DeepSeekV4Attention(Attention):
         self.kv_norm = cfg.kv_norm.build()
         self.wo_a = cfg.wo_a.build()
         self.wo_b = cfg.wo_b.build()
-        self.attn_sink = cfg.attn_sink.build()
+        self.attn_sink = nn.Parameter(torch.empty(cfg.n_heads))
 
         if cfg.compressor is not None:
             self.compressor = cfg.compressor.build()
@@ -483,7 +470,6 @@ class DeepSeekV4Attention(Attention):
         q = torch.cat([q_nope, q_rope], dim=-1)
         kv = torch.cat([kv_nope, kv_rope.squeeze(1)], dim=-1)
 
-        attn_sink_param = self.attn_sink.weight.squeeze(-1)
         if self.compress_ratio == 4:
             return_scores = (
                 self.inner_attention.training
@@ -506,7 +492,7 @@ class DeepSeekV4Attention(Attention):
                 cmp_k,
                 topk_indices,
                 topk_scores,
-                attn_sink_param,
+                self.attn_sink,
                 attention_metadata=attention_metadata,
                 aux_loss_denominator=aux_loss_denominator,
                 padding_mask_T=padding_mask,
@@ -519,14 +505,14 @@ class DeepSeekV4Attention(Attention):
                 q,
                 kv,
                 cmp_k,
-                attn_sink_param,
+                self.attn_sink,
                 attention_metadata=attention_metadata,
             )
         else:
             o = self.inner_attention(
                 q,
                 kv,
-                attn_sink_param,
+                self.attn_sink,
                 attention_metadata=attention_metadata,
             )
 

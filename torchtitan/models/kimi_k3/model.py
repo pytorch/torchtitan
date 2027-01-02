@@ -63,6 +63,10 @@ from .vision_encoder import KimiK3VisionEncoder
 class ResidualScoreWeight(Module):
     """AttentionResidual combines this vector with the RMSNorm weight to score
     residual blocks without a separate linear projection.
+
+    Pipeline parallelism splits the model by module FQN, so ``output_res_proj``
+    must be a module to appear only on the last stage. A bare parameter
+    would remain on every stage.
     """
 
     @dataclass(kw_only=True, slots=True)

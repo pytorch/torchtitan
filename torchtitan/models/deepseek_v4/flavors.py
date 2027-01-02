@@ -61,7 +61,6 @@ from torchtitan.models.common.param_init import depth_scaled_std
 from torchtitan.models.common.rope import YaRNScalingConfig
 
 from .attention import (
-    AttentionSink,
     CompressedSparseAttention,
     DeepSeekV4Attention,
     HeavilyCompressedAttention,
@@ -74,7 +73,6 @@ from .moe import DeepSeekV4Router
 from .mtp import DeepSeekV4MTPBlock
 from .sharding import (
     attention_sharding_config,
-    attn_sink_sharding_config,
     compressor_sharding_config,
     deepseek_v4_router_sharding_config,
     dsa_inner_attention_sharding_config,
@@ -391,12 +389,7 @@ def _make_v4_attn_config(
                 output_layout=residual_activation_placement(enable_sp=enable_sp)
             ),
         ),
-        attn_sink=AttentionSink.Config(
-            n_heads=n_heads,
-            param_init=_LINEAR_INIT,
-            preserve_dtype_params=("weight",),
-            sharding_config=attn_sink_sharding_config(),
-        ),
+        param_init={"attn_sink": _LINEAR_INIT["weight"]},
         compressor=compressor_cfg,
         compressor_128=compressor_128_cfg,
         indexer=indexer_cfg,

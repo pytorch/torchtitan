@@ -121,8 +121,9 @@ def dsa_inner_attention_sharding_config(*, compress_ratio: int) -> ShardingConfi
 
 
 def attention_sharding_config(*, enable_sp: bool) -> ShardingConfig:
-    """Attention boundary: ``x`` enters in the residual layout."""
+    """Shard the attention sink across heads and keep the residual input layout."""
     return ShardingConfig(
+        state_shardings={"attn_sink": _attn_sink_placement},
         input_shardings={
             "x": residual_activation_placement(enable_sp=enable_sp),
         },
@@ -134,14 +135,6 @@ def wo_a_sharding_config() -> ShardingConfig:
     matmul). Colwise sharding distributes the weight along dim-0."""
     return ShardingConfig(
         state_shardings={"weight": dense_param_placement(tp=spmd.S(0))}
-    )
-
-
-def attn_sink_sharding_config() -> ShardingConfig:
-    """``attn_sink`` holds a ``(n_heads, 1)`` weight used as a head-wise
-    vector in sparse attention, so shard it on the head dimension under TP."""
-    return ShardingConfig(
-        state_shardings={"weight": _attn_sink_placement},
     )
 
 

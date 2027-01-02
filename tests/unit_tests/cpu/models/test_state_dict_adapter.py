@@ -737,11 +737,11 @@ class DeepSeekV4StateDictAdapterTest(unittest.TestCase):
                 model.init_states()
                 state_dict = model.state_dict()
                 for index, (key, value) in enumerate(state_dict.items()):
-                    if key.endswith("attention.attn_sink.weight"):
-                        self.assertEqual(value.ndim, 2)
-                        value.copy_(
-                            torch.arange(value.numel()).reshape(value.shape) + index
+                    if key.endswith("attention.attn_sink"):
+                        self.assertEqual(
+                            value.shape, (config.layers[0].attention.n_heads,)
                         )
+                        value.copy_(torch.arange(value.numel()) + index)
                     self.assertTrue(torch.isfinite(value).all(), key)
 
                 adapter = DeepSeekV4StateDictAdapter(config, hf_assets_path=None)
@@ -761,13 +761,17 @@ class DeepSeekV4StateDictAdapterTest(unittest.TestCase):
                         for key in hf_state_dict
                     )
                 )
+                torch.testing.assert_close(
+                    hf_state_dict["layers.0.attn.attn_sink"],
+                    state_dict["layers.0.attention.attn_sink"],
+                    rtol=0,
+                    atol=0,
+                )
                 for depth in range(num_mtp_layers):
                     sink_key = f"mtp.{depth}.attn.attn_sink"
                     torch.testing.assert_close(
                         hf_state_dict[sink_key],
-                        state_dict[
-                            f"mtp_layers.{depth}.attention.attn_sink.weight"
-                        ].squeeze(-1),
+                        state_dict[f"mtp_layers.{depth}.attention.attn_sink"],
                         rtol=0,
                         atol=0,
                     )
