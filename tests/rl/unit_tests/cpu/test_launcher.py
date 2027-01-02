@@ -25,9 +25,33 @@ from torchtitan.rl.actors.monarch.launcher.base import (
 )
 from torchtitan.rl.actors.monarch.launcher.pbs import PBSLauncher
 from torchtitan.rl.actors.monarch.launcher.slurm import SlurmLauncher
-from torchtitan.rl.actors.monarch.provisioning import _check_gpus_per_host, HostMeshes
+from torchtitan.rl.actors.monarch.provisioning import (
+    _check_gpus_per_host,
+    generator_role_names,
+    HostMeshes,
+)
 from torchtitan.rl.actors.monarch.system import MonarchActorSystem
 from torchtitan.rl.generator.parallelism import InferenceParallelismConfig
+
+
+class _FakeHostMesh:
+    """Sliceable stand-in for a Monarch ``HostMesh`` in layout unit tests."""
+
+    def __init__(self, hosts: tuple[str, ...]) -> None:
+        self.hosts = hosts
+
+    def __len__(self) -> int:
+        return len(self.hosts)
+
+    def flatten(self, axis: str) -> "_FakeHostMesh":
+        assert axis == "hosts"
+        return self
+
+    def slice(self, *, hosts: slice) -> "_FakeHostMesh":
+        return _FakeHostMesh(self.hosts[hosts])
+
+    def __eq__(self, other: object) -> bool:
+        return isinstance(other, _FakeHostMesh) and self.hosts == other.hosts
 
 
 class FakeLauncher(MonarchLauncher):
@@ -42,9 +66,11 @@ class FakeLauncher(MonarchLauncher):
         self.config.events.append("submit")
         return "job-123"
 
-    async def acquire_hosts(self, layout: Layout) -> dict:
+    async def acquire_hosts(self, layout: Layout) -> HostMeshes:
         self.config.events.append("acquire_hosts")
-        return {name: f"hosts[{name}]" for name in layout.mesh_nodes}
+        total = sum(layout.mesh_nodes.values())
+        job_hosts = _FakeHostMesh(tuple(f"h{i}" for i in range(total)))
+        return layout.host_meshes(job_hosts)
 
 
 def _rl_config(*, trainer_dp=4, generator_tp=2, num_generators=1, **kwargs):
@@ -153,12 +179,17 @@ def test_layout_fits_the_hosts(sizes):
         generator_tp=generator_tp,
         num_generators=num_generators,
     ).layout
-    meshes = {
-        name: [object()] * num_nodes for name, num_nodes in layout.mesh_nodes.items()
-    }
+    total = sum(layout.mesh_nodes.values())
+    job_hosts = _FakeHostMesh(tuple(f"h{i}" for i in range(total)))
 
     # Raises if the roles sharing a mesh need more GPUs than its hosts have.
-    _check_gpus_per_host(layout.host_meshes(meshes), trainer_dp, generator_tp)
+    _check_gpus_per_host(
+        layout.host_meshes(job_hosts),
+        {
+            "trainer": trainer_dp,
+            **dict.fromkeys(generator_role_names(num_generators), generator_tp),
+        },
+    )
 
 
 def test_layout_host_meshes_shares_one_object():
@@ -172,31 +203,54 @@ def test_layout_host_meshes_shares_one_object():
             "generator_2": "node_1",
         },
     )
-    node_0, node_1 = object(), object()
+    job_hosts = _FakeHostMesh(("h0", "h1"))
 
-    host_meshes = layout.host_meshes({"node_0": node_0, "node_1": node_1})
+    host_meshes = layout.host_meshes(job_hosts)
 
-    assert host_meshes.trainer is node_0
-    assert host_meshes.generators[0] is node_0
-    assert host_meshes.generators[1] is node_1
-    assert host_meshes.generators[2] is node_1
+    by_role = host_meshes.by_role
+    assert by_role["trainer"] == _FakeHostMesh(("h0",))
+    assert by_role["generator_0"] is by_role["trainer"]
+    assert by_role["generator_1"] == _FakeHostMesh(("h1",))
+    assert by_role["generator_2"] is by_role["generator_1"]
+    assert host_meshes.all_hosts == _FakeHostMesh(("h0", "h1"))
 
 
-def test_layout_host_meshes_maps_generators_by_name():
+def test_layout_host_meshes_takes_any_role_in_any_order():
+    """The meshes take the hosts in `mesh_nodes` order. Each role keeps its own mesh and host
+    indices, also when `role_mesh` lists the roles in another order."""
     layout = Layout(
         gpus_per_node=8,
-        mesh_nodes={"trainer": 1, "generator_1": 1, "generator_0": 1},
+        mesh_nodes={"trainer": 1, "judge": 1, "generator_1": 1, "generator_0": 1},
         role_mesh={
             "generator_1": "generator_1",
+            "judge": "judge",
             "trainer": "trainer",
             "generator_0": "generator_0",
         },
     )
 
-    host_meshes = layout.host_meshes({name: name for name in layout.mesh_nodes})
+    host_meshes = layout.host_meshes(_FakeHostMesh(("h0", "h1", "h2", "h3")))
 
-    assert host_meshes.trainer == "trainer"
-    assert host_meshes.generators == ["generator_0", "generator_1"]
+    assert host_meshes.by_role == {
+        "trainer": _FakeHostMesh(("h0",)),
+        "judge": _FakeHostMesh(("h1",)),
+        "generator_1": _FakeHostMesh(("h2",)),
+        "generator_0": _FakeHostMesh(("h3",)),
+    }
+    assert host_meshes.hosts_of(("trainer",)) == [0]
+    assert host_meshes.hosts_of(("judge",)) == [1]
+    assert host_meshes.hosts_of(("generator",)) == [2, 3]
+
+
+def test_layout_host_meshes_rejects_wrong_host_count():
+    layout = Layout(
+        gpus_per_node=8,
+        mesh_nodes={"trainer": 2, "generator": 2},
+        role_mesh={"trainer": "trainer", "generator": "generator"},
+    )
+
+    with pytest.raises(ValueError, match="needs 4 hosts.*has 3"):
+        layout.host_meshes(_FakeHostMesh(("h0", "h1", "h2")))
 
 
 def test_plan_sets_env_and_names_job():
@@ -369,10 +423,11 @@ def test_launch_controller_builds_the_actor_system_on_acquired_hosts(
     asyncio.run(actor_system.stop())
 
     assert events == ["acquire_hosts"]
+    node_0 = _FakeHostMesh(("h0",))
     host_meshes = HostMeshes(
-        trainer="hosts[node_0]",
-        generators=["hosts[node_0]", "hosts[node_0]"],
+        by_role={"trainer": node_0, "generator_0": node_0, "generator_1": node_0},
         gpus_per_node=8,
+        all_hosts=node_0,
     )
     assert actor_system._host_meshes == host_meshes
     assert spawned["host_meshes"] == host_meshes
@@ -427,7 +482,7 @@ def test_slurm_submit_builds_the_job(tmp_path, slurm_job):
 
     assert launcher.submit(_slurm_plan(tmp_path)) == "42"
     assert slurm_job["kwargs"] == dict(
-        meshes={"trainer": 2, "generator": 1},
+        meshes={"hosts": 3},
         gpus_per_node=4,
         slurm_args=[f"--chdir={os.getcwd()}", "--partition=p", "--segment=1"],
         log_dir=str(tmp_path / "slurm"),
@@ -489,24 +544,31 @@ def test_slurm_submit_rejects_sbatch_export(
 def test_slurm_acquire_hosts(monkeypatch):
     import monarch.job
 
-    state = SimpleNamespace(trainer="t", generator="g")
+    job_hosts = _FakeHostMesh(("h0", "h1"))
+    state = SimpleNamespace(hosts=job_hosts)
     monkeypatch.setenv("TORCHTITAN_RL_SLURM_JOB_STATE", "/job/state.pkl")
     monkeypatch.setattr(
         monarch.job,
         "job_load",
-        lambda path: SimpleNamespace(state=lambda: state)
-        if path == "/job/state.pkl"
-        else None,
+        lambda path: (
+            SimpleNamespace(state=lambda: state) if path == "/job/state.pkl" else None
+        ),
     )
     launcher = SlurmLauncher.Config().build()
     layout = Layout(
-        gpus_per_node=8, mesh_nodes={"trainer": 1, "generator": 1}, role_mesh={}
+        gpus_per_node=8,
+        mesh_nodes={"trainer": 1, "generator": 1},
+        role_mesh={"trainer": "trainer", "generator": "generator"},
     )
 
-    assert asyncio.run(launcher.acquire_hosts(layout)) == {
-        "trainer": "t",
-        "generator": "g",
-    }
+    assert asyncio.run(launcher.acquire_hosts(layout)) == HostMeshes(
+        by_role={
+            "trainer": _FakeHostMesh(("h0",)),
+            "generator": _FakeHostMesh(("h1",)),
+        },
+        gpus_per_node=8,
+        all_hosts=job_hosts,
+    )
 
 
 @pytest.mark.parametrize(
@@ -522,6 +584,7 @@ def test_slurm_acquire_hosts(monkeypatch):
         dict(slurm_args=["--nodes 2"]),
         dict(slurm_args=["--partition=p --nodes=2"]),
         dict(slurm_args=["--export=NONE"]),
+        dict(slurm_args=["--batch=haswell"]),
         dict(slurm_args=["--parsable"]),
         dict(slurm_args=["-Q"]),
     ],
@@ -571,7 +634,7 @@ def test_pbs_submit_builds_the_job(tmp_path, pbs_job, monkeypatch):
 
     assert launcher.submit(_slurm_plan(tmp_path)) == "7.pbs"
     assert pbs_job["kwargs"] == dict(
-        meshes={"trainer": 2, "generator": 1},
+        meshes={"hosts": 3},
         python_exe="/venv/python",
         pbs_args=["-V", "-q debug", "-l walltime=01:00:00"],
         job_name="j-abcdef",
@@ -597,24 +660,31 @@ def test_pbs_submit_builds_the_job(tmp_path, pbs_job, monkeypatch):
 def test_pbs_acquire_hosts(monkeypatch):
     import monarch.job
 
-    state = SimpleNamespace(trainer="t", generator="g")
+    job_hosts = _FakeHostMesh(("h0", "h1"))
+    state = SimpleNamespace(hosts=job_hosts)
     monkeypatch.setenv("TORCHTITAN_RL_PBS_JOB_STATE", "/job/state.pkl")
     monkeypatch.setattr(
         monarch.job,
         "job_load",
-        lambda path: SimpleNamespace(state=lambda: state)
-        if path == "/job/state.pkl"
-        else None,
+        lambda path: (
+            SimpleNamespace(state=lambda: state) if path == "/job/state.pkl" else None
+        ),
     )
     launcher = PBSLauncher.Config().build()
     layout = Layout(
-        gpus_per_node=8, mesh_nodes={"trainer": 1, "generator": 1}, role_mesh={}
+        gpus_per_node=8,
+        mesh_nodes={"trainer": 1, "generator": 1},
+        role_mesh={"trainer": "trainer", "generator": "generator"},
     )
 
-    assert asyncio.run(launcher.acquire_hosts(layout)) == {
-        "trainer": "t",
-        "generator": "g",
-    }
+    assert asyncio.run(launcher.acquire_hosts(layout)) == HostMeshes(
+        by_role={
+            "trainer": _FakeHostMesh(("h0",)),
+            "generator": _FakeHostMesh(("h1",)),
+        },
+        gpus_per_node=8,
+        all_hosts=job_hosts,
+    )
 
 
 @pytest.mark.parametrize(

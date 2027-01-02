@@ -85,6 +85,10 @@ class MessageEnv(Configurable, abc.ABC):
     class Config(Configurable.Config):
         """Static env params; the per-rollout example is passed to `build(env_input=...)`."""
 
+        async def check_worker_host(self) -> None:
+            """Verify this worker host can reach external services the env depends on.
+            Called once per rollout worker process during ``setup_async``."""
+
     @abc.abstractmethod
     async def init(self) -> MessageEnvInitOutput:
         """Return the initial conversation + tools for prompt rendering."""

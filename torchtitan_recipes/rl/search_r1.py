@@ -88,6 +88,10 @@ def _search_r1_rollouter_config() -> Rollouter.Config:
             token_env=TokenEnv.Config(max_num_turns=4),
             advantage=AdvantageEstimator.Config(should_std_normalize=True),
         ),
+        # The retriever listens on 127.0.0.1 of the controller's node, so the workers stay there.
+        # TODO: drop both once the retriever serves an address that every node can reach.
+        colocate_workers_with=("trainer",),
+        exclude_controller_node=False,
     )
 
 

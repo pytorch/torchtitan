@@ -458,9 +458,17 @@ def test_spawn_proc_mesh_gives_roles_sharing_a_host_mesh_disjoint_gpus(
         trainer_world_size=2,
         per_generator_world_size=1,
         host_meshes=provisioning.HostMeshes(
-            trainer=mesh_a,
-            generators=[mesh_a, mesh_a, mesh_b, mesh_b, mesh_b, mesh_b],
+            by_role={
+                "trainer": mesh_a,
+                "generator_0": mesh_a,
+                "generator_1": mesh_a,
+                "generator_2": mesh_b,
+                "generator_3": mesh_b,
+                "generator_4": mesh_b,
+                "generator_5": mesh_b,
+            },
             gpus_per_node=4,
+            all_hosts=_FakeHostMesh(2),
         ),
         num_generators=6,
     )
@@ -529,7 +537,7 @@ def test_spawn_proc_mesh_on_this_host_needs_enough_visible_devices(
     "num_hosts, layout, match",
     [
         (1, "AAABBB", "need 5 GPUs per host, but gpus_per_node is 4"),
-        (2, "AABBBB", r"generator0 world size \(1\) .* host count \(2\)"),
+        (2, "AABBBB", r"generator_0 world size \(1\) .* host count \(2\)"),
     ],
 )
 def test_spawn_proc_mesh_checks_gpus_per_host_before_spawning(
@@ -543,9 +551,12 @@ def test_spawn_proc_mesh_checks_gpus_per_host_before_spawning(
             trainer_world_size=2,
             per_generator_world_size=1,
             host_meshes=provisioning.HostMeshes(
-                trainer=meshes["A"],
-                generators=[meshes[name] for name in layout],
+                by_role={
+                    "trainer": meshes["A"],
+                    **{f"generator_{i}": meshes[name] for i, name in enumerate(layout)},
+                },
                 gpus_per_node=4,
+                all_hosts=_FakeHostMesh(2 * num_hosts),
             ),
             num_generators=len(layout),
         )
@@ -591,6 +602,8 @@ def test_the_close_endpoint_reaches_each_worker_process(tmp_path):
                 _MarkerWorkerConfig(str(tmp_path)),
                 num_workers=2,
                 num_threads=1,
+                colocate_with=("trainer", "generator"),
+                exclude_controller_node=True,
             )
             await workers.close.call()
             assert list(tmp_path.glob("closed-*")) == []
