@@ -44,8 +44,9 @@ class DAPOLoss(PolicyGradientLoss):
 
     def token_loss(self, tokens: ScoredTokens) -> torch.Tensor:
         ratio, advantages = tokens.ratio, tokens.advantages
-        # At either bound min splits the gradient with clamp, whose derivative
-        # is zero there. Select the full ratio gradient explicitly on equality.
+        # Select the branch in ratio space instead of torch.min(r * A, clip(r) * A):
+        # min splits ties 0.5/0.5 with clamp (whose endpoint derivative is zero) at
+        # exact bounds and on 1-ULP FP32 product ties just outside a bound.
         return torch.where(
             self._unclipped(ratio, advantages=advantages),
             -ratio * advantages,
