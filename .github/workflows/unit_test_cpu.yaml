@@ -74,4 +74,7 @@ jobs:
         ')"
         export MUSE_GLIMMER1_5_TOKENIZER
 
-        pytest tests/unit_tests/cpu --cov=. --cov-report=xml:/tmp/coverage.xml --durations=20 -vv -rs
+        # The last test reads every torchtitan source file. An RL-only change skips the GPU unit tests, where it lives.
+        pytest tests/unit_tests/cpu \
+          tests/unit_tests/gpu/distributed/test_local_compile_bitwise.py::test_every_bitwise_declaration_has_a_case \
+          --cov=. --cov-report=xml:/tmp/coverage.xml --durations=20 -vv -rs
