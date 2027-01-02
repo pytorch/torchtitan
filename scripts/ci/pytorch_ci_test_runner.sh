@@ -14,12 +14,26 @@ set -euo pipefail
 OUTPUT_DIR="${OUTPUT_DIR:-artifacts-to-be-uploaded}"
 NGPU="${NGPU:-8}"
 
+# PyTorch CI sets these so ROCm (and other non-CUDA) jobs compare against the
+# matching golden numerics. Unset on CUDA, which keeps the script defaults.
+GPU_ARCH_ARGS=()
+if [[ -n "${GPU_ARCH_TYPE:-}" ]]; then
+    GPU_ARCH_ARGS+=(--gpu_arch_type "${GPU_ARCH_TYPE}")
+fi
+if [[ -n "${GPU_ARCH:-}" ]]; then
+    GPU_ARCH_ARGS+=(--gpu_arch "${GPU_ARCH}")
+fi
+
 usage() {
-    echo "Usage: $0 <command>"
+    echo "Usage: $0 <command> [extra run_tests args]"
     echo ""
     echo "Commands:"
     echo "  feature_tests   Run feature integration tests"
     echo "  model_tests     Run model golden-loss tests on 1 GPU with Fake PG"
+    echo ""
+    echo "GPU_ARCH_TYPE and GPU_ARCH, when set, are passed through as"
+    echo "--gpu_arch_type and --gpu_arch. Any further arguments are forwarded"
+    echo "to run_tests."
     exit 1
 }
 
@@ -34,8 +48,10 @@ case "$COMMAND" in
     feature_tests)
         python -m tests.integration_tests.run_tests \
             --test_suite features \
+            "${GPU_ARCH_ARGS[@]}" \
             --exclude "cpu_offload+opt_in_bwd+TP+DP+CP" \
             --ngpu "$NGPU" \
+            "$@" \
             "$OUTPUT_DIR"
         ;;
     model_tests)
@@ -44,9 +60,11 @@ case "$COMMAND" in
         # test on one GPU, so this ignores NGPU (PyTorch's test.sh exports 8).
         python -m tests.integration_tests.run_tests \
             --test_suite models \
+            "${GPU_ARCH_ARGS[@]}" \
             --execution_mode fake_pg \
             --test_name "llama3_fsdp+tp+cp,deepseek_v3_fsdp+ep" \
             --ngpu 1 \
+            "$@" \
             "$OUTPUT_DIR"
         ;;
     *)
