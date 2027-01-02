@@ -8,12 +8,12 @@
 
 from __future__ import annotations
 
-import math
 from dataclasses import dataclass
 
 import torch
 
 from torchtitan.rl.trainer.losses.policy_gradient import (
+    MAX_LOG_RATIO,
     PolicyGradientLoss,
     ScoredTokens,
 )
@@ -67,11 +67,9 @@ class IcePopLoss(PolicyGradientLoss):
         trainer_logprobs: torch.Tensor,
     ) -> torch.Tensor:
         del trainer_logprobs  # the weight reads the ratio alone
-        # The band lies inside PolicyGradientLoss's |log r| <= MAX_LOG_RATIO clamp.
-        in_band = (log_ratio >= math.log(self.ratio_mask_low)) & (
-            log_ratio <= math.log(self.ratio_mask_high)
-        )
-        return torch.where(in_band, log_ratio, -torch.inf)
+        # Apply the mask to the same rounded, detached weight as token_loss.
+        clamped = log_ratio.clamp(-MAX_LOG_RATIO, MAX_LOG_RATIO)
+        return torch.where(self._in_band(clamped.exp()), clamped, -torch.inf)
 
     def token_metrics(self, tokens: ScoredTokens) -> dict[str, torch.Tensor]:
         return {"loss/ratio_masked_frac": (~self._in_band(tokens.ratio)).float()}

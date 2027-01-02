@@ -44,12 +44,24 @@ def test_log_token_weight_matches_token_loss_gradient(name) -> None:
     clamp of |log p / q| to MAX_LOG_RATIO."""
     loss = _LOSS_CONFIGS[name].build()
     torch.manual_seed(0)
-    log_ratio = torch.cat(
-        [torch.linspace(-0.6, 0.6, 997), torch.tensor([-12.0, -10.5, 10.5, 12.0])]
+    extremes = torch.tensor([-12.0, -MAX_LOG_RATIO, MAX_LOG_RATIO, 12.0])
+    base_log_ratio = torch.cat([torch.linspace(-0.6, 0.6, 997), extremes])
+    base_generator = torch.full_like(base_log_ratio, -3.0)
+    base_trainer = base_generator + base_log_ratio
+    # FP32 pair whose log_ratio rounds below log(0.8) while exp(log_ratio) == 0.8.
+    bound_trainer = torch.tensor([0.6336, 0.6336]).log()
+    bound_generator = torch.tensor([0.792, 0.792]).log()
+    generator_logprobs = torch.cat([base_generator, bound_generator])
+    trainer_logprobs = torch.cat([base_trainer, bound_trainer]).requires_grad_(True)
+    log_ratio = (trainer_logprobs - generator_logprobs).detach()
+    advantages = torch.cat(
+        [
+            torch.randn(base_log_ratio.shape[0] - 4),
+            # Keep the PPO clip inactive so only the log-ratio clamp stops the gradient.
+            -extremes.sign(),
+            torch.tensor([1.0, -1.0]),
+        ]
     )
-    advantages = torch.randn(log_ratio.shape[0])
-    generator_logprobs = torch.full_like(log_ratio, -3.0)
-    trainer_logprobs = (generator_logprobs + log_ratio).requires_grad_(True)
     tokens = ScoredTokens(
         trainer_logprobs=trainer_logprobs,
         generator_logprobs=generator_logprobs,
@@ -153,6 +165,33 @@ def _expected_kept_set_gradient(
     )
     total.backward()
     return (generator_kept_logprobs.exp()[:, None] * logits.grad).sum(0)
+
+
+@pytest.mark.parametrize(
+    "config",
+    [
+        DAPOLoss.Config(),
+        GRPOLoss.Config(),
+        IcePopLoss.Config(ratio_mask_low=0.8, ratio_mask_high=1.2),
+    ],
+    ids=["dapo", "grpo", "icepop"],
+)
+@pytest.mark.parametrize("advantage", [1.0, -1.0])
+def test_score_centering_cancels_drift_at_ratio_bounds(config, advantage) -> None:
+    # Both helpers use temperature 0.7. The resulting FP32 ratios are 1.2 and 0.8.
+    logits = 0.7 * torch.tensor([0.6, 0.4]).log()
+    generator = torch.tensor([0.5, 0.5]).log()
+    ids = torch.arange(2)
+    full = _expected_logit_gradient(
+        _with_score_centering(config, 2).build(), logits, generator, advantage, ids
+    )
+    kept = _expected_kept_set_gradient(
+        _with_score_centering(config, None).build(), logits, ids, generator, advantage
+    )
+    for gradient in (full, kept):
+        torch.testing.assert_close(
+            gradient, torch.zeros_like(gradient), atol=1e-6, rtol=0
+        )
 
 
 @pytest.mark.parametrize("name", list(_LOSS_CONFIGS))
