@@ -9,7 +9,7 @@
 from abc import ABC, abstractmethod
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Literal
 
 import grain.python as grain
 from grain import experimental as grain_experimental
@@ -71,6 +71,12 @@ class BaseDataLoader(Stateful, ABC, Configurable):
         pass
 
 
+# GrainDataLoader state version -> the map-dataset sharding it was saved with.
+# Version 1 predates strided sharding, so it is contiguous. Version 2 is retired;
+# do not reuse it.
+_STATE_VERSION_SHARDING = {1: "contiguous", 3: "strided"}
+
+
 class GrainDataLoader(BaseDataLoader):
     """Batches and checkpoints one composed Grain dataset graph."""
 
@@ -85,6 +91,8 @@ class GrainDataLoader(BaseDataLoader):
         seed: int = 42
         shuffle: bool = True
         repeat: bool = True
+        map_dataset_dp_sharding: Literal["contiguous", "strided"] = "contiguous"
+        """Indexed row ownership after global ordering; strided rejects streams."""
         streaming_shuffle_buffer_size: int = 1_000
         """Streaming rows retained per rank for approximate shuffling."""
         read_options: grain.ReadOptions = field(default_factory=grain.ReadOptions)
@@ -98,6 +106,17 @@ class GrainDataLoader(BaseDataLoader):
 
         def __post_init__(self) -> None:
             BaseDataLoader.Config.__post_init__(self)
+            if self.map_dataset_dp_sharding not in ("contiguous", "strided"):
+                raise ValueError(
+                    "map_dataset_dp_sharding must be 'contiguous' or 'strided', "
+                    f"got {self.map_dataset_dp_sharding!r}"
+                )
+            if self.map_dataset_dp_sharding == "strided" and self.balancer is not None:
+                # Balancing reorders microbatches across steps, so a step no
+                # longer reads the fixed global rows strided ownership assigns.
+                raise ValueError(
+                    "map_dataset_dp_sharding='strided' does not support a balancer"
+                )
             if self.per_sample_pad_multiple < 1:
                 raise ValueError("per_sample_pad_multiple must be positive")
             if self.per_sample_pad_multiple == 1:
@@ -139,6 +158,7 @@ class GrainDataLoader(BaseDataLoader):
                 "controlled step count"
             )
         self._dp_world_size = dp_world_size
+        self._map_dataset_dp_sharding = config.map_dataset_dp_sharding
         self._rank_id = f"dp_rank_{dp_rank}"
         self.max_num_documents = config.max_num_documents
 
@@ -162,6 +182,7 @@ class GrainDataLoader(BaseDataLoader):
             dp_rank=dp_rank,
             dp_world_size=dp_world_size,
             streaming_shuffle_buffer_size=config.streaming_shuffle_buffer_size,
+            map_dataset_dp_sharding=config.map_dataset_dp_sharding,
         )
 
         dataset = config.dataset.build(
@@ -176,6 +197,15 @@ class GrainDataLoader(BaseDataLoader):
         # before the loader sees it. Investigate an earlier boundary where one
         # shared worker pool processes samples, instead of creating a pool per
         # dataset or packing per worker.
+        if config.map_dataset_dp_sharding == "strided" and not isinstance(
+            dataset, grain.MapDataset
+        ):
+            # Packing (or any iterable stage) changes how many rows a microbatch
+            # takes, so steps would read different global rows at each DP degree.
+            raise ValueError(
+                "map_dataset_dp_sharding='strided' requires an indexed dataset "
+                "with no packing"
+            )
         if isinstance(dataset, grain.MapDataset):
             dataset = dataset.to_iter_dataset(read_options=read_options)
 
@@ -206,8 +236,16 @@ class GrainDataLoader(BaseDataLoader):
         return self._iterator
 
     def state_dict(self) -> dict[str, Any]:
+        # The version records the map-dataset sharding (_STATE_VERSION_SHARDING).
+        # A separate key would break resuming version-1 checkpoints: DCP plans
+        # the load from this dict's keys.
+        (version,) = (
+            version
+            for version, sharding in _STATE_VERSION_SHARDING.items()
+            if sharding == self._map_dataset_dp_sharding
+        )
         return {
-            "version": 1,
+            "version": version,
             "dp_world_size": self._dp_world_size,
             self._rank_id: self._iterator.get_state(),
         }
@@ -215,13 +253,21 @@ class GrainDataLoader(BaseDataLoader):
     def load_state_dict(self, state_dict: dict[str, Any]) -> None:
         if not state_dict:
             return
-        if state_dict["version"] != 1:
+        version = state_dict["version"]
+        checkpoint_sharding = _STATE_VERSION_SHARDING.get(version)
+        if checkpoint_sharding is None:
             raise ValueError(
-                f"unsupported GrainDataLoader state version {state_dict['version']}"
+                f"unsupported GrainDataLoader state version {version}; supported "
+                f"versions: {_STATE_VERSION_SHARDING}"
             )
         if state_dict["dp_world_size"] != self._dp_world_size:
             raise ValueError(
                 "cannot resume after changing the effective data-parallel degree"
+            )
+        if checkpoint_sharding != self._map_dataset_dp_sharding:
+            raise ValueError(
+                "cannot resume after changing map-dataset sharding "
+                f"from {checkpoint_sharding!r} to {self._map_dataset_dp_sharding!r}"
             )
         if self._rank_id not in state_dict:
             raise ValueError(

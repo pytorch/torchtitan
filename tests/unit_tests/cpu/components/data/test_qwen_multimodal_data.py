@@ -111,6 +111,7 @@ def _dataset(rows, *, repeat=False, context=CONTEXT):
             dp_rank=0,
             dp_world_size=1,
             streaming_shuffle_buffer_size=128,
+            map_dataset_dp_sharding="contiguous",
         ),
     )
 
@@ -168,6 +169,7 @@ def test_dp_rank_image_presence_dataset_drops_images_on_even_ranks():
                 dp_rank=dp_rank,
                 dp_world_size=2,
                 streaming_shuffle_buffer_size=1,
+                map_dataset_dp_sharding="contiguous",
             ),
         )
         has_image.append(dataset[0]["has_image"])

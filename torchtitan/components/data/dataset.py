@@ -27,6 +27,64 @@ from torchtitan.config import Configurable
 GrainDataset: TypeAlias = grain.MapDataset | grain.IterDataset
 
 
+class _RequireSamplesMapDataset(grain.MapDataset):
+    """Raise on an indexed row that yields no sample.
+
+    Grain skips ``None`` rows (from a source, processor, or filter) after
+    sharding. Under strided ownership that silently changes which global rows a
+    step reads, and a rank whose whole stride is ``None`` never yields.
+    """
+
+    def __len__(self) -> int:
+        return len(self._parent)
+
+    def __getitem__(self, index: int | slice) -> Any:
+        if isinstance(index, slice):
+            return self.slice(index)
+        sample = self._parent[index]
+        if sample is None:
+            raise ValueError(
+                "strided map-dataset sharding requires every row to yield a "
+                f"sample; the row at index {index} of the dataset being sharded "
+                "yielded none"
+            )
+        return sample
+
+
+def _shard_and_repeat(
+    dataset: grain.MapDataset, policy: DatasetIterationPolicy
+) -> grain.MapDataset:
+    """Assign globally ordered indices to DP ranks and apply epoch repetition.
+
+    Strided ownership repeats before slicing so local index ``i`` on rank
+    ``r`` always reads global index ``i * dp_world_size + r``, including when
+    a corpus length is not divisible by the data-parallel degree.
+    """
+    strided = policy.map_dataset_dp_sharding == "strided"
+    if strided:
+        dataset = _RequireSamplesMapDataset(dataset)
+    if strided and policy.repeat:
+        # Repeating first gives every rank rows, even with fewer rows than ranks.
+        if len(dataset) == 0:
+            raise ValueError("dataset has no rows")
+        return dataset.repeat()[policy.dp_rank :: policy.dp_world_size]
+    if len(dataset) < policy.dp_world_size:
+        raise ValueError(
+            f"dataset has {len(dataset)} rows, fewer than "
+            f"dp_world_size={policy.dp_world_size}"
+        )
+    if strided:
+        return dataset[policy.dp_rank :: policy.dp_world_size]
+
+    shard_size, remainder = divmod(len(dataset), policy.dp_world_size)
+    shard_start = policy.dp_rank * shard_size + min(policy.dp_rank, remainder)
+    shard_stop = shard_start + shard_size + int(policy.dp_rank < remainder)
+    dataset = dataset[shard_start:shard_stop]
+    # Grain preserves the epoch through sliced map indices, so the upstream
+    # shuffle uses seed + epoch on each repeat of this contiguous shard.
+    return dataset.repeat() if policy.repeat else dataset
+
+
 class DatasetConfig(Protocol):
     """Builds one node of a Grain dataset graph."""
 
@@ -107,6 +165,10 @@ class SingleDatasetConfig:
         if isinstance(source, RandomAccessDataSource):
             dataset: GrainDataset = grain.MapDataset.source(source)
         elif isinstance(source, StreamingDataSource):
+            if dataset_iteration_policy.map_dataset_dp_sharding == "strided":
+                raise ValueError(
+                    "strided data-parallel sharding requires an indexed source"
+                )
             dataset = source.build_iter_dataset(
                 dataset_iteration_policy=dataset_iteration_policy
             )
@@ -135,6 +197,15 @@ class SingleDatasetConfig:
         dataset_iteration_policy: DatasetIterationPolicy,
     ) -> grain.MapDataset:
         """Process globally indexed rows before shuffle, sharding, and repeat."""
+        if dataset_iteration_policy.map_dataset_dp_sharding == "strided" and (
+            self.pre_filters or self.post_filters
+        ):
+            # Filtered rows stay as skipped indices in each rank's stride, so a
+            # filter correlated with the stride can leave a rank no rows to
+            # read, and with repeat=True that rank never returns a sample.
+            raise ValueError(
+                "strided map-dataset sharding does not support row filters"
+            )
         # Filter raw rows.
         for filter_fn in self.pre_filters:
             dataset = dataset.filter(filter_fn)
@@ -153,26 +224,7 @@ class SingleDatasetConfig:
         # Shuffle globally, then give each DP rank a disjoint slice.
         if dataset_iteration_policy.shuffle:
             dataset = dataset.shuffle(seed=dataset_iteration_policy.seed)
-        if len(dataset) < dataset_iteration_policy.dp_world_size:
-            raise ValueError(
-                f"dataset has {len(dataset)} rows, fewer than "
-                f"dp_world_size={dataset_iteration_policy.dp_world_size}"
-            )
-        shard_size, remainder = divmod(
-            len(dataset), dataset_iteration_policy.dp_world_size
-        )
-        shard_start = dataset_iteration_policy.dp_rank * shard_size + min(
-            dataset_iteration_policy.dp_rank, remainder
-        )
-        shard_stop = shard_start + shard_size
-        if dataset_iteration_policy.dp_rank < remainder:
-            shard_stop += 1
-        dataset = dataset[shard_start:shard_stop]
-        if dataset_iteration_policy.repeat:
-            # Grain preserves the epoch through sliced map indices, so the
-            # upstream shuffle uses seed + epoch on each repeat.
-            dataset = dataset.repeat()
-        return dataset
+        return _shard_and_repeat(dataset, dataset_iteration_policy)
 
     def _build_iter_dataset(
         self,
@@ -238,6 +290,12 @@ class DatasetMixConfig:
         ):
             raise ValueError(
                 "DatasetMixConfig requires finite, positive-weight datasets"
+            )
+        if dataset_iteration_policy.map_dataset_dp_sharding == "strided":
+            # Children are sharded independently, so strided ownership would not
+            # give ranks slices of one global mixed order.
+            raise ValueError(
+                "strided map-dataset sharding is not supported for DatasetMixConfig"
             )
         children = [
             item.dataset.build(
@@ -310,23 +368,4 @@ class DatasetConcatConfig:
         if dataset_iteration_policy.shuffle:
             dataset = dataset.shuffle(seed=dataset_iteration_policy.seed)
 
-        if len(dataset) < dataset_iteration_policy.dp_world_size:
-            raise ValueError(
-                f"dataset has {len(dataset)} rows, fewer than "
-                f"dp_world_size={dataset_iteration_policy.dp_world_size}"
-            )
-
-        shard_size, remainder = divmod(
-            len(dataset), dataset_iteration_policy.dp_world_size
-        )
-        shard_start = dataset_iteration_policy.dp_rank * shard_size + min(
-            dataset_iteration_policy.dp_rank, remainder
-        )
-        shard_stop = shard_start + shard_size
-        if dataset_iteration_policy.dp_rank < remainder:
-            shard_stop += 1
-        dataset = dataset[shard_start:shard_stop]
-
-        if dataset_iteration_policy.repeat:
-            dataset = dataset.repeat()
-        return dataset
+        return _shard_and_repeat(dataset, dataset_iteration_policy)

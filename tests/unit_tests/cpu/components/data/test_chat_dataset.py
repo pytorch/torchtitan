@@ -97,6 +97,7 @@ def _build_rows(max_context_length, *, processor=None):
             dp_rank=0,
             dp_world_size=1,
             streaming_shuffle_buffer_size=1_000,
+            map_dataset_dp_sharding="contiguous",
         ),
     )
 
