@@ -55,6 +55,9 @@ bank indices prepared before token sharding. Multimodal fusion is TP-replicated;
 the first decoder layer restores the standard decoder layout (sequence-parallel
 when enabled).
 
+Vision positions: `xy` (`legacy_spark`), as in the released 1.0 checkpoint.
+Muse Glimmer 1.5 uses raster (ij) order.
+
 ## Parallelism support
 
 Parallelism is applied by [`model.py`](./model.py) through the shared model

@@ -276,7 +276,8 @@ class NaViTEncoder(Module):
         xs_W = torch.linspace(-1 + inv_w, 1 - inv_w, grid_w, device=device, dtype=dtype)
         # grid_sample consumes coordinates as (x, y). The default path uses
         # `ij` to keep H-major raster order and stacks `(xx, yy)`.
-        # `legacy_spark` preserves the Muse Spark Open/SGLang checkpoint convention,
+        # `legacy_spark` preserves the Muse Spark Open and Muse Glimmer 1.0
+        # checkpoint convention (as in their SGLang and HF ports),
         # where `xy` indexing with `(y, x)` inputs is part of the learned
         # positional layout.
         if self.pos_emb_grid_order == "legacy_spark":

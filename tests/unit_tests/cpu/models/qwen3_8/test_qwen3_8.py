@@ -9,8 +9,6 @@ from typing import cast
 import pytest
 import torch
 
-pytest.importorskip("attn_gym")
-
 from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.models.common.attention.gdn import GDN
 from torchtitan.models.common.multimodal import MultimodalModel
