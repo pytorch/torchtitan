@@ -8,6 +8,8 @@ import re
 import shlex
 import subprocess
 import sys
+import threading
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -156,6 +158,45 @@ def test_run_tests_requires_visible_devices(
             assert "gpu_ids" not in started[0]
         else:
             assert all(gpu_id < num_devices for gpu_id in started[0]["gpu_ids"])
+
+
+def test_parallel_run_overlaps_small_tests_after_large_tests(
+    monkeypatch, tmp_path: Path
+) -> None:
+    # With eight 8-GPU tests ahead of them, the two 4-GPU tests must still
+    # share the 8-GPU pool instead of running one after the other.
+    monkeypatch.setattr(torch.accelerator, "device_count", lambda: 8)
+    small_tests_overlap = threading.Barrier(2, timeout=5)
+    started = []
+
+    def fake_run(test_flavor, output_dir, **kwargs):
+        started.append(test_flavor.test_name)
+        if test_flavor.ngpu == 4:
+            small_tests_overlap.wait()
+        else:
+            # Hold the GPUs long enough for every test to be submitted.
+            time.sleep(0.01)
+
+    monkeypatch.setattr("tests.integration_tests.run_tests.run_single_test", fake_run)
+    small = [
+        IntegrationTestDefinition(
+            configs=[llama3_debugmodel], test_name=f"small{i}", ngpu=4
+        )
+        for i in range(2)
+    ]
+    large = [
+        IntegrationTestDefinition(
+            configs=[llama3_debugmodel], test_name=f"large{i}", ngpu=8
+        )
+        for i in range(8)
+    ]
+    args = SimpleNamespace(
+        test_name="all", ngpu=8, output_dir=str(tmp_path), execution_mode="real_pg"
+    )
+
+    run_tests(args, small + large)
+
+    assert started[:8] == [test.test_name for test in large]
 
 
 def test_config_module_resolves_python_m_entrypoint(monkeypatch) -> None:
