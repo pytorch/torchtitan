@@ -53,9 +53,17 @@ class _Endpoint:
 
 
 def _controller(
-    events: list[str], *, on_push=None, on_pull=None, on_forward_backward=None
+    events: list[str],
+    *,
+    on_push=None,
+    on_pull=None,
+    on_forward_backward=None,
+    save_steps: frozenset[int] = frozenset(),
 ) -> Controller:
-    """A controller with only the state `_trainer_loop` reads; each actor call appends to `events`."""
+    """A controller with only the state `_trainer_loop` reads; each actor call appends to `events`.
+
+    The trainer flags the optimizer steps in `save_steps` with `should_save`.
+    """
     version = 0
 
     async def forward_backward(*args):
@@ -64,11 +72,18 @@ def _controller(
             await on_forward_backward(version + 1)
         return _RankValues({"loss/mean": 1.0})
 
-    async def optim_step(**kwargs):
+    async def optim_step(*, last_step):
         nonlocal version
         version += 1
         events.append(f"optim {version}")
-        return _RankValues(SimpleNamespace(policy_version=version, metrics={}))
+        return _RankValues(
+            SimpleNamespace(
+                policy_version=version, metrics={}, should_save=version in save_steps
+            )
+        )
+
+    async def save_checkpoint(*, resume_state, last_step):
+        events.append(f"save {resume_state}")
 
     async def push():
         events.append("push start")
@@ -102,6 +117,7 @@ def _controller(
         sync_log_step=_Endpoint(),
         forward_backward=_Endpoint(forward_backward),
         optim_step=_Endpoint(optim_step),
+        save_checkpoint=_Endpoint(save_checkpoint),
         push_model_state_dict=_Endpoint(push),
     )
     # DP degree 1: every trainer rank is at DP rank 0.
@@ -122,7 +138,7 @@ def _controller(
     controller._rollouter = SimpleNamespace(
         sync_log_step=sync_log_step,
         commit_training_sample_ids=lambda group_ids: None,
-        state_dict=lambda: {},
+        state_dict=lambda: {"step": version},
     )
     controller._group_buffer = SimpleNamespace(
         metrics=lambda: [], release_active_groups=release_active_groups
@@ -239,6 +255,16 @@ def test_push_time_is_logged_at_its_step_and_pull_time_one_step_late() -> None:
     assert first[GENERATOR_PULL_KEY].value.value == 0.0
     # Step 2 logs step 1's pull, which has run by then.
     assert second[GENERATOR_PULL_KEY].value.value > 0.0
+
+
+def test_checkpoint_is_saved_with_the_resume_state_only_on_flagged_steps() -> None:
+    events: list[str] = []
+    _run(_controller(events, save_steps=frozenset({1})), num_training_steps=2)
+
+    saves = [event for event in events if event.startswith("save")]
+    assert saves == ["save {'step': 1}"]
+    # The save finishes before the push.
+    assert events.index("optim 1") < events.index(saves[0]) < events.index("push start")
 
 
 def test_push_failure_fails_the_loop() -> None:

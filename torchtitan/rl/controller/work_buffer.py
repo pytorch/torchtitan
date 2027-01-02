@@ -133,17 +133,30 @@ class RolloutGroupWorkBuffer(Configurable):
     async def add_work(self, work: RolloutGroupWork) -> None:
         """Admit one rollout group as WAITING and charge one active slot."""
         async with self._condition:
-            if not self._has_active_slot_available():
-                raise RuntimeError(
-                    "RolloutGroupWorkBuffer.add_work called without an active slot"
-                )
-            self._active_rollout_groups += 1
-            self._active_rollout_groups_peak_since_flush = max(
-                self._active_rollout_groups_peak_since_flush,
-                self._active_rollout_groups,
+            self._admit(work)
+
+    async def add_finalized(self, rollout_group: RolloutGroup) -> None:
+        """Admit an already scored group, restored from a checkpoint, as FINALIZED and charge
+        one active slot."""
+        work = RolloutGroupWork(group_id=rollout_group.group_id, sample=None)
+        work.rollout_group = rollout_group
+        work.state = _RolloutGroupWorkState.FINALIZED
+        async with self._condition:
+            self._admit(work)
+
+    def _admit(self, work: RolloutGroupWork) -> None:
+        """Charge one active slot and insert `work`. Caller holds `_condition`."""
+        if not self._has_active_slot_available():
+            raise RuntimeError(
+                "RolloutGroupWorkBuffer admitted work without an active slot"
             )
-            self._work_by_group_id[work.group_id] = work
-            self._condition.notify_all()
+        self._active_rollout_groups += 1
+        self._active_rollout_groups_peak_since_flush = max(
+            self._active_rollout_groups_peak_since_flush,
+            self._active_rollout_groups,
+        )
+        self._work_by_group_id[work.group_id] = work
+        self._condition.notify_all()
 
     async def claim_next(self) -> RolloutGroupWork | None:
         """Rollout loop: claim the oldest WAITING group (WAITING -> CLAIMED). None once closed."""

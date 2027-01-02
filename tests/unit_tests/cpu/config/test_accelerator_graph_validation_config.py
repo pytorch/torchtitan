@@ -234,7 +234,9 @@ def test_trainer_keeps_scheduled_eval_during_warmup(
         start_profiler=lambda: None,
         close_profiler=lambda: None,
         save_checkpoint=save_checkpoint,
-        checkpointer=SimpleNamespace(maybe_wait_for_staging=MagicMock()),
+        checkpointer=SimpleNamespace(
+            maybe_wait_for_staging=MagicMock(), should_save=lambda step, last_step: True
+        ),
         step_profiler=finish_step,
     )
     trainer = object.__new__(Trainer)
