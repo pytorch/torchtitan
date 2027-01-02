@@ -50,6 +50,7 @@ __all__ = [
     "pipeline_llm",
     "pipeline_with_first_last_stage_modules",
     "split_module",
+    "validate_pipeline_split_layers",
 ]
 
 
@@ -105,6 +106,7 @@ def pipeline_llm(
         module_names_per_stage = _generate_llm_fqn_per_model_part(
             num_virtual_stages, num_layers, input_weight, output_weight
         )
+    validate_pipeline_split_layers(module_names_per_stage)
     for i, stage_ms in enumerate(module_names_per_stage):
         logger.debug(f"Stage {i}: {stage_ms}")
 
@@ -725,6 +727,46 @@ def split_module(
             # Replace with None
             setattr(model, module_name, None)
     return model
+
+
+def validate_pipeline_split_layers(
+    module_fqns_per_model_part: Sequence[Sequence[str]],
+) -> None:
+    """Raise if a pipeline split duplicates or reorders ``layers.<int>`` across stages.
+
+    ``split_module`` builds independent stage copies for whatever names each
+    stage lists, so listing a ``layers.N`` entry on multiple stages or out of
+    ascending order silently trains the wrong model. Non-layer FQNs (such as a
+    ``tok_embeddings`` replica on the last stage for MTP + PP) may appear on
+    multiple stages.
+    """
+    layer_to_stage: dict[int, int] = {}
+    for stage_idx, fqns in enumerate(module_fqns_per_model_part):
+        for fqn in fqns:
+            prefix, _, idx = fqn.partition(".")
+            if prefix != "layers" or not idx.isdigit():
+                continue
+            layer_idx = int(idx)
+            prev_stage = layer_to_stage.get(layer_idx)
+            if prev_stage is not None and prev_stage != stage_idx:
+                raise ValueError(
+                    f"Invalid pipeline split: layers.{layer_idx} is assigned to "
+                    f"both stage {prev_stage} and stage {stage_idx}."
+                )
+            layer_to_stage[layer_idx] = stage_idx
+
+    prev_layer = -1
+    prev_stage = -1
+    for layer_idx in sorted(layer_to_stage):
+        stage_idx = layer_to_stage[layer_idx]
+        if stage_idx < prev_stage:
+            raise ValueError(
+                f"Invalid pipeline split: layers.{layer_idx} is on stage "
+                f"{stage_idx} after layers.{prev_layer} on stage {prev_stage}. "
+                "Layer indices must be non-decreasing across stages."
+            )
+        prev_layer = layer_idx
+        prev_stage = stage_idx
 
 
 def _get_pp_rank_to_stage_indices_mapping(

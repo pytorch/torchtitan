@@ -114,7 +114,7 @@ def cross_entropy_and_logsumexp(
             current_spmd_mesh().get_group("tp"),  # pyrefly: ignore[missing-attribute]
             global_vocab_size,
             "sum",
-            True,  # return_lse; apply() is positional-only under spmd typechecking
+            "lse",  # aux_output; apply() is positional-only under spmd typechecking
         )
     logits = pred.float()
     valid = labels != IGNORE_INDEX
@@ -176,8 +176,9 @@ class _LossParallelCrossEntropy(torch.autograd.Function):
     and process groups directly, without the DTensor-based context manager.
 
     Supports uneven vocab sharding (last TP rank may hold fewer classes) and
-    ``IGNORE_INDEX`` labels. Forward uses three TP all-reduces (max,
-    non-target sumexp, target logit) to aggregate intermediate results in
+    ``IGNORE_INDEX`` labels. Forward uses two TP all-reduces (max, then a single
+    stacked sum for target logit and non-target sumexp -- plus weighted shifted
+    exp sum when ``aux_output="entropy"``) to aggregate intermediate results in
     distributed softmax; backward needs zero collectives. Forward saves the
     input and per-row statistics, and backward recomputes the gradient.
 
@@ -186,10 +187,16 @@ class _LossParallelCrossEntropy(torch.autograd.Function):
     gradient instead of both rounding to exactly 0 (fp32 rounds once the target
     margin exceeds ~16.6) while non-target gradients survive.
 
-    With ``return_lse=True`` it also returns the full-vocab per-token
+    With ``aux_output="lse"`` it also returns the full-vocab per-token
     logsumexp ``[T]`` (0 for ``IGNORE_INDEX``), built from the already
     all-reduced max and sumexp, so it costs no extra collective. Its backward
     term ``softmax * grad_lse`` is also local.
+
+    With ``aux_output="entropy"`` it also returns the non-differentiable
+    full-vocab per-token Shannon entropy ``[T]``, sharing ``local_max``,
+    ``exp(logits - local_max)``, and the second TP sum all-reduce with CE so
+    computing entropy costs zero extra collectives and avoids a second
+    ``[T, V_local]`` fp32 upcast and ``exp`` pass.
 
     All inputs and outputs are plain ``torch.Tensor`` (not DTensor).
     """
@@ -203,7 +210,7 @@ class _LossParallelCrossEntropy(torch.autograd.Function):
         tp_group: dist.ProcessGroup,
     ) -> None:
         """
-        SPMD type: logits S(-1)@TP, labels I@TP -> loss (and lse) I@TP.
+        SPMD type: logits S(-1)@TP, labels I@TP -> loss (and lse or entropy) I@TP.
         Non-TP axes are passed through from logits to the outputs.
         """
         spmd.assert_type(logits, {tp_group: spmd.S(logits.dim() - 1)})
@@ -225,14 +232,16 @@ class _LossParallelCrossEntropy(torch.autograd.Function):
         tp_group: dist.ProcessGroup,
         global_vocab_size: int,
         reduction: str = "sum",
-        return_lse: bool = False,
+        aux_output: Literal["lse", "entropy"] | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
-        """Compute exact CE from local vocab shards via TP all-reduces.
+        """Compute exact CE from local vocab shards via two TP all-reduces.
 
         ``reduction="sum"`` returns the scalar summed loss (SFT/CE).
         ``reduction="none"`` returns the per-token NLL ``[T]``, which GRPO
         negates to get per-token logprobs without all-gathering the vocab.
-        ``return_lse=True`` returns ``(loss, lse)`` with ``lse`` of shape ``[T]``.
+        ``aux_output="lse"`` returns ``(loss, lse)`` with ``lse`` of shape ``[T]``.
+        ``aux_output="entropy"`` returns ``(loss, entropy)`` with
+        non-differentiable ``entropy`` of shape ``[T]``.
         """
         logits_dtype = logits.dtype
 
@@ -267,29 +276,49 @@ class _LossParallelCrossEntropy(torch.autograd.Function):
         )
         local_labels = torch.where(out_of_range, 0, safe_labels - vocab_start)
         target_lane = torch.where(out_of_range, -1, local_labels)
-        # The TP all-reduce selects the owner rank's shifted target logit.
+        # The owner rank contributes the shifted target logit; others contribute 0.
         local_target_shifted = (
             logits.gather(-1, local_labels.unsqueeze(-1)).squeeze(-1).float()
             - local_max[:, 0]
         )
-        target_shifted = torch.where(out_of_range, 0, local_target_shifted)
-        target_shifted = funcol.all_reduce(
-            target_shifted.unsqueeze(-1),
-            reduceOp=dist.ReduceOp.SUM.name,
-            group=tp_group,
-        )
+        local_target_shifted = torch.where(out_of_range, 0, local_target_shifted)
 
         # Sum of exp over the non-target classes only. The owner rank drops the
         # target term before summing: once the target dominates, summing it in
         # and subtracting it afterwards loses the small terms to rounding
         # against its exp(0) = 1.
         is_target = _target_mask(target_lane, local_vocab_size)
-        exp_shifted = torch.exp(logits.float() - local_max)
-        non_target_sumexp = torch.where(is_target, 0, exp_shifted).sum(
-            dim=-1, keepdim=True
+        # Keep shifted alive only for entropy; for CE / CE+LSE the subtraction
+        # temporary is freed as soon as exp returns so eager peak memory stays
+        # at two full fp32 matrices.
+        shifted = logits.float() - local_max if aux_output == "entropy" else None
+        exp_shifted = torch.exp(
+            shifted if shifted is not None else logits.float() - local_max
         )
-        non_target_sumexp = funcol.all_reduce(
-            non_target_sumexp, reduceOp=dist.ReduceOp.SUM.name, group=tp_group
+        local_sums = [
+            local_target_shifted,
+            torch.where(is_target, 0, exp_shifted).sum(dim=-1),
+        ]
+        if shifted is not None:
+            # Avoid 0 * -inf for finite distributions with masked logits while
+            # preserving NaNs for invalid distributions such as all -inf logits.
+            local_sums.append(
+                torch.where(torch.isneginf(shifted), 0.0, exp_shifted * shifted).sum(
+                    dim=-1
+                )
+            )
+            del shifted
+        del exp_shifted
+
+        # Fuse all independent TP SUM reductions into one stacked all-reduce.
+        target_shifted, non_target_sumexp, *extra = (
+            funcol.all_reduce(
+                torch.stack(local_sums),
+                reduceOp=dist.ReduceOp.SUM.name,
+                group=tp_group,
+            )
+            .unsqueeze(-1)
+            .unbind()
         )
 
         # NLL = softplus(logsumexp_{j != t}(z_j) - z_t), which stays accurate
@@ -316,19 +345,24 @@ class _LossParallelCrossEntropy(torch.autograd.Function):
         )
         ctx.logits_dtype = logits_dtype
         ctx.reduction = reduction
-        ctx.return_lse = return_lse
+        ctx.aux_output = aux_output
         loss = result if reduction == "none" else result.sum()
-        if not return_lse:
-            return loss
-        # Full-vocab logsumexp, identical on every TP rank after the all-reduces.
-        lse = (local_max + torch.log(sum_exp)).squeeze(-1)
-        return loss, torch.where(ignored, 0, lse)
+        if aux_output == "lse":
+            # Full-vocab logsumexp, identical on every TP rank after the all-reduces.
+            lse = (local_max + torch.log(sum_exp)).squeeze(-1)
+            return loss, torch.where(ignored, 0, lse)
+        if aux_output == "entropy":
+            sum_exp_1d = sum_exp.squeeze(-1)
+            entropy = torch.log(sum_exp_1d) - extra[0].squeeze(-1) / sum_exp_1d
+            ctx.mark_non_differentiable(entropy)
+            return loss, entropy
+        return loss
 
     @staticmethod
     def backward(  # pyrefly: ignore[bad-override]
         ctx,
         grad_output: torch.Tensor,
-        grad_lse: torch.Tensor | None = None,
+        grad_aux: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, None, None, None, None, None]:
         (
             labels,
@@ -352,10 +386,10 @@ class _LossParallelCrossEntropy(torch.autograd.Function):
         )
         # Scale the gradient in place; it has no other consumer.
         grad_logits.mul_(grad_output)
-        if ctx.return_lse:
+        if ctx.aux_output == "lse":
             # d lse / d logits = softmax; ignored tokens get no lse gradient.
-            assert grad_lse is not None
-            grad_lse = torch.where(labels != IGNORE_INDEX, grad_lse, 0)
+            assert grad_aux is not None
+            grad_lse = torch.where(labels != IGNORE_INDEX, grad_aux, 0)
             grad_logits.add_(probs * grad_lse.unsqueeze(-1))
         return grad_logits.to(ctx.logits_dtype), None, None, None, None, None
 
@@ -456,59 +490,6 @@ class MSELoss(Loss[torch.Tensor]):
         return loss, {}
 
 
-class _VocabParallelEntropy(torch.autograd.Function):
-    """Exact per-token entropy from vocab-sharded logits without a gather."""
-
-    @staticmethod
-    def spmd_typecheck(
-        result: torch.Tensor,
-        *,
-        logits: torch.Tensor,
-        tp_group: dist.ProcessGroup,
-    ) -> None:
-        """SPMD type: logits S(-1)@TP -> entropy I@TP."""
-        spmd.assert_type(logits, {tp_group: spmd.S(logits.dim() - 1)})
-        spmd.assert_local_type_like(
-            result,
-            logits,
-            {tp_group: spmd.I},  # pyrefly: ignore [bad-argument-type]
-        )
-
-    @staticmethod
-    # pyrefly: ignore [bad-override]
-    def forward(
-        ctx,
-        logits: torch.Tensor,
-        tp_group: dist.ProcessGroup,
-    ) -> torch.Tensor:
-        del ctx
-        logits = logits.float()
-
-        local_max = torch.amax(logits, dim=-1, keepdim=True)
-        global_max = funcol.all_reduce(
-            local_max, reduceOp=dist.ReduceOp.MAX.name, group=tp_group
-        )
-
-        shifted = logits - global_max
-        shifted_exp = torch.exp(shifted)
-        local_sumexp = shifted_exp.sum(dim=-1)
-        # Avoid 0 * -inf for finite distributions with masked logits while
-        # preserving NaNs for invalid distributions such as all -inf logits.
-        shifted_weighted = torch.where(
-            torch.isneginf(shifted),
-            torch.zeros_like(shifted),
-            shifted_exp * shifted,
-        )
-        local_weighted_sum = shifted_weighted.sum(dim=-1)
-        global_stats = funcol.all_reduce(
-            torch.stack((local_sumexp, local_weighted_sum)),
-            reduceOp=dist.ReduceOp.SUM.name,
-            group=tp_group,
-        )
-        sumexp, weighted_sum = global_stats.unbind()
-        return torch.log(sumexp) - weighted_sum / sumexp
-
-
 @local_compile("loss", is_batch_invariant=False, is_bitwise=False)
 def compute_logprobs(
     logits: torch.Tensor,
@@ -530,9 +511,8 @@ def compute_logprobs(
     ``None`` means they contain the full vocabulary. Batch-invariant mode
     gathers shards so trainer and vLLM generator perform the same operation
     sequence. Otherwise, statistics are computed directly from the shards.
-    Entropy is a metric only, so it is computed under ``no_grad``: it never
-    contributes gradient and must not build an autograd graph over the logits
-    softmax.
+    Entropy is a metric only: it never contributes gradient and must not build
+    an autograd graph over the logits softmax.
 
     Returns ``logprobs`` when ``return_entropy`` is False, else
     ``(logprobs, entropy)``.
@@ -552,21 +532,23 @@ def compute_logprobs(
                 "global_vocab_size is required for vocab-parallel policy statistics"
             )
         if not is_in_batch_invariant_mode():
-            logprobs = -_LossParallelCrossEntropy.apply(
+            if not return_entropy:
+                return -_LossParallelCrossEntropy.apply(
+                    logits,
+                    labels,
+                    vocab_parallel_group,
+                    global_vocab_size,
+                    "none",
+                )
+            nll, entropy = _LossParallelCrossEntropy.apply(
                 logits,
                 labels,
                 vocab_parallel_group,
                 global_vocab_size,
                 "none",
+                "entropy",  # aux_output; positional-only under spmd typechecking
             )
-            if not return_entropy:
-                return logprobs
-            with torch.no_grad():
-                entropy = _VocabParallelEntropy.apply(
-                    logits,
-                    vocab_parallel_group,
-                )
-            return logprobs, entropy
+            return -nll, entropy
 
         # The model returns a plain local vocab shard. Labels are global token
         # ids, so batch-invariant cross_entropy needs full-vocab logits.
@@ -592,7 +574,7 @@ def compute_logprobs(
         return logprobs
     with torch.no_grad():
         log_normalizer = torch.logsumexp(logits, dim=-1)
-        # Match _VocabParallelEntropy's zero contribution for masked logits.
+        # Match vocab-parallel entropy's zero contribution for masked logits.
         weighted_logits = (torch.softmax(logits, dim=-1) * logits).nan_to_num_(
             nan=0.0, posinf=torch.inf, neginf=-torch.inf
         )

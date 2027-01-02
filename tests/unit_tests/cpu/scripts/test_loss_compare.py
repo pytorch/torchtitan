@@ -90,6 +90,26 @@ class TestLossCompareCommitResolution(unittest.TestCase):
 
 
 class TestLossCompareTensorBoard(unittest.TestCase):
+    def test_rejects_loss_that_overflows_in_tensorboard(self):
+        from torchtitan.observability.metrics import TensorBoardLogger
+
+        with tempfile.TemporaryDirectory() as dump_folder:
+            logger = TensorBoardLogger.Config().build(
+                log_dir=os.path.join(dump_folder, "tb", "run")
+            )
+            try:
+                # Finite in double precision, but not in TensorBoard's float32 scalar.
+                logger.log({"loss_metrics/global_avg_loss": 4e38}, step=1)
+            finally:
+                logger.close()
+
+            with self.assertRaisesRegex(
+                ValueError, "loss_metrics/global_avg_loss.*step 1"
+            ):
+                loss_compare.extract_metrics_from_tensorboard(
+                    dump_folder, "tb", ["loss"]
+                )
+
     def test_retains_all_recorded_scalar_steps(self):
         from tensorboard.compat.proto import event_pb2, summary_pb2
         from tensorboard.summary.writer.event_file_writer import EventFileWriter

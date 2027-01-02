@@ -367,7 +367,10 @@ def _build_muse_glimmer_layers(
 def _configure_glimmer_vision(
     encoder: NaViTEncoder.Config, adapter: MuseSparkNaViTAdapter.Config
 ) -> None:
-    encoder.pos_emb_grid_order = "raster"
+    # The released 1.0 checkpoint learned its position table with Muse Spark's
+    # `xy` sampling. 1.5 uses raster (`use_ij_pos_encoding` in its HF config)
+    # and overrides this in its own builder.
+    encoder.pos_emb_grid_order = "legacy_spark"
     for config in (encoder, adapter):
         for _, linear_config, _, _ in config.traverse(Linear.Config):
             linear_config.param_init = _LINEAR_INIT
@@ -376,7 +379,7 @@ def _configure_glimmer_vision(
 def muse_glimmer_vision_configs(
     vision_adapter_dim: int = 4096,
 ) -> tuple[NaViTEncoder.Config, MuseSparkNaViTAdapter.Config]:
-    """Build the production vision tower with Glimmer's raster positional grid."""
+    """Build the production vision tower with Glimmer 1.0's positional grid."""
     encoder, adapter = muse_spark_navit_configs(vision_adapter_dim)
     _configure_glimmer_vision(encoder, adapter)
     return encoder, adapter

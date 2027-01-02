@@ -240,6 +240,7 @@ def test_queue_close_lands_behind_earlier_puts_and_rejects_later_ones(runner) ->
     queue.close(CloseMessage(), reason="closed again")  # a no-op
     with pytest.raises(RuntimeError, match="closed for the test"):
         queue.put(_message(_request("r1")))
+    queue.put_if_open(SessionReleaseMessage(session_ids=["s0"]))  # no-op once closed
 
     async def take_two() -> list[EngineLoopMessage]:
         return [await queue.get(), await queue.get()]
@@ -325,6 +326,11 @@ def test_session_releases_are_queued_only_when_the_engine_holds_session_kv(
         engine_loop.release_groups([3])
         runner.run(asyncio.sleep(0))  # `put` lands on the next loop iteration
         assert engine_loop._queue.empty() is not holds_session_kv
+
+    # `engine_loop` above has `holds_session_kv=True`; once closed, releases are no-ops.
+    engine_loop._queue.close(CloseMessage(), reason="generator is closed")
+    engine_loop.release_sessions(["s0"])
+    engine_loop.release_groups([3])
 
 
 def test_load_takes_precedence_over_queued_requests(runner) -> None:

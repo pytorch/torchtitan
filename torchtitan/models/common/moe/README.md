@@ -84,6 +84,9 @@ dispatcher alone does not make the whole model capturable.
   higher memory cost.
 - Below `1.0`: a smaller permuted output can drop tokens on overflow. Load
   balancing does not guarantee that arbitrary routing stays within capacity.
+  Training configs reject a factor below `max(1 / EP, top_k / num_experts)`, which
+  even balanced routing overflows. With 256 experts and `top_k=8` that is `0.5` at
+  EP=2 and `0.03125` from EP=32 up.
 
 The capacity factor sizes the permuted output, not the persistent communication
 buffer. Quantized experts also need the appropriate `pad_multiple`. Per-expert

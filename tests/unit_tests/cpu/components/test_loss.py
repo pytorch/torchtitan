@@ -14,6 +14,7 @@ from unittest.mock import patch
 import spmd_types as spmd
 import torch
 import torch.distributed as dist
+import torch.distributed._functional_collectives as funcol
 import torch.nn as nn
 import torch.nn.functional as F
 from spmd_types._checker import typecheck
@@ -668,12 +669,20 @@ class TestLossParallelCrossEntropy(DTensorTestBase):
         spmd.assert_type(local_logits, {tp_group: spmd.S(1)})
         with set_current_spmd_mesh(mesh):
             with typecheck(strict_mode="strict"):
-                ce, lse = cross_entropy_and_logsumexp(
-                    local_logits, local_labels, global_vocab_size=vocab_size
-                )
-                expected_ce = cross_entropy_loss(
-                    local_logits.detach(), local_labels, global_vocab_size=vocab_size
-                )
+                with patch.object(
+                    funcol, "all_reduce", wraps=funcol.all_reduce
+                ) as mock_ar:
+                    ce, lse = cross_entropy_and_logsumexp(
+                        local_logits, local_labels, global_vocab_size=vocab_size
+                    )
+                    self.assertEqual(mock_ar.call_count, 2)
+                    mock_ar.reset_mock()
+                    expected_ce = cross_entropy_loss(
+                        local_logits.detach(),
+                        local_labels,
+                        global_vocab_size=vocab_size,
+                    )
+                    self.assertEqual(mock_ar.call_count, 2)
             with self.assertRaisesRegex(ValueError, "global_vocab_size is required"):
                 cross_entropy_and_logsumexp(local_logits, local_labels)
         self.assertTrue(torch.equal(ce, expected_ce))
@@ -861,6 +870,44 @@ class TestLossParallelCrossEntropy(DTensorTestBase):
                     torch.all(compiled_grad[local_labels == IGNORE_INDEX] == 0)
                 )
 
+        # Fullgraph torch.compile parity for fused logprobs + entropy, including
+        # masked -inf entries and an all--inf row (which must preserve NaN).
+        ent_logits = global_logits.to(torch.bfloat16).clone()
+        ent_logits[2, vocab_size // 2 :] = -torch.inf
+        ent_logits[3, :] = -torch.inf
+        ent_labels = global_labels.clone()
+        ent_labels[2] = 0
+        ent_labels[3] = IGNORE_INDEX
+        local_ent_logits = distribute_tensor(ent_logits, mesh, (Shard(1),)).to_local()
+        local_ent_labels = distribute_tensor(
+            ent_labels, mesh, (Replicate(),)
+        ).to_local()
+
+        def logprobs_and_entropy(logits, labels):
+            return compute_logprobs(
+                logits,
+                labels,
+                vocab_parallel_group=tp_group,
+                return_entropy=True,
+                global_vocab_size=vocab_size,
+            )
+
+        compiled_ent = torch.compile(
+            logprobs_and_entropy, fullgraph=True, backend="aot_eager"
+        )
+        x_eager = local_ent_logits.detach().clone().requires_grad_(True)
+        x_comp = local_ent_logits.detach().clone().requires_grad_(True)
+        lp_e, ent_e = logprobs_and_entropy(x_eager, local_ent_labels)
+        lp_c, ent_c = compiled_ent(x_comp, local_ent_labels)
+        self.assertFalse(ent_e.requires_grad)
+        self.assertFalse(ent_c.requires_grad)
+        self.assertTrue(torch.isnan(ent_e[3]))
+        torch.testing.assert_close(lp_c, lp_e, equal_nan=True)
+        torch.testing.assert_close(ent_c, ent_e, equal_nan=True)
+        (lp_e * weights).sum().backward()
+        (lp_c * weights).sum().backward()
+        torch.testing.assert_close(x_comp.grad, x_eager.grad, equal_nan=True)
+
     @with_comms
     def test_vocab_parallel_policy_stats_parity(self):
         """Check no-gather logprobs, entropy, gradients, and SPMD types."""
@@ -977,14 +1024,18 @@ class TestLossParallelCrossEntropy(DTensorTestBase):
 
                     with set_current_spmd_mesh(mesh):
                         with typecheck(strict_mode="strict"):
-                            logprobs, entropy = compute_logprobs(
-                                local_logits,
-                                local_labels,
-                                vocab_parallel_group=tp_group,
-                                return_entropy=True,
-                                global_vocab_size=vocab_size,
-                                temperature=local_temperature,
-                            )
+                            with patch.object(
+                                funcol, "all_reduce", wraps=funcol.all_reduce
+                            ) as mock_ar:
+                                logprobs, entropy = compute_logprobs(
+                                    local_logits,
+                                    local_labels,
+                                    vocab_parallel_group=tp_group,
+                                    return_entropy=True,
+                                    global_vocab_size=vocab_size,
+                                    temperature=local_temperature,
+                                )
+                                self.assertEqual(mock_ar.call_count, 2)
 
                     self.assertIs(spmd.get_axis_local_type(logprobs, tp_group), spmd.I)
                     self.assertIs(spmd.get_axis_local_type(entropy, tp_group), spmd.I)

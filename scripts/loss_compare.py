@@ -65,6 +65,7 @@ Example usages:
 """
 
 import argparse
+import math
 import os
 import shlex
 import shutil
@@ -216,8 +217,16 @@ def extract_scalar_from_tensorboard(
             f"Available tags: {available_tags}"
         )
 
-    scalars = event_acc.Scalars(scalar_tag)
-    values = {scalar.step: scalar.value for scalar in scalars}
+    # The optimizer checks only rank-local losses; the fp32 cross-rank sum that
+    # becomes global_avg_loss (trainer.py) can still overflow to inf.
+    values = {}
+    for scalar in event_acc.Scalars(scalar_tag):
+        if not math.isfinite(scalar.value):
+            raise ValueError(
+                f"Non-finite TensorBoard scalar '{scalar_tag}' at step {scalar.step} "
+                f"in {event_dir}: {scalar.value!r}"
+            )
+        values[scalar.step] = scalar.value
 
     log_print(
         f"Extracted {len(values)} steps for '{scalar_tag}' from TensorBoard events"

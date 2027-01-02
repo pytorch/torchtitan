@@ -75,9 +75,9 @@ def _num_permuted_tokens_for_non_blocking(
     capacity_factor=1.0 sizes for the worst case (every token routed to
     every local expert) — no tokens are dropped but memory usage is highest.
     Values < 1.0 reduce memory at the cost of potentially dropping tokens
-    when the permuted offset exceeds the buffer capacity.  With forced load
-    balancing (e.g. routing_algo="round_robin"), token distribution across experts
-    is roughly uniform, so values < 1.0 are safe in practice.
+    when the permuted offset exceeds the buffer capacity.  Balanced routing fills
+    num_tokens * top_k rows, so values below max(1 / ep_size, top_k / num_experts)
+    always drop tokens; config validation rejects them.
     """
     n = int(
         num_tokens
