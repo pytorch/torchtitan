@@ -29,7 +29,7 @@ is applied during model parallelization.
 | `accelerator_graph.py` | Accelerator graph capture and replay of the training step. |
 | `local_compile.py` | `torch.compile` of named model regions. |
 | `batch_invariant.py` | Batch-invariant (bitwise-reproducible) kernels. |
-| `offloading.py` | NUMA binding of each rank to the CPU node local to its GPU. |
+| `offloading.py` | Binds each rank's CPUs and host memory to its GPU's NUMA node. |
 
 ## First optimizer update
 
