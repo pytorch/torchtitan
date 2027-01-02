@@ -26,8 +26,10 @@ from torch.testing._internal.distributed._tensor.common_dtensor import (
 
 from torchtitan.distributed.spmd_types import set_current_spmd_mesh, set_spmd_meshes
 from torchtitan.models.common.decoder_sharding import (
+    cp_vocab_parallel_token_embedding_sharding_config,
     dense_param_placement,
     residual_activation_placement,
+    token_embedding_sharding_config,
     token_id_placement,
 )
 from torchtitan.models.common.embedding import VocabParallelEmbedding
@@ -211,8 +213,9 @@ class TestEmbedding(DTensorTestBase):
                 expected.sum().backward()
                 # The masked vocab-shard lookup, before the reduction that
                 # HFVocabParallelEmbedding.forward adds.
-                with set_current_spmd_mesh(mesh):
-                    partial_output = embedding._lookup_vocab_shard(tokens)
+                partial_output = embedding._lookup_vocab_shard(
+                    tokens, mesh.get_group("tp")
+                )
                 partial_output.sum().backward()
                 output = partial_output.detach().clone()
                 dist.all_reduce(output, group=mesh.get_group("tp"))
@@ -257,7 +260,11 @@ class TestEmbedding(DTensorTestBase):
 
                 embedding = (
                     VocabParallelEmbedding.Config(
-                        num_embeddings=vocab_size, embedding_dim=32
+                        num_embeddings=vocab_size,
+                        embedding_dim=32,
+                        sharding_config=token_embedding_sharding_config(
+                            enable_sp=enable_sp
+                        ),
                     )
                     .build()
                     .to(self.device_type)
@@ -288,6 +295,66 @@ class TestEmbedding(DTensorTestBase):
                     embedding.weight.grad,
                     distribute_tensor(
                         reference.weight.grad, tp_mesh, (Shard(0),)
+                    ).to_local(),
+                    atol=0,
+                    rtol=0,
+                )
+
+        # Vocab sharded over CP: the token ids and the output are CP-sharded.
+        mesh = init_device_mesh(
+            self.device_type, (1, 4, 1), mesh_dim_names=("dp", "cp", "tp")
+        )
+        cp_mesh = mesh["cp"]
+        cp_rank = cp_mesh.get_local_rank()
+        sharding_config = cp_vocab_parallel_token_embedding_sharding_config()
+        for vocab_size in (128, 131):
+            with self.subTest(vocab_size=vocab_size, vocab_axis="cp"):
+                torch.manual_seed(42)
+                global_weight = torch.randn(vocab_size, 32, device=self.device_type)
+                tokens = torch.randint(0, vocab_size, (16,), device=self.device_type)
+                reference = nn.Embedding.from_pretrained(global_weight, freeze=False)
+                expected = reference(tokens)
+                expected.backward(torch.ones_like(expected))
+
+                embedding = (
+                    VocabParallelEmbedding.Config(
+                        num_embeddings=vocab_size,
+                        embedding_dim=32,
+                        sharding_config=sharding_config,
+                    )
+                    .build()
+                    .to(self.device_type)
+                )
+                embedding.weight = nn.Parameter(
+                    distribute_tensor(global_weight, cp_mesh, (Shard(0),)).to_local()
+                )
+                local_tokens = tokens.chunk(4)[cp_rank]
+                set_spmd_meshes(
+                    dense_mesh=mesh, sparse_mesh=None, dense_sp_enabled=False
+                )
+                with (
+                    set_current_spmd_mesh(mesh),
+                    typecheck(strict_mode="strict", local=False),
+                ):
+                    embedding._parameters["weight"] = spmd.assert_type(
+                        embedding.weight,
+                        sharding_config.state_shardings["weight"],
+                    )
+                    output = embedding(
+                        spmd.assert_type(local_tokens, token_id_placement())
+                    )
+                    spmd.assert_type(
+                        output, residual_activation_placement(enable_sp=False)
+                    )
+                    output.backward(torch.ones_like(output))
+
+                self.assertEqual(output, expected.chunk(4)[cp_rank], atol=0, rtol=0)
+                # The rank losses cover every token once, and the P -> S(0)
+                # backward all-gathers the output gradient over CP.
+                self.assertEqual(
+                    embedding.weight.grad,
+                    distribute_tensor(
+                        reference.weight.grad, cp_mesh, (Shard(0),)
                     ).to_local(),
                     atol=0,
                     rtol=0,

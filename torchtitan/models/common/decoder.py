@@ -452,7 +452,8 @@ class Decoder(BaseModel):
 
         TODO: issue the gather from its consumer instead: inside ``lm_head``
         (a column-parallel linear), with ``ChunkedLossWrapper`` gathering once
-        before it chunks.
+        before it chunks, in the same place as its CP gather for a CP-sharded
+        vocab, so that TP and CP share one gather.
         """
         if self.norm is None:
             return h

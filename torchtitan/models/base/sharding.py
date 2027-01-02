@@ -26,6 +26,7 @@ from torchtitan.distributed.spmd_types import _per_axis_types, spmd_axes
 __all__ = [
     "ShardingConfig",
     "resolve_placements",
+    "state_shard_axis",
 ]
 
 
@@ -114,3 +115,21 @@ def resolve_placements(
             p = Replicate()
         result.append(p)
     return tuple(result)
+
+
+def state_shard_axis(
+    sharding_config: ShardingConfig | None, state: str, *, dim: int
+) -> MeshAxisName | None:
+    """Return the mesh axis that shards tensor dim ``dim`` of state ``state``,
+    or ``None`` if no axis shards it or the state has no declared layout."""
+    if sharding_config is None or state not in sharding_config.state_shardings:
+        return None
+    axis_types = _per_axis_types(sharding_config.state_shardings[state])
+    return next(
+        (
+            axis
+            for axis, axis_type in axis_types.items()
+            if isinstance(axis_type, spmd.Shard) and axis_type.dim == dim
+        ),
+        None,
+    )
