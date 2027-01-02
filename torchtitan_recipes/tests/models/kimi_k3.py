@@ -16,12 +16,18 @@ from torchtitan.components.data.multimodal.vision_processor import (
     VisionProcessor,
 )
 from torchtitan.components.loss import ChunkedLossWrapper, CrossEntropyLoss
-from torchtitan.components.optim import LRSchedulersContainer, Optim
+from torchtitan.components.optim import (
+    AdamW,
+    LRSchedulersContainer,
+    Optim,
+    OptimizersContainer,
+)
 from torchtitan.components.tokenizer import MultiModalTokenizer
 from torchtitan.config import PrecisionConfig, TrainingConfig
 from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.config.transform import apply_transforms
 from torchtitan.distributed.activation_remat import DefaultActivationRematConfig
+from torchtitan.distributed.storage_sharding import FlexShardConfig
 from torchtitan.models.common.config_utils import (
     decoder_vocab_size,
     DEFAULT_DEBUG_MODEL_SEQ_LEN,
@@ -104,6 +110,31 @@ def kimi_k3_debugmodel(
         parallelism=parallelism,
         checkpointer=None,
         activation_remat=DefaultActivationRematConfig(),
+    )
+
+
+def kimi_k3_debugmodel_flex4_ep2() -> Trainer.Config:
+    """Exercise Kimi K3's vision encoder and FP32 KDA parameters with FlexShard."""
+    config = kimi_k3_debugmodel(
+        seq_len=512,
+        attn_backend="flex",
+        parallelism=ParallelismConfig(
+            data_parallel_shard_degree=4, expert_parallel_degree=2
+        ),
+    )
+    assert isinstance(config.loss, ChunkedLossWrapper.Config)
+    return replace(
+        config,
+        parallelism=replace(config.parallelism, storage_sharding=FlexShardConfig()),
+        loss=config.loss.loss_fn,
+        optim=replace(
+            config.optim,
+            optimizer=OptimizersContainer.Config(
+                optimizers=[AdamW.Config(pattern=r".*", lr=1e-5, fused=True)],
+            ),
+        ),
+        precision=PrecisionConfig(),
+        activation_remat=None,
     )
 
 
