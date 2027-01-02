@@ -209,6 +209,78 @@ Current limitations:
   graph-trainer numerics and integration suites. Composability with additional
   overlap or sharding modes should be validated with loss comparison before use.
 
+### Joint DeepEP Overlap
+
+With the DeepEP token dispatcher, DeepEP v2.5 or newer and regional Inductor
+compilation, you can enable either direction independently. Both default to
+off. This example enables both directions on the expand layout.
+
+```python
+config = graph_trainer_deepseek_v3_debugmodel_deepep(do_expand=True)
+config.compile.deepep_dispatch_overlap = True
+config.compile.deepep_backward_overlap = True
+```
+
+The joint `deepep_overlap_pass` plans all enabled communication windows on
+the original FX graph. It preserves the order of independent work within
+each window and recompiles once if the graph changes. The scheduler uses
+one compute stream alongside DeepEP communication.
+
+Compact (default) receives one row per token and gathers local expert picks.
+For expand, pass `kwargs={"do_expand": True}` to the DeepEP
+`TokenDispatcherTransform`. DeepEP groups rows by expert and reduces them in
+combine. This can change rounding and the size of saved activations when
+several picks land on the same rank. Compare overlap on/off within each layout.
+Both layouts support backward overlap and use exact receive counts in training.
+Static CUDA graph inference still requires `cuda_graph_compatible=True` under
+`no_grad`.
+
+#### Forward dispatch
+
+Both layouts wait on the host for receive counts. When forward overlap is
+enabled, GraphTrainer splits dispatch into `deepep.launch_dispatch` and
+`deepep.wait_dispatch` before tracing, then moves independent forward work
+(the shared experts in the common MoE layout) between the two nodes so it runs
+while dispatch is in flight. The scheduler can look past a private scatter
+into a fresh zero buffer, a single-use BF16 cast before combine and single-use
+views of its output. The scatter, cast and views all stay after the wait.
+`graph_trainer_deepseek_v3_debugmodel_deepep` in the test recipes shows the setup.
+For tuning, compare the following configurations with the same model and inputs:
+
+| Configuration | Dispatch | Shared-expert scheduling |
+| --- | --- | --- |
+| `deepep_dispatch_overlap = False` | Unsplit dispatch | Unchanged |
+| `deepep_dispatch_overlap = True`, `disable_passes = ["deepep_dispatch_overlap_pass"]` | Split launch/wait | Unchanged |
+| `deepep_dispatch_overlap = True` | Split launch/wait | Between launch and wait |
+
+The split-only configuration isolates dispatch overhead. Comparing it with the
+full feature measures the scheduling benefit. Append to `disable_passes` if
+other passes are already disabled. The names `deepep_dispatch_overlap_pass`
+and `deepep_backward_overlap_pass` disable their respective directions.
+Disabling `deepep_overlap_pass` skips both directions. In either forward
+ablation the split requested before tracing remains in place.
+
+DeepEP has one communication buffer. It cannot support the second
+in-flight exchange required by `ep_overlap` chunking.
+
+#### Backward combine
+
+With backward overlap enabled, the pass splits each traced
+`deepep.dispatch_bwd` that has independent backward compute
+into an asynchronous combine launch and a deferred epilogue wait. Within the
+matching backward interval, the pass queues the activation and routing-score
+gradient dependencies first, launches the combine, then runs independent compute
+such as expert weight gradients before waiting. Mutation, random operations,
+collectives, and opaque calls are scheduling barriers; windows with no
+independent compute remain unsplit. The ordered effect chain prevents another
+exchange from reusing the single DeepEP buffer before the wait.
+
+This experimental option requires DeepEP v2.5 or newer and regional Inductor
+compilation; full compilation may reorder the overlap window. It is disabled by
+default and can be enabled independently of forward dispatch overlap. For an
+API-only diagnostic, call `deepep_backward_overlap_pass(..., schedule_compute=False)`
+to split launch/wait without moving compute.
+
 ### Experimental AutoParallel Sharding
 
 GraphTrainer can use AutoParallel to solve SPMD placement for supported models,

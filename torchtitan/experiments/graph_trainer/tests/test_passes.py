@@ -3923,6 +3923,66 @@ class TestChunkPasses(TestCase):
             pass_name(pass_fn) for pass_fn in compile_time_passes(traced_result, config)
         ]
 
+    def test_deepep_overlap_passes_pipeline_order(self):
+        from torchtitan.experiments.graph_trainer.passes import _get_pass_name
+
+        traced, cfg = self._compile_config_for_ep_overlap_test()
+        cfg.compile.ep_overlap.enabled = False
+        cfg.compile.inductor_compilation = "regional"
+        name = "deepep_overlap_pass"
+        self.assertNotIn(name, self._compile_pass_names(traced, cfg))
+
+        cfg.compile.deepep_dispatch_overlap = True
+        cfg.compile.deepep_backward_overlap = True
+        names = self._compile_pass_names(traced, cfg)
+        self.assertEqual(names.count(name), 1)
+        self.assertNotIn("deepep_dispatch_overlap_pass", names)
+        self.assertNotIn("deepep_backward_overlap_pass", names)
+        self.assertLess(
+            names.index("joint_transformer_block_bucketing_reordering_pass"),
+            names.index(name),
+        )
+        self.assertLess(names.index(name), names.index("regional_inductor_pass"))
+
+        # The same directions must be selected even when the caller builds
+        # the pass list without the final Inductor or runtime filtering.
+        for fwd, bwd, disabled, expected in (
+            (True, True, [], (True, True)),
+            (True, False, [], (True, False)),
+            (False, True, [], (False, True)),
+            (True, True, ["deepep_dispatch_overlap_pass"], (False, True)),
+            (True, True, ["deepep_backward_overlap_pass"], (True, False)),
+            (True, False, ["deepep_dispatch_overlap_pass"], None),
+            (False, True, ["deepep_backward_overlap_pass"], None),
+            (True, True, ["deepep_overlap_pass"], None),
+        ):
+            with self.subTest(forward=fwd, backward=bwd, disabled=disabled):
+                cfg.compile.deepep_dispatch_overlap = fwd
+                cfg.compile.deepep_backward_overlap = bwd
+                cfg.compile.disable_passes = disabled
+                passes = compile_time_passes(traced, cfg, include_inductor=False)
+                matches = [p for p in passes if _get_pass_name(p) == name]
+                if expected is None:
+                    self.assertEqual(matches, [])
+                else:
+                    (schedule,) = matches
+                    self.assertEqual(
+                        schedule.keywords,
+                        {"forward": expected[0], "backward": expected[1]},
+                    )
+
+        cfg.compile.disable_passes = []
+        cfg.compile.inductor_compilation = "full"
+        with self.assertRaisesRegex(ValueError, "regional"):
+            compile_time_passes(traced, cfg)
+        cfg.compile.deepep_backward_overlap = False
+        with self.assertRaisesRegex(ValueError, "regional"):
+            compile_time_passes(traced, cfg)
+        cfg.compile.deepep_dispatch_overlap = False
+        cfg.compile.deepep_backward_overlap = True
+        with self.assertRaisesRegex(ValueError, "regional"):
+            compile_time_passes(traced, cfg)
+
     def test_ep_overlap_pass_pipeline_order(self):
         traced_result, config = self._compile_config_for_ep_overlap_test()
         names = self._compile_pass_names(traced_result, config)

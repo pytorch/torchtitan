@@ -53,6 +53,7 @@ from torchtitan.experiments.graph_trainer.debug_utils import (
     snapshot_graph,
     tlparse_log_graph_pass,
 )
+from torchtitan.experiments.graph_trainer.deepep_overlap_pass import deepep_overlap_pass
 from torchtitan.experiments.graph_trainer.ep_eager_chunk import (
     populate_eager_chunk_metadata_pass,
 )
@@ -391,6 +392,30 @@ def compile_time_passes(
 
     if config.compile.enable_async_tensor_parallel:
         passes.append(async_tensor_parallel_pass)
+
+    if (
+        config.compile.deepep_dispatch_overlap or config.compile.deepep_backward_overlap
+    ) and config.compile.inductor_compilation != "regional":
+        raise ValueError(
+            "compile.deepep_dispatch_overlap and compile.deepep_backward_overlap "
+            "require regional Inductor compilation; full compilation may reorder "
+            "the overlap window"
+        )
+    # Bind direction-specific ablations before constructing the joint pass.
+    # Precompilation also uses this list, without runtime pass filtering.
+    disabled = config.compile.disable_passes
+    forward = (
+        config.compile.deepep_dispatch_overlap
+        and "deepep_dispatch_overlap_pass" not in disabled
+    )
+    backward = (
+        config.compile.deepep_backward_overlap
+        and "deepep_backward_overlap_pass" not in disabled
+    )
+    if (forward or backward) and "deepep_overlap_pass" not in disabled:
+        passes.append(
+            functools.partial(deepep_overlap_pass, forward=forward, backward=backward)
+        )
 
     # Registered passes (e.g. kernel fusions) run last on the joint graph,
     # after memory policy, remat and collective scheduling, and before any
