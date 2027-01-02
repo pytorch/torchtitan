@@ -32,6 +32,9 @@ from torchtitan_recipes.tests.graph_trainer.llama3 import (
 from torchtitan_recipes.tests.graph_trainer.muse_glimmer import (
     graph_trainer_muse_glimmer_debugmodel_flex,
 )
+from torchtitan_recipes.tests.graph_trainer.muse_spark import (
+    graph_trainer_muse_spark_debugmodel,
+)
 from torchtitan_recipes.tests.graph_trainer.qwen3 import (
     graph_trainer_qwen3_debugmodel,
     graph_trainer_qwen3_debugmodel_moe,
@@ -42,6 +45,7 @@ from torchtitan_recipes.tests.models.deepseek_v3 import (
 )
 from torchtitan_recipes.tests.models.llama3 import llama3_debugmodel
 from torchtitan_recipes.tests.models.muse_glimmer import muse_glimmer_debugmodel
+from torchtitan_recipes.tests.models.muse_spark import muse_spark_debugmodel
 from torchtitan_recipes.tests.models.qwen3 import qwen3_debugmodel, qwen3_moe_debug
 
 
@@ -320,6 +324,55 @@ def muse_glimmer_eager_numerics():
 
 def muse_glimmer_graph_numerics():
     return _muse_glimmer_numerics(graph_trainer_muse_glimmer_debugmodel_flex())
+
+
+def _muse_spark_numerics(config):
+    """Run Muse Spark with K/V all-gather CP2, TP2 with SP, and EP2.
+
+    The 64-GPU Muse Spark recipe uses K/V all-gather CP. SimpleFSDP and FSDP2
+    shard parameters over the CP axis.
+    """
+    from torchtitan.config.transform import apply_transforms, ContextParallelTransform
+    from torchtitan.models.common.attention import (
+        FlexInnerAttention,
+        SlidingWindowFlexInnerAttention,
+    )
+    from torchtitan.models.common.attention.cp_attention import (
+        AllGatherKVFlexInnerAttention,
+        AllGatherKVSlidingWindowFlexInnerAttention,
+    )
+
+    config.parallelism.data_parallel_shard_degree = 1
+    config.parallelism.context_parallel_degree = 2
+    return apply_transforms(
+        config,
+        [
+            ContextParallelTransform(
+                inner_attention_map={
+                    FlexInnerAttention: AllGatherKVFlexInnerAttention,
+                    SlidingWindowFlexInnerAttention: (
+                        AllGatherKVSlidingWindowFlexInnerAttention
+                    ),
+                }
+            )
+        ],
+    )
+
+
+def muse_spark_seed_numerics():
+    """Create the Muse Spark seed checkpoint on one GPU, without CP attention."""
+    return muse_spark_debugmodel()
+
+
+def muse_spark_eager_numerics():
+    config = muse_spark_debugmodel()
+    # Match GraphTrainer, which captures model and loss in one eager FX graph.
+    config.model.local_compile.regions = []
+    return _without_inplace_wgrad_accum(_muse_spark_numerics(config))
+
+
+def muse_spark_graph_numerics():
+    return _muse_spark_numerics(graph_trainer_muse_spark_debugmodel())
 
 
 def _kimi_k3_numerics(config):
