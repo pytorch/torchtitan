@@ -321,16 +321,34 @@ def test_session_releases_are_queued_only_when_the_engine_holds_session_kv(
     for holds_session_kv in (False, True):
         engine = _FakeEngine()
         engine.holds_session_kv = holds_session_kv
-        engine_loop = _bare_loop(event_loop=runner.get_loop(), engine=engine)
-        engine_loop.release_sessions(["s0"])
+        engine_loop = _bare_loop(
+            event_loop=runner.get_loop(),
+            engine=engine,
+            dp_size=2,
+            dp_routing_strategy=StickySessionRoutingStrategy.Config(
+                max_sessions=2, repin_load_ratio=None
+            ),
+        )
+        dispatcher = engine_loop._request_dispatcher
+        first = _decide(runner, engine_loop, [], _request("live"), _request("done"))
+        dispatcher.rank0_stamp_min_policy_version(first.requests_per_dp_rank)
+        dispatcher.process_finished_requests([_finished("live"), _finished("done")], 0)
+        engine_loop.release_sessions(["done"])
         engine_loop.release_groups([3])
         runner.run(asyncio.sleep(0))  # `put` lands on the next loop iteration
         assert engine_loop._queue.empty() is not holds_session_kv
 
+        # Even without held KV, "done" must make room before "new" evicts "live".
+        turn = _request("turn", routing_session_id="live")
+        decision = _decide(runner, engine_loop, [], _request("new"), turn)
+        assert turn in decision.requests_per_dp_rank[0]
+
     # `engine_loop` above has `holds_session_kv=True`; once closed, releases are no-ops.
-    engine_loop._queue.close(CloseMessage(), reason="generator is closed")
+    runner.run(engine_loop.close())
     engine_loop.release_sessions(["s0"])
     engine_loop.release_groups([3])
+    assert not dispatcher._rank0_pending_session_releases
+    assert not dispatcher._rank0_pending_group_releases
 
 
 def test_load_takes_precedence_over_queued_requests(runner) -> None:
@@ -592,6 +610,31 @@ def test_release_groups_drops_pins(runner) -> None:
         _admit(runner, engine_loop, _request("t2", group_id=1, routing_session_id="s0"))
         == 4
     )
+
+
+def test_release_groups_drops_dp_pins_without_session_releases(runner) -> None:
+    # The outer router may have repinned the rollout to another generator.
+    engine_loop = _bare_loop(
+        event_loop=runner.get_loop(),
+        dp_size=2,
+        dp_routing_strategy=StickySessionRoutingStrategy.Config(repin_load_ratio=None),
+    )
+    dispatcher = engine_loop._request_dispatcher
+    dispatcher.rank0_route([_request("r0", group_id=1, routing_session_id="s0")])
+    # Reusing the ID in another group must detach it from the old group.
+    dispatcher.rank0_route([_request("r1", group_id=2, routing_session_id="s0")])
+    engine_loop.release_groups([1])
+    turn = _request("r2", group_id=2, routing_session_id="s0")
+    assert dispatcher.rank0_route([turn]) == [[turn], []]
+
+    engine_loop.release_groups([2])
+    dispatcher.rank0_route([])
+    assert not dispatcher._rank0_group_sessions
+    assert not dispatcher._rank0_session_groups
+
+    # A fresh assignment goes to the idle rank instead of the old pin on rank 0.
+    request = _request("r3", group_id=3, routing_session_id="s0")
+    assert dispatcher.rank0_route([request]) == [[], [request]]
 
 
 # --- engine loop thread ---

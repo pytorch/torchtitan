@@ -40,10 +40,10 @@ class IntraGeneratorRouter(Configurable):
     of load to the chosen DP rank, and the matching ``release`` removes it. The
     request_id -> DP rank map is kept internal, so callers reserve and release a
     request purely by its ``request_id`` and never track the chosen rank or its
-    load themselves.
+    load themselves. A request's ``release`` preserves session affinity across
+    turns. Call ``release_session`` after the last turn to drop the DP rank pin.
 
-    This class is not thread-safe. Drive a router instance from one event loop
-    or otherwise synchronize access to ``reserve`` and ``release``.
+    This class is not thread-safe. Only rank 0's engine-loop thread drives it.
     """
 
     @dataclass(kw_only=True, slots=True)
@@ -91,3 +91,7 @@ class IntraGeneratorRouter(Configurable):
         assert (
             handle.reserved_load >= 0
         ), f"dp rank {dp_rank} reserved_load went negative: {handle.reserved_load}"
+
+    def release_session(self, session_id: str) -> None:
+        """Forget the DP rank assignment of a finished session."""
+        self._strategy.release_session(session_id)

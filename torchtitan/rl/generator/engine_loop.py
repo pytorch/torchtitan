@@ -99,12 +99,13 @@ class EngineLoop:
 
     For DP>1, the requests will be routed among DPs first. See RequestDispatcher's docstring for more details.
 
-    Threading: the engine and everything the loop touches (queue, replies, dispatcher) live on
-    the engine loop thread, whose event loop is `event_loop`. `generate` and `load_model_state_dict`
-    run on the caller's event loop and reach the loop only through the thread-safe queue and the
-    `concurrent.futures.Future`s it resolves. `release_groups` is an exception: it pops cache-salt
-    pins directly; each pop, like the loop's `setdefault`, is a single dict operation, atomic
-    under the GIL.
+    Threading: the engine and DP router run on the engine-loop thread. The caller's thread
+    submits `generate` and `load_model_state_dict` through the thread-safe queue and awaits
+    their futures. The dispatcher buffers session and group IDs so the loop can drop DP
+    pins before routing more requests. Only held KV needs a queue message to wake the loop
+    and broadcast the release to every rank.
+    `release_groups` pops cache-salt pins directly. Each pop, like the loop's `setdefault`,
+    is a single dict operation, atomic under the GIL.
 
     A model state dict load rides the same loop: `load_model_state_dict` puts a
     `ModelStateDictLoadMessage` on the queue, which rank 0 turns into a
@@ -216,20 +217,26 @@ class EngineLoop:
         await asyncio.wrap_future(reply)
 
     def release_groups(self, group_ids: list[int]) -> None:
-        """RANK 0: drop the pinned cache salts and held KV of finished rollout groups (a no-op
-        for held KV once closed)."""
+        """Drop finished groups' cache salts and, on rank 0 while open, request
+        release of their DP pins and any held KV."""
         # A pop can land partway through `_decide_next_action`'s stamping loop, so requests of a
         # released group in one batch can get different versions. If every batch must see one
         # consistent snapshot of the pins, send releases through the queue instead.
         for group_id in group_ids:
             self._group_min_policy_versions.pop(group_id, None)
-        if self._holds_session_kv and self._rank == 0:
+        if self._rank != 0 or self._queue.closed:
+            return
+        self._request_dispatcher.rank0_release_groups(group_ids)
+        if self._holds_session_kv:
             self._queue.put_if_open(SessionReleaseMessage(group_ids=group_ids))
 
     def release_sessions(self, session_ids: list[str]) -> None:
-        """RANK 0: release the held KV of sessions whose rollout ended (a no-op unless the
-        engine holds session KV and the loop is open)."""
-        if self._holds_session_kv and self._rank == 0:
+        """RANK 0: request release of finished sessions' DP pins and any held KV
+        while the loop is open."""
+        if self._rank != 0 or self._queue.closed:
+            return
+        self._request_dispatcher.rank0_release_sessions(session_ids)
+        if self._holds_session_kv:
             self._queue.put_if_open(SessionReleaseMessage(session_ids=session_ids))
 
     def log_engine_stats(self, step: int) -> None:

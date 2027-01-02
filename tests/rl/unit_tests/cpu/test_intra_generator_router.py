@@ -100,6 +100,22 @@ def test_sticky_pins_session_to_dp_rank():
     assert router.reserve("r2", routing_session_id="s1") != first
 
 
+def test_release_session_preserves_live_pins_at_capacity():
+    router = IntraGeneratorRouter.Config(
+        strategy=StickySessionRoutingStrategy.Config(max_sessions=2)
+    ).build(dp_degree=4)
+    live = router.reserve("r0", routing_session_id="live")
+    router.release("r0")
+    done = router.reserve("r1", routing_session_id="done")
+    router.release("r1")
+    router.release_session("done")
+
+    # The new session would evict the older live pin if "done" still occupied a slot.
+    router.reserve("r2", routing_session_id="new")
+    assert router.reserve("r3", routing_session_id="live") == live
+    assert router.reserve("r4", routing_session_id="done") != done
+
+
 @pytest.mark.parametrize("dp_degree", [0, 1])
 def test_rejects_dp_degree_without_routing(dp_degree: int):
     with pytest.raises(ValueError, match="dp_degree must be > 1"):

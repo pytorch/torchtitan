@@ -489,7 +489,8 @@ class Generator(Configurable):
         )
 
     async def release_groups(self, group_ids: list[int]) -> None:
-        """Drop the pinned cache salts and the held KV of finished rollout groups.
+        """Drop finished groups' cache salts and ask the engine loop to release
+        their remaining DP session pins and any held KV.
 
         Args:
             group_ids: Groups with no more generation calls.
@@ -497,8 +498,7 @@ class Generator(Configurable):
         self._engine_loop.release_groups(group_ids)
 
     async def release_sessions(self, session_ids: list[str]) -> None:
-        """Release the held KV of sessions whose rollout ended (rank 0; a no-op unless the
-        engine holds session KV).
+        """Ask rank 0's engine loop to release finished sessions' DP pins and any held KV.
 
         Args:
             session_ids: Routing session ids with no more generation calls.
