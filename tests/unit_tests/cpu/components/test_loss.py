@@ -95,6 +95,23 @@ class TestLoss(unittest.TestCase):
                 )
                 self.assertFalse(entropy.requires_grad)
 
+    def test_compute_logprobs_entropy_is_shift_invariant(self):
+        # A confident policy with many small probabilities makes cancellation visible.
+        logits = torch.full((1, 4096), -16.0)
+        logits[0, 0] = 0.0
+        logits[0, -1] = -torch.inf
+        shifted = logits + torch.tensor([[-64.0], [0.0], [64.0]])
+        _, entropy = compute_logprobs(
+            shifted,
+            torch.zeros(3, dtype=torch.long),
+            vocab_parallel_group=None,
+            return_entropy=True,
+        )
+        expected = torch.distributions.Categorical(logits=logits.double()).entropy()
+        torch.testing.assert_close(
+            entropy.double(), expected.expand_as(entropy), rtol=0, atol=1e-6
+        )
+
     def test_compute_logprobs_entropy_preserves_invalid_distributions(self):
         logits = torch.tensor(
             [[-torch.inf, -torch.inf], [torch.inf, 0.0], [torch.nan, 0.0]]

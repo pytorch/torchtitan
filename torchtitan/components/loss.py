@@ -573,13 +573,14 @@ def compute_logprobs(
     if not return_entropy:
         return logprobs
     with torch.no_grad():
-        log_normalizer = torch.logsumexp(logits, dim=-1)
-        # Match vocab-parallel entropy's zero contribution for masked logits.
-        weighted_logits = (torch.softmax(logits, dim=-1) * logits).nan_to_num_(
-            nan=0.0, posinf=torch.inf, neginf=-torch.inf
-        )
-        entropy = log_normalizer - weighted_logits.sum(dim=-1)
-        entropy.masked_fill_(~torch.isfinite(log_normalizer), torch.nan)
+        # Center both terms to avoid cancellation under a common logit shift.
+        shifted = logits - logits.amax(dim=-1, keepdim=True)
+        exp_shifted = shifted.exp()
+        sum_exp = exp_shifted.sum(dim=-1)
+        # As in the vocab-parallel path, masked logits contribute zero (0 * -inf).
+        # Invalid distributions still propagate NaN through sum_exp.
+        weighted_sum = shifted.mul_(exp_shifted).nan_to_num_().sum(dim=-1)
+        entropy = sum_exp.log() - weighted_sum / sum_exp
     return logprobs, entropy
 
 
