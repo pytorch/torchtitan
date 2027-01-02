@@ -55,6 +55,7 @@ class Module(nn.Module, Configurable):
     # ActivationRematConfig.apply replaces these defaults on every Module in a
     # checkpointed block.
     # Outside an enclosing torch_remat checkpoint, they do not affect execution.
+    _full_activation_remat: bool = False
     _remat_module_fqn: str = ""
     _remat_save_patterns: tuple[str, ...] = ()
     _remat_recompute_patterns: tuple[str, ...] = ()
@@ -98,6 +99,8 @@ class Module(nn.Module, Configurable):
         self,
         save_patterns: Sequence[str],
         recompute_patterns: Sequence[str] = (),
+        *,
+        full_activation_remat: bool = False,
     ) -> None:
         """Configure remat region names and save patterns in this module tree.
 
@@ -111,6 +114,7 @@ class Module(nn.Module, Configurable):
         for module_fqn, module in self.named_modules():
             if not isinstance(module, Module):
                 continue
+            module._full_activation_remat = full_activation_remat
             module._remat_module_fqn = module_fqn
             module._remat_save_patterns = configured_save_patterns
             module._remat_recompute_patterns = configured_recompute_patterns

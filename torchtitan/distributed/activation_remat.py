@@ -327,7 +327,9 @@ class ActivationRematConfig:
             if any(block_fqn in override.blocks for override in self.block_overrides):
                 overridden.append(block_fqn)
             transformer_block.configure_remat_regions(
-                policy.save_regions, policy.recompute_regions
+                policy.save_regions,
+                policy.recompute_regions,
+                full_activation_remat=isinstance(self, FullActivationRematConfig),
             )
             transformer_block._remat_block_fqn = block_fqn
             transformer_block.forward = remat.checkpoint(
@@ -357,7 +359,8 @@ class FullActivationRematConfig(ActivationRematConfig):
 
     Every operation in a transformer block is recomputed except the regions
     model code always retains with ``recompute=False``, such as MoE routing
-    decisions, auxiliary-loss accumulation, and trailing residual adds.
+    decisions, auxiliary-loss accumulation, and trailing residual adds. The
+    preset also skips the forward replay for absorbed native expert W2.
     """
 
     save_regions: list[str] = field(default_factory=list)
