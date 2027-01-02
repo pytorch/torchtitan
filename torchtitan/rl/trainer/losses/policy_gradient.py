@@ -100,7 +100,17 @@ class PolicyGradientLoss(Loss[torch.Tensor]):
 
     @abstractmethod
     def token_loss(self, tokens: ScoredTokens) -> torch.Tensor:
-        """[T] per-token loss."""
+        """[T] per-token loss.
+
+        Contract: ``token_loss`` must be positively 1-homogeneous in ``advantages``
+        (``token_loss(c * A) == c * token_loss(A)`` for ``c > 0``, and ``0`` when
+        ``A == 0``), and ``log_token_weight`` must be invariant to positive scaling
+        of ``advantages`` (e.g. reading only ``advantages``' sign) so
+        ``ScoreCentering``'s ``advantages * correction`` also scales linearly with
+        ``c``. ``TrainingBatchBuilder.Config.skip_zero_advantage_samples`` relies
+        on both when rescaling packed advantages by ``N_packed / N_total`` to
+        preserve full-batch normalization.
+        """
 
     @abstractmethod
     def log_token_weight(
