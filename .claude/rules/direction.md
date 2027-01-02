@@ -1,4 +1,5 @@
 ---
+oncalls: ['pytorch_distributed_parallelisms']
 description: Current migrations -- what new code should build on
 globs: torchtitan/**, torchtitan_recipes/**, tests/**
 ---
