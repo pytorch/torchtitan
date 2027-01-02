@@ -84,8 +84,8 @@ _IMAGE_FIELDS = {
     # (num_images, num_patches, patch_dim) when the images have the same patch count,
     # else a list.
     "pixel_values": MultiModalFieldConfig.batched("image"),
-    # (3,) raw patch grid, stacked to (num_images, 3).
-    "image_grid_thw": MultiModalFieldConfig.batched("image"),
+    # Retain the grid for M-RoPE when vLLM strips prefix-covered pixels.
+    "image_grid_thw": MultiModalFieldConfig.batched("image", keep_on_cpu=True),
 }
 
 
@@ -353,6 +353,7 @@ class VLLMMultimodalModelWrapper(VLLMModelWrapper, SupportsMultiModal, SupportsM
         """
         # The encoder takes the images' patches packed into one (total_num_patches, D).
         packed_pixel_values = torch.cat(list(pixel_values))
+        image_grid_thw = image_grid_thw.to(packed_pixel_values.device)
         with self.parallelism_context.activate_spmd():
             vision_embeds, num_tokens = self.model.get_vision_embeds(
                 packed_pixel_values, grid_thw=image_grid_thw
@@ -428,8 +429,6 @@ class VLLMMultimodalModelWrapper(VLLMModelWrapper, SupportsMultiModal, SupportsM
         """
         vision_items = []
         for feature in mm_features:
-            # `image_prompt_to_engine_input` submits only images, and the processor cache
-            # is off, so vLLM keeps each feature's data.
             assert (
                 feature.modality == "image" and feature.data is not None
             ), feature.modality
