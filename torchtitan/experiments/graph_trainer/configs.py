@@ -53,9 +53,8 @@ class SPMDGradientAccumulationConfig:
     """Settings for SPMD with gradient accumulation.
 
     SPMD with gradient accumulation runs more than one microbatch per step
-    without pipeline parallelism. The ``fsdp_*`` fields additionally require
-    FSDP. Otherwise these settings are ignored with a warning: SPMD without
-    gradient accumulation keeps FSDP collectives inside
+    without pipeline parallelism. Other schedules ignore these settings with a
+    warning: SPMD without gradient accumulation keeps FSDP collectives inside
     ``FULL_FORWARD_BACKWARD``, and PP always runs them as explicit
     ``UNSHARD`` and ``REDUCE_GRAD`` schedule actions.
     """
@@ -106,7 +105,7 @@ class SPMDGradientAccumulationConfig:
     - ``enabled``
         - Fuse supported WGrad producers
 
-    With SPMD FSDP, fusion requires ``fsdp_grad_reduce_mode`` = ``last_microbatch``.
+    With SPMD, fusion requires ``fsdp_grad_reduce_mode`` = ``last_microbatch``.
     """
 
 
