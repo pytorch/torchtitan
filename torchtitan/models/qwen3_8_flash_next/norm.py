@@ -34,7 +34,7 @@ class GroupedOffsetRMSNorm(OffsetRMSNorm):
         self.group_size = config.group_size
 
     @local_compile(
-        "offset_rmsnorm", is_batch_invariant=False, is_bitwise=False, recompile_limit=16
+        "offset_rmsnorm", is_batch_invariant=True, is_bitwise=False, recompile_limit=16
     )
     def forward(self, input: torch.Tensor) -> torch.Tensor:
         x_TC = input
@@ -56,7 +56,7 @@ class InputDtypeGatedRMSNorm(GatedRMSNorm):
     class Config(GatedRMSNorm.Config):
         pass
 
-    @local_compile("gated_rmsnorm", is_batch_invariant=False, is_bitwise=False)
+    @local_compile("gated_rmsnorm", is_batch_invariant=True, is_bitwise=False)
     def forward(self, input: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
         input_THD, gate_THD = input, gate
         normalized_THD = F.rms_norm(

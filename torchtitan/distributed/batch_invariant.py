@@ -9,6 +9,7 @@ import math
 import os
 
 import torch
+import torch._inductor.config as inductor_config
 
 logger = logging.getLogger(__name__)
 
@@ -80,6 +81,7 @@ def set_batch_invariance(enable: bool) -> None:
     On top of that, this function applies torchtitan-specific settings:
     - NCCL env vars for deterministic inter-GPU collectives
     - Disables reduced-precision reductions and TF32
+    - Enables TorchInductor deterministic and batch-invariant codegen
 
     Note: callers must set ``debug.deterministic=True`` separately.
     """
@@ -137,10 +139,15 @@ def set_batch_invariance(enable: bool) -> None:
     torch.backends.cuda.matmul.allow_tf32 = False
     torch.backends.cudnn.allow_tf32 = False
 
+    # Compiled (TorchInductor) kernels use one reduction order for every batch size.
+    inductor_config.deterministic = True
+    inductor_config.batch_invariant = True
+
     _batch_invariant_enabled = True
 
     logger.info(
         "Batch-invariant mode enabled: mm, addmm, bmm, sum.dim_IntList, "
         "_log_softmax, mean.dim overridden with fixed-schedule kernels; "
-        "reduced-precision reductions and TF32 disabled"
+        "reduced-precision reductions and TF32 disabled; TorchInductor "
+        "deterministic and batch_invariant enabled"
     )

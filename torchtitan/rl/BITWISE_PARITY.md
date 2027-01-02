@@ -54,6 +54,11 @@ same accumulation order. Three groups of fixes make that hold.
   (`allow_bf16/fp16_reduced_precision_reduction = False`,
   `torch.backends.cuda.matmul.allow_tf32 = False`,
   `torch.backends.cudnn.allow_tf32 = False`).
+- **Compiled regions:** `torch._inductor.config.deterministic` and
+  `batch_invariant` are set, so `local_compile` regions labelled
+  `batch_invariant=True` use fixed reduction schedules. Compiled bf16 can round
+  differently from eager, so `Controller` requires the trainer and generator to
+  enable the same model regions.
 
 **Generator-only patches** (`torchtitan/rl/generator/vllm/batch_invariance.py`) --
 the generator runs the same model inside vLLM, whose fused kernels must be routed

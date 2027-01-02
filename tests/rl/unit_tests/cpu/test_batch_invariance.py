@@ -253,3 +253,26 @@ def test_vllm_sampler_patch_covers_every_vllm_caller(monkeypatch):
         if vars(module).get(name) is original
     ]
     assert unpatched == []
+
+
+def test_controller_batch_invariant_rejects_mismatched_local_compile_regions():
+    """Controller rejects trainer/generator local_compile.regions skew in BI mode."""
+    from torchtitan.rl.controller.controller import Controller
+    from torchtitan.rl.generator.local_compile import INFERENCE_BATCH_INVARIANT_REGION
+    from torchtitan_recipes.tests.rl.alphabet_sort import (
+        rl_grpo_qwen3_5_debug_tp2_batch_invariant,
+    )
+
+    config = rl_grpo_qwen3_5_debug_tp2_batch_invariant()
+    config.trainer.model.local_compile.regions = ["offset_rmsnorm"]
+    config.generator.model.local_compile.regions = [INFERENCE_BATCH_INVARIANT_REGION]
+
+    with pytest.raises(ValueError, match="same model local_compile.regions"):
+        Controller.Config.__post_init__(config)
+
+    # The generator-only inference region is ignored.
+    config.generator.model.local_compile.regions = [
+        "offset_rmsnorm",
+        INFERENCE_BATCH_INVARIANT_REGION,
+    ]
+    Controller.Config.__post_init__(config)
