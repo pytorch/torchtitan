@@ -7,6 +7,7 @@
 """GraphTrainer precompile integration-test configurations."""
 
 import os
+from dataclasses import replace
 
 from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.experiments.graph_trainer.trainer import GraphTrainer
@@ -27,6 +28,19 @@ def llama3_precompile_fsdp_tp() -> GraphTrainer.Config:
     config.parallelism.data_parallel_shard_degree = 2
     config.parallelism.tensor_parallel_degree = 4
     return config
+
+
+def llama3_precompile_fsdp_flex_shard() -> GraphTrainer.Config:
+    from torchtitan.experiments.graph_trainer.flex_shard import (
+        GraphTrainerFlexShardConfig,
+    )
+
+    config = llama3_precompile_fsdp_tp()
+    config.parallelism.tensor_parallel_degree = 1
+    parallelism = replace(
+        config.parallelism, storage_sharding=GraphTrainerFlexShardConfig()
+    )
+    return replace(config, parallelism=parallelism)
 
 
 def deepseek_v3_precompile_fsdp_tp_ep() -> GraphTrainer.Config:

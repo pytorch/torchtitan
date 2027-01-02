@@ -63,6 +63,74 @@ Launch it with `NGPU=8 MODULE=my_graph_configs
 CONFIG=llama3_8b_fsdp4_tp2 ./run_train.sh`. Use the same pattern for EP and
 other parallel axes.
 
+### FlexShard backend
+
+Install the optional dependency after the PyTorch nightly and TorchTitan requirements:
+
+```bash
+USE_CPP=0 python -m pip install --pre -r .github/requirements-torchao.txt \
+  --index-url https://download.pytorch.org/whl/nightly/cu132
+python -m pip install --no-deps -r torchtitan/experiments/graph_trainer/requirements.txt
+```
+
+Use the same CUDA nightly index as your installed PyTorch. Installing FlexShard
+with `--no-deps` preserves PyTorch's matching dependencies. Install the matching
+TorchAO explicitly as above. These experimental CI lanes follow FlexShard `main`
+to detect upstream incompatibilities early.
+
+FlexShard's annotation API provides parameter FQNs,
+mesh axes and call IDs that identify complete bucket programs. GraphTrainer derives
+unshard/reduction boundaries from the traced collectives and storage mutations
+for scheduling and activation recomputation.
+
+Select the backend in a recipe, for example `flex_shard_configs.py`:
+
+```python
+from dataclasses import replace
+
+from torchtitan.experiments.graph_trainer.flex_shard import GraphTrainerFlexShardConfig
+from torchtitan_recipes.tests.graph_trainer.llama3 import graph_trainer_llama3_debugmodel
+
+
+def llama3_flex_shard_dp8():
+    config = graph_trainer_llama3_debugmodel()
+    parallelism = replace(
+        config.parallelism,
+        storage_sharding=GraphTrainerFlexShardConfig(),
+        data_parallel_shard_degree=8,
+    )
+    config.training.steps = 10
+    config.debug.seed = 42
+    config.debug.deterministic = True
+    return replace(config, parallelism=parallelism)
+```
+
+```bash
+NGPU=8 MODULE=flex_shard_configs CONFIG=llama3_flex_shard_dp8 ./run_train.sh
+```
+
+Supported configurations include data-parallel sharding and EP, with one
+microbatch per training step. PP and microbatch accumulation require the
+follow-up action-graph integration. Memory policies are
+`none`, `default`, `full`, `eager` and `min_cut`. HSDP, TP, CP, CPU offload,
+AutoParallel, the SimpleFSDP AG/RS and dense-region overlap passes, tied weights,
+multi-token prediction, DistMuon, custom gradient clippers, optimizer tracing,
+checkpoint saving and training-state resume are rejected. Model-only
+checkpoint loading is supported with `checkpointer.load_only=True` and
+`checkpointer.initial_load_model_only=True`, including the seed checkpoint used
+by `test_dense_llama3_flex_shard_vs_fsdp2`. Models must use configured parameter
+initializers. Deferred gradient reduction, unsharding on the current stream,
+parameter dtype preservation and `debug.spmd_typechecking` are also rejected.
+
+Eager FlexShard is the numerical reference, using the same installed FlexShard
+revision. GraphTrainer inherits core FlexShard's gradient norm and clipping.
+The eager comparison uses unchunked loss because core FlexShard rejects chunked
+loss; the separate FSDP2 comparison covers chunked loss and model-only loading.
+
+With the default memory policy and `reshard_after_forward="always"`, eligible
+transformer-layer unshards are recomputed. Embedding, final norm and head
+unshards stay saved outside the transformer-layer recomputation regions.
+
 ### GraphPP Pipeline Parallelism
 
 GraphPP is the pipeline-parallel path for GraphTrainer models.

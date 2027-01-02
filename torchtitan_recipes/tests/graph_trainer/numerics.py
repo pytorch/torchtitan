@@ -6,12 +6,19 @@
 
 """Import-safe GraphTrainer numerical-test configurations."""
 
+from dataclasses import replace
+from functools import partial
 from typing import Literal
 
+from torch.distributed.tensor import distribute_tensor, DTensor
+
+from torchtitan.components.loss import ChunkedLossWrapper
 from torchtitan.config.parallelism import ParallelismConfig
+from torchtitan.distributed.storage_sharding import FlexShardConfig
 from torchtitan.experiments.graph_trainer.common_utils import (
     disable_inplace_wgrad_accum,
 )
+from torchtitan.models.base.module import Module
 
 from torchtitan_recipes.models.kimi_k3 import dist_muon_optimizer
 from torchtitan_recipes.tests.graph_trainer.b200 import (
@@ -120,6 +127,70 @@ def llama3_graph_hsdp_pp_numerics():
     config = _llama3_hsdp_pp_numerics(graph_trainer_llama3_debugmodel())
     config.compile.inductor_compilation = "regional"
     return config
+
+
+def _init_full_parameter(param, *, init_fn):
+    if isinstance(param, DTensor):
+        full = param.to_local().new_empty(param.shape)
+        init_fn(full)
+        param.copy_(distribute_tensor(full, param.device_mesh, param.placements))
+    else:
+        init_fn(param)
+
+
+def _fsdp_only(config, *, dp_shard: int):
+    """Shard with FSDP alone, as FlexShard supports no TP and no HSDP."""
+    config.parallelism.tensor_parallel_degree = 1
+    config.parallelism.data_parallel_replicate_degree = 1
+    config.parallelism.data_parallel_shard_degree = dp_shard
+    # Match FlexShard's full-shape initialization without loading a checkpoint.
+    for _, module, _, _ in config.model.traverse(Module.Config, recurse=True):
+        if module.param_init is not None:
+            module.param_init = {
+                name: partial(_init_full_parameter, init_fn=init_fn)
+                for name, init_fn in module.param_init.items()
+            }
+    return config
+
+
+def _flex_shard(config):
+    from torchtitan.experiments.graph_trainer.flex_shard import (
+        GraphTrainerFlexShardConfig,
+    )
+
+    parallelism = replace(
+        config.parallelism, storage_sharding=GraphTrainerFlexShardConfig()
+    )
+    return replace(config, parallelism=parallelism)
+
+
+def llama3_eager_fsdp_numerics():
+    return _fsdp_only(llama3_eager_numerics(), dp_shard=4)
+
+
+def llama3_graph_flex_shard_numerics():
+    return _flex_shard(_fsdp_only(llama3_graph_numerics(), dp_shard=4))
+
+
+def llama3_eager_flex_shard_numerics():
+    config = llama3_eager_numerics()
+    config.parallelism.tensor_parallel_degree = 1
+    config.parallelism.data_parallel_shard_degree = 4
+    config.parallelism.storage_sharding = FlexShardConfig()
+    # Eager FlexShard does not support chunked loss or accelerator graphs.
+    assert isinstance(config.loss, ChunkedLossWrapper.Config)
+    config.loss = config.loss.loss_fn
+    config.training.disable_accelerator_graphs = True
+    return replace(config)
+
+
+def llama3_graph_flex_shard_eager_reference_numerics():
+    config = llama3_graph_numerics()
+    config.parallelism.tensor_parallel_degree = 1
+    config.parallelism.data_parallel_shard_degree = 4
+    assert isinstance(config.loss, ChunkedLossWrapper.Config)
+    config.loss = config.loss.loss_fn
+    return _flex_shard(config)
 
 
 def deepseek_v3_eager_numerics():

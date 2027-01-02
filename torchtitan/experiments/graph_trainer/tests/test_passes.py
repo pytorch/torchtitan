@@ -33,6 +33,7 @@ from torchtitan.config import PrecisionConfig, TrainingConfig
 
 from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.distributed import ParallelismContext
+from torchtitan.distributed.storage_sharding import FullyShardConfig
 from torchtitan.experiments.graph_trainer.common_utils import (
     _EP_TOKEN_COUNT_EXCHANGE,
     _EP_TOKEN_COUNT_SYNC,
@@ -124,6 +125,7 @@ from torchtitan.experiments.graph_trainer.subgraph_regions import (
     SUBGRAPH_REGION,
     SUBGRAPH_REGION_ROLE,
 )
+from torchtitan.experiments.graph_trainer.tests import _effectful_ops  # noqa: F401
 from torchtitan.experiments.graph_trainer.tests.test_cpu_offload import (  # noqa: F401
     TestCpuOffloadPass,
 )
@@ -139,19 +141,10 @@ from torchtitan.models.common.linear import Linear
 from torchtitan.models.common.moe import MoE
 
 
-@torch.library.custom_op(
-    "torchtitan_graph_trainer_test::ordered_identity", mutates_args=()
-)
-def _ordered_identity(x: torch.Tensor) -> torch.Tensor:
-    return x.clone()
-
-
-@_ordered_identity.register_fake
-def _ordered_identity_fake(x: torch.Tensor) -> torch.Tensor:
-    return torch.empty_like(x)
-
-
-_ordered_identity.register_effect(torch.library.EffectType.ORDERED)
+def _graph_trainer_parallelism(**fields) -> SimpleNamespace:
+    """A parallelism stand-in for GraphTrainer's default (SimpleFSDP) backend."""
+    fields.setdefault("storage_sharding", FullyShardConfig())
+    return SimpleNamespace(**fields)
 
 
 class TestDefaultTransformerBlockBuckets(TestCase):
@@ -170,7 +163,7 @@ class TestDefaultTransformerBlockBuckets(TestCase):
                     layers=[SimpleNamespace(feed_forward=None) for _ in range(2)],
                     mtp_layers=[object()],
                 ),
-                parallelism=SimpleNamespace(),
+                parallelism=_graph_trainer_parallelism(),
                 training=SimpleNamespace(disable_accelerator_graphs=False),
             )
 
@@ -206,10 +199,10 @@ class TestDefaultTransformerBlockBuckets(TestCase):
             ),
             loss=None,
             model=SimpleNamespace(layers=[SimpleNamespace(feed_forward=None)]),
-            parallelism=SimpleNamespace(
+            parallelism=_graph_trainer_parallelism(
                 data_parallel_replicate_degree=2,
                 data_parallel_shard_degree=2,
-                storage_sharding=SimpleNamespace(reshard_after_forward="always"),
+                storage_sharding=FullyShardConfig(reshard_after_forward="always"),
                 pipeline_parallel_degree=1,
             ),
             training=TrainingConfig(disable_accelerator_graphs=True),
@@ -280,7 +273,7 @@ class TestDefaultTransformerBlockBuckets(TestCase):
                 model=SimpleNamespace(
                     layers=[SimpleNamespace(feed_forward=None) for _ in range(2)]
                 ),
-                parallelism=SimpleNamespace(),
+                parallelism=_graph_trainer_parallelism(),
                 training=SimpleNamespace(
                     disable_accelerator_graphs=disable_accelerator_graphs
                 ),
@@ -2779,8 +2772,8 @@ class TestApplySACPass(TestCase):
                     view,
                 ) = self._fsdp_unshard_test_graph()
                 config = SimpleNamespace(
-                    parallelism=SimpleNamespace(
-                        storage_sharding=SimpleNamespace(
+                    parallelism=_graph_trainer_parallelism(
+                        storage_sharding=FullyShardConfig(
                             reshard_after_forward=reshard_after_forward
                         ),
                         pipeline_parallel_degree=pp_degree,
@@ -3061,12 +3054,13 @@ class TestFullMemoryPolicy(TestCase):
             layer_fqns=["layers.3.feed_forward.router.gate"],
         )
         config = SimpleNamespace(
+            parallelism=ParallelismConfig(),
             compile=GraphTrainerCompileConfig(
                 memory_policy="full",
                 full_recompute_save_ops=(
                     "layers.*.feed_forward.router.gate :: aten.mm.default"
                 ),
-            )
+            ),
         )
 
         tag_with_memory_policy_pass(gm, config=config)
@@ -3145,7 +3139,8 @@ class TestMinCutMemoryPolicy(TestCase):
     @staticmethod
     def _config():
         return SimpleNamespace(
-            compile=GraphTrainerCompileConfig(memory_policy="min_cut")
+            compile=GraphTrainerCompileConfig(memory_policy="min_cut"),
+            parallelism=ParallelismConfig(),
         )
 
     @staticmethod
@@ -4073,9 +4068,9 @@ class TestChunkPasses(TestCase):
         )
         config = SimpleNamespace(
             model=SimpleNamespace(layers=[SimpleNamespace(feed_forward=None)]),
-            parallelism=SimpleNamespace(
+            parallelism=_graph_trainer_parallelism(
                 expert_parallel_degree=1,
-                storage_sharding=SimpleNamespace(reshard_after_forward="default"),
+                storage_sharding=FullyShardConfig(reshard_after_forward="default"),
                 pipeline_parallel_degree=1,
             ),
             training=SimpleNamespace(disable_accelerator_graphs=False),

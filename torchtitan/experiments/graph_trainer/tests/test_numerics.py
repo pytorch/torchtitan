@@ -50,6 +50,7 @@ def run_loss_compare(
     metrics: tuple[str, ...] = ("loss",),
     steps: int = STEPS,
     seed_config: str | None = None,
+    use_seed_checkpoint: bool = True,
 ) -> bool:
     """Run loss_compare.py comparing a baseline module against a graph_trainer module.
 
@@ -65,6 +66,7 @@ def run_loss_compare(
         seed_config: Config in ``baseline_module`` that creates the seed
             checkpoint on one GPU. Defaults to ``baseline_config``; set it when
             the baseline config cannot run with every parallel degree at 1.
+        use_seed_checkpoint: Load a shared seed checkpoint before training.
 
     Returns:
         True if the assertion passed, False otherwise.
@@ -90,6 +92,8 @@ def run_loss_compare(
         ]
         if seed_config is not None:
             cmd += [f"--seed-module={baseline_module}", f"--seed-config={seed_config}"]
+        if not use_seed_checkpoint:
+            cmd.append("--no-seed-checkpoint")
         print(f"Running: {' '.join(cmd)}")
         result = subprocess.run(cmd, text=True)
         if result.returncode != 0:
@@ -108,6 +112,7 @@ def run_loss_compare_close(
     steps: int = STEPS,
     rtol: float = 1e-4,
     atol: float = 1e-5,
+    use_seed_checkpoint: bool = True,
 ) -> bool:
     """Run loss_compare.py and assert selected metrics are numerically close.
 
@@ -132,6 +137,8 @@ def run_loss_compare_close(
             f"--metrics={','.join(metrics)}",
             f"--job-dump-folder={job_dump_folder}",
         ]
+        if not use_seed_checkpoint:
+            cmd.append("--no-seed-checkpoint")
         print(f"Running: {' '.join(cmd)}")
         result = subprocess.run(cmd, text=True)
         if result.returncode != 0:
@@ -458,7 +465,7 @@ def _run_autoparallel_deepseek_v3_loss_compare() -> bool:
 
 
 class TestGraphTrainerNumerics(unittest.TestCase):
-    """Test numerics equivalence between graph_trainer and FSDP2 eager."""
+    """Compare GraphTrainer with the eager reference for its sharding backend."""
 
     def test_dense_llama3_aot_fx_trace_vs_eager(self):
         self.assertTrue(_run_llama3_loss_compare())
@@ -471,6 +478,36 @@ class TestGraphTrainerNumerics(unittest.TestCase):
 
     def test_dense_muse_glimmer_aot_fx_trace_vs_eager(self):
         self.assertTrue(_run_muse_glimmer_loss_compare())
+
+    @unittest.skipUnless(importlib.util.find_spec("flex_shard"), "needs flex_shard")
+    def test_dense_llama3_flex_shard_vs_eager(self):
+        self.assertTrue(
+            run_loss_compare(
+                baseline_module=NUMERICS_CONFIG_MODULE,
+                baseline_config="llama3_eager_flex_shard_numerics",
+                test_module=NUMERICS_CONFIG_MODULE,
+                test_config="llama3_graph_flex_shard_eager_reference_numerics",
+                baseline_ngpus=4,
+                test_ngpus=4,
+                metrics=("loss", "grad_norm"),
+                use_seed_checkpoint=False,
+            )
+        )
+
+    @unittest.skipUnless(importlib.util.find_spec("flex_shard"), "needs flex_shard")
+    def test_dense_llama3_flex_shard_vs_fsdp2(self):
+        self.assertTrue(
+            run_loss_compare(
+                baseline_module=NUMERICS_CONFIG_MODULE,
+                baseline_config="llama3_eager_fsdp_numerics",
+                test_module=NUMERICS_CONFIG_MODULE,
+                test_config="llama3_graph_flex_shard_numerics",
+                baseline_ngpus=4,
+                test_ngpus=4,
+                metrics=("loss", "grad_norm"),
+                use_seed_checkpoint=True,
+            )
+        )
 
     @unittest.skip(
         "Disabled: flaky single-rank crash in DSv3 MoE EP all-to-all. Losses "
