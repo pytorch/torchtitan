@@ -210,7 +210,7 @@ class _LossParallelCrossEntropy(torch.autograd.Function):
         tp_group: dist.ProcessGroup,
     ) -> None:
         """
-        SPMD type: logits S(-1)@TP, labels I@TP -> loss (and lse) I@TP.
+        SPMD type: logits S(-1)@TP, labels I@TP -> loss (and lse or entropy) I@TP.
         Non-TP axes are passed through from logits to the outputs.
         """
         spmd.assert_type(logits, {tp_group: spmd.S(logits.dim() - 1)})
@@ -511,9 +511,8 @@ def compute_logprobs(
     ``None`` means they contain the full vocabulary. Batch-invariant mode
     gathers shards so trainer and vLLM generator perform the same operation
     sequence. Otherwise, statistics are computed directly from the shards.
-    Entropy is a metric only, so it is computed under ``no_grad``: it never
-    contributes gradient and must not build an autograd graph over the logits
-    softmax.
+    Entropy is a metric only: it never contributes gradient and must not build
+    an autograd graph over the logits softmax.
 
     Returns ``logprobs`` when ``return_entropy`` is False, else
     ``(logprobs, entropy)``.
