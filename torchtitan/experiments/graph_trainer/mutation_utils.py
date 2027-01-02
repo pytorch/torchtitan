@@ -3,12 +3,88 @@
 #
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
-"""Helpers for reasoning about schema-declared tensor mutations in FX graphs."""
+"""Helpers for reasoning about tensor storage and schema-declared FX mutations."""
 
-from typing import Any
+from collections.abc import Hashable, Mapping, Set
+from typing import Any, TypeVar
 
+import torch
 import torch.fx as fx
 import torch.utils._pytree as pytree
+
+_Identity = TypeVar("_Identity", bound=Hashable)
+
+
+def tensor_storages(graph: fx.Graph) -> dict[fx.Node, frozenset[torch.UntypedStorage]]:
+    """Map each node to the tensor storages in its existing value metadata."""
+    return {
+        node: frozenset(
+            value.untyped_storage()
+            for value in pytree.tree_leaves(node.meta.get("val"))
+            if isinstance(value, torch.Tensor)
+        )
+        for node in graph.nodes
+    }
+
+
+def tensor_aliases(
+    graph: fx.Graph,
+) -> dict[fx.Node, set[fx.Node | torch.UntypedStorage]]:
+    """Identify aliases by value storage and schema-declared view bases."""
+    storages = tensor_storages(graph)
+    aliases: dict[fx.Node, set[fx.Node | torch.UntypedStorage]] = {}
+    for node in graph.nodes:
+        base = base_tensor_for_mutation_target(node)
+        aliases[node] = {base} | storages[node]
+        if base is not node:
+            aliases[node] |= aliases[base]
+    return aliases
+
+
+def mutation_write_sets(
+    graph: fx.Graph, aliases: Mapping[fx.Node, Set[_Identity]]
+) -> dict[fx.Node, set[_Identity]]:
+    """Map each node to the supplied identities written by mutable arguments."""
+    return {
+        node: set().union(*(aliases[target] for target in mutation_target_nodes(node)))
+        for node in graph.nodes
+    }
+
+
+def mutation_ordering_deps(graph: fx.Graph) -> dict[fx.Node, set[fx.Node]]:
+    """Preserve original read/write order when FX value edges omit mutations.
+
+    For example, ``copy_(buffer, source); mm(x, view(buffer))`` needs an
+    ordering edge from the copy to the matrix multiply. A later write must
+    also wait for preceding reads, including reads through other aliases.
+    """
+    # A buffer write may return None, leaving no value edge to its readers.
+    # Preserve reads and writes through aliases in their original order.
+    aliases = tensor_aliases(graph)
+    writes = mutation_write_sets(graph, aliases)
+    written_aliases = set().union(*writes.values())
+    if not written_aliases:
+        return {}
+    last_writer: dict[fx.Node | torch.UntypedStorage, fx.Node] = {}
+    readers: dict[fx.Node | torch.UntypedStorage, set[fx.Node]] = {}
+    deps: dict[fx.Node, set[fx.Node]] = {}
+    for node in graph.nodes:
+        reads = (
+            set().union(*(aliases[value] for value in node.all_input_nodes))
+            & written_aliases
+        )
+        node_deps = set()
+        for identity in reads | writes[node]:
+            if identity in last_writer:
+                node_deps.add(last_writer[identity])
+        for identity in writes[node]:
+            node_deps.update(readers.pop(identity, ()))
+            last_writer[identity] = node
+        for identity in reads - writes[node]:
+            readers.setdefault(identity, set()).add(node)
+        if node_deps:
+            deps[node] = node_deps
+    return deps
 
 
 def _schema_and_bound_arguments(
