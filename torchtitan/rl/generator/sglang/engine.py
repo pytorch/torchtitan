@@ -31,12 +31,7 @@ from sglang.srt.managers.io_struct import (
 )
 from sglang.srt.managers.req_types import FINISH_ABORT
 from sglang.srt.managers.schedule_batch import Req
-from sglang.srt.managers.scheduler import (
-    allocate_distinct_stream,
-    is_war_barrier_enabled,
-    Scheduler,
-)
-from sglang.srt.managers.scheduler_components.inflight_steps import InflightStep
+from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.managers.scheduler_components.request_list import (
     IndexedReqList,
     ListKind,
@@ -385,7 +380,6 @@ class SGLangEngine(GenerationEngine):
         self._held = IndexedReqList(ListKind.WAITING)
         if not get_schedule().launches_before_result:
             raise ValueError("SGLangEngine needs SGLang's overlap scheduler")
-        self._init_event_loop()
         # Exclude the ~1.5M objects SGLang's modules and the build created from garbage
         # collection, as SGLang's freeze_gc does: otherwise any later full collection
         # traverses them for ~1s.
@@ -517,23 +511,6 @@ class SGLangEngine(GenerationEngine):
                 extra_config
             )
         return ServerArgs(**server_kwargs)
-
-    def _init_event_loop(self) -> None:
-        """Set up what SGLang's ``run_event_loop`` sets before its event loop."""
-        # TODO(https://github.com/sgl-project/sglang/issues/48472): mirrors the pinned
-        # SGLang version's run_event_loop, private fields included; SGLang has no public
-        # API to run its loop one iteration at a time.
-        scheduler = self._scheduler
-        scheduler._war_barrier_enabled = is_war_barrier_enabled()
-        scheduler.enable_skip_finishing_decode = True
-        # The schedule stream must differ from the forward stream to overlap them.
-        if (
-            scheduler.schedule_stream.cuda_stream
-            == scheduler.forward_stream.cuda_stream
-        ):
-            scheduler.schedule_stream = allocate_distinct_stream(
-                scheduler.device_module, (scheduler.forward_stream,)
-            )
 
     @property
     def data_parallel_size(self) -> int:
@@ -749,25 +726,19 @@ class SGLangEngine(GenerationEngine):
     def step(self) -> list[FinishedRequest]:
         """Run one iteration of SGLang's event loop, a collective over all DP and TP
         ranks, and return the requests whose results it processed."""
-        scheduler = self._scheduler
-        # As SGLang's own event loops; the model's TP all-reduces take their fast
-        # path only with grad mode off.
-        with torch.no_grad(), scheduler.device_module.StreamContext(
-            scheduler.schedule_stream
-        ):
-            _overlap_event_loop_iteration(scheduler)
-            # When SGLang processes a prefill's results, it appends the request's
-            # first output token and inserts the prompt's KV into its radix cache.
-            # So once a leader has an output token (or has finished), queue its
-            # followers (see add_requests).
-            released = []
-            for key, (leader, followers) in list(self._awaiting_prefill.items()):
-                if leader.output_ids or leader.finished():
-                    del self._awaiting_prefill[key]
-                    released.extend(followers)
-            # move() keeps the followers' wait queue entry times, which SGLang uses to
-            # order requests of equal priority, so they keep their place in line.
-            move(released, scheduler.waiting_queue)
+        self._scheduler.run_one_iteration()
+        # When SGLang processes a prefill's results, it appends the request's first
+        # output token and inserts the prompt's KV into its radix cache. So once a
+        # leader has an output token (or has finished), queue its followers (see
+        # add_requests).
+        released = []
+        for key, (leader, followers) in list(self._awaiting_prefill.items()):
+            if leader.output_ids or leader.finished():
+                del self._awaiting_prefill[key]
+                released.extend(followers)
+        # move() keeps the followers' wait queue entry times, which SGLang uses to
+        # order requests of equal priority, so they keep their place in line.
+        move(released, self._scheduler.waiting_queue)
         finished, self._finished = self._finished, []
         finished.extend(request for request, _ in self._output_collector.take())
         return finished
@@ -1076,46 +1047,3 @@ def _metrics_inputs(
         num_generation_tokens=num_generation_tokens,
         num_preemptions=req.retraction_count,
     )
-
-
-def _overlap_event_loop_iteration(scheduler: Scheduler) -> None:
-    """One iteration of ``Scheduler.event_loop_overlap``, without receiving requests.
-
-    The engine loop admits requests through ``add_requests`` instead.
-    """
-    # TODO(https://github.com/sgl-project/sglang/issues/48472): SGLang has no public
-    # single-iteration API; this mirrors the loop body of the pinned SGLang version and
-    # must be kept in sync with it.
-    scheduler.increment_scheduler_iterations()
-
-    def pop_and_process() -> None:
-        step = scheduler.inflight_steps.popleft()
-        scheduler.process_batch_result(step.batch, step.result)
-
-    process_last_batch_early = scheduler.should_process_last_batch_early(
-        scheduler.last_batch
-    )
-    if process_last_batch_early:
-        pop_and_process()
-
-    plan = scheduler.get_next_batch_to_run(
-        running_batch=scheduler.running_batch, last_batch=scheduler.last_batch
-    )
-    scheduler.running_batch = plan.running_batch
-    batch = plan.batch_to_run
-    scheduler.cur_batch_for_debug = batch
-
-    if batch:
-        batch_result = scheduler.run_batch(batch)
-        scheduler._apply_war_barrier()
-        scheduler.inflight_steps.push(InflightStep(batch.copy(), batch_result))
-    else:
-        scheduler._sched_idled = True
-
-    if scheduler.last_batch:
-        if not process_last_batch_early:
-            pop_and_process()
-    elif batch is None:
-        scheduler.on_idle()
-
-    scheduler.last_batch = batch
