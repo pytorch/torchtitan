@@ -210,21 +210,6 @@ class TorchTitanLinearAttentionMetadataBuilder(
         else:
             state_block_column = self.zero_state_block_column[: m.num_reqs]
         self._stage_state_indices(m.block_table_tensor, state_block_column)
-        self.query_start_loc[: m.num_reqs + 1].copy_(
-            m.query_start_loc[: m.num_reqs + 1]
-        )
-        # Under FULL, num_actual_tokens is the padded capacity, while the last
-        # query offset is the real token count. The appended interval is null.
-        self.query_start_loc[m.num_reqs + 1 :].fill_(m.num_actual_tokens)
-        self.has_initial_state[: m.num_reqs].copy_(
-            m.compute_num_computed_tokens()[: m.num_reqs] > 0
-        )
-        self.has_initial_state[m.num_reqs :].zero_()
-        num_decodes, num_prefills, num_decode_tokens, num_prefill_tokens = (
-            split_decodes_and_prefills(m, decode_threshold=1)
-            if m.num_reqs
-            else (0, 0, 0, 0)
-        )
         # If every request is processing one token, use the single-token
         # (decode-style) path. On a FULL mixed-graph replay, max_query_len is the
         # graph's captured one (TorchTitanGPUModelRunner.prepare_inputs), so the build
@@ -232,9 +217,33 @@ class TorchTitanLinearAttentionMetadataBuilder(
         # restage its offsets too.
         single_token = m.max_query_len == 1
         # A FULL dummy run can replay the mixed-batch graph too (stage_packed).
+        need_packed_offsets = stage_packed or not single_token
+        if need_packed_offsets:
+            self.query_start_loc[: m.num_reqs + 1].copy_(
+                m.query_start_loc[: m.num_reqs + 1]
+            )
+            # Under FULL, num_actual_tokens is the padded capacity, while the last
+            # query offset is the real token count. The appended interval is null.
+            self.query_start_loc[m.num_reqs + 1 :].fill_(m.num_actual_tokens)
+        if single_token:
+            # The decode kernel reads fixed decode_query_start_loc. With 1 query
+            # token, a request has state to resume iff seq_len > 1.
+            torch.gt(seq_lens, 1, out=self.has_initial_state[: m.num_reqs])
+            num_decodes, num_prefills = m.num_reqs, 0
+            num_decode_tokens, num_prefill_tokens = m.num_reqs, 0
+        else:
+            self.has_initial_state[: m.num_reqs].copy_(
+                m.compute_num_computed_tokens()[: m.num_reqs] > 0
+            )
+            num_decodes, num_prefills, num_decode_tokens, num_prefill_tokens = (
+                split_decodes_and_prefills(m, decode_threshold=1)
+                if m.num_reqs
+                else (0, 0, 0, 0)
+            )
+        self.has_initial_state[m.num_reqs :].zero_()
         decode_split = (
             self._stage_decode_split(num_decodes, capacity)
-            if stage_packed or not single_token
+            if need_packed_offsets
             else {}
         )
         return TorchTitanLinearAttentionMetadata(
