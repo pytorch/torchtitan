@@ -176,7 +176,7 @@ def test_encode_never_adds_bos() -> None:
 
 
 def test_render_matches_hf_tokenizer_path() -> None:
-    transformers = pytest.importorskip("transformers")
+    import transformers
     from renderers import create_renderer
 
     messages = [
