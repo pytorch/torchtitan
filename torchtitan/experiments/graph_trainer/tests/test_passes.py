@@ -2660,6 +2660,13 @@ class TestApplySACPass(TestCase):
         self.assertEqual(len(nodes), 1)
         self.assertEqual(nodes[0].meta["recompute"], CheckpointPolicy.MUST_SAVE)
 
+    def test_default_policy_saves_scaled_mm_v2(self):
+        """MXFP8 GEMMs (aten._scaled_mm_v2) are saved, not recomputed."""
+        gm = self._build_gm([torch.ops.aten._scaled_mm_v2.default])
+        tag_sac_policy(gm)
+        (node,) = self._get_call_function_nodes(gm)
+        self.assertEqual(node.meta["recompute"], CheckpointPolicy.MUST_SAVE)
+
     def test_sym_size_ops_always_saved(self):
         """Sym-int nodes are forced MUST_SAVE regardless of policy: recomputing a
         shape read would pin the parent tensor alive just to reread its size."""

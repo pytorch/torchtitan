@@ -12,9 +12,11 @@ import importlib.util
 import os
 import shutil
 import tempfile
+from collections import defaultdict
 from dataclasses import dataclass, replace
 from functools import partial
 from types import SimpleNamespace
+from typing import Literal
 from unittest.mock import patch
 
 import pytest
@@ -22,6 +24,7 @@ import spmd_types as spmd
 import torch
 import torch.distributed as dist
 import torch.fx as fx
+from torch.distributed.device_mesh import init_device_mesh
 from torch.fx.experimental.proxy_tensor import make_fx
 from torch.fx.passes.fake_tensor_prop import FakeTensorProp
 from torch.testing._internal.common_distributed import skip_if_lt_x_gpu
@@ -35,6 +38,9 @@ from torch.testing._internal.common_utils import (
 )
 from torch.utils.checkpoint import CheckpointPolicy
 from torchtitan_recipes.tests.graph_trainer import deepseek_v3
+from torchtitan_recipes.tests.graph_trainer.deepseek_v3 import (
+    graph_trainer_deepseek_v3_debugmodel_mxfp8,
+)
 from torchtitan_recipes.tests.graph_trainer.llama3 import (
     graph_trainer_llama3_debugmodel,
 )
@@ -42,7 +48,10 @@ from torchtitan_recipes.tests.graph_trainer.muse_glimmer import (
     graph_trainer_muse_glimmer_debugmodel_flex,
 )
 from torchtitan_recipes.tests.graph_trainer.qwen3 import graph_trainer_qwen3_debugmodel
-from torchtitan_recipes.tests.models.deepseek_v3 import deepseek_v3_debugmodel_mtp
+from torchtitan_recipes.tests.models.deepseek_v3 import (
+    deepseek_v3_debugmodel_mtp,
+    deepseek_v3_mxfp8_linear_transform,
+)
 from torchtitan_recipes.tests.models.llama3 import llama3_debugmodel
 
 from torchtitan.components.checkpointer import CheckpointManager
@@ -50,7 +59,9 @@ from torchtitan.components.optim import DistMuon, GradientClipper, OptimizersCon
 from torchtitan.components.optim.ema import EMA
 from torchtitan.config import TORCH_DTYPE_MAP
 from torchtitan.config.parallelism import ParallelismConfig
+from torchtitan.config.transform import apply_transforms
 from torchtitan.experiments.graph_trainer.common_utils import (
+    annotate_module_fqns,
     RECOMPUTE_REGION,
 )
 from torchtitan.experiments.graph_trainer.configs import (
@@ -60,34 +71,53 @@ from torchtitan.experiments.graph_trainer.configs import (
 from torchtitan.experiments.graph_trainer.deepseek_v3.model import (
     GraphTrainerDeepSeekV3Model,
 )
+from torchtitan.experiments.graph_trainer.make_fx_tracer import (
+    minimal_fx_tracer,
+    run_traced,
+)
 from torchtitan.experiments.graph_trainer.memory_policy import (
     tag_sac_policy,
     tag_with_memory_policy_pass,
 )
-from torchtitan.experiments.graph_trainer.passes import selective_activation_remat_pass
+from torchtitan.experiments.graph_trainer.passes import (
+    apply_graph_passes,
+    selective_activation_remat_pass,
+)
+from torchtitan.experiments.graph_trainer.remove_noop_passes import (
+    canonicalize_graph_pass,
+)
 from torchtitan.experiments.graph_trainer.tests import _effectful_ops  # noqa: F401
 from torchtitan.experiments.graph_trainer.trainer import GraphTrainingEngine
 from torchtitan.models.base.module import Module
 from torchtitan.models.common.linear import Linear
-from torchtitan.tools.utils import set_default_dtype
+from torchtitan.quantization.mxfp8 import MXFP8Linear
+from torchtitan.tools.utils import has_cuda_capability, set_default_dtype
 from torchtitan.trainer import Trainer
 
 if importlib.util.find_spec("flex_shard") is None:
     pytest.skip("needs flex_shard", allow_module_level=True)
 
 from flex_shard import (
+    BucketSpec,
+    flex_shard,
     FSDP_CALL_ID_META,
     FSDP_MESH_AXIS_NAMES_META,
     FSDP_PARAM_FQNS_META,
     get_placements,
     GradientReduction,
+    MixedPrecisionPolicy,
 )
 from flex_shard.custom_placements import Shard
+from flex_shard.dist_muon.placement import make_mixed_placement_fn
 
 from torchtitan.distributed.storage_sharding import FlexShardConfig, FullyShardConfig
 from torchtitan.experiments.graph_trainer.flex_shard import (
     FLEX_SHARD_STRATEGY,
     GraphTrainerFlexShardConfig,
+)
+from torchtitan.experiments.graph_trainer.flex_shard_mxfp8 import (
+    configure_flex_shard_mxfp8_blocks,
+    FlexShardMXFP8Linear,
 )
 from torchtitan.experiments.graph_trainer.flex_shard_passes import (
     _collect_bucket_regions,
@@ -115,6 +145,179 @@ def _flex_shard_config(base=None, /, **changes):
         if isinstance(value, dict):
             changes[name] = replace(getattr(base, name), **value)
     return replace(base, **changes)
+
+
+def _mxfp8_config_with_bf16_backward():
+    """The debug model with dense MXFP8 linears and bf16 inputs for backward."""
+    config = apply_transforms(
+        deepseek_v3.graph_trainer_deepseek_v3_debugmodel(),
+        [deepseek_v3_mxfp8_linear_transform()],
+    )
+    for _, linear, _, _ in config.model.traverse(MXFP8Linear.Config):
+        linear.input_activation_format_for_backward = "bf16"
+    return config
+
+
+class TestFlexShardCustomPlacementTracing(FSDPTest):
+    @property
+    def world_size(self) -> int:
+        return 2
+
+    @skip_if_lt_x_gpu(2)
+    def test_mixed_placements_trace_remat_and_overlap(self) -> None:
+        """Guard native mixed storage through tracing and annotation-based passes."""
+
+        class Model(torch.nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.layers = torch.nn.ModuleList(
+                    torch.nn.Sequential(
+                        torch.nn.Linear(8, 8),
+                        torch.nn.ReLU(),
+                        torch.nn.Linear(8, 8),
+                    )
+                    for _ in range(2)
+                )
+
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                for layer in self.layers:
+                    x = layer(x)
+                return x
+
+        torch.manual_seed(42)
+        device = torch.accelerator.current_device_index()
+        model = Model().to(device)
+        annotate_module_fqns(model)
+        mesh = init_device_mesh(
+            next(model.parameters()).device.type,
+            (self.world_size,),
+            mesh_dim_names=("fsdp",),
+        )
+        named_params = list(model.named_parameters())
+        placement_fn = make_mixed_placement_fn(
+            owned_rank_by_fqn={
+                fqn: int(fqn.split(".")[2]) // 2
+                for fqn, _ in named_params
+                if fqn.endswith("bias")
+            },
+            blocks_per_rank_by_fqn={
+                fqn: (1, 3) for fqn, _ in named_params if fqn.endswith("weight")
+            },
+        )
+        flex_shard(
+            model,
+            buckets=[
+                BucketSpec(
+                    [f"layers.{layer_id}.*"],
+                    mesh=mesh,
+                    placement_fn=placement_fn,
+                    mp_policy=MixedPrecisionPolicy(
+                        param_dtype=torch.bfloat16, reduce_dtype=torch.bfloat16
+                    ),
+                    reshard_after_forward=False,
+                )
+                for layer_id in range(2)
+            ],
+        )
+        bucket_fqns = {
+            tuple(storage.param_infos) for storage in model.sharded_bucket_storages
+        }
+        torch.manual_seed(42 + self.rank)
+        inputs = torch.randn(4, 8, device=device, dtype=torch.bfloat16)
+
+        def _forward_backward(x) -> tuple[torch.Tensor, tuple[torch.Tensor, ...]]:
+            params = tuple(model.parameters())
+            loss = model(x).float().square().sum()
+            return loss, torch.autograd.grad(loss, params)
+
+        def _eager_forward_backward(x) -> tuple[torch.Tensor, tuple[torch.Tensor, ...]]:
+            model.zero_grad(set_to_none=True)
+            loss = model(x).float().square().sum()
+            loss.backward()
+            return loss.detach(), tuple(
+                param.grad.detach().clone() for param in model.parameters()
+            )
+
+        with torch.compiler.config.patch(compile_on_one_rank=True):
+            traced = minimal_fx_tracer(_forward_backward, module=model)(inputs)
+        expected = _eager_forward_backward(inputs)
+        self.assertEqual(
+            run_traced(traced, module=model)(inputs), expected, atol=0, rtol=0
+        )
+        c10d = torch.ops._c10d_functional
+        actions = {
+            c10d.all_gather_into_tensor.default: "unshard",
+            c10d.reduce_scatter_tensor.default: "reduce_grad",
+        }
+
+        def _collect_launches() -> defaultdict[
+            tuple[Literal["unshard", "reduce_grad"], bool], list[fx.Node]
+        ]:
+            launches = defaultdict(list)
+            call_ids = defaultdict(set)
+            for node in traced.gm.graph.nodes:
+                if node.target not in (*actions, c10d.wait_tensor.default):
+                    continue
+                custom = node.meta["custom"]
+                self.assertIn(custom[FSDP_PARAM_FQNS_META], bucket_fqns)
+                self.assertEqual(custom[FSDP_MESH_AXIS_NAMES_META], ("fsdp",))
+                self.assertIsInstance(custom[FSDP_CALL_ID_META], int)
+                if node.target in actions:
+                    action = actions[node.target]
+                    call_ids[action].add(custom[FSDP_CALL_ID_META])
+                    launches[action, node.meta.get("autograd_backward", False)].append(
+                        node
+                    )
+            self.assertEqual(call_ids["unshard"], call_ids["reduce_grad"])
+            return launches
+
+        self.assertEqual(
+            {key: len(nodes) for key, nodes in _collect_launches().items()},
+            {("unshard", False): 2, ("reduce_grad", True): 2},
+        )
+        apply_graph_passes(
+            traced.gm,
+            traced.example_inputs,
+            [canonicalize_graph_pass, deduplicate_flex_shard_unshard_pass],
+        )
+        config = SimpleNamespace(
+            compile=GraphTrainerCompileConfig(memory_policy="full"),
+            parallelism=ParallelismConfig(
+                storage_sharding=GraphTrainerFlexShardConfig(
+                    reshard_after_forward="always"
+                )
+            ),
+        )
+        tag_with_memory_policy_pass(traced.gm, config=config)
+        apply_graph_passes(
+            traced.gm,
+            traced.example_inputs,
+            [
+                selective_activation_remat_pass,
+                flex_shard_fsdp_scheduling,
+            ],
+        )
+        launches = _collect_launches()
+        self.assertEqual(len(launches["unshard", False]), 2)
+        self.assertEqual(len(launches["reduce_grad", True]), 2)
+        positions = {node: index for index, node in enumerate(traced.gm.graph.nodes)}
+        for first, second in launches.values():
+            wait = next(
+                user for user in first.users if user.target is c10d.wait_tensor.default
+            )
+            self.assertLess(positions[second], positions[wait])
+        self.assertEqual(
+            run_traced(traced, module=model)(inputs), expected, atol=0, rtol=0
+        )
+        with torch.no_grad():
+            for param in model.parameters():
+                param.mul_(0.5)
+        changed_expected = _eager_forward_backward(inputs)
+        self.assertNotEqual(changed_expected[0], expected[0])
+        self.assertEqual(
+            run_traced(traced, module=model)(inputs), changed_expected, atol=0, rtol=0
+        )
+        traced.gm.graph.lint()
 
 
 class _FlexShardEngineTest(FSDPTest):
@@ -530,6 +733,53 @@ class TestFlexShardValidation(TestCase):
                     config.parallelism, storage_sharding=FlexShardConfig()
                 ),
             )
+
+    def test_mxfp8_weights_need_block_storage(self) -> None:
+        if not has_cuda_capability(10, 0):
+            self.skipTest("MXFP8 needs sm_100 or newer")
+        config = _mxfp8_config_with_bf16_backward()
+        for placement_fn in (None, lambda *_: {}):
+            with self.subTest(custom_placements=placement_fn is not None):
+                with self.assertRaisesRegex(ValueError, "block storage"):
+                    _flex_shard_config(
+                        config,
+                        parallelism=dict(
+                            storage_sharding=GraphTrainerFlexShardConfig(
+                                placement_fn=placement_fn
+                            )
+                        ),
+                    )
+        original_model = config.model
+        original_backend = config.parallelism.storage_sharding
+        original_backend.reshard_after_forward = "always"
+        original_linears = list(config.model.traverse(MXFP8Linear.Config))
+        converted = configure_flex_shard_mxfp8_blocks(config)
+        self.assertIs(config.model, original_model)
+        self.assertIs(config.parallelism.storage_sharding, original_backend)
+        self.assertEqual(
+            list(config.model.traverse(MXFP8Linear.Config)), original_linears
+        )
+        self.assertIsNot(converted.model, original_model)
+        self.assertEqual(
+            converted.parallelism.storage_sharding.reshard_after_forward, "always"
+        )
+        self.assertFalse(list(converted.model.traverse(MXFP8Linear.Config)))
+        self.assertEqual(
+            len(list(converted.model.traverse(FlexShardMXFP8Linear.Config))),
+            len(original_linears),
+        )
+
+    def test_mxfp8_block_storage_rejects_mxfp8_backward_activations(self) -> None:
+        if not has_cuda_capability(10, 0):
+            self.skipTest("MXFP8 needs sm_100 or newer")
+        # The recipe keeps some linears' inputs for backward in mxfp8.
+        config = graph_trainer_deepseek_v3_debugmodel_mxfp8()
+        with self.assertRaisesRegex(ValueError, "input_activation_format_for_backward"):
+            configure_flex_shard_mxfp8_blocks(config)
+        self.assertFalse(list(config.model.traverse(FlexShardMXFP8Linear.Config)))
+        self.assertNotIsInstance(
+            config.parallelism.storage_sharding, GraphTrainerFlexShardConfig
+        )
 
     def test_requires_graph_trainer(self) -> None:
         config = llama3_debugmodel()

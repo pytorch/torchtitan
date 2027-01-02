@@ -117,6 +117,10 @@ class FsdpGraphStrategy(ABC):
         """What to run after PP metadata inference, if anything."""
         return None
 
+    def parameter_placements(self, parameter: nn.Parameter) -> tuple | None:
+        """Applied storage placements, when they affect the traced graph."""
+        return None
+
 
 class SimpleFsdpStrategy(FsdpGraphStrategy):
     """SimpleFSDP: DTensor parameters; the passes find the collectives by pattern."""
