@@ -22,6 +22,7 @@ from typing import Any, cast, Literal, Protocol, runtime_checkable
 import torch
 import torch.distributed as dist
 import torch.nn as nn
+from torch.distributed.checkpoint.protocol import CheckpointableTensor
 from torch.distributed.checkpoint.stateful import Stateful
 from torch.distributed.tensor import DTensor
 from torchtitan.components.checkpointer.utils import canonical_fqn
@@ -210,11 +211,19 @@ def export_state_dict(
     exported = {}
     for key, value in state_dict.items():
         if isinstance(value, torch.Tensor) and value.is_floating_point():
-            value = value.to(
+            converted = value.to(
                 torch.promote_types(value.dtype, dtype)
                 if key in preserve_dtype_keys
                 else dtype
             )
+            # A dtype cast drops the shard coordinates DCP uses to place local data.
+            if converted is not value and isinstance(value, CheckpointableTensor):
+                shard = cast(CheckpointableTensor, converted)
+                shard.global_shape = value.global_shape
+                shard.global_offsets = value.global_offsets
+                shard.local_offsets = value.local_offsets
+                shard.local_sizes = value.local_sizes
+            value = converted
         exported[key] = value
     return exported
 
