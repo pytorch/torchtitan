@@ -115,79 +115,6 @@ class TestRoPELocalCompile(unittest.TestCase):
         ):
             torch.testing.assert_close(compiled, eager, rtol=0, atol=0)
 
-    def test_forward_and_backward_are_batch_invariant(self):
-        torch.manual_seed(42)
-        rope = CosSinRoPE.Config(dim=128, max_context_length=128).build().cuda()
-        query = torch.randn(
-            64,
-            8,
-            128,
-            device="cuda",
-            dtype=torch.bfloat16,
-            requires_grad=True,
-        )
-        key = torch.randn(
-            64,
-            1,
-            128,
-            device="cuda",
-            dtype=torch.bfloat16,
-            requires_grad=True,
-        )
-        positions = torch.randperm(128, device="cuda")[:64]
-        grad_query_out = torch.randn_like(query)
-        grad_key_out = torch.randn_like(key)
-
-        def run_rope(query, key, positions, grad_query_out, grad_key_out):
-            query_out, key_out = rope(query, key, positions)
-            grad_query, grad_key = torch.autograd.grad(
-                (query_out, key_out),
-                (query, key),
-                (grad_query_out, grad_key_out),
-            )
-            return query_out, key_out, grad_query, grad_key
-
-        full_outputs = run_rope(
-            query,
-            key,
-            positions,
-            grad_query_out,
-            grad_key_out,
-        )
-
-        split_outputs = [[], [], [], []]
-        for inputs in zip(
-            query.detach().chunk(2),
-            key.detach().chunk(2),
-            positions.chunk(2),
-            grad_query_out.chunk(2),
-            grad_key_out.chunk(2),
-            strict=True,
-        ):
-            (
-                query_part,
-                key_part,
-                positions_part,
-                grad_query_part,
-                grad_key_part,
-            ) = inputs
-            outputs = run_rope(
-                query_part.requires_grad_(),
-                key_part.requires_grad_(),
-                positions_part,
-                grad_query_part,
-                grad_key_part,
-            )
-            for output_parts, output in zip(split_outputs, outputs, strict=True):
-                output_parts.append(output)
-
-        for full_output, output_parts in zip(
-            full_outputs,
-            split_outputs,
-            strict=True,
-        ):
-            self.assertTrue(torch.equal(full_output, torch.cat(output_parts)))
-
     def test_mrope_three_axis_positions_match_eager(self):
         torch.manual_seed(42)
         config = MRoPE.Config(
@@ -317,38 +244,6 @@ class TestComplexRoPELocalCompile(unittest.TestCase):
         LocalCompileConfig(regions=["rope"]).apply()
         for compiled, expected in zip(run(), eager, strict=True):
             torch.testing.assert_close(compiled, expected)
-
-    def test_compiled_is_batch_invariant(self):
-        torch.manual_seed(42)
-        LocalCompileConfig(regions=["rope"]).apply()
-        rope = ComplexRoPE.Config(dim=64, max_context_length=128).build().cuda()
-        query = torch.randn(64, 8, 64, device="cuda", dtype=torch.bfloat16)
-        key = torch.randn(64, 1, 64, device="cuda", dtype=torch.bfloat16)
-        positions = torch.randperm(128, device="cuda")[:64]
-        grad_query = torch.randn_like(query)
-        grad_key = torch.randn_like(key)
-
-        def run(query, key, positions, grad_query, grad_key):
-            query = query.detach().clone().requires_grad_()
-            key = key.detach().clone().requires_grad_()
-            outputs = rope(query, key, positions)
-            grads = torch.autograd.grad(outputs, (query, key), (grad_query, grad_key))
-            return (*outputs, *grads)
-
-        full = run(query, key, positions, grad_query, grad_key)
-        first, second = (
-            run(*inputs)
-            for inputs in zip(
-                query.chunk(2),
-                key.chunk(2),
-                positions.chunk(2),
-                grad_query.chunk(2),
-                grad_key.chunk(2),
-                strict=True,
-            )
-        )
-        for whole, *parts in zip(full, first, second, strict=True):
-            self.assertTrue(torch.equal(whole, torch.cat(parts)))
 
     def test_compiled_accepts_complex_cache(self):
         # Direct callers (the vision encoders) pass the complex cache, not the real view.

@@ -4,10 +4,14 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
+import ast
 import hashlib
 import json
+from pathlib import Path
 
 import torch
+
+import torchtitan
 from torch.distributed.tensor import DTensor
 
 
@@ -120,3 +124,51 @@ def hash_gradient(
         include_weights=False,
         include_gradients=True,
     )
+
+
+_LOCAL_COMPILE_DECORATORS = {"local_compile", "inference_local_compile"}
+
+
+def _declares_local_compile_keyword(decorator: ast.expr, keyword: str) -> bool:
+    if not isinstance(decorator, ast.Call):
+        return False
+    func = decorator.func
+    name = func.id if isinstance(func, ast.Name) else getattr(func, "attr", None)
+    return name in _LOCAL_COMPILE_DECORATORS and any(
+        arg.arg == keyword
+        and isinstance(arg.value, ast.Constant)
+        and arg.value.value is True
+        for arg in decorator.keywords
+    )
+
+
+def local_compile_functions_declaring(keyword: str) -> set[str]:
+    """``module.qualname`` of every torchtitan function whose local_compile decorator sets
+    ``keyword=True``.
+
+    Read from source, so modules that cannot be imported here (e.g. ones needing vLLM)
+    are covered too.
+    """
+    package = Path(torchtitan.__file__).parent
+    declared: set[str] = set()
+    for path in package.rglob("*.py"):
+        source = path.read_text()
+        if f"{keyword}=True" not in source:
+            continue
+        parts = path.relative_to(package.parent).with_suffix("").parts
+        module = ".".join(parts[:-1] if parts[-1] == "__init__" else parts)
+
+        def visit(node: ast.AST, prefix: str) -> None:
+            for child in ast.iter_child_nodes(node):
+                if isinstance(child, ast.ClassDef):
+                    visit(child, f"{prefix}{child.name}.")
+                elif isinstance(child, ast.FunctionDef):
+                    if any(
+                        _declares_local_compile_keyword(d, keyword)
+                        for d in child.decorator_list
+                    ):
+                        declared.add(f"{module}.{prefix}{child.name}")
+                    visit(child, f"{prefix}{child.name}.<locals>.")
+
+        visit(ast.parse(source), "")
+    return declared

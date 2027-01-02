@@ -14,16 +14,13 @@ shape gets its own first compile (a run with one fixed parallelism config) and
 when one compile serves all shapes (Dynamo's automatic-dynamic recompile).
 """
 
-import ast
 import dataclasses
 import types
 from collections.abc import Callable
-from pathlib import Path
 from typing import Any
 
 import pytest
 import torch
-import torchtitan
 from torch.utils._pytree import tree_flatten
 from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.distributed.local_compile import LocalCompileConfig
@@ -38,6 +35,8 @@ from torchtitan.models.qwen3_8_flash_next import (
 )
 from torchtitan.models.qwen3_8_flash_next.embedding import NGramEmbedding
 from torchtitan.models.qwen3_8_flash_next.gdn import SplitInProjGDN
+
+from tests.utils import local_compile_functions_declaring
 
 
 @dataclasses.dataclass
@@ -273,56 +272,12 @@ _CASES = [
 ]
 
 
-_DECORATORS = {"local_compile", "inference_local_compile"}
-
-
-def _declares_bitwise(decorator: ast.expr) -> bool:
-    if not isinstance(decorator, ast.Call):
-        return False
-    func = decorator.func
-    name = func.id if isinstance(func, ast.Name) else getattr(func, "attr", None)
-    return name in _DECORATORS and any(
-        keyword.arg == "is_bitwise"
-        and isinstance(keyword.value, ast.Constant)
-        and keyword.value.value is True
-        for keyword in decorator.keywords
-    )
-
-
-def _declared_bitwise_functions() -> set[str]:
-    """``module.qualname`` of every torchtitan function decorated ``is_bitwise=True``.
-
-    Read from source, so modules that cannot be imported here (e.g. the ones
-    that need vLLM) are covered too.
-    """
-    package = Path(torchtitan.__file__).parent
-    declared = set()
-    for path in package.rglob("*.py"):
-        source = path.read_text()
-        if "is_bitwise=True" not in source:
-            continue
-        parts = path.relative_to(package.parent).with_suffix("").parts
-        module = ".".join(parts[:-1] if parts[-1] == "__init__" else parts)
-
-        def visit(node: ast.AST, prefix: str) -> None:
-            for child in ast.iter_child_nodes(node):
-                if isinstance(child, ast.ClassDef):
-                    visit(child, f"{prefix}{child.name}.")
-                elif isinstance(child, ast.FunctionDef):
-                    if any(_declares_bitwise(d) for d in child.decorator_list):
-                        declared.add(f"{module}.{prefix}{child.name}")
-                    visit(child, f"{prefix}{child.name}.<locals>.")
-
-        visit(ast.parse(source), "")
-    return declared
-
-
 def test_every_bitwise_declaration_has_a_case() -> None:
     """An ``is_bitwise=True`` declaration without a case here would go unverified."""
     covered = {
         f"{case.function.__module__}.{case.function.__qualname__}" for case in _CASES
     }
-    assert _declared_bitwise_functions() == covered
+    assert local_compile_functions_declaring("is_bitwise") == covered
 
 
 def _eager(fn: Callable[..., Any]) -> Callable[..., Any]:
