@@ -373,15 +373,14 @@ class RequestDispatcher:
             self._rank0_on_result_drain_failure(exc)
 
     def fail_outstanding_generations(self, exc: BaseException) -> None:
-        """RANK 0: fail outstanding replies and clear buffered results and session
-        tracking after an exception or teardown."""
+        """RANK 0: fail the reply of every outstanding generation after an exception or
+        teardown, and drop the peer results buffered for them (no-op elsewhere, where
+        both are empty)."""
         for generation in self._rank0_outstanding_generations.values():
             if not generation.reply.done():
                 generation.reply.set_exception(exc)
         self._rank0_outstanding_generations.clear()
         self._rank0_ready_results.clear()
-        if self._rank0_dp_router is not None:
-            self._rank0_group_sessions.clear()
 
     async def shutdown(self) -> None:
         """Stop rank 0's reader thread, if any (no-op elsewhere)."""
